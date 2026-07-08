@@ -23,14 +23,23 @@ component (rad/s), per time (s), and per pitch angle (rad).
 
 **K8 re-freeze (kernel unification), stamp `2026-07-08`**: the scenarios
 were re-derived through the unified kernel (single lane dynamics writer,
-Integrate-last phase order). `detumble_bdot.csv` was re-frozen with a
-ULP-level, oracle-verified delta — max-abs per-column delta `3.0e-12` on
-the quaternion columns, `2.9e-14` rad/s on the omega columns, exactly `0`
-on the time column — accepted via the stored-artifact physics gates
-(`detumble_baseline_artifact_satisfies_energy_decay_physics`), never by
-comparison against the previous CSV. `gg_capture_libration.csv` data rows
-were byte-identical; only its header carries the suite's shared restamp.
-All regression tolerances are unchanged.
+Integrate-last phase order). Acceptance evidence for the re-frozen
+`detumble_bdot.csv`, in order of strength: (1) PRIMARY — before
+regeneration, regression mode passed 15/15 against the pre-K0 artifacts
+(stamp `2026-07-03`) at the frozen `1e-9` tolerances, and the fresh
+unified-kernel data differed from the previous CSV only at ULP level —
+max-abs per-column delta `3.0e-12` on the quaternion columns, `2.9e-14`
+rad/s on the omega columns, exactly `0` on the time column (recorded in
+`validation/VALIDATION_MATRIX.md`, "K8 re-validation"); (2) SECONDARY —
+the re-frozen artifact also satisfies the stored-artifact physics gates
+(`detumble_baseline_artifact_satisfies_energy_decay_physics`: unit
+quaternions, ≥99.9% kinetic-energy dissipation, window-wise
+non-divergence, final-rate bound), loose property checks that provide a
+sanity floor, not a replay oracle. The closed-loop detumble has no
+closed-form oracle, so the pre-regeneration regression pass is what
+legitimizes the new freeze. `gg_capture_libration.csv` data rows were
+byte-identical; only its header carries the suite's shared restamp. All
+regression tolerances are unchanged.
 
 ## Conventions (frozen)
 

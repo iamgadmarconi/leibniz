@@ -652,13 +652,14 @@ struct ChannelSlot {
 /// [`ObjectStateStore::snapshot_scoped`], NEVER by cloning the store.
 ///
 /// The derived `Clone` is NOT a cheap COW share. Only the per-channel
-/// latest-value maps and the located-event mirror are `Arc`-shared; the
-/// `history` map (every record ever committed) is deep-cloned, so cloning a
-/// store costs O(total committed records) — exactly the full-copy profile K7
-/// removed from the barrier path. Do not clone the store per tick or per
-/// barrier. A clone additionally shares the channel `Arc`s, so the next write
-/// on either copy counts as a real copy-on-write clone in the `cow_clones`
-/// instrumentation (K7 tests assert exact values on it). Pinned by
+/// latest-value maps and the located-event snapshot mirrors are `Arc`-shared;
+/// the `history` map (every record ever committed) and the authoritative
+/// located-event vector are deep-cloned, so cloning a store costs O(total
+/// committed records) — exactly the full-copy profile K7 removed from the
+/// barrier path. Do not clone the store per tick or per barrier. A clone
+/// additionally shares the channel `Arc`s, so the next write on either copy
+/// counts as a real copy-on-write clone in the `cow_clones` instrumentation
+/// (K7 tests assert exact values on it). Pinned by
 /// `store_clone_deep_copies_history_and_shares_channel_arcs`.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStateStore {
@@ -667,8 +668,24 @@ pub struct ObjectStateStore {
     /// Append-ordered dynamics-located event history, mirrored out of the
     /// generic record history so consumers can keep a plain slice cursor and
     /// so the full history survives the per-phase latest-value snapshot.
-    /// K7: `Arc`-shared with snapshots, mutated via `Arc::make_mut` only.
-    located_events: Arc<Vec<LocatedEventSample>>,
+    /// Authoritative and uniquely owned: every push is an O(1) append that
+    /// never re-clones already-recorded events.
+    located_events: Vec<LocatedEventSample>,
+    /// Snapshot-facing contiguous located-event buffer, handed to barrier
+    /// snapshots as a cheap `Arc` clone. Re-synced to `located_events` after
+    /// every event write, extending a buffer only while it is uniquely owned
+    /// (`Arc::get_mut`), so a snapshot taken before a write can never observe
+    /// that write. Ping-pongs with `located_events_spare` so the one buffer a
+    /// live barrier snapshot pins never forces a full-history re-clone (see
+    /// [`ObjectStateStore::sync_located_event_mirror`]).
+    located_events_mirror: Arc<Vec<LocatedEventSample>>,
+    /// Alternate snapshot-facing located-event buffer for the ping-pong sync.
+    located_events_spare: Arc<Vec<LocatedEventSample>>,
+    /// Total located-event payload clones performed by mirror maintenance
+    /// (suffix syncs plus full rebuilds): O(E) under the production
+    /// one-cached-snapshot sharing pattern; the growth test pins the linear
+    /// bound.
+    located_event_mirror_clones: u64,
     /// K7: monotonic count of committed writes, bumped on every `set_channel`.
     /// Backs `store_version` so the scoped snapshot builder can skip re-cloning
     /// unchanged lanes at phase barriers.
@@ -681,9 +698,11 @@ pub struct ObjectStateStore {
 /// Read-only latest-value snapshot for one object at a scheduler barrier.
 ///
 /// K7 (FROZEN): holds per-channel `Arc` shares of the store's latest-value
-/// maps. A snapshot taken before a write can never observe that write — the
-/// store mutates exclusively through `Arc::make_mut`, which clones any map a
-/// live snapshot still shares.
+/// maps plus one `Arc` share of the store's located-event mirror. A snapshot
+/// taken before a write can never observe that write — the channel maps
+/// mutate exclusively through `Arc::make_mut`, which clones any map a live
+/// snapshot still shares, and the located-event mirror is only extended while
+/// uniquely owned.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStateSnapshot {
     channels: BTreeMap<StateChannel, Arc<BTreeMap<StateKey, StateRecord>>>,
@@ -974,9 +993,10 @@ impl ObjectStateStore {
     /// every channel slot plus one `Arc` clone of the located-event mirror.
     ///
     /// A snapshot taken before a write can never observe that write: the
-    /// store mutates exclusively through `Arc::make_mut`, which clones any
-    /// map this snapshot still shares (the phase-barrier isolation invariant
-    /// now rests on `Arc::make_mut`).
+    /// channel maps mutate exclusively through `Arc::make_mut`, which clones
+    /// any map this snapshot still shares, and the located-event mirror is
+    /// only extended while uniquely owned (the phase-barrier isolation
+    /// invariant rests on those uniqueness checks).
     ///
     /// Production barriers take [`ObjectStateStore::snapshot_scoped`]; the
     /// full snapshot remains as the reference behavior for isolation tests.
@@ -988,7 +1008,7 @@ impl ObjectStateStore {
                 .iter()
                 .map(|(channel, slot)| (*channel, Arc::clone(&slot.records)))
                 .collect(),
-            located_events: Arc::clone(&self.located_events),
+            located_events: Arc::clone(&self.located_events_mirror),
         }
     }
 
@@ -1029,7 +1049,7 @@ impl ObjectStateStore {
     ///
     /// The located-event mirror is included only when the scope covers
     /// [`StateChannel::Events`]; otherwise the snapshot carries an empty
-    /// default `Arc`. The same `Arc::make_mut` isolation invariant as
+    /// default `Arc`. The same isolation invariant as
     /// `ObjectStateStore::snapshot_latest` (test-only reference behavior)
     /// applies: a scoped snapshot taken before a write can never observe that
     /// write.
@@ -1042,11 +1062,60 @@ impl ObjectStateStore {
                 .map(|(channel, slot)| (*channel, Arc::clone(&slot.records)))
                 .collect(),
             located_events: if scope.contains(StateChannel::Events) {
-                Arc::clone(&self.located_events)
+                Arc::clone(&self.located_events_mirror)
             } else {
                 Arc::default()
             },
         }
+    }
+
+    /// Re-sync the snapshot-facing located-event buffer to the authoritative
+    /// `located_events` history after one event write.
+    ///
+    /// Invariant: on return, `located_events_mirror` is bit-identical to
+    /// `located_events`, and no buffer a live snapshot shares was mutated —
+    /// buffers are only extended while uniquely owned (`Arc::get_mut`), so a
+    /// snapshot taken before a write can never observe that write. Buffers
+    /// only ever hold prefixes of the append-only history, so a sync appends
+    /// the missing suffix.
+    ///
+    /// Cost: under the production sharing pattern (the `SnapshotBuilder`
+    /// cache plus the current phase snapshot pin exactly one buffer at write
+    /// time), the two buffers ping-pong and each event payload is copied at
+    /// most twice over the whole run — O(E) total, replacing the pre-fix
+    /// full-history re-clone on the first event write of every phase
+    /// (O(E^2)). Only when BOTH buffers are pinned by distinct live snapshots
+    /// (or store clones) does the sync fall back to one full rebuild — the
+    /// pre-fix cost, never worse.
+    fn sync_located_event_mirror(&mut self) {
+        if let Some(mirror) = Arc::get_mut(&mut self.located_events_mirror) {
+            let suffix = &self.located_events[mirror.len()..];
+            self.located_event_mirror_clones += suffix.len() as u64;
+            mirror.extend_from_slice(suffix);
+            return;
+        }
+        if let Some(spare) = Arc::get_mut(&mut self.located_events_spare) {
+            let suffix = &self.located_events[spare.len()..];
+            self.located_event_mirror_clones += suffix.len() as u64;
+            spare.extend_from_slice(suffix);
+            std::mem::swap(
+                &mut self.located_events_mirror,
+                &mut self.located_events_spare,
+            );
+            return;
+        }
+        self.located_event_mirror_clones += self.located_events.len() as u64;
+        self.located_events_mirror = Arc::new(self.located_events.clone());
+    }
+
+    /// Number of located-event payload clones performed by snapshot-mirror
+    /// maintenance (suffix syncs plus full rebuilds).
+    ///
+    /// Test-only introspection over the always-maintained
+    /// `located_event_mirror_clones` counter, backing the O(E) growth bound.
+    #[cfg(test)]
+    pub(in crate::simulation::kernel) fn located_event_mirror_clone_count(&self) -> u64 {
+        self.located_event_mirror_clones
     }
 
     pub(crate) fn set_channel(
@@ -1059,13 +1128,14 @@ impl ObjectStateStore {
         // no early-return path can skip it).
         self.write_count += 1;
         let record = StateRecord { value, provenance };
-        // K7: located-event mirror, byte-identical to the pre-COW behavior;
-        // `Arc::make_mut` clones the event vector only when a live snapshot
-        // still shares it.
+        // Located-event mirror, byte-identical to the pre-COW behavior: the
+        // authoritative history takes an O(1) append, then the snapshot-facing
+        // buffer is re-synced without re-cloning events a live snapshot pins.
         if key == StateKey::located_event()
             && let Some(sample) = record.payload::<LocatedEventSample>()
         {
-            Arc::make_mut(&mut self.located_events).push(sample.clone());
+            self.located_events.push(sample.clone());
+            self.sync_located_event_mirror();
         }
         let slot = self.latest.entry(key.channel()).or_default();
         // Globally monotonic write count implies per-channel monotonic version.
@@ -1409,7 +1479,11 @@ mod tests {
         }
         // The written channel no longer shares its Arc with the snapshot.
         assert!(!Arc::ptr_eq(
-            &store.latest.get(&StateChannel::Power).expect("slot").records,
+            &store
+                .latest
+                .get(&StateChannel::Power)
+                .expect("slot")
+                .records,
             snapshot
                 .channels
                 .get(&StateChannel::Power)
@@ -1608,5 +1682,56 @@ mod tests {
         let mut all_three = first_two;
         all_three.push(third);
         assert_located_events_equal(store.located_event_samples(), &all_three);
+    }
+
+    /// Growth bound for the located-event mirror: with an event firing every
+    /// phase and a live Events-scoped barrier snapshot cached across phases
+    /// (the production `SnapshotBuilder` pattern — the cache slot replaces,
+    /// and thereby drops, the previous snapshot at every barrier), mirror
+    /// maintenance copies each event payload at most twice over the whole run
+    /// (once into each ping-pong buffer): O(E) total. It never re-clones the
+    /// full accumulated history on the phase-first write — the pre-fix
+    /// profile, which would cost PHASES*(PHASES+1)/2 = 2080 payload clones at
+    /// 64 phases.
+    #[test]
+    fn located_event_mirror_clones_stay_linear_under_live_snapshots() {
+        let mut store = ObjectStateStore::default();
+        let mut scope = ChannelReadScope::new();
+        scope.insert(StateChannel::Events);
+
+        const PHASES: usize = 64;
+        let mut expected = Vec::with_capacity(PHASES);
+        // Barrier 0: the cache takes its first snapshot before any event.
+        let mut cache = store.snapshot_scoped(&scope);
+        for index in 0..PHASES {
+            // Phase body: one event write while the cached snapshot is live.
+            let event = test_located_event(index, index as f64);
+            write_located_event(&mut store, event.clone());
+            expected.push(event);
+            // The snapshot taken BEFORE this write never observes it.
+            assert_eq!(cache.located_event_samples().len(), index);
+            assert_located_events_equal(cache.located_event_samples(), &expected[..index]);
+            // Next barrier: the cache slot replaces (drops) the old snapshot.
+            cache = store.snapshot_scoped(&scope);
+            assert_located_events_equal(cache.located_event_samples(), &expected);
+        }
+        assert_eq!(store.located_event_samples().len(), PHASES);
+        assert_located_events_equal(store.located_event_samples(), &expected);
+
+        let clones = store.located_event_mirror_clone_count();
+        assert!(
+            clones <= 2 * PHASES as u64,
+            "located-event mirror maintenance must stay O(E): {clones} payload \
+             clones for {PHASES} events exceeds the 2E ping-pong bound"
+        );
+
+        // Event-free barriers reuse the synced mirror without cloning any
+        // event payload, even while earlier snapshots stay live.
+        let before = store.located_event_mirror_clone_count();
+        let idle_a = store.snapshot_scoped(&scope);
+        let idle_b = store.snapshot_scoped(&scope);
+        assert_located_events_equal(idle_a.located_event_samples(), &expected);
+        assert_located_events_equal(idle_b.located_event_samples(), &expected);
+        assert_eq!(store.located_event_mirror_clone_count(), before);
     }
 }

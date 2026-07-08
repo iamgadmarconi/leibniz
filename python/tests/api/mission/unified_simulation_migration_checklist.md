@@ -5,7 +5,7 @@
 - `Simulation.run()` / `run_simulation()` are the ONLY execution surface for propagation-only, propagation plus maneuvers, ADCS, and RPO/guidance runs.
 - `SimulationRun` is the ONLY consumer surface, keyed by spacecraft id: per-spacecraft `time_grid_s`, `trajectory`, the authoritative object-state trace (`object_state_samples` typed records, `object_state_times_s`, the `(N, dim)` `object_state_array` plus its `object_state_layout` descriptor), generic `state_records`, and component telemetry. A run's full render inputs (positions, attitudes, events, commands) are constructible from the `SimulationRun` object alone.
 - The `Attitude` and `RelativeMotion` state channels carry FSW-derived telemetry only (estimates, references, commands, relative nav) — never authoritative absolute state.
-- `AdcsResult.final_state` is an attitude-only terminal convenience block `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`; the translational r/v (and mass) prefix was deleted at K6.
+- `AdcsResult.final_attitude` (renamed from `final_state`, no back-compat alias) is an attitude-only terminal convenience block `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`; the translational r/v (and mass) prefix was deleted at K6.
 - `RpoResult`'s LVLH relative-state series is DERIVED NAV TELEMETRY (frozen DECIDED) — kept as the FSW view of the encounter, not authoritative truth.
 - No component payload carries authoritative absolute state. Enforced by `native/core/tests/unified_engine_refactor.rs` and `python/tests/api/mission/test_visualization_contract.py`.
 - `AdcsComponentSpec` and `RpoComponentSpec` are spec builders only; they do not execute independent simulations. Truth dynamics are lane properties (`add_spacecraft(dynamics=...)`), never component config.

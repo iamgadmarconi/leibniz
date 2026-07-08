@@ -572,14 +572,21 @@ impl PropagationRequest {
     /// 1. a rigid-body initial-state layout requires a rigid-body spec
     ///    (attached via [`with_rigid_body`](Self::with_rigid_body)),
     /// 2. the spec re-validates at the request boundary,
-    /// 3. the initial-state layout must equal the spec layout exactly,
-    /// 4. only coupled layouts are supported (attitude-only rigid bodies
+    /// 3. a suite with magnetorquers must declare the magnetic field they
+    ///    actuate against: the propagation service evaluates magnetorquer
+    ///    torque `m x B`, and a field-less suite would silently produce zero
+    ///    magnetic torque (`ActuatorSuiteSpec::validate` deliberately allows
+    ///    field-less magnetorquers because FSW-side suites only allocate
+    ///    dipole commands and never evaluate torque; the kernel truth lane
+    ///    enforces its own pairing via `dynamics.truth_magnetic_field`),
+    /// 4. the initial-state layout must equal the spec layout exactly,
+    /// 5. only coupled layouts are supported (attitude-only rigid bodies
     ///    propagate at the dynamics layer),
-    /// 5. the scenario dynamics family must be two-body or n-body (the
+    /// 6. the scenario dynamics family must be two-body or n-body (the
     ///    coupled base must be inertial and dimensional),
-    /// 6. attitude commands require an actuator suite whose per-device
+    /// 7. attitude commands require an actuator suite whose per-device
     ///    counts match the schedule's uniform command shape,
-    /// 7. the schedule's tick times must intersect the closed `t_eval`
+    /// 8. the schedule's tick times must intersect the closed `t_eval`
     ///    span (the time-base mismatch guard: a fully disjoint schedule
     ///    would silently apply the wrong command history under the
     ///    held-indefinitely / zero-before-first-tick ZOH rules).
@@ -608,6 +615,22 @@ impl PropagationRequest {
             return Ok(());
         };
         spec.validate()?;
+        // MTQ/field pairing at the torque-evaluation seam: this request's
+        // suite feeds `ActuatorSuite::evaluate`, which silently skips the
+        // magnetorquer contribution when no field model is present, so a
+        // field-less suite with magnetorquers would propagate with zero
+        // magnetic torque (a B-dot detumble that never detumbles).
+        if let Some(actuators) = spec.actuators.as_ref()
+            && !actuators.magnetorquers.is_empty()
+            && actuators.magnetic_field.is_none()
+        {
+            return Err(LeibnizError::validation(
+                "rigid-body propagation with magnetorquers requires the actuator \
+                 suite to declare the magnetic_field they actuate against; without \
+                 a field model the magnetorquer torque m x B cannot be evaluated \
+                 and would silently be zero",
+            ));
+        }
         if state_layout != crate::runtime::state_layout::StateLayout::RigidBody(spec.layout) {
             return Err(LeibnizError::validation(format!(
                 "rigid-body requests require an initial_state layout \

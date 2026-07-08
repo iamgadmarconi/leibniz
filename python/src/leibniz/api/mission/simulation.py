@@ -628,6 +628,16 @@ def run_simulation(
     maneuver_plans = maneuver_plans or {}
     components = components or {}
     dynamics = dynamics or {}
+    # A typo'd spacecraft id in dynamics= would otherwise silently fall back
+    # to scenario truth (wrong physics, no error), so reject unknown keys.
+    available_ids = [spacecraft_id for spacecraft_id, _, _ in normalized]
+    unknown_ids = [key for key in dynamics if key not in set(available_ids)]
+    if unknown_ids:
+        raise ValueError(
+            "dynamics= references unknown spacecraft id(s) "
+            f"{', '.join(repr(key) for key in sorted(unknown_ids))}; "
+            f"available ids: {', '.join(repr(key) for key in available_ids)}"
+        )
     objects = [
         _native_spacecraft_object(
             spacecraft_id=spacecraft_id,

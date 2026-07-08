@@ -21,7 +21,11 @@ K6 COMPLETE: result envelopes are de-duplicated — no component payload carries
 absolute state. `AocsComponentRunResponse.final_attitude_flat` is the attitude-only terminal
 convenience block (DECIDED; the trailing `[q(4), omega, h_wheels, delta_gimbals]` slice of the
 terminal object state — the former `final_state_flat` translational r/v (and mass) prefix is
-deleted). `RpoComponentRunResponse.final_chaser_state_flat` is deleted. The per-tick
+deleted). The Python/bindings accessor is renamed with the layout: `AdcsResult.final_attitude`
+(bindings getter `final_attitude`, `to_dict` key `"final_attitude"`) replaces
+`AdcsResult.final_state` with NO back-compat alias, so stale `final_state[:3]`-as-position
+readers fail with `AttributeError` instead of silently reading quaternion components.
+`RpoComponentRunResponse.final_chaser_state_flat` is deleted. The per-tick
 authoritative-truth echoes the ADCS/RPO components staged on `StateChannel::Attitude` /
 `StateChannel::RelativeMotion` are deleted — those channels carry FSW-derived telemetry only. The
 `RpoTelemetry` LVLH (and target/chaser inertial) series are KEPT as derived nav telemetry
@@ -58,13 +62,19 @@ channel for the object, and silently flips to returning nothing — indistinguis
 yet written, with no error or log anywhere — the moment the lane is reconfigured without the
 declarer. There is no per-reader runtime enforcement or rejection path (`compile.rs` validates
 declared reads only), so components MUST declare every channel they read even when a co-resident
-component already declares it. Benchmarked by
+component already declares it. Performance, stated precisely: determinism/bit-identity is what
+CI enforces (`sequential_and_parallel_bit_identical_at_scale` and
+`replay_is_bit_identical_at_scale` run on every default-mode test pass); the K7 performance
+result is PARITY WITHIN 10% — machine-local and opt-in, not a speedup. The parity gate runs only
+under `LEIBNIZ_BENCH_STRICT=1`, against hardcoded baselines valid on one benchmark machine, and
+the measured matched-lineage delta is ~+1.7% SLOWER POST-K7 (integrator-dominated workload).
+Benchmarked by
 `native/core/tests/kernel_snapshot_perf_k7.rs` (frozen 10-lane constellation: 8 command-free
 two-body ring lanes + 2 live-input closed-loop ADCS lanes, 900 ticks at dt 2 s, dev profile;
 matched lineage comparison 2026-07-08 — this exact harness run against the PRE-K7 kernel at
 commit `4a7e30c1` via a `git archive` export with identical Cargo.lock/toolchain, alternating
-processes on the 6P+12E benchmark machine). GATED modes, BOTH enforced by the env-opt-in
-`LEIBNIZ_BENCH_STRICT=1` parity asserts (1.10x headroom): sequential (`Some(1)`) median
+processes on the 6P+12E benchmark machine). GATED modes, BOTH asserted only by the env-opt-in
+`LEIBNIZ_BENCH_STRICT=1` parity check (1.10x headroom): sequential (`Some(1)`) median
 381.7/383.4 ms PRE-K7 vs 387.7/389.7 ms POST-K7 (parity, ~+1.6%); PINNED parallel (`Some(4)` —
 the only lineage-comparable parallel configuration on this asymmetric machine) 197.4/198.1 ms
 PRE-K7 vs 201.0/203.8 ms POST-K7 (parity, ~+1.8%; ~1.9x over sequential in BOTH lineages). The
@@ -136,6 +146,13 @@ Consequences (enforced in code):
   phase at/after `Integrate`. The compiler rejects a latest-available Trajectory read against an
   unseeded producer whose Integrate phase runs after the reader
   (`ComponentContract::seeds_tick_zero_trajectory`).
+- The LOCAL dependency gate (`validate_local_component_dependencies`) is read-mode-aware and
+  excludes the reader's own writes when locating producers: a same-tick read requires a strictly
+  earlier-phase producer OTHER than the reader (a component can never satisfy its own gate by
+  declaring a write to the channel it reads — the former RPO Events self-write pass-through is
+  closed), while a latest-available read is satisfied by any producer regardless of phase (it is
+  defined to observe the previous tick's committed value); only a channel nobody produces is
+  rejected.
 - Grid times are ALWAYS the anchored expression `t_start + n * dt` (never accumulated `t + dt`):
   the command-free pending-sample handshake and the live-input tick handoff rely on bit-identical
   boundary times.
@@ -145,24 +162,31 @@ Consequences (enforced in code):
 
 ## 3. Sub-tick sensing
 Sensors sample the latest-available dense interval on a declared interior sub-cadence — the
-existing `interior_multiplicity` gyro sub-grid becomes a ClockPlan declaration folded into the
+existing `interior_multiplicity` gyro sub-grid becomes a contract declaration folded into the
 dynamics interval `t_eval` (sibling declarations fold via LCM). The bracket per lane mode follows
 §2a: live-input FSW at tick k senses the interior of `[t_{k-1}, t_k]`; a command-free lane's
-readers see `[t_k, t_{k+1}]`. (Delivered K1–K3: `ComponentContract::with_sub_cadence` +
-`ClockPlan::declare_sub_cadence` declarations, the LCM fold in `kernel/compile.rs`
-(`fold_sub_cadence_multiplicities`), and the interval enrichment in
-`simulation/trajectory.rs::enrich_interval`.)
+readers see `[t_k, t_{k+1}]`. (Delivered K1–K3, trimmed post-K8: `ComponentContract::with_sub_cadence`
+declarations and the overflow-checked LCM fold in `kernel/compile.rs`
+(`fold_sub_cadence_multiplicities`), plus the interval enrichment in
+`simulation/trajectory.rs::enrich_interval`. The write-only `ClockPlan` sub-cadence registry
+(`declare_sub_cadence` / `declared_sub_cadence`) was deleted — no execution path ever read it;
+the fold consumes the contract declarations directly.)
 
 ## 4. Commands are the only upward channel
 ADCS writes `ActuatorCommandSample`; RPO writes `TranslationalCommandSample` (+ resolved inertial
 delta-v) and `ActuatorCommandSample`. Dynamics declares same-tick reads on `Actuation`. The compiler
 enforces per-lane writer uniqueness per (channel, quantity). (Delivered K1–K4; enforcement
 precision as built: the compile-time gates are per-lane exclusive contract writers of
-`ObjectState`/`Trajectory` (`enforce_exclusive_channel_writers`) and a unique command source per
-actuator/translational role (`ChannelRegistry::trajectory_command_bindings`); every commit is
-additionally runtime-gated against the writer's declared channels
+`ObjectState`/`Trajectory` (`enforce_exclusive_channel_writers`), a unique command source per
+actuator/translational role (`ChannelRegistry::trajectory_command_bindings`), and a
+blueprint-vs-contract consistency gate — a blueprint declaring command outputs must write
+`Actuation` in its built contract and vice versa
+(`ChannelRegistry::enforce_command_output_consistency`); every commit is additionally
+runtime-gated against the writer's declared channels AND against component-scoped key ownership —
+a component may only commit component-scoped keys (actuator/translational commands, event arming,
+component state/output) embedding its OWN id
 (`StateUnitOfWork::commit_from_component`) — quantity-level uniqueness on the telemetry-style
-channels (Events/Maneuver/Diagnostics) is deliberately not policed.)
+channel-level quantities (Events/Maneuver/Diagnostics) is deliberately not policed.)
 
 ## 5. Truth models are lane properties, not component properties
 Coupled two-body base, analytic Kepler reference orbit (attitude-only mode), truth magnetic field

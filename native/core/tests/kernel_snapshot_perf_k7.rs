@@ -1,5 +1,13 @@
 //! K7 barrier-snapshot performance benchmark + always-on correctness pin.
 //!
+//! WHAT THIS FILE ACTUALLY ENFORCES: determinism/bit-identity is CI-enforced
+//! on every default-mode run (`sequential_and_parallel_bit_identical_at_scale`,
+//! `replay_is_bit_identical_at_scale`). The PERFORMANCE claim is weaker:
+//! parity within 10%, not a speedup — the parity gate runs only under
+//! `LEIBNIZ_BENCH_STRICT=1`, against hardcoded baselines valid on one
+//! benchmark machine, and the recorded matched-lineage medians put POST-K7
+//! ~1.7% SLOWER than PRE-K7 (integrator-dominated workload; record below).
+//!
 //! Baseline record (median of 5 timed `SimulationKernel::run` calls after 1
 //! warm-up per mode, dev profile, benchmark machine, 6P+12E cores).
 //!
@@ -462,7 +470,11 @@ fn assert_runs_bit_identical(left: &SimulationRun, right: &SimulationRun, label:
 /// PRE-K7 baselines measured with this exact harness; 10 percent headroom
 /// absorbs run-to-run OS jitter on an otherwise-idle machine). Wall-time
 /// asserts are flaky on shared machines, so the strict gate is env-opt-in
-/// only.
+/// only. To be explicit about what this buys: the gate is a machine-local,
+/// opt-in parity-within-10% check — NOT a CI-enforced performance guarantee
+/// and NOT evidence of a speedup; the recorded matched-lineage medians show
+/// POST-K7 ~1.7% slower than PRE-K7 on this integrator-dominated workload
+/// (see the module header). Determinism/bit-identity is what CI enforces.
 #[test]
 fn benchmark_constellation_reports_wall_time() {
     let (sequential_ms, sequential_run) = time_mode("sequential Some(1)", Some(1));

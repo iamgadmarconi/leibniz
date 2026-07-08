@@ -1,6 +1,6 @@
 //! Canonical simulation time grid.
 
-use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     dynamics::propagation::PropagationOptions,
@@ -9,29 +9,22 @@ use crate::{
 };
 
 /// Canonical observable time grid for one simulation run.
+///
+/// Component interior sub-cadences are NOT recorded here: each contract's
+/// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence)
+/// declaration is folded directly (LCM across a lane's components) into the
+/// lane dynamics interval `t_eval` by the compiler
+/// (`fold_sub_cadence_multiplicities` in `kernel/compile.rs`).
 #[derive(Debug, Clone)]
 pub struct ClockPlan {
     pub(in crate::simulation::kernel) samples_s: Arc<[f64]>,
     pub(in crate::simulation::kernel) control_dt_s: Option<f64>,
     pub(in crate::simulation::kernel) control_tick_count: usize,
-    /// Declared interior sub-cadences keyed by (object id, component id).
-    ///
-    /// Recorded from each lane contract's
-    /// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence);
-    /// the compiler folds the declarations (LCM across a lane's components)
-    /// into the lane dynamics interval `t_eval` so dense trajectory intervals
-    /// carry every declared interior sample point.
-    pub(in crate::simulation::kernel) sub_cadences: BTreeMap<(String, String), NonZeroU32>,
 }
 
 impl ClockPlan {
     /// Single-sourced endpoint/staleness tolerance for all clock-grid comparisons.
     pub(crate) const ENDPOINT_TOL_S: f64 = 1.0e-9;
-
-    /// Build a clock from the validated shared propagation options.
-    pub fn from_options(options: &PropagationOptions) -> LeibnizResult<Self> {
-        Self::from_options_and_spacecraft(options, &[])
-    }
 
     /// Build a clock from propagation output samples plus every tick-driven
     /// component declared by the modeled spacecraft.
@@ -65,7 +58,6 @@ impl ClockPlan {
             samples_s,
             control_dt_s,
             control_tick_count,
-            sub_cadences: BTreeMap::new(),
         })
     }
 
@@ -151,47 +143,6 @@ impl ClockPlan {
             self.t_end_s()
         )))
     }
-
-    /// Record a component's declared interior sub-cadence on the plan.
-    ///
-    /// The compiler calls this for every lane contract whose
-    /// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence)
-    /// is `Some`. A sub-cadence subdivides a control tick, so declaring on a
-    /// plan with no control grid is a validation error, as is a duplicate
-    /// declaration for the same `(object_id, component_id)`. Execution
-    /// consumes the declarations through the lane dynamics interval `t_eval`.
-    pub(in crate::simulation::kernel) fn declare_sub_cadence(
-        &mut self,
-        object_id: &str,
-        component_id: &str,
-        samples_per_tick: NonZeroU32,
-    ) -> LeibnizResult<()> {
-        if self.control_dt_s.is_none() {
-            return Err(LeibnizError::validation(format!(
-                "component '{component_id}' on object '{object_id}' cannot declare a sub-cadence on a simulation clock without a control grid",
-            )));
-        }
-        let key = (object_id.to_string(), component_id.to_string());
-        if self.sub_cadences.contains_key(&key) {
-            return Err(LeibnizError::validation(format!(
-                "component '{component_id}' on object '{object_id}' declared a sub-cadence more than once",
-            )));
-        }
-        self.sub_cadences.insert(key, samples_per_tick);
-        Ok(())
-    }
-
-    /// Declared interior sub-cadence for a component, when one was recorded.
-    pub fn declared_sub_cadence(&self, object_id: &str, component_id: &str) -> Option<NonZeroU32> {
-        self.sub_cadences
-            .get(&(object_id.to_string(), component_id.to_string()))
-            .copied()
-    }
-
-    /// Iterate every declared sub-cadence as `((object_id, component_id), samples_per_tick)`.
-    pub fn declared_sub_cadences(&self) -> impl Iterator<Item = (&(String, String), NonZeroU32)> {
-        self.sub_cadences.iter().map(|(key, value)| (key, *value))
-    }
 }
 
 fn record_component_clock(
@@ -244,9 +195,12 @@ fn validate_output_samples_on_control_grid(
     for &sample_s in samples_s {
         let tick = (sample_s - control.t_start_s()) / control.dt_s();
         let nearest = tick.round();
+        // The tick-unit error is converted back to SECONDS so the tolerance
+        // is the same ENDPOINT_TOL_S applied by `record_component_clock` and
+        // `require_component_grid`, independent of the grid dt.
         if nearest < 0.0
             || nearest > control.tick_count() as f64
-            || (tick - nearest).abs() > ClockPlan::ENDPOINT_TOL_S
+            || (tick - nearest).abs() * control.dt_s() > ClockPlan::ENDPOINT_TOL_S
         {
             return Err(LeibnizError::validation(format!(
                 "simulation output sample {sample_s} s must land on the shared control grid dt={} s",
@@ -261,64 +215,66 @@ fn validate_output_samples_on_control_grid(
 mod tests {
     use super::*;
 
-    fn nz(value: u32) -> NonZeroU32 {
-        NonZeroU32::new(value).unwrap()
-    }
+    // --- Output-sample-on-control-grid gate ----------------------------------
 
-    fn plan_with_control_grid() -> ClockPlan {
-        ClockPlan {
-            samples_s: Arc::from(vec![0.0, 1.0, 2.0].into_boxed_slice()),
-            control_dt_s: Some(1.0),
-            control_tick_count: 2,
-            sub_cadences: BTreeMap::new(),
-        }
-    }
-
-    fn plan_without_control_grid() -> ClockPlan {
-        ClockPlan {
-            samples_s: Arc::from(vec![0.0, 1.0, 2.0].into_boxed_slice()),
-            control_dt_s: None,
-            control_tick_count: 0,
-            sub_cadences: BTreeMap::new(),
-        }
+    #[test]
+    fn output_sample_within_tolerance_seconds_is_accepted() {
+        // dt = 0.1 s: with the old tick-unit comparison the effective
+        // tolerance was ENDPOINT_TOL_S * dt = 1e-10 s, so a 5e-10 s offset
+        // was wrongly rejected. The gate compares in SECONDS.
+        let control = ComponentClockRequirement::new(0.0, 0.1, 4);
+        let samples = [0.0, 0.2 + 5.0e-10, 0.4];
+        validate_output_samples_on_control_grid(&samples, control)
+            .expect("a 5e-10 s offset is within the 1e-9 s endpoint tolerance");
     }
 
     #[test]
-    fn declare_and_read_roundtrip() {
-        let mut plan = plan_with_control_grid();
-        plan.declare_sub_cadence("sat", "adcs", nz(4)).unwrap();
-        assert_eq!(plan.declared_sub_cadence("sat", "adcs"), Some(nz(4)));
-        assert_eq!(plan.declared_sub_cadence("sat", "rpo"), None);
-        assert_eq!(plan.declared_sub_cadence("other", "adcs"), None);
-        let all: Vec<_> = plan.declared_sub_cadences().collect();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].0, &("sat".to_string(), "adcs".to_string()));
-        assert_eq!(all[0].1, nz(4));
+    fn output_sample_off_the_control_grid_is_rejected() {
+        let control = ComponentClockRequirement::new(0.0, 0.1, 4);
+        let samples = [0.0, 0.25, 0.4];
+        let err = validate_output_samples_on_control_grid(&samples, control)
+            .expect_err("a sample 0.05 s off the grid must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("must land on the shared control grid"),
+            "unexpected error: {msg}"
+        );
+        assert!(msg.contains("0.25"), "error should name the sample: {msg}");
     }
 
     #[test]
-    fn duplicate_declaration_is_rejected() {
-        let mut plan = plan_with_control_grid();
-        plan.declare_sub_cadence("sat", "adcs", nz(4)).unwrap();
-        let err = plan.declare_sub_cadence("sat", "adcs", nz(8)).unwrap_err();
-        assert!(err.to_string().contains("more than once"));
-        // The original declaration is untouched.
-        assert_eq!(plan.declared_sub_cadence("sat", "adcs"), Some(nz(4)));
+    fn output_sample_beyond_the_grid_end_is_rejected() {
+        let control = ComponentClockRequirement::new(0.0, 0.1, 4);
+        let err = validate_output_samples_on_control_grid(&[0.0, 0.5], control)
+            .expect_err("a sample past the final control tick must be rejected");
+        assert!(
+            err.to_string()
+                .contains("must land on the shared control grid"),
+            "unexpected error: {err}"
+        );
     }
 
-    #[test]
-    fn declaration_without_control_grid_is_rejected() {
-        let mut plan = plan_without_control_grid();
-        let err = plan.declare_sub_cadence("sat", "adcs", nz(4)).unwrap_err();
-        assert!(err.to_string().contains("without a control grid"));
-        assert_eq!(plan.declared_sub_cadence("sat", "adcs"), None);
-    }
+    // --- Component span vs run span -------------------------------------------
 
     #[test]
-    fn plan_clone_preserves_declarations() {
-        let mut plan = plan_with_control_grid();
-        plan.declare_sub_cadence("sat", "adcs", nz(4)).unwrap();
-        let cloned = plan.clone();
-        assert_eq!(cloned.declared_sub_cadence("sat", "adcs"), Some(nz(4)));
+    fn component_span_longer_than_the_run_is_rejected() {
+        // Run spans [0, 60] s; the component grid spans [0, 120] s. The span
+        // mismatch is a validation error naming both spans, never a
+        // degenerate/truncated grid.
+        let samples = [0.0, 60.0];
+        let mut clock = None;
+        let err = record_component_clock(
+            &mut clock,
+            "ADCS",
+            ComponentClockRequirement::new(0.0, 1.0, 120),
+            &samples,
+        )
+        .expect_err("a component span longer than the run must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("component span [0, 120] s must match simulation clock span [0, 60] s"),
+            "unexpected error: {msg}"
+        );
+        assert!(clock.is_none(), "the mismatched grid must not be recorded");
     }
 }

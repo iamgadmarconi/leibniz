@@ -283,11 +283,9 @@ impl ComponentContract {
     /// Declare an interior sub-cadence for this component: it samples or
     /// integrates `samples_per_tick` interior points per kernel control tick.
     ///
-    /// The compiler records it on the
-    /// [`ClockPlan`](crate::simulation::kernel::clock::ClockPlan) via
-    /// `declare_sub_cadence` and folds the lane's declarations into the
-    /// dynamics interval `t_eval`, so published dense trajectory intervals
-    /// contain the declared interior sample grid.
+    /// The compiler folds the lane's declarations (LCM across components)
+    /// into the dynamics interval `t_eval`, so published dense trajectory
+    /// intervals contain the declared interior sample grid.
     pub fn with_sub_cadence(mut self, samples_per_tick: std::num::NonZeroU32) -> Self {
         self.sub_cadence = Some(samples_per_tick);
         self

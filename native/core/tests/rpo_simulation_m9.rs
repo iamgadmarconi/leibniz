@@ -361,7 +361,11 @@ fn assert_terminal_derived_telemetry_bits(
     second: &RpoComponentRunResponse,
 ) {
     let (a, b) = (&first.telemetry, &second.telemetry);
-    assert_eq!(a.times_s.len(), b.times_s.len(), "terminal-row times_s length");
+    assert_eq!(
+        a.times_s.len(),
+        b.times_s.len(),
+        "terminal-row times_s length"
+    );
     assert!(!a.times_s.is_empty(), "telemetry must carry a terminal row");
     let last = a.times_s.len() - 1;
     assert_bits_eq(a.times_s[last], b.times_s[last], "terminal times_s row");

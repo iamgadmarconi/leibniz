@@ -585,8 +585,9 @@ impl RpoComponent {
         // K4 pure-FSW contract: reads = the authoritative boundary state, the
         // own-lane dense interval (gyro sub-tick sensing; exempt from the
         // same-tick gate because the lane's dynamics component writes it), and
-        // the dynamics-located safety events (passes the local gate because
-        // RPO itself also declares an Events write). Writes never include
+        // the dynamics-located safety events (a latest-available read of the
+        // previous tick's events; the lane's dynamics component at Integrate
+        // is the producer the local gate checks). Writes never include
         // ObjectState. K6 (frozen convention 7): the RelativeMotion channel
         // carries FSW-derived telemetry only — the finalize-staged component
         // response — never a per-tick echo of the authoritative object state.

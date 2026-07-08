@@ -64,13 +64,13 @@ impl KernelCompiler {
     ///
     /// Builds the shared clock, object catalog, and per-object lanes, then runs
     /// every pre-run validation gate (channel writer uniqueness, component
-    /// cadence, component dependencies) and collects declared sub-cadences.
+    /// cadence, component dependencies).
     pub(crate) fn compile(
         spec: Validated<SimulationSpec>,
         ctx: Context<'_>,
     ) -> LeibnizResult<CompiledSimulation> {
         let (scenario, spacecraft, options) = spec.into_inner().into_parts();
-        let mut clock = ClockPlan::from_options_and_spacecraft(&options, &spacecraft)?;
+        let clock = ClockPlan::from_options_and_spacecraft(&options, &spacecraft)?;
         let catalog = ObjectSourceCatalog::new(&spacecraft);
         let runtime_registry = ComponentRuntimeRegistry::default_registry();
 
@@ -93,14 +93,6 @@ impl KernelCompiler {
 
         validate_component_cadences(&clock, &lanes)?;
         validate_component_dependencies(&lanes)?;
-
-        for lane in &lanes {
-            for contract in lane.component_contracts() {
-                if let Some(samples_per_tick) = contract.sub_cadence() {
-                    clock.declare_sub_cadence(lane.id.as_str(), contract.id(), samples_per_tick)?;
-                }
-            }
-        }
 
         Ok(CompiledSimulation { clock, lanes })
     }
@@ -178,6 +170,42 @@ impl<'a> ChannelRegistry<'a> {
                 sources
             ))),
         }
+    }
+
+    /// Reject a built component whose blueprint-level command declarations
+    /// disagree with its contract writes: a blueprint publishing actuator or
+    /// translational commands must declare an `Actuation` contract write (or
+    /// its staged commands would be rejected at commit time), and a contract
+    /// writing `Actuation` must have declared its command outputs (or it
+    /// would bypass the `trajectory_command_bindings` source arbitration).
+    fn enforce_command_output_consistency(
+        &self,
+        components: &[Box<dyn SimulationComponent>],
+    ) -> LeibnizResult<()> {
+        for component in components {
+            let contract = component.contract();
+            let declares_command_outputs = self
+                .actuator_command_sources
+                .iter()
+                .chain(&self.translational_command_sources)
+                .any(|source| source == contract.id());
+            let writes_actuation = contract.writes().contains(&StateChannel::Actuation);
+            if declares_command_outputs && !writes_actuation {
+                return Err(LeibnizError::validation(format!(
+                    "simulation spacecraft '{}' component '{}' declares blueprint command outputs, but its contract does not write channel 'actuation'; command declarations must match contract writes",
+                    self.spacecraft_id.as_str(),
+                    contract.id()
+                )));
+            }
+            if writes_actuation && !declares_command_outputs {
+                return Err(LeibnizError::validation(format!(
+                    "simulation spacecraft '{}' component '{}' contract writes channel 'actuation', but its blueprint declares no command outputs; command declarations must match contract writes",
+                    self.spacecraft_id.as_str(),
+                    contract.id()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Reject two components in one lane writing the same exclusive
@@ -470,6 +498,7 @@ impl SpacecraftLane {
 
         components.sort_by_key(|component| component.contract().phase());
         ChannelRegistry::enforce_exclusive_channel_writers(&id, &components)?;
+        registry.enforce_command_output_consistency(&components)?;
 
         let mut state = ObjectStateStore::default();
         let mut source_writes = StateUnitOfWork::new();
@@ -531,19 +560,24 @@ fn fold_sub_cadence_multiplicities(
     id: &SimulatedObjectId,
     multiplicities: impl Iterator<Item = u32>,
 ) -> LeibnizResult<u32> {
+    let overflow_error = || {
+        LeibnizError::validation(format!(
+            "simulation spacecraft '{}' declared sub-cadences whose least common multiple \
+             exceeds the supported interior grid density",
+            id.as_str()
+        ))
+    };
     let mut folded: u64 = 1;
     for multiplicity in multiplicities {
         let multiplicity = u64::from(multiplicity.max(1));
-        folded = folded / gcd(folded, multiplicity) * multiplicity;
+        // The division by the gcd is exact; only the multiplication can
+        // overflow, and it must surface as the validation error rather than
+        // wrapping in release builds.
+        folded = (folded / gcd(folded, multiplicity))
+            .checked_mul(multiplicity)
+            .ok_or_else(overflow_error)?;
     }
-    u32::try_from(folded).map_err(|_| {
-        LeibnizError::validation(format!(
-            "simulation spacecraft '{}' declared sub-cadences whose least common multiple {} \
-             exceeds the supported interior grid density",
-            id.as_str(),
-            folded
-        ))
-    })
+    u32::try_from(folded).map_err(|_| overflow_error())
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -698,22 +732,6 @@ pub(in crate::simulation::kernel) fn validate_component_dependencies(
 fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
     for lane in lanes {
         let lane_has_trajectory = lane_has_trajectory_writer(lane);
-        let earliest_writer_phases =
-            lane.component_contracts()
-                .fold(BTreeMap::new(), |mut phases, contract| {
-                    for channel in contract.writes() {
-                        phases
-                            .entry(*channel)
-                            .and_modify(|phase| {
-                                if contract.phase() < *phase {
-                                    *phase = contract.phase();
-                                }
-                            })
-                            .or_insert_with(|| contract.phase());
-                    }
-                    phases
-                });
-
         for contract in lane.component_contracts() {
             for dependency in contract.read_dependencies() {
                 let channel = dependency.channel();
@@ -722,36 +740,57 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                 {
                     continue;
                 }
-                let Some(earliest_writer_phase) = earliest_writer_phases.get(&channel).copied()
-                else {
-                    return Err(LeibnizError::validation(format!(
-                        "simulation kernel: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
-                        contract.id(),
-                        lane.id.as_str(),
-                        channel.as_str()
-                    )));
-                };
-                if earliest_writer_phase > contract.phase() {
-                    return Err(LeibnizError::validation(format!(
-                        "simulation kernel: component '{}' on object '{}' reads local channel '{}', but producer phase {:?} must not run after reader phase {:?}",
-                        contract.id(),
-                        lane.id.as_str(),
-                        channel.as_str(),
-                        earliest_writer_phase,
-                        contract.phase()
-                    )));
-                }
-                if dependency.timing() == StateReadTiming::SameTick
-                    && earliest_writer_phase >= contract.phase()
-                {
-                    return Err(LeibnizError::validation(format!(
-                        "simulation kernel: component '{}' on object '{}' requires same-tick local channel '{}', but producer phase {:?} must run before reader phase {:?}",
-                        contract.id(),
-                        lane.id.as_str(),
-                        channel.as_str(),
-                        earliest_writer_phase,
-                        contract.phase()
-                    )));
+                // Earliest producer phase EXCLUDING the reader's own writes:
+                // a component must not satisfy its own dependency gate by
+                // declaring a write to the channel it reads.
+                let earliest_producer_phase = lane
+                    .component_contracts()
+                    .filter(|producer| producer.id() != contract.id())
+                    .filter(|producer| producer.writes().contains(&channel))
+                    .map(ComponentContract::phase)
+                    .min();
+                match dependency.timing() {
+                    // A latest-available read observes the newest value
+                    // committed before the reader's phase barrier — at worst
+                    // the previous tick's — so a later-phase producer is
+                    // valid. Only a channel with no producer at all is
+                    // rejected (the reader's own writes count here: reading
+                    // one's own previous-tick output is well-defined).
+                    StateReadTiming::LatestAvailable => {
+                        if earliest_producer_phase.is_none()
+                            && !contract.writes().contains(&channel)
+                        {
+                            return Err(LeibnizError::validation(format!(
+                                "simulation kernel: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
+                                contract.id(),
+                                lane.id.as_str(),
+                                channel.as_str()
+                            )));
+                        }
+                    }
+                    // A same-tick read requires a strictly earlier-phase
+                    // producer this tick; the reader's own write can never
+                    // provide it.
+                    StateReadTiming::SameTick => {
+                        let Some(earliest_producer_phase) = earliest_producer_phase else {
+                            return Err(LeibnizError::validation(format!(
+                                "simulation kernel: component '{}' on object '{}' requires same-tick local channel '{}', but no other component declares a write to that channel",
+                                contract.id(),
+                                lane.id.as_str(),
+                                channel.as_str()
+                            )));
+                        };
+                        if earliest_producer_phase >= contract.phase() {
+                            return Err(LeibnizError::validation(format!(
+                                "simulation kernel: component '{}' on object '{}' requires same-tick local channel '{}', but producer phase {:?} must run before reader phase {:?}",
+                                contract.id(),
+                                lane.id.as_str(),
+                                channel.as_str(),
+                                earliest_producer_phase,
+                                contract.phase()
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -1152,7 +1191,6 @@ mod tests {
             samples_s: Arc::from(vec![0.0, 2.0].into_boxed_slice()),
             control_dt_s: Some(1.0),
             control_tick_count: 2,
-            sub_cadences: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1310,6 +1348,39 @@ mod tests {
         assert_eq!(
             super::fold_sub_cadence_multiplicities(&id, std::iter::empty())?,
             1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sub_cadence_fold_rejects_u64_overflow_instead_of_wrapping() -> LeibnizResult<()> {
+        // Production multiplicities are capped (1..=100), so force the fold
+        // directly: three pairwise-coprime values whose LCM exceeds u64
+        // (2^32-5 and 2^32-17 are prime; their product is just under
+        // u64::MAX, so the final *3 must hit the checked_mul path, not wrap).
+        let id = SimulatedObjectId::new("sat-overflow")?;
+        let err = super::fold_sub_cadence_multiplicities(
+            &id,
+            [4_294_967_291_u32, 4_294_967_279_u32, 3_u32].into_iter(),
+        )
+        .expect_err("a u64-overflowing LCM must be a validation error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("least common multiple") && msg.contains("sat-overflow"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sub_cadence_fold_rejects_lcm_exceeding_u32() -> LeibnizResult<()> {
+        // Coprime pair whose LCM fits u64 but not u32.
+        let id = SimulatedObjectId::new("sat-too-dense")?;
+        let err = super::fold_sub_cadence_multiplicities(&id, [u32::MAX, u32::MAX - 1].into_iter())
+            .expect_err("an LCM above u32::MAX must be a validation error");
+        assert!(
+            err.to_string().contains("least common multiple"),
+            "unexpected error: {err}"
         );
         Ok(())
     }
@@ -1588,6 +1659,97 @@ mod tests {
         Ok(())
     }
 
+    // --- Blueprint command outputs vs contract writes ----------------------------
+
+    fn command_registry<'a>(
+        spacecraft_id: &'a SimulatedObjectId,
+        actuator_sources: Vec<String>,
+    ) -> ChannelRegistry<'a> {
+        ChannelRegistry {
+            spacecraft_id,
+            actuator_command_sources: actuator_sources,
+            translational_command_sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn command_consistency_rejects_blueprint_commands_without_actuation_write() -> LeibnizResult<()>
+    {
+        let id = SimulatedObjectId::new("sat-consistency")?;
+        let registry = command_registry(&id, vec!["fsw".to_string()]);
+        let components = vec![ProbeComponent::boxed(probe_contract(
+            "fsw",
+            SimulationPhase::Control,
+            control_tick(2),
+            Vec::new(),
+            vec![StateChannel::Diagnostics],
+        ))];
+
+        let err = registry
+            .enforce_command_output_consistency(&components)
+            .expect_err("blueprint command outputs without an Actuation contract write must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("declares blueprint command outputs")
+                && msg.contains("fsw")
+                && msg.contains("sat-consistency"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_consistency_rejects_actuation_write_without_blueprint_commands() -> LeibnizResult<()>
+    {
+        let id = SimulatedObjectId::new("sat-consistency")?;
+        let registry = command_registry(&id, Vec::new());
+        let components = vec![ProbeComponent::boxed(probe_contract(
+            "stealth-commander",
+            SimulationPhase::Control,
+            control_tick(2),
+            Vec::new(),
+            vec![StateChannel::Actuation],
+        ))];
+
+        let err = registry
+            .enforce_command_output_consistency(&components)
+            .expect_err("an Actuation contract write without blueprint command outputs must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("declares no command outputs") && msg.contains("stealth-commander"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_consistency_accepts_matching_declarations() -> LeibnizResult<()> {
+        let id = SimulatedObjectId::new("sat-consistency")?;
+        let registry = command_registry(&id, vec!["fsw".to_string()]);
+        let components = vec![
+            ProbeComponent::boxed(probe_contract(
+                "fsw",
+                SimulationPhase::Control,
+                control_tick(2),
+                Vec::new(),
+                vec![StateChannel::Actuation],
+            )),
+            // A non-command component with no Actuation write is consistent.
+            ProbeComponent::boxed(probe_contract(
+                "tracer",
+                SimulationPhase::Trace,
+                control_tick(2),
+                Vec::new(),
+                vec![StateChannel::Diagnostics],
+            )),
+        ];
+
+        registry
+            .enforce_command_output_consistency(&components)
+            .expect("matching blueprint command outputs and contract writes must pass");
+        Ok(())
+    }
+
     // --- Clock-mismatch rejection ----------------------------------------------
 
     #[test]
@@ -1684,7 +1846,11 @@ mod tests {
     }
 
     #[test]
-    fn compile_gate_rejects_local_read_when_producer_phase_is_later() -> LeibnizResult<()> {
+    fn compile_gate_allows_latest_available_local_read_with_later_phase_producer()
+    -> LeibnizResult<()> {
+        // A latest-available read is defined to observe the previous tick's
+        // committed value, so a producer whose phase runs later in the tick
+        // is valid.
         let lane = probe_lane(
             0,
             "source",
@@ -1706,19 +1872,96 @@ mod tests {
             ],
         )?;
 
+        validate_component_dependencies(&[lane])
+            .expect("latest-available readers observe the previous tick's value");
+        Ok(())
+    }
+
+    #[test]
+    fn compile_gate_rejects_same_tick_read_when_only_producer_is_the_reader_itself()
+    -> LeibnizResult<()> {
+        // The self-exemption laundering path: a same-tick reader must not
+        // neutralize the gate by declaring its own write to the channel it
+        // reads. The only Diagnostics producers are the reader itself and a
+        // later-phase writer, so the strict same-tick ordering must fail.
+        let reader = probe_contract(
+            "guidance-reader",
+            SimulationPhase::Guidance,
+            control_tick(2),
+            Vec::new(),
+            vec![StateChannel::Events, StateChannel::Diagnostics],
+        )
+        .with_same_tick_reads(vec![StateChannel::Diagnostics]);
+        let lane = probe_lane(
+            0,
+            "source",
+            vec![
+                ProbeComponent::boxed(reader),
+                ProbeComponent::boxed(probe_contract(
+                    "late-writer",
+                    SimulationPhase::Trace,
+                    control_tick(2),
+                    Vec::new(),
+                    vec![StateChannel::Diagnostics],
+                )),
+            ],
+        )?;
+
         let err = validate_component_dependencies(&[lane])
-            .expect_err("late local producer should fail validation");
+            .expect_err("a same-tick reader's own write must not satisfy the dependency gate");
         let message = err.to_string();
         assert!(
             message.contains(
-                "component 'guidance-reader' on object 'source' reads local channel 'diagnostics'"
+                "component 'guidance-reader' on object 'source' requires same-tick local channel 'diagnostics'"
             ),
             "unexpected error: {message}"
         );
         assert!(
-            message.contains("producer phase Trace must not run after reader phase Guidance"),
+            message.contains("producer phase Trace must run before reader phase Guidance"),
             "unexpected error: {message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compile_gate_rejects_same_tick_read_with_no_other_producer() -> LeibnizResult<()> {
+        // Same-tick self-feedback is unsatisfiable: the reader's own write
+        // lands at its own phase barrier, never before it.
+        let reader = probe_contract(
+            "self-feedback",
+            SimulationPhase::Guidance,
+            control_tick(2),
+            Vec::new(),
+            vec![StateChannel::Diagnostics],
+        )
+        .with_same_tick_reads(vec![StateChannel::Diagnostics]);
+        let lane = probe_lane(0, "source", vec![ProbeComponent::boxed(reader)])?;
+
+        let err = validate_component_dependencies(&[lane])
+            .expect_err("a same-tick read with no other producer must fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains("no other component declares a write"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compile_gate_allows_latest_available_self_feedback_read() -> LeibnizResult<()> {
+        // Reading one's own previous-tick output is well-defined; the
+        // own-write exclusion applies to phase ordering, not existence.
+        let reader = probe_contract(
+            "self-feedback",
+            SimulationPhase::Guidance,
+            control_tick(2),
+            vec![StateChannel::Diagnostics],
+            vec![StateChannel::Diagnostics],
+        );
+        let lane = probe_lane(0, "source", vec![ProbeComponent::boxed(reader)])?;
+
+        validate_component_dependencies(&[lane])
+            .expect("latest-available self-feedback reads the previous tick's own value");
         Ok(())
     }
 
