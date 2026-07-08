@@ -46,7 +46,7 @@ impl SpacecraftLane {
             .object_state(self.id.as_str())
             .ok_or_else(|| {
                 LeibnizError::runtime(format!(
-                    "simulation engine: phase snapshot was missing local object '{}'",
+                    "simulation kernel: phase snapshot was missing local object '{}'",
                     self.id.as_str()
                 ))
             })?;

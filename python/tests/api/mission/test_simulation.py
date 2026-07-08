@@ -389,7 +389,7 @@ class TestSimulationSetup:
             _leo_spacecraft("analysis-host"),
             _leo_state(),
             components=[{"type": "adcs", "spec": _adcs_sim()}],
-            propagate=False,
+            dynamics=None,
         )
 
         simulation.run(time_span=(0.0, 60.0), num_points=2)

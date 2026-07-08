@@ -280,6 +280,7 @@ pub struct PySpacecraftSpec {
 impl PySpacecraftSpec {
     #[new]
     #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None, payloads = None, attitude_json = None))]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         name: String,
         mass_kg: f64,
@@ -324,6 +325,7 @@ impl PySpacecraftSpec {
 }
 
 impl PySpacecraftSpec {
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         name: String,
         mass_kg: f64,
@@ -451,6 +453,7 @@ impl PySpacecraftState {
         wheel_momenta_nms = None,
         gimbal_angles_rad = None
     ))]
+    #[expect(clippy::too_many_arguments)]
     fn rigid_body(
         q_bi: Vec<f64>,
         omega_b_rad_s: Vec<f64>,

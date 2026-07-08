@@ -79,6 +79,27 @@ instruction counts equal to 0.4%) and 25.4 s vs 25.7 s (+1.3%) at `RAYON_NUM_THR
 parallel-path regression exists at any matched isolated configuration; the in-benchmark spread
 is a scheduler placement/mode-ordering artifact at pool widths far above the 10-lane job count.
 
+K8 (validation, deletion sweep, docs — completed 2026-07-08): the 15 kernel diagnostics renamed
+at K0 (in `kernel/compile.rs`, `lane.rs`, `scheduler.rs`, `snapshot.rs`) carry the
+`simulation kernel:` message prefix, and no `simulation engine:` text survives anywhere
+(grep-gated). The prefix is deliberately NOT uniform across kernel diagnostics — clock gates
+start with `simulation clock` (`kernel/clock.rs`), most compile-time rejections start with
+`simulation spacecraft ...` or `simulation component ...` (`kernel/compile.rs`), and runtime
+write-contract violations start with `component ...` (`kernel/unit_of_work.rs`) — so an audit
+must not grep for a single prefix to enumerate kernel rejection paths. The grep gates extend the
+K5 list with `truth_coupled`, the deleted TruthDto mass-carry flag, and the retired `final_state`
+translational prefix. M12 baselines were re-derived per §8; the FOV artifact's `1.9e-12` s
+re-freeze delta is same-source toolchain drift, not a kernel effect (that scenario executes no
+kernel/lane code — attribution in `validation/baselines/leibniz_fov/README.md` and the
+VALIDATION_MATRIX K8 note). The K8 comms-golden gate found the python C10 golden already red at
+the merge base: the pre-K0 unified-simulation-API refactor dropped the trajectory derivative
+columns in the run-surface output-grid resample, silently degrading comms re-sampling from cubic
+Hermite to linear; fixed at K8 by `Trajectory::sample_at_carrying_derivatives` (state rows
+bit-identical), and the committed golden passes UNREGENERATED — full disclosure in
+`validation/VALIDATION_MATRIX.md` ("K8 comms-golden gate"). The architecture pages (adcs.md,
+rpo.md, propagation.md, trajectory.md, attitude.md) were swept back in line with the post-K7
+code.
+
 ## 1. Single writer of truth
 Every lane has exactly one DynamicsComponent (kind `Trajectory`), synthesized by the compiler when
 not explicit. It is the ONLY writer of `StateChannel::ObjectState` and `StateChannel::Trajectory`.
@@ -127,21 +148,36 @@ Sensors sample the latest-available dense interval on a declared interior sub-ca
 existing `interior_multiplicity` gyro sub-grid becomes a ClockPlan declaration folded into the
 dynamics interval `t_eval` (sibling declarations fold via LCM). The bracket per lane mode follows
 §2a: live-input FSW at tick k senses the interior of `[t_{k-1}, t_k]`; a command-free lane's
-readers see `[t_k, t_{k+1}]`.
+readers see `[t_k, t_{k+1}]`. (Delivered K1–K3: `ComponentContract::with_sub_cadence` +
+`ClockPlan::declare_sub_cadence` declarations, the LCM fold in `kernel/compile.rs`
+(`fold_sub_cadence_multiplicities`), and the interval enrichment in
+`simulation/trajectory.rs::enrich_interval`.)
 
 ## 4. Commands are the only upward channel
 ADCS writes `ActuatorCommandSample`; RPO writes `TranslationalCommandSample` (+ resolved inertial
 delta-v) and `ActuatorCommandSample`. Dynamics declares same-tick reads on `Actuation`. The compiler
-enforces per-lane writer uniqueness per (channel, quantity).
+enforces per-lane writer uniqueness per (channel, quantity). (Delivered K1–K4; enforcement
+precision as built: the compile-time gates are per-lane exclusive contract writers of
+`ObjectState`/`Trajectory` (`enforce_exclusive_channel_writers`) and a unique command source per
+actuator/translational role (`ChannelRegistry::trajectory_command_bindings`); every commit is
+additionally runtime-gated against the writer's declared channels
+(`StateUnitOfWork::commit_from_component`) — quantity-level uniqueness on the telemetry-style
+channels (Events/Maneuver/Diagnostics) is deliberately not policed.)
 
 ## 5. Truth models are lane properties, not component properties
 Coupled two-body base, analytic Kepler reference orbit (attitude-only mode), truth magnetic field
 (dipole/IGRF, needed for MTQ torque realization), rigid-body layout, and torque sources all live in
 a lane dynamics spec. `AdcsComponentSpec`/`RpoComponentSpec` carry FSW, sensors, and guidance only.
+(Delivered K3–K5: `LaneDynamicsSpec` in `simulation/lane_dynamics.rs`, attached via
+`SimulatedSpacecraft::with_dynamics`; the FSW component DTOs are `{environment, fsw, run}` /
+target+chaser FSW blocks only.)
 
 ## 6. Events are located by dynamics
 RPO's armed-safety sub-tick bisection moves into the propagation `EventDispatcher`; components
-observe located events and react at the next tick boundary.
+observe located events and react at the next tick boundary. (Delivered K4:
+`ArmedTickEventSource` + `PropagationLaneRuntime::advance_interval_to_armed` on the lane side;
+`RpoFswRuntime::armed_safety_condition_indices` publishing `EventArmingSample`s and
+`observe_located_safety_events` consuming `LocatedEventSample`s at the next boundary.)
 
 ## 7. The trace is the only consumer surface
 Visualization and analysis consume `SimulationRun` (`time_grid_s`, `trajectory`,
@@ -161,7 +197,7 @@ terminal object state) and the derived RPO nav-telemetry series. Contract tests:
 `unified_engine_refactor.rs::trace_only_consumer_surface_carries_no_component_truth_echoes`
 (native) and `test_visualization_contract.py` (Python render-input constructibility).
 
-## 8. Re-baselining policy
+## 8. Re-baselining policy (K8 executes it)
 ADCS/RPO truth now steps through the propagation runtime instead of `step_event_free_segment` —
 outputs WILL differ within integrator tolerance. Validation baselines (M12) are re-derived against
 physical references (Orekit/analytic), never against previous run outputs; per-case tolerances

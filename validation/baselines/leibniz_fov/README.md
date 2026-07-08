@@ -86,6 +86,28 @@ the environment variable the test compares a fresh run against the stored
 artifact (edges within 1e-6 s, matching the Brent tolerance) and checks the
 independent closed-form oracle (edges within 1e-3 s).
 
+**K8 re-freeze (kernel unification), stamp `2026-07-08`**: the artifact was
+re-frozen with a ULP-level, oracle-verified delta — max-abs per-column delta
+`1.9e-12` s on the window edge/duration columns, exactly `0` on tier/index —
+accepted via the independent closed-form cone-crossing oracle
+(`fov_baseline_edges_match_closed_form_oracle`), never by comparison
+against the previous CSV. All regression tolerances are unchanged.
+
+**Attribution of the K8 delta**: the delta is same-source environmental
+drift, NOT an effect of the unified kernel. This scenario never executes a
+lane dynamics component or any simulation-kernel code — the telemetry is
+synthesized analytically inside the test, the observer is the closed-form
+Kepler `ReferenceOrbitProvider`, and the whole computation chain
+(`analysis::access` sampling + Brent refinement, `math`, `mission`,
+`dynamics/attitude/reference_orbit.rs`) is byte-identical to the pre-K0
+merge base. The plausible mechanism is a floating-`nightly` rustc codegen
+change between the `2026-07-03` and `2026-07-08` generation environments:
+the edges are Brent roots resolved to `1e-6` s, so `1e-12`-level codegen
+sensitivity is expected and stays eight orders below the regression gate.
+This does not weaken the regression doctrine below — same-environment
+reruns remain bit-identical (`fov_baseline_run_is_deterministic`), and any
+future tolerance failure still signals a real change to investigate.
+
 ## Cross-platform tolerance caveat
 
 The run is bit-deterministic within one platform/toolchain (no RNG; guarded

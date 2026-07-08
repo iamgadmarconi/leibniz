@@ -428,6 +428,24 @@ def test_back_to_back_runs_are_bitwise_identical(ctx, golden_case):
     ]
 
 
+def test_golden_case_trajectory_carries_derivatives(golden_case):
+    """K8 regression guard (golden fidelity): the run_simulation trajectory
+    feeding the golden case MUST carry derivative columns. The committed
+    baseline was generated with derivative-bearing (cubic-Hermite-sampled)
+    trajectories; when the run surface drops the derivatives, the comms
+    evaluation silently degrades to LINEAR interpolation of the ~28 s output
+    grid (~0.7 km position error on this LEO orbit), which moves the contact
+    window edges by ~0.57 s against the 1e-3 s replay tolerance and breaks
+    python-vs-config-op parity. If this assert fires, fix the trajectory
+    fidelity — do NOT regenerate the golden."""
+    trajectory = golden_case["trajectory"]
+    assert trajectory.has_derivatives, (
+        "run_simulation returned a trajectory without derivative columns; "
+        "downstream comms sampling degrades from cubic Hermite to linear "
+        "interpolation and the committed golden cannot be reproduced"
+    )
+
+
 # ---------------------------------------------------------------------------
 # python-vs-CLI parity (external tooling: a built `leibniz` binary plus a
 # libcspice shared library, both passed via env vars).

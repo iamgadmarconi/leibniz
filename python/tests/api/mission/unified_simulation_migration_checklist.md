@@ -1,6 +1,6 @@
 # Unified Simulation Migration Checklist
 
-## Current Contract (K6)
+## Current Contract (K8)
 
 - `Simulation.run()` / `run_simulation()` are the ONLY execution surface for propagation-only, propagation plus maneuvers, ADCS, and RPO/guidance runs.
 - `SimulationRun` is the ONLY consumer surface, keyed by spacecraft id: per-spacecraft `time_grid_s`, `trajectory`, the authoritative object-state trace (`object_state_samples` typed records, `object_state_times_s`, the `(N, dim)` `object_state_array` plus its `object_state_layout` descriptor), generic `state_records`, and component telemetry. A run's full render inputs (positions, attitudes, events, commands) are constructible from the `SimulationRun` object alone.
@@ -10,6 +10,7 @@
 - No component payload carries authoritative absolute state. Enforced by `native/core/tests/unified_engine_refactor.rs` and `python/tests/api/mission/test_visualization_contract.py`.
 - `AdcsComponentSpec` and `RpoComponentSpec` are spec builders only; they do not execute independent simulations. Truth dynamics are lane properties (`add_spacecraft(dynamics=...)`), never component config.
 - `CommsAnalyzer` remains an analysis layer over completed trajectory or network inputs. It does not define a second spacecraft simulation engine.
+- The deprecated boolean lane flag was deleted at K8; `add_spacecraft(dynamics=...)` is the ONLY lane-truth surface (component-only via `dynamics=None`, auto trajectory via the default).
 
 ## Locked Tests
 

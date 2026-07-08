@@ -130,7 +130,7 @@ impl SnapshotBuilder {
                 _ => {
                     let scope = self.scopes.get(lane.id.as_str()).ok_or_else(|| {
                         LeibnizError::runtime(format!(
-                            "simulation engine: no barrier read scope derived for object '{}'",
+                            "simulation kernel: no barrier read scope derived for object '{}'",
                             lane.id.as_str()
                         ))
                     })?;

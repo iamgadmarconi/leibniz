@@ -123,7 +123,7 @@ baselines. Baseline files live under `validation/baselines/orekit/` or
 | `orekit_two_body_molniya_one_period` | Keplerian propagation for a Molniya-like eccentric inclined orbit. | `time_abs_s <= 1e-9`, `position_rss_km <= 1e-3`, `velocity_rss_km_s <= 1e-6`. |
 | `orekit_zonal_j2_leo_one_day` | Holmes-Featherstone J2 gravity over one day. | `time_abs_s <= 1e-9`, `position_rss_km <= 1e-3`, `velocity_rss_km_s <= 1e-6`. |
 | `orekit_zonal_j2_j3_j4_short_arc` | Holmes-Featherstone J2/J3/J4 gravity over a short LEO arc. | `time_abs_s <= 1e-9`, `position_rss_km <= 1e-3`, `velocity_rss_km_s <= 1e-6`. |
-| `orekit_egm2008_8x8_leo_short_arc` | EGM2008 8x8 gravity with SPICE IAU_EARTH rotation over a LEO arc. | `time_abs_s <= 1e-9`, `position_rss_km <= 2e-3`, `velocity_rss_km_s <= 2e-6`. |
+| `orekit_egm2008_8x8_leo_short_arc` | EGM2008 8x8 gravity with SPICE IAU_EARTH rotation over a LEO arc. | `time_abs_s <= 1e-9`, `position_rss_km <= 2e-3`, `velocity_rss_km_s <= 2e-6`. (Pending-external-data on this machine: the EGM2008 coefficient file is gitignored and absent, so the canonical pytest command deselects `test_trajectory_baseline_case[orekit_egm2008_8x8_leo_short_arc]`; the stored acceptance record — `time_abs_s <= 1e-9`, `position_rss_km <= 2e-3`, `velocity_rss_km_s <= 2e-6`, last recorded result PASS — stands unmodified.) |
 | `orekit_drag_exponential_leo_short_arc` | DragForce with an exponential co-rotating Earth atmosphere. | `time_abs_s <= 1e-9`, `position_rss_km <= 1e-3`, `velocity_rss_km_s <= 1e-6`. |
 | `orekit_third_body_moon_leo_six_hours` | Lunar third-body perturbation using SPICE Moon ephemerides. | `time_abs_s <= 1e-9`, `position_rss_km <= 2e-3`, `velocity_rss_km_s <= 2e-6`. |
 | `orekit_srp_cannonball_geo_short_arc` | Solar radiation pressure for a sunlit cannonball spacecraft. | `time_abs_s <= 1e-9`, `position_rss_km <= 2e-3`, `velocity_rss_km_s <= 2e-6`. |
@@ -1513,11 +1513,14 @@ attitude) arrive in M12.
 ## ADCS User Surface (M7) Cases
 
 These cases are (a) in-module `cargo test -p native-core` unit tests
-(`#[cfg(test)]` blocks inside `native/core/src/adcs/control/scripted.rs`
-and `native/core/src/adcs/simulation/batch.rs`), (b) public-API
-integration tests in two files, run via
-`cargo test -p native-core --test adcs_scripted_controller_m7` and
-`--test adcs_batch_m7`, (c) `leibniz-config` transport tests
+(`#[cfg(test)]` blocks inside `native/core/src/adcs/control/scripted.rs`;
+the former `native/core/src/adcs/simulation/batch.rs` was deleted with
+the standalone batch runner at the unified-simulation cutover), (b)
+public-API integration tests run via
+`cargo test -p native-core --test adcs_scripted_controller_m7` (the
+former `--test adcs_batch_m7` file was retired with the batch runner —
+its rows below are marked RETIRED with historical criteria preserved),
+(c) `leibniz-config` transport tests
 (`native/config/tests/roundtrip_examples.rs` and
 `native/config/tests/adcs_golden.rs`, run via
 `cargo test -p leibniz-config`), and (d) Python-level tests
@@ -1545,11 +1548,11 @@ Python-runtime verification for this section ran with the repo `.venv`
 | `registry_builds_scripted_and_propagates_invalid_configs` | `ControllerConfig::Scripted` registry arm: `ControllerRegistry::build` yields a controller with id `scripted`; invalid configs propagate the validation rejection (exact accept/reject). |
 | `scripted_dipole_request_requires_magnetorquers` | M7 request pairing: a Scripted controller with output `Dipole` requires at least one suite magnetorquer (rejected naming Scripted/Dipole/magnetorquer); with magnetorquers wired it validates, and a `BodyTorque` scripted request validates without them; the environment magnetic field is NOT required (`y[16..19]` legally read zeros) (exact accept/reject). |
 | RETIRED (unified-simulation cutover): `milestone_key_seed_sweep_is_bit_identical_across_runs_and_thread_counts` | The standalone `adcs_batch_m7` test file (and the `BatchAocsSimulationService` batch runner it exercised) was retired with the standalone simulation kernels — the test source no longer exists, so this row never migrated to `final_attitude_flat`. Historical criteria: a 4-seed ADCS component sweep was per-item bit-identical via `f64::to_bits` (tolerance 0) on every telemetry channel and the terminal state block; sequential (`Some(1)`) vs the global rayon pool (`None`) was per-item bit-identical the same way (thread-count independence). Seed sweeps now run through `Simulation.run()` / `SimulationKernel::run`; determinism pins live in `unified_engine_refactor.rs` and the M4–M7 replay rows above. |
-| `sweep_items_are_bit_identical_to_single_simulations` | Each sweep item is bit-identical (`to_bits`, tolerance 0) to the same ADCS component request run alone (batch composition never perturbs an item). |
-| `bounded_pool_matches_sequential_and_zero_threads_is_rejected` | A bounded `Some(2)` pool matches the sequential `Some(1)` run bit-identically; `max_threads == Some(0)` is a validation error naming `max_threads` (exact). |
-| `results_preserve_input_order` | Per-item results come back in exactly the input request order (seeds echoed per item, exact). |
-| `per_item_failures_are_captured_without_aborting_the_batch` | Failure isolation with exact counts: a 3-item batch whose middle item is invalid (`tick_count = 0`) succeeds as a whole with `results.len() == 3`, items 0 and 2 `Ok`, item 1 a captured `LeibnizError::Validation`, `success_count() == 2`, `failure_count() == 1`. |
-| `empty_batch_returns_empty_results` / `oversize_batch_is_rejected_with_the_limit_in_the_message` | Whole-batch guards: an empty batch returns immediately with zero results; `MAX_ADCS_BATCH_SIZE + 1` items are rejected with a validation error naming the `10000` limit (exact). |
+| RETIRED (unified-simulation cutover): `sweep_items_are_bit_identical_to_single_simulations` | Retired with the `adcs_batch_m7` test file and the batch runner. Historical criteria: each sweep item was bit-identical (`to_bits`, tolerance 0) to the same ADCS component request run alone (batch composition never perturbed an item). |
+| RETIRED (unified-simulation cutover): `bounded_pool_matches_sequential_and_zero_threads_is_rejected` | Retired with the `adcs_batch_m7` test file and the batch runner. Historical criteria: a bounded `Some(2)` pool matched the sequential `Some(1)` run bit-identically; `max_threads == Some(0)` was a validation error naming `max_threads` (exact). |
+| RETIRED (unified-simulation cutover): `results_preserve_input_order` | Retired with the `adcs_batch_m7` test file and the batch runner. Historical criteria: per-item results came back in exactly the input request order (seeds echoed per item, exact). |
+| RETIRED (unified-simulation cutover): `per_item_failures_are_captured_without_aborting_the_batch` | Retired with the `adcs_batch_m7` test file and the batch runner. Historical criteria: failure isolation with exact counts — a 3-item batch whose middle item was invalid (`tick_count = 0`) succeeded as a whole with `results.len() == 3`, items 0 and 2 `Ok`, item 1 a captured `LeibnizError::Validation`, `success_count() == 2`, `failure_count() == 1`. |
+| RETIRED (unified-simulation cutover): `empty_batch_returns_empty_results` / `oversize_batch_is_rejected_with_the_limit_in_the_message` | Retired with the `adcs_batch_m7` test file and the batch runner. Historical criteria: an empty batch returned immediately with zero results; `MAX_ADCS_BATCH_SIZE + 1` items were rejected with a validation error naming the `10000` limit (exact). |
 | `every_implemented_op_example_validates` (roundtrip auto-cover) / `retired_simulation_ops_are_not_registry_surfaces` | `cargo test -p leibniz-config --test roundtrip_examples`: the unified `simulate` example (like every implemented op) deserializes into an `OperationEnvelope`, matches its operation name, declares `schema_version` `"1"`, and passes `registry::validate`; retired operation names such as `simulate-adcs`, `simulate-rpo`, `simulate-comms`, and `simulate-comms-network` are not advertised, ship no example envelope, and are rejected by registry validation. |
 | `run_emits_adcs_and_rpo_component_outputs_on_unified_spacecraft_results` | `cargo test -p leibniz-config`: the unified `simulate` operation emits ADCS and RPO component outputs under the per-spacecraft generic `components` map, does not leak old `adcs` / `rpo` top-level result projections, preserves component ids, and labels component NDJSON rows by spacecraft id. |
 | `test_seeded_runs_are_bit_exact` | `pytest python/tests/api/test_adcs.py`: two Python-facade runs of the same seeded spec agree via `np.array_equal` (exact) on `times_s`, `q_true`, `omega_true`, `torque_cmd`, and `wheel_momentum`. |
@@ -1857,6 +1860,72 @@ the DTO rows, and `.venv/bin/maturin develop` followed by
 `.venv/bin/python -m pytest python/tests/api/test_adcs.py` for the Python
 end-to-end row.
 
+**K8 re-validation (kernel unification), 2026-07-08.** The four baseline
+scenarios were re-derived per the frozen re-baselining policy (plan Part 2
+item 8; `.agents/architecture/kernel-unification.md` section 8) now that
+truth integration steps through the unified kernel — a single lane dynamics
+component as the only writer of `ObjectState`/`Trajectory`, with the
+`Integrate` phase always the last executable phase. Regression mode passed
+15/15 against the pre-K0 artifacts (stamp `2026-07-03`) before regeneration.
+Re-derivation outcome per artifact: `gg_capture_libration.csv` and
+`lvlh_relative_state.csv` were byte-identical in data (the GG artifact
+carries only the shared header restamp of its suite); `detumble_bdot.csv`
+and `fov_access_windows.csv` differed at ULP level and were re-frozen at
+stamp `2026-07-08` after passing their independent oracles on the fresh
+data — detumble max-abs per-column delta `3.0e-12` (quaternion columns),
+`2.9e-14` rad/s (omega columns), `0` (time), gated by
+`detumble_baseline_artifact_satisfies_energy_decay_physics`; FOV max-abs
+per-column delta `1.9e-12` s (window edges/durations), `0` (tier/index),
+gated by `fov_baseline_edges_match_closed_form_oracle`. ATTRIBUTION NOTE
+(FOV): unlike the ADCS/RPO scenarios, the FOV scenario executes no
+simulation-kernel or lane-dynamics code at all (analytic in-test telemetry,
+closed-form Kepler observer, `analysis::access` Brent refinement), and its
+entire computation chain is byte-identical to the pre-K0 merge base — its
+`1.9e-12` s delta is therefore same-source environmental drift (plausibly a
+floating-`nightly` rustc codegen change between the `2026-07-03` and
+`2026-07-08` generation environments), NOT an effect of the unified kernel;
+same-environment reruns remain bit-identical and the oracle acceptance
+stands (see `validation/baselines/leibniz_fov/README.md`). The LVLH artifact
+remains gated by `lvlh_baseline_matches_independent_kepler_fg_oracle` and
+the GG artifact by `gg_baseline_pitch_matches_independent_pendulum_oracle`;
+no artifact was accepted by comparison against its previous CSV. A second
+`LEIBNIZ_WRITE_BASELINES=1` rerun was byte-identical (frozen-stamp
+invariant) and regression mode is green (15/15) against the re-frozen
+artifacts. The per-case tolerances in the Test Function / Acceptance
+Criteria rows below are UNCHANGED; no `validation/cases/*.yml` ids or
+trajectory/event-manifest ids were added, removed, or renamed.
+
+**K8 comms-golden gate (C10/N-suite), 2026-07-08.** The plan makes the C10
+comms goldens an explicit K8 gate. Outcome: the native comms suites
+(C0–C10, N1–N4, `cargo test -p native-core --test comms_*`) and the config
+crate goldens pass unchanged. The python-side C10 golden
+(`python/tests/api/comms/test_golden.py::test_golden_reproduces_committed_baseline`)
+was RED when first rerun at K8: the first access-window start drifted
+`0.5728 s` against the `1e-3 s` replay tolerance, with all series channels
+(margin/Doppler/elevation) above tolerance. Root cause — NOT this branch
+and NOT SPICE-kernel drift (removing the `.bpc` kernels reproduces the
+identical numbers; the elevation frame is `IAU_EARTH` from the text PCK):
+during the pre-K0 unified-simulation-API refactor on main (between the
+golden's generation commit `24b8bbf1` and the merge base `e252b31f`,
+reproduced on the untouched merge-base checkout), the run-surface
+output-grid resample began dropping the trajectory's derivative columns, so
+the comms evaluation silently degraded from cubic Hermite to LINEAR
+interpolation of the ~28 s propagation grid (~0.7 km position error on the
+frozen LEO case). Fixed at K8 by carrying the interpolant's derivatives
+through the output-grid resample
+(`Trajectory::sample_at_carrying_derivatives`; state rows bit-identical to
+the previous resample): the golden now passes against the ORIGINAL
+committed baseline — it was NOT regenerated — and the in-process
+python-vs-config-op parity gate
+(`native/config/tests/comms_python_parity_c10.rs`), which had silently kept
+matching the committed numbers through the config-op lowering, stays green.
+Guards added:
+`surface_trajectory_carries_derivatives_on_requested_grid` (native,
+`kernel_dynamics_k2.rs` — asserts derivative carriage and checks the
+carried rows against the two-body dynamics identity) and
+`test_golden_case_trajectory_carries_derivatives` (python, co-located with
+the golden).
+
 ### Native Cases
 
 | Test Function | Acceptance Criteria |
@@ -1916,7 +1985,9 @@ the documentation-guard scan is unaffected. Native rows run via
 Python rows run via `.venv/bin/maturin develop` followed by
 `.venv/bin/pytest python/tests/api/mission/test_visualization_contract.py`
 and `.venv/bin/pytest python/tests/api/mission/test_simulation.py`
-(the trace-surface rows live in `TestSimulationRun`).
+(the trace-surface rows live in `TestSimulationRun`); the ADCS envelope
+pin `test_adcs_result_final_state_is_attitude_only` runs via
+`.venv/bin/pytest python/tests/api/test_adcs.py`.
 
 | Test Function | Acceptance Criteria |
 | --- | --- |

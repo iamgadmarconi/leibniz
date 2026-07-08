@@ -1,5 +1,5 @@
 # scenario: gg_capture_libration (Leibniz ADCS baseline, M12)
-# generated: 2026-07-03 (LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test validation_baselines_adcs_m12)
+# generated: 2026-07-08 (LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test validation_baselines_adcs_m12)
 # columns: t_s,qw,qx,qy,qz,wx_rad_s,wy_rad_s,wz_rad_s,pitch_rad (q scalar-first Hamilton body-to-inertial; omega body rad/s; pitch = LVLH-relative rotation-vector y component)
 # sampling: every sample, t = 0, 30, ..., 17490 s (584 points)
 # reproduction: see validation/baselines/leibniz_adcs/README.md

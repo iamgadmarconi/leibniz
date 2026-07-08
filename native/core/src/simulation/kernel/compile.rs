@@ -655,7 +655,7 @@ fn validate_component_cadence(
         ComponentCadence::OutputSample => {
             if clock.control_dt_s().is_some() {
                 return Err(LeibnizError::validation(format!(
-                    "simulation engine: component '{}' on object '{}' declares output-sample cadence, but the simulation clock has a control grid; control-grid simulations require component cadence to match the shared control tick",
+                    "simulation kernel: component '{}' on object '{}' declares output-sample cadence, but the simulation clock has a control grid; control-grid simulations require component cadence to match the shared control tick",
                     contract.id(),
                     object_id
                 )));
@@ -665,7 +665,7 @@ fn validate_component_cadence(
         ComponentCadence::ControlTick { dt_s, tick_count } => {
             let Some(clock_dt_s) = clock.control_dt_s() else {
                 return Err(LeibnizError::validation(format!(
-                    "simulation engine: component '{}' on object '{}' declares control-tick cadence, but the simulation clock has no control grid",
+                    "simulation kernel: component '{}' on object '{}' declares control-tick cadence, but the simulation clock has no control grid",
                     contract.id(),
                     object_id
                 )));
@@ -676,7 +676,7 @@ fn validate_component_cadence(
                 return Ok(());
             }
             Err(LeibnizError::validation(format!(
-                "simulation engine: component '{}' on object '{}' declares control grid [dt={}, ticks={}], but simulation clock control grid is [dt={}, ticks={}]",
+                "simulation kernel: component '{}' on object '{}' declares control grid [dt={}, ticks={}], but simulation clock control grid is [dt={}, ticks={}]",
                 contract.id(),
                 object_id,
                 dt_s,
@@ -725,7 +725,7 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                 let Some(earliest_writer_phase) = earliest_writer_phases.get(&channel).copied()
                 else {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
+                        "simulation kernel: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
                         contract.id(),
                         lane.id.as_str(),
                         channel.as_str()
@@ -733,7 +733,7 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                 };
                 if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' reads local channel '{}', but producer phase {:?} must not run after reader phase {:?}",
+                        "simulation kernel: component '{}' on object '{}' reads local channel '{}', but producer phase {:?} must not run after reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         channel.as_str(),
@@ -745,7 +745,7 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                     && earliest_writer_phase >= contract.phase()
                 {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' requires same-tick local channel '{}', but producer phase {:?} must run before reader phase {:?}",
+                        "simulation kernel: component '{}' on object '{}' requires same-tick local channel '{}', but producer phase {:?} must run before reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         channel.as_str(),
@@ -823,7 +823,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                     .find(|candidate| candidate.id.as_str() == dependency.object_id())
                     .ok_or_else(|| {
                         LeibnizError::validation(format!(
-                            "simulation engine: component '{}' on object '{}' reads channel '{}' from missing object '{}'",
+                            "simulation kernel: component '{}' on object '{}' reads channel '{}' from missing object '{}'",
                             contract.id(),
                             lane.id.as_str(),
                             dependency.channel().as_str(),
@@ -842,7 +842,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                     .min();
                 let Some(earliest_writer_phase) = earliest_writer_phase else {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but that object has no component declaring a write to that channel",
+                        "simulation kernel: component '{}' on object '{}' reads channel '{}' from object '{}', but that object has no component declaring a write to that channel",
                         contract.id(),
                         lane.id.as_str(),
                         dependency.channel().as_str(),
@@ -854,7 +854,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                     && earliest_writer_phase > contract.phase()
                 {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' reads the trajectory interval of object '{}' at phase {:?}, but that object's dynamics consumes live commands: its tick-k interval is committed in the later {:?} phase and no tick-0 interval is seeded, so the read would fail at tick 0; target a command-free dynamics lane instead",
+                        "simulation kernel: component '{}' on object '{}' reads the trajectory interval of object '{}' at phase {:?}, but that object's dynamics consumes live commands: its tick-k interval is committed in the later {:?} phase and no tick-0 interval is seeded, so the read would fail at tick 0; target a command-free dynamics lane instead",
                         contract.id(),
                         lane.id.as_str(),
                         dependency.object_id(),
@@ -864,7 +864,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                 }
                 if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must not run after reader phase {:?}",
+                        "simulation kernel: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must not run after reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         dependency.channel().as_str(),
@@ -877,7 +877,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                     && earliest_writer_phase >= contract.phase()
                 {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' requires same-tick channel '{}' from object '{}', but producer phase {:?} must run before reader phase {:?}",
+                        "simulation kernel: component '{}' on object '{}' requires same-tick channel '{}' from object '{}', but producer phase {:?} must run before reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         dependency.channel().as_str(),

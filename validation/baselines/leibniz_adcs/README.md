@@ -21,6 +21,17 @@ Without the env var the tests parse the stored CSVs and compare them against
 a fresh run within **1e-9** absolute per quaternion component, per omega
 component (rad/s), per time (s), and per pitch angle (rad).
 
+**K8 re-freeze (kernel unification), stamp `2026-07-08`**: the scenarios
+were re-derived through the unified kernel (single lane dynamics writer,
+Integrate-last phase order). `detumble_bdot.csv` was re-frozen with a
+ULP-level, oracle-verified delta — max-abs per-column delta `3.0e-12` on
+the quaternion columns, `2.9e-14` rad/s on the omega columns, exactly `0`
+on the time column — accepted via the stored-artifact physics gates
+(`detumble_baseline_artifact_satisfies_energy_decay_physics`), never by
+comparison against the previous CSV. `gg_capture_libration.csv` data rows
+were byte-identical; only its header carries the suite's shared restamp.
+All regression tolerances are unchanged.
+
 ## Conventions (frozen)
 
 - **Quaternion**: scalar-first Hamilton `[qw, qx, qy, qz]`, body-to-inertial
