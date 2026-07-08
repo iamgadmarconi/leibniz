@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::dto::{
     adcs::EmbeddedAdcsComponentDto,
+    lane_dynamics::LaneDynamicsDto,
     maneuvers::ManeuverPlanDto,
     options::{
         DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
@@ -46,6 +47,12 @@ pub struct SimulatedSpacecraftDto {
     pub initial_state: SpacecraftStateDto,
     /// Executable components attached to this spacecraft lane.
     pub components: Vec<SimulationComponentDto>,
+    /// Optional lane dynamics spec. Truth models (coupled two-body base,
+    /// analytic reference orbit, truth magnetic field, torques, executed
+    /// maneuver plan) are LANE properties; when present, the lane's truth is
+    /// this block rather than an explicit trajectory component.
+    #[serde(default)]
+    pub dynamics: Option<LaneDynamicsDto>,
 }
 
 /// Executable component entry inside a spacecraft lane.

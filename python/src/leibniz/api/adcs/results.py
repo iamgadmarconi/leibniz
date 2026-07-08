@@ -78,11 +78,19 @@ class AdcsResult:
         return self._optional(self._native.wheel_torque)
 
     @property
-    def final_state(self) -> np.ndarray:
-        """Final truth state in the canonical flat layout order
-        ``[r(3), v(3)] [m] [q(4), omega(3)] [h_wheels(N)] [gimbals(M)]``
-        (attitude-only layouts drop the translational and mass blocks)."""
-        return np.asarray(self._native.final_state)
+    def final_attitude(self) -> np.ndarray:
+        """Attitude-only terminal convenience block in the frozen layout
+        ``[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`` (scalar-first
+        Hamilton quaternion, body-to-inertial; rad/s; N*m*s; rad).
+
+        K6: renamed from ``final_state`` when the translational ``r/v``
+        (and mass) prefix was deleted, so stale ``final_state[:3]``
+        position readers break loudly instead of silently reading
+        quaternion components — component payloads never carry
+        authoritative absolute state. Authoritative truth lives on the run
+        trace: ``SpacecraftSimulationResult.object_state_samples`` /
+        ``trajectory``."""
+        return np.asarray(self._native.final_attitude)
 
     @property
     def t_final_s(self) -> float:

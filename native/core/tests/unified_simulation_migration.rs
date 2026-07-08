@@ -1,3 +1,11 @@
+//! K5 fixture change only: `AocsComponentRunRequest` lost its truth seeds
+//! (`q0_bi`, `omega0_b_rad_s`, `wheel_momenta0_nms`) and
+//! `AocsComponentRunRequest`/`AdcsSpacecraftConfig` lost `integrator` (the
+//! lane truth initial state comes from the `SpacecraftState::rigid_body`
+//! constructions below, truth integration from the run's
+//! `PropagationOptions`), so the fixture literals simply dropped them.
+//! Every pinned number is byte-for-byte unchanged.
+
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
@@ -23,8 +31,8 @@ use native_core::{
         rigid_body_layout::RigidBodyLayout,
     },
     simulation::{
-        AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationService, SimulationSpec, SpacecraftComponentSpec,
+        AdcsSpacecraftConfig, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel,
+        SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -148,9 +156,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
                 cmgs: Vec::new(),
             }),
         },
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count,
@@ -172,11 +177,9 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     })
 }
@@ -192,16 +195,14 @@ fn adcs_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
 }
 
 fn adcs_spacecraft_config(tick_count: usize) -> LeibnizResult<AdcsSpacecraftConfig> {
+    // K3: the ADCS lane truth (coupled two-body base) comes from the lane's
+    // explicit `trajectory` dynamics component; the ADCS config carries FSW
+    // only (no truth/torques/truth field).
     Ok(AdcsSpacecraftConfig {
-        truth: AdcsTruthConfig::Coupled {
-            mu_km3_s2: 398600.4418,
-        },
-        torques: Vec::new(),
         control_dt_s: 1.0,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
-        truth_magnetic_field: None,
         guidance: ModeTimeline::new(vec![ModeTimelineEntry {
             start_s: 0.0,
             mode: GuidanceModeConfig::InertialHold {
@@ -217,7 +218,6 @@ fn adcs_spacecraft_config(tick_count: usize) -> LeibnizResult<AdcsSpacecraftConf
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -231,7 +231,7 @@ fn run_unified_spec(
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    SimulationService::run(spec, ctx)
+    SimulationKernel::run(spec, ctx, None)
 }
 
 #[test]

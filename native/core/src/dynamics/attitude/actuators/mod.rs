@@ -80,9 +80,15 @@ pub struct ActuatorSuiteSpec {
 impl ActuatorSuiteSpec {
     /// Structural validation of the suite shape:
     /// - every wheel and magnetorquer spec re-validates,
-    /// - `magnetic_field` must be `Some` exactly when `magnetorquers` is
-    ///   non-empty (magnetorquers actuate against a field model; a field
-    ///   without magnetorquers is dead configuration),
+    /// - `magnetic_field` is OPTIONAL alongside magnetorquers: the truth field
+    ///   magnetorquers actuate against is now a lane property (see
+    ///   `simulation/trajectory.rs`), so an FSW-side actuator suite — which
+    ///   only allocates dipole commands and never evaluates torque — may carry
+    ///   magnetorquers with no field. The MTQ/truth-field pairing is enforced
+    ///   at every torque-evaluation seam instead: the lane dynamics spec build
+    ///   (`simulation/trajectory.rs`) and the direct propagation request
+    ///   boundary (`PropagationRequest::validate_rigid_body`). A field WITHOUT
+    ///   magnetorquers is still dead configuration and rejected,
     /// - a present magnetic-field config validates,
     /// - a present RCS propulsion system re-validates.
     pub fn validate(&self) -> LeibnizResult<()> {
@@ -94,12 +100,6 @@ impl ActuatorSuiteSpec {
         }
         for cmg in &self.cmgs {
             cmg.validate()?;
-        }
-        if self.magnetic_field.is_none() && !self.magnetorquers.is_empty() {
-            return Err(LeibnizError::validation(
-                "actuator suite declares magnetorquers but no magnetic_field; \
-                 magnetorquers actuate against a configured field model",
-            ));
         }
         if self.magnetic_field.is_some() && self.magnetorquers.is_empty() {
             return Err(LeibnizError::validation(
@@ -627,18 +627,16 @@ mod tests {
 
     #[test]
     fn suite_spec_validation_covers_device_and_field_consistency() {
-        // Magnetorquers without a field model are rejected.
+        // K3: magnetorquers without a field model are ALLOWED — the truth field
+        // magnetorquers actuate against is a lane property (see
+        // simulation/trajectory.rs), so an FSW-side suite may omit it.
         let mut mtq_no_field = empty_suite_spec();
         mtq_no_field.magnetorquers = vec![mtq("mtq-x", [1.0, 0.0, 0.0], 20.0)];
-        let err = mtq_no_field
+        mtq_no_field
             .validate()
-            .expect_err("MTQs without a field must be rejected");
-        assert!(
-            err.to_string().contains("no magnetic_field"),
-            "unexpected error: {err}",
-        );
+            .expect("MTQs without a truth field validate (the field is a lane property)");
 
-        // A field model without magnetorquers is rejected.
+        // A field model without magnetorquers is rejected (dead configuration).
         let mut field_no_mtq = empty_suite_spec();
         field_no_mtq.magnetic_field = Some(dipole_config());
         let err = field_no_mtq

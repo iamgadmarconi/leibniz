@@ -64,16 +64,25 @@ attitude = AttitudeSubsystem(
 )
 
 
+# Truth is a LANE property under the K3 contract: the attitude-only reference
+# orbit and the gravity-gradient torque ride the lane dynamics mapping, and the
+# spacecraft hardware / initial attitude are declared on the PayloadAssessment
+# builder directly. The ADCS component itself carries FSW + run options only.
+DYNAMICS = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": [7000.0, 0.0, 0.0],
+        "v0_km_s": [0.0, 7.546053, 0.0],
+    },
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+}
+
+
 def build_sim(kp) -> AdcsComponentSpec:
     return (
         AdcsComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
-                       omega0_b_rad_s=[0.002, -0.001, 0.003])
-        .truth_attitude_only(mu_km3_s2=MU,
-                             r0_km=[7000.0, 0.0, 0.0],
-                             v0_km_s=[0.0, 7.546053, 0.0])
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
         .fsw(
             control_dt_s=1.0,
             estimator=PerfectNav(),
@@ -118,6 +127,10 @@ target = KeplerTarget(
 def assess(kp):
     return (
         PayloadAssessment()
+        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
+        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
+                       omega0_b_rad_s=[0.002, -0.001, 0.003])
+        .dynamics(DYNAMICS)
         .adcs_component(build_sim(kp))
         .payload(payload)
         .pointing()

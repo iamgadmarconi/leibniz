@@ -12,6 +12,12 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI; target LVLH
 //! relative order `[x, y, z, vx, vy, vz]`.
+//!
+//! K6 DECIDED (frozen, do not re-litigate): the LVLH relative-state series
+//! (`position_lvlh_km`, `velocity_lvlh_km_s`) are KEPT as derived nav
+//! telemetry — relative navigation products derived from truth for
+//! analysis, not an authoritative state channel. Authoritative absolute
+//! state lives only on the kernel `SimulationRun` trace surface.
 
 use native_core::dynamics::rpo::{
     BurnKind, BurnRecord, ExitReason, PhaseTransitionRecord, RpoComponentRunResponse, RpoRunOutcome,
@@ -87,6 +93,10 @@ fn transition_dict<'py>(
 
 /// Closed-loop RPO component-run result carried by unified simulation
 /// per-spacecraft outputs.
+///
+/// The LVLH relative-state series exposed here are derived nav telemetry
+/// (KEPT per the frozen K6 decision): relative navigation products derived
+/// from truth for analysis, not an authoritative state channel.
 #[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub(crate) struct PyRpoResult {
@@ -111,14 +121,18 @@ impl PyRpoResult {
     }
 
     /// Chaser position relative to the target, target LVLH, km
-    /// (`n x 3` nested lists).
+    /// (`n x 3` nested lists). Derived nav telemetry (KEPT per the frozen
+    /// K6 decision): a relative navigation product derived from truth for
+    /// analysis, not an authoritative state channel.
     #[getter]
     fn position_lvlh_km(&self) -> Vec<[f64; 3]> {
         self.inner.telemetry.rel_position_lvlh_km.clone()
     }
 
     /// Chaser velocity relative to the target, target LVLH, km/s
-    /// (`n x 3` nested lists).
+    /// (`n x 3` nested lists). Derived nav telemetry (KEPT per the frozen
+    /// K6 decision): a relative navigation product derived from truth for
+    /// analysis, not an authoritative state channel.
     #[getter]
     fn velocity_lvlh_km_s(&self) -> Vec<[f64; 3]> {
         self.inner.telemetry.rel_velocity_lvlh_km_s.clone()

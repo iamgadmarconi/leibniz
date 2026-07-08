@@ -1,7 +1,7 @@
-//! The single RPO component transport schema. RPO no longer has a public
-//! standalone simulation operation; JSON RPO component blocks embedded under
-//! unified `simulate.spacecraft[]` entries and Python builder specs are
-//! lowered through this module and nowhere else.
+//! The single RPO component transport schema. RPO has no standalone
+//! simulation operation; JSON RPO component blocks embedded under unified
+//! `simulate.spacecraft[]` entries and Python builder specs are lowered
+//! through this module and nowhere else.
 //!
 //! House rules (mirroring `dto/adcs.rs`): DTOs derive `Deserialize` with
 //! `deny_unknown_fields`, do only string/shape parsing, and delegate ALL
@@ -13,85 +13,40 @@
 //! body-to-inertial; translational km, km/s; rotational SI; target LVLH
 //! frame rows R/S/W, relative order `[x, y, z, vx, vy, vz]`.
 //!
-//! Shape notes:
-//! - The chaser is ALWAYS coupled orbit+attitude 6DOF (the impulsive burn
-//!   executor mutates the translational velocity block), so this schema has
-//!   no attitude-only arm — the initial chaser state is RELATIVE to the
-//!   target in target LVLH and the truth base derives from the frozen
-//!   single-mu decision (`target.mu_km3_s2`).
+//! Shape notes (K4):
+//! - The RPO component is FSW, guidance, and safety configuration ONLY. The
+//!   chaser spacecraft hardware and its absolute coupled rigid-body initial
+//!   state live on the parent `simulate.spacecraft[]` object; the chaser
+//!   TRUTH models (coupled two-body base, disturbance torques, truth-side
+//!   magnetic field, mass carriage) are LANE properties carried on the
+//!   parent object's `dynamics` block (`dto/lane_dynamics.rs`).
 //! - The FSW block reuses the ADCS component sub-DTOs but has NO guidance
 //!   timeline: per-phase attitude modes come from `phases[i].attitude`.
 
 use native_core::{
     adcs::AocsEnvironmentSpec,
-    dynamics::{
-        attitude::{ActuatorSuiteSpec, RigidBodySpec},
-        rpo::{
-            CaptureCriteria, KeepOutZoneShape, NoisyRangeBearingConfig, PassiveAbortConfig,
-            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
-            RpoComponentRunRequest, RpoDockingConfig, RpoExitRule, RpoPhaseSpec,
-            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConditionSpec, SafetyConfig,
-            ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
-        },
+    dynamics::rpo::{
+        CaptureCriteria, KeepOutZoneShape, NoisyRangeBearingConfig, PassiveAbortConfig,
+        RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoDockingConfig, RpoExitRule,
+        RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConditionSpec, SafetyConfig,
+        ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
     },
-    mission::spacecraft::{DockingPort, PhysicalProperties},
-    runtime::rigid_body_layout::RigidBodyLayout,
+    mission::spacecraft::DockingPort,
     simulation::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId},
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    dto::{
-        adcs::{
-            AllocatorDto, CmgSteeringDto, ComponentRunDto, ControllerDto, EnvironmentDto,
-            EstimatorDto, GuidanceModeDto, MagneticFieldDto, MomentumManagerDto, RunDto, SlewDto,
-            TorqueConfigDto, attitude_subsystem_into_core, environment_into_core,
-            fsw_common_into_core, guidance_mode_into_core, magnetorquer_field_pairing_check,
-            optional_magnetic_field_into_core, rcs_into_core, sensor_suite_into_core,
-            torque_into_core, wheel_gimbal_u8_guard,
-        },
-        spacecraft::SpacecraftDto,
+    dto::adcs::{
+        AllocatorDto, CmgSteeringDto, ComponentRunDto, ControllerDto, EnvironmentDto, EstimatorDto,
+        GuidanceModeDto, MomentumManagerDto, SlewDto, environment_into_core, fsw_common_into_core,
+        guidance_mode_into_core,
     },
     error::CliError,
 };
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
-
-/// Full RPO mirror DTO used by the RPO component builder.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RpoComponentDto {
-    /// Target vehicle: two-body orbit, scripted attitude, optional port.
-    pub target: RpoTargetDto,
-    /// Chaser vehicle: spacecraft + initial relative state + FSW stack.
-    pub chaser: RpoChaserDto,
-    /// Declarative RPO phases, in order (at least one).
-    pub phases: Vec<RpoPhaseDto>,
-    /// Run-level abort policy; defaults to no budget and terminate-on-abort.
-    #[serde(default)]
-    pub abort: Option<RpoAbortDto>,
-    /// Relative navigation configuration; defaults to truth passthrough.
-    #[serde(default)]
-    pub navigation: Option<RpoNavigationDto>,
-    /// M10 safety block (keep-out zones, corridors, closing-rate
-    /// envelopes, range crossings, passive-abort screening); absent means
-    /// no conditions and no screen (the M9 behavior exactly).
-    #[serde(default)]
-    pub safety: Option<SafetyDto>,
-    /// M10 docking capture block (chaser port plus capture criteria);
-    /// absent disables capture detection (the M9 behavior).
-    #[serde(default)]
-    pub docking: Option<DockingDto>,
-    /// M10 burn realization model; absent means impulsive (the M9
-    /// behavior exactly).
-    #[serde(default)]
-    pub burn_model: Option<BurnModelDto>,
-    /// Run controls (span, integrator, seed) — reused ADCS component
-    /// shape (`dto/adcs.rs::RunDto`).
-    pub run: RunDto,
-}
 
 /// RPO component block embedded under one unified `simulate.spacecraft[]`
 /// chaser object. The chaser spacecraft hardware model comes from the
@@ -146,26 +101,6 @@ pub struct RpoComponentTargetDto {
     pub docking_port_name: Option<String>,
 }
 
-/// Target vehicle configuration.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RpoTargetDto {
-    /// Central-body gravitational parameter, km^3/s^2 (the frozen
-    /// single-mu decision: this ONE value drives the target truth, the
-    /// chaser truth base, and the CW guidance model).
-    pub mu_km3_s2: f64,
-    /// Target initial inertial position, km.
-    pub r0_km: [f64; 3],
-    /// Target initial inertial velocity, km/s.
-    pub v0_km_s: [f64; 3],
-    /// Scripted target attitude profile.
-    pub attitude: TargetAttitudeDto,
-    /// Target docking port (required by port-alignment guidance).
-    #[serde(default)]
-    pub port: Option<DockingPortDto>,
-}
-
 /// Scripted target attitude profile (mirrors
 /// `rpo/target_ephemeris.rs::ScriptedAttitudeMode`; the sun-pointing
 /// variant is deferred to the environment-resolution milestone).
@@ -212,32 +147,16 @@ pub struct DockingPortDto {
 
 // ── Chaser ───────────────────────────────────────────────────────────────────
 
-/// Chaser vehicle configuration: spacecraft (with the required `attitude`
-/// subsystem), initial state relative to the target, disturbance torques,
-/// and the FSW stack (reused ADCS component shapes).
+/// Chaser block embedded in unified `simulate`: FSW configuration only. The
+/// spacecraft hardware and absolute initial state are inherited from the
+/// parent object; the truth models (coupled two-body base, disturbance
+/// torques, truth-side magnetic field, mass carriage) are LANE properties
+/// carried on the parent object's `dynamics` block
+/// (`dto/lane_dynamics.rs`).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct RpoChaserDto {
-    /// Spacecraft description; the RPO component requires the `attitude`
-    /// subsystem block to be present.
-    pub spacecraft: SpacecraftDto,
-    /// Initial chaser state relative to the target plus attitude.
-    pub initial_state: ChaserInitialStateDto,
-    /// Carry a live mass state on the coupled truth: sets the layout's
-    /// `has_mass` and seeds `mass0_kg = spacecraft.mass_kg` (the ONLY mass
-    /// source in this schema, mirroring the ADCS component `carry_mass`
-    /// rule); required for an RCS suite (mass flow coupling).
-    #[serde(default)]
-    pub carry_mass: bool,
-    /// Environmental disturbance torque configurations (reused ADCS
-    /// component shape).
-    #[serde(default)]
-    pub torques: Vec<TorqueConfigDto>,
-    /// TRUTH-side magnetic field the magnetorquers physically actuate
-    /// against; required exactly when magnetorquers are declared.
-    #[serde(default)]
-    pub truth_magnetic_field: Option<MagneticFieldDto>,
+pub struct RpoChaserComponentDto {
     /// FSW-side AOCS environment (what the flight software believes);
     /// defaults to no sun, no field, no eclipse.
     #[serde(default)]
@@ -246,47 +165,6 @@ pub struct RpoChaserDto {
     /// NO guidance timeline — the RPO sequencer drives per-phase attitude
     /// modes from `phases[i].attitude`).
     pub fsw: RpoFswDto,
-}
-
-/// Chaser block embedded in unified `simulate`: the spacecraft hardware is
-/// inherited from the parent object.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RpoChaserComponentDto {
-    /// Environmental disturbance torque configurations.
-    #[serde(default)]
-    pub torques: Vec<TorqueConfigDto>,
-    /// TRUTH-side magnetic field the magnetorquers physically actuate
-    /// against; required exactly when magnetorquers are declared.
-    #[serde(default)]
-    pub truth_magnetic_field: Option<MagneticFieldDto>,
-    /// FSW-side AOCS environment.
-    #[serde(default)]
-    pub environment: Option<EnvironmentDto>,
-    /// Flight-software configuration.
-    pub fsw: RpoFswDto,
-}
-
-/// Initial chaser state: translational RELATIVE to the target in target
-/// LVLH (frozen order `[x, y, z, vx, vy, vz]`, km and km/s) plus the
-/// initial truth attitude.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct ChaserInitialStateDto {
-    /// Initial position relative to the target, target LVLH, km.
-    pub r0_lvlh_km: [f64; 3],
-    /// Initial velocity relative to the target, target LVLH, km/s.
-    pub v0_lvlh_km_s: [f64; 3],
-    /// Initial body-to-inertial quaternion, scalar-first Hamilton.
-    pub q0_bi: [f64; 4],
-    /// Initial body angular rate, rad/s.
-    pub omega0_b_rad_s: [f64; 3],
-    /// Initial stored wheel momenta, N*m*s, one per wheel; defaults to
-    /// zeros sized to the declared wheel count.
-    #[serde(default)]
-    pub wheel_momenta0_nms: Option<Vec<f64>>,
 }
 
 /// Chaser flight-software configuration: the ADCS component FSW surface
@@ -837,350 +715,18 @@ fn exit_rule_into_core(dto: &ExitRuleDto) -> RpoExitRule {
 
 // ── Lowering entry points ────────────────────────────────────────────────────
 
-/// Lower a deserialized [`RpoComponentDto`] into a core
-/// [`RpoComponentRunRequest`].
+/// Lower an embedded RPO component into the spacecraft-derived core config
+/// carrying FSW, guidance, and safety configuration only.
 ///
-/// Lowering only: the request's own `Validatable::validate` runs in the
-/// operation's validate/run paths; the unified simulation engine revalidates
-/// the RPO component request while preparing its lane.
-pub fn rpo_request_from_dto(dto: RpoComponentDto) -> Result<RpoComponentRunRequest, CliError> {
-    // ── Target ──
-    let attitude =
-        RpoTargetAttitudeConfig::Scripted(target_attitude_into_core(&dto.target.attitude));
-    attitude
-        .validate()
-        .map_err(|e| CliError::from(e).at("/spec/target/attitude"))?;
-    let port = dto
-        .target
-        .port
-        .as_ref()
-        .map(|port| {
-            DockingPort::new(
-                port.name.clone(),
-                port.position_b_m,
-                port.boresight_b,
-                port.reference_b,
-            )
-            .map_err(|e| CliError::from(e).at("/spec/target/port"))
-        })
-        .transpose()?;
-    let target = RpoTargetConfig {
-        mu_km3_s2: dto.target.mu_km3_s2,
-        r0_km: dto.target.r0_km,
-        v0_km_s: dto.target.v0_km_s,
-        attitude,
-        port,
-    };
-    target
-        .validate()
-        .map_err(|e| CliError::from(e).at("/spec/target"))?;
-
-    // ── Chaser spacecraft / attitude hardware ──
-    // The spacecraft's physical properties lower through the core validated
-    // constructor exactly as unified simulation spacecraft lowering does; the
-    // constructed value is discarded (carry_mass reads mass_kg below), but the
-    // validation GATE must be consistent across every component sharing the one
-    // `SpacecraftDto`.
-    PhysicalProperties::new(
-        dto.chaser.spacecraft.mass_kg,
-        dto.chaser.spacecraft.area_m2,
-        dto.chaser.spacecraft.cd,
-        dto.chaser.spacecraft.cr,
-    )
-    .map_err(|e| CliError::from(e).at("/spec/chaser/spacecraft"))?;
-    let attitude = dto.chaser.spacecraft.attitude.as_ref().ok_or_else(|| {
-        CliError::validation(
-            "RPO component requires chaser.spacecraft.attitude (mass properties \
-             plus actuator/sensor hardware specs)",
-        )
-        .at("/spec/chaser/spacecraft")
-    })?;
-    let attitude_path = "/spec/chaser/spacecraft/attitude";
-
-    // Attitude hardware through the shared core-validated subsystem lowering
-    // (the SAME path `adcs_request_from_dto` takes), then the RCS system.
-    let subsystem = attitude_subsystem_into_core(attitude, attitude_path)?;
-    let rcs = attitude
-        .rcs
-        .as_ref()
-        .map(|rcs| rcs_into_core(rcs, attitude_path))
-        .transpose()?;
-
-    let wheel_count = subsystem.reaction_wheels().len();
-    let gimbal_count = subsystem.cmgs().len();
-    let (wheel_count_u8, gimbal_count_u8) =
-        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "RPO component", attitude_path)?;
-
-    // The chaser truth is ALWAYS coupled orbit+attitude 6DOF; carry_mass
-    // seeds the live mass state from `spacecraft.mass_kg` (the ONLY mass
-    // source in this schema).
-    let layout = RigidBodyLayout::new(true, dto.chaser.carry_mass, wheel_count_u8, gimbal_count_u8)
-        .map_err(|e| CliError::from(e).at("/spec/chaser"))?;
-    let mass0_kg = dto
-        .chaser
-        .carry_mass
-        .then_some(dto.chaser.spacecraft.mass_kg);
-
-    // Truth-side magnetic field pairing surfaced at the field's own path
-    // (the actuator-suite validation enforces the same rule with a
-    // suite-relative message). Shared with the ADCS component.
-    let truth_magnetic_field = magnetorquer_field_pairing_check(
-        !subsystem.magnetorquers().is_empty(),
-        dto.chaser.truth_magnetic_field.as_ref(),
-        "chaser.spacecraft.attitude",
-        "chaser.truth_magnetic_field",
-        "/spec/chaser/truth_magnetic_field",
-    )?;
-
-    let mut torques = Vec::with_capacity(dto.chaser.torques.len());
-    for (index, torque) in dto.chaser.torques.iter().enumerate() {
-        torques.push(torque_into_core(
-            torque,
-            &format!("/spec/chaser/torques/{index}"),
-        )?);
-    }
-
-    let environment = match &dto.chaser.environment {
-        Some(environment) => environment_into_core(environment, "/spec/chaser/environment")?,
-        None => AocsEnvironmentSpec {
-            sun: None,
-            magnetic_field: None,
-            eclipse: None,
-        },
-    };
-
-    // Sensor suite from the spacecraft attitude block, through the SAME
-    // shared helper `adcs_request_from_dto` uses.
-    let sensors = sensor_suite_into_core(attitude, attitude_path)?;
-
-    // ── FSW stack ──
-    // RPO has NO guidance timeline (per-phase modes drive attitude); the
-    // rest of the FSW surface lowers through the shared helper, the SAME
-    // path the ADCS component takes.
-    let fsw = &dto.chaser.fsw;
-    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
-        fsw_common_into_core(
-            &fsw.estimator,
-            &fsw.controller,
-            fsw.allocator.as_ref(),
-            fsw.slew.as_ref(),
-            fsw.cmg_steering.as_ref(),
-            fsw.momentum_manager.as_ref(),
-            "/spec/chaser/fsw",
-        )?;
-
-    let wheel_momenta0_nms = dto
-        .chaser
-        .initial_state
-        .wheel_momenta0_nms
-        .clone()
-        .unwrap_or_else(|| vec![0.0; wheel_count]);
-
-    let rigid_body = RigidBodySpec {
-        mass_properties: subsystem.mass_properties().clone(),
-        layout,
-        torques,
-        reference_orbit: None,
-        actuators: Some(ActuatorSuiteSpec {
-            reaction_wheels: subsystem.reaction_wheels().to_vec(),
-            magnetorquers: subsystem.magnetorquers().to_vec(),
-            magnetic_field: truth_magnetic_field,
-            cmgs: subsystem.cmgs().to_vec(),
-            rcs,
-        }),
-    };
-
-    let chaser = RpoChaserConfig {
-        rigid_body,
-        r0_lvlh_km: dto.chaser.initial_state.r0_lvlh_km,
-        v0_lvlh_km_s: dto.chaser.initial_state.v0_lvlh_km_s,
-        q0_bi: dto.chaser.initial_state.q0_bi,
-        omega0_b_rad_s: dto.chaser.initial_state.omega0_b_rad_s,
-        wheel_momenta0_nms,
-        mass0_kg,
-        estimator,
-        sensors,
-        environment,
-        controller,
-        allocator,
-        slew,
-        cmg_allocator,
-        momentum_manager,
-    };
-
-    // ── Phases ──
-    let mut phases = Vec::with_capacity(dto.phases.len());
-    for (index, phase) in dto.phases.iter().enumerate() {
-        let translational = translational_into_core(&phase.translational);
-        translational
-            .validate()
-            .map_err(|e| CliError::from(e).at(&format!("/spec/phases/{index}/translational")))?;
-        let mode = guidance_mode_into_core(&phase.attitude);
-        mode.validate()
-            .map_err(|e| CliError::from(e).at(&format!("/spec/phases/{index}/attitude")))?;
-        let mut exit = Vec::with_capacity(phase.exit.len());
-        for (rule_index, rule) in phase.exit.iter().enumerate() {
-            let rule = exit_rule_into_core(rule);
-            rule.validate().map_err(|e| {
-                CliError::from(e).at(&format!("/spec/phases/{index}/exit/{rule_index}"))
-            })?;
-            exit.push(rule);
-        }
-        phases.push(RpoPhaseSpec {
-            name: phase.name.clone(),
-            translational,
-            attitude: mode,
-            exit,
-            max_duration_s: phase.max_duration_s,
-        });
-    }
-
-    // ── Abort / navigation / run ──
-    let abort = dto
-        .abort
-        .as_ref()
-        .map(|abort| RpoAbortPolicy {
-            dv_budget_km_s: abort.dv_budget_km_s,
-            abort_phase_index: abort.abort_phase_index,
-        })
-        .unwrap_or_default();
-    let navigation = match &dto.navigation {
-        None | Some(RpoNavigationDto::Truth) => RelativeNavConfig::Truth,
-        Some(RpoNavigationDto::NoisyRangeBearing {
-            sigma_range_km,
-            sigma_range_rate_km_s,
-            sigma_bearing_rad,
-            bias_range_km,
-            bias_range_rate_km_s,
-            max_range_km,
-        }) => {
-            let config = RelativeNavConfig::NoisyRangeBearing(NoisyRangeBearingConfig {
-                sigma_range_km: *sigma_range_km,
-                sigma_range_rate_km_s: *sigma_range_rate_km_s,
-                sigma_bearing_rad: *sigma_bearing_rad,
-                bias_range_km: *bias_range_km,
-                bias_range_rate_km_s: *bias_range_rate_km_s,
-                max_range_km: *max_range_km,
-            });
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/navigation"))?;
-            config
-        }
-    };
-
-    // ── Safety / docking / burn model (M10) ──
-    let safety = match &dto.safety {
-        None => SafetyConfig::default(),
-        Some(safety) => {
-            let mut conditions = Vec::with_capacity(safety.conditions.len());
-            for (index, condition) in safety.conditions.iter().enumerate() {
-                let spec = safety_condition_into_core(condition);
-                spec.validate().map_err(|e| {
-                    CliError::from(e).at(&format!("/spec/safety/conditions/{index}"))
-                })?;
-                conditions.push(spec);
-            }
-            let passive_abort = match &safety.passive_abort {
-                None => None,
-                Some(passive_abort) => {
-                    let config = PassiveAbortConfig {
-                        horizon_s: passive_abort.horizon_s,
-                        sample_count: passive_abort.sample_count,
-                        policy: policy_into_core(passive_abort.policy),
-                    };
-                    config
-                        .validate()
-                        .map_err(|e| CliError::from(e).at("/spec/safety/passive_abort"))?;
-                    Some(config)
-                }
-            };
-            let config = SafetyConfig {
-                conditions,
-                passive_abort,
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/safety"))?;
-            config
-        }
-    };
-    let docking = match &dto.docking {
-        None => None,
-        Some(docking) => {
-            let chaser_port = DockingPort::new(
-                docking.chaser_port.name.clone(),
-                docking.chaser_port.position_b_m,
-                docking.chaser_port.boresight_b,
-                docking.chaser_port.reference_b,
-            )
-            .map_err(|e| CliError::from(e).at("/spec/docking"))?;
-            let criteria = CaptureCriteria {
-                max_axial_offset_m: docking.criteria.max_axial_offset_m,
-                max_lateral_offset_m: docking.criteria.max_lateral_offset_m,
-                min_closing_rate_m_s: docking.criteria.min_closing_rate_m_s,
-                max_closing_rate_m_s: docking.criteria.max_closing_rate_m_s,
-                max_misalignment_rad: docking.criteria.max_misalignment_rad,
-                max_roll_error_rad: docking.criteria.max_roll_error_rad,
-                max_relative_rate_rad_s: docking.criteria.max_relative_rate_rad_s,
-                hold_time_s: docking.criteria.hold_time_s,
-            };
-            criteria
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/docking/criteria"))?;
-            Some(RpoDockingConfig {
-                chaser_port,
-                criteria,
-            })
-        }
-    };
-    let burn_model = match &dto.burn_model {
-        None | Some(BurnModelDto::Impulsive) => RpoBurnModelConfig::Impulsive,
-        Some(BurnModelDto::RcsFinite {
-            max_burn_ticks,
-            direction_tolerance_rad,
-        }) => {
-            let config = RpoBurnModelConfig::RcsFinite {
-                max_burn_ticks: *max_burn_ticks,
-                direction_tolerance_rad: *direction_tolerance_rad,
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/burn_model"))?;
-            config
-        }
-    };
-
-    let integrator = match dto.run.integrator {
-        Some(integrator) => {
-            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
-        }
-        None => RpoComponentRunRequest::default_integrator(),
-    };
-
-    Ok(RpoComponentRunRequest {
-        target,
-        chaser,
-        phases,
-        abort,
-        navigation,
-        safety,
-        docking,
-        burn_model,
-        t_start_s: dto.run.t_start_s,
-        control_dt_s: dto.chaser.fsw.control_dt_s,
-        tick_count: dto.run.tick_count,
-        integrator,
-        seed: dto.run.seed,
-    })
-}
-
-/// Lower an embedded RPO component into the spacecraft-derived core component
-/// config. Target/chaser spacecraft models and initial states come from the
-/// unified simulation object catalog.
-pub fn rpo_component_config_from_dto(
+/// The chaser spacecraft model, its absolute coupled rigid-body initial
+/// state, and the target state come from the unified simulation object
+/// catalog; the chaser TRUTH models (coupled two-body base, disturbance
+/// torques, truth-side magnetic field, mass carriage) are LANE properties
+/// lowered from the parent object's `dynamics` block
+/// (`dto/lane_dynamics.rs`), never from this component spec.
+pub fn rpo_spacecraft_config_from_dto(
     dto: EmbeddedRpoComponentDto,
-) -> Result<RpoComponentConfig, CliError> {
+) -> Result<RpoSpacecraftConfig, CliError> {
     let object_id = SimulatedObjectId::new(dto.target.object_id)
         .map_err(|e| CliError::from(e).at("/spec/target/object_id"))?;
     if !dto.target.mu_km3_s2.is_finite() || dto.target.mu_km3_s2 <= 0.0 {
@@ -1202,14 +748,6 @@ pub fn rpo_component_config_from_dto(
         })
         .transpose()?;
 
-    let mut torques = Vec::with_capacity(dto.chaser.torques.len());
-    for (index, torque) in dto.chaser.torques.iter().enumerate() {
-        torques.push(torque_into_core(
-            torque,
-            &format!("/spec/chaser/torques/{index}"),
-        )?);
-    }
-
     let environment = match &dto.chaser.environment {
         Some(environment) => environment_into_core(environment, "/spec/chaser/environment")?,
         None => AocsEnvironmentSpec {
@@ -1218,10 +756,6 @@ pub fn rpo_component_config_from_dto(
             eclipse: None,
         },
     };
-    let truth_magnetic_field = optional_magnetic_field_into_core(
-        dto.chaser.truth_magnetic_field.as_ref(),
-        "/spec/chaser/truth_magnetic_field",
-    )?;
 
     let fsw = &dto.chaser.fsw;
     let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
@@ -1373,21 +907,13 @@ pub fn rpo_component_config_from_dto(
             config
         }
     };
-    let integrator = match dto.run.integrator {
-        Some(integrator) => {
-            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
-        }
-        None => RpoComponentRunRequest::default_integrator(),
-    };
-
-    Ok(RpoComponentConfig::from_spacecraft(RpoSpacecraftConfig {
+    Ok(RpoSpacecraftConfig {
         target: RpoTargetSource::Object {
             object_id,
             mu_km3_s2: dto.target.mu_km3_s2,
             attitude,
             docking_port_name: dto.target.docking_port_name,
         },
-        torques,
         phases,
         abort,
         navigation,
@@ -1396,32 +922,25 @@ pub fn rpo_component_config_from_dto(
         burn_model,
         control_dt_s: fsw.control_dt_s,
         tick_count: dto.run.tick_count,
-        integrator,
         estimator,
         environment,
-        truth_magnetic_field,
         controller,
         allocator,
         slew,
         cmg_allocator,
         momentum_manager,
         seed: dto.run.seed,
-    }))
+    })
 }
 
-/// Lower a JSON value RPO component spec into a spacecraft-derived core
-/// component config.
-pub fn rpo_component_config_from_value(spec: Value) -> Result<RpoComponentConfig, CliError> {
-    let dto: EmbeddedRpoComponentDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    rpo_component_config_from_dto(dto)
-}
-
-/// Lower a JSON string RPO component spec into a spacecraft-derived core
-/// component config.
-pub fn rpo_component_config_from_json(spec_json: &str) -> Result<RpoComponentConfig, CliError> {
-    let spec: Value = serde_json::from_str(spec_json).map_err(|e| CliError::from(e).at("/spec"))?;
-    rpo_component_config_from_value(spec)
+/// Lower an embedded RPO component into the spacecraft-derived core component
+/// config accepted by the unified simulation API.
+pub fn rpo_component_config_from_dto(
+    dto: EmbeddedRpoComponentDto,
+) -> Result<RpoComponentConfig, CliError> {
+    Ok(RpoComponentConfig::from_spacecraft(
+        rpo_spacecraft_config_from_dto(dto)?,
+    ))
 }
 
 /// Best-effort localization of a whole-spec parse failure onto one of the
@@ -1456,74 +975,127 @@ fn localize_spec_parse_error(spec: &Value, err: serde_json::Error) -> CliError {
     CliError::from(err).at("/spec")
 }
 
-/// Deserialize a JSON `spec` value and lower it into a core request.
-///
-/// FROZEN signature — `native-python` compiles against it.
-pub fn rpo_request_from_value(spec: Value) -> Result<RpoComponentRunRequest, CliError> {
-    let dto =
-        RpoComponentDto::deserialize(&spec).map_err(|e| localize_spec_parse_error(&spec, e))?;
-    rpo_request_from_dto(dto)
+/// Lower a JSON value RPO component spec into a spacecraft-derived core
+/// component config.
+pub fn rpo_component_config_from_value(spec: Value) -> Result<RpoComponentConfig, CliError> {
+    let dto = EmbeddedRpoComponentDto::deserialize(&spec)
+        .map_err(|e| localize_spec_parse_error(&spec, e))?;
+    rpo_component_config_from_dto(dto)
 }
 
-/// Deserialize a JSON `spec` string and lower it into a core request.
+/// Lower a JSON string RPO component spec into a spacecraft-derived core
+/// component config.
 ///
 /// FROZEN signature — `native-python` compiles against it.
-pub fn rpo_request_from_json(spec_json: &str) -> Result<RpoComponentRunRequest, CliError> {
+pub fn rpo_component_config_from_json(spec_json: &str) -> Result<RpoComponentConfig, CliError> {
     let spec: Value = serde_json::from_str(spec_json).map_err(|e| CliError::from(e).at("/spec"))?;
-    rpo_request_from_value(spec)
+    rpo_component_config_from_value(spec)
 }
 
 #[cfg(test)]
 mod tests {
-    use native_core::{adcs::GuidanceModeConfig, runtime::validation::Validatable};
+    use native_core::adcs::GuidanceModeConfig;
     use serde_json::json;
 
     use super::*;
     use crate::error::ErrorKind;
 
-    /// The canonical example spec (the envelope's `spec` member).
+    /// The canonical embedded RPO component spec fixture (K4 frozen shape:
+    /// FSW, guidance, and safety only — no chaser truth).
     fn example_spec() -> Value {
         crate::operations::rpo::example()
     }
 
-    fn validate_rpo_request_spec(spec: Value) -> Result<(), crate::error::CliError> {
-        let request = rpo_request_from_value(spec)?;
-        request
-            .validate()
-            .map(|_| ())
-            .map_err(|e| crate::error::CliError::from(e).at("/spec"))
-    }
-
     #[test]
     fn example_spec_deserializes_and_lowers_with_frozen_defaults() {
-        let dto: RpoComponentDto =
+        let dto: EmbeddedRpoComponentDto =
             serde_json::from_value(example_spec()).expect("example spec deserializes");
-        let request = rpo_request_from_dto(dto).expect("example spec lowers");
+        let config = rpo_spacecraft_config_from_dto(dto).expect("example spec lowers");
 
-        // Chaser layout: coupled, no live mass, 3 wheels, 0 gimbals.
-        assert!(request.chaser.rigid_body.layout.coupled());
-        assert!(!request.chaser.rigid_body.layout.has_mass());
-        assert_eq!(request.chaser.rigid_body.layout.wheel_count(), 3);
-        assert_eq!(request.chaser.rigid_body.layout.gimbal_count(), 0);
-        assert!(request.chaser.rigid_body.reference_orbit.is_none());
-        assert_eq!(request.chaser.wheel_momenta0_nms, vec![0.0; 3]);
-        assert!(request.chaser.mass0_kg.is_none());
+        // Target: catalog object reference under the frozen single-mu rule.
+        let RpoTargetSource::Object {
+            object_id,
+            mu_km3_s2,
+            attitude,
+            docking_port_name,
+        } = &config.target;
+        assert_eq!(object_id.as_str(), "rpo-target");
+        assert_eq!(*mu_km3_s2, 398600.4418);
+        assert!(attitude.is_some());
+        assert!(docking_port_name.is_none());
 
         // Run controls per the frozen example.
-        assert_eq!(request.t_start_s, 0.0);
-        assert_eq!(request.control_dt_s, 2.0);
-        assert_eq!(request.tick_count, 30);
-        assert_eq!(request.seed, 7);
-        assert!(matches!(request.navigation, RelativeNavConfig::Truth));
-        assert_eq!(request.abort, RpoAbortPolicy::default());
+        assert_eq!(config.control_dt_s, 2.0);
+        assert_eq!(config.tick_count, 30);
+        assert_eq!(config.seed, 7);
+        assert!(matches!(config.navigation, RelativeNavConfig::Truth));
+        assert_eq!(config.abort, RpoAbortPolicy::default());
+        assert!(config.docking.is_none());
+        assert_eq!(config.burn_model, RpoBurnModelConfig::Impulsive);
+    }
 
-        // Integrator defaults equal RpoComponentRunRequest::default_integrator.
-        let defaults = RpoComponentRunRequest::default_integrator();
-        assert_eq!(request.integrator.rtol, defaults.rtol);
-        assert_eq!(request.integrator.atol, defaults.atol);
+    /// Chaser truth is a LANE property (the parent object's `dynamics`
+    /// block, `dto/lane_dynamics.rs`) and hardware/state live on the parent
+    /// object: every legacy chaser key must be rejected loudly by
+    /// `deny_unknown_fields` so old specs fail at parse.
+    #[test]
+    fn legacy_chaser_truth_and_hardware_keys_are_rejected() {
+        for key in [
+            "spacecraft",
+            "initial_state",
+            "torques",
+            "truth_magnetic_field",
+        ] {
+            let mut spec = example_spec();
+            spec["chaser"][key] = json!(true);
+            assert!(
+                serde_json::from_value::<EmbeddedRpoComponentDto>(spec).is_err(),
+                "legacy embedded RPO chaser key '{key}' must be rejected",
+            );
+        }
+    }
 
-        // The lowered request passes the core validation gate.
-        request.validate().expect("example request validates");
+    /// The embedded run block has no standalone start time (the parent
+    /// simulation clock owns it) and rejects unknown keys.
+    #[test]
+    fn legacy_standalone_run_keys_are_rejected() {
+        let mut spec = example_spec();
+        spec["run"]["t_start_s"] = json!(0.0);
+        assert!(
+            serde_json::from_value::<EmbeddedRpoComponentDto>(spec).is_err(),
+            "the standalone run t_start_s key must be rejected",
+        );
+
+        let mut spec = example_spec();
+        spec["run"]["bogus"] = json!(true);
+        assert!(
+            serde_json::from_value::<EmbeddedRpoComponentDto>(spec).is_err(),
+            "unknown nested run keys must be rejected",
+        );
+    }
+
+    /// K5 destructive-migration pin: the truth integrator is a LANE/simulation
+    /// property, so an embedded RPO run block carrying the removed
+    /// `integrator` key must fail deserialization with an unknown-field error
+    /// that names `integrator`.
+    #[test]
+    fn run_integrator_key_is_rejected_as_an_unknown_field() {
+        let mut spec = example_spec();
+        spec["run"]["integrator"] = json!({
+            "method": "dop853",
+            "rtol": 1.0e-10,
+            "atol": 1.0e-12,
+            "max_step": 1.0e6,
+            "min_step": 1.0e-12,
+            "max_steps": 1000000
+        });
+        let err = serde_json::from_value::<EmbeddedRpoComponentDto>(spec)
+            .expect_err("the removed run.integrator key must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("unknown field") && message.contains("integrator"),
+            "the error must be an unknown-field rejection naming `integrator`: {message}",
+        );
     }
 
     /// Every translational tag deserializes into the matching core
@@ -1690,7 +1262,7 @@ mod tests {
 
         let mut spec = example_spec();
         spec["phases"][0]["translational"] = json!({ "type": "warp" });
-        let err = rpo_request_from_value(spec).expect_err("bad tag rejected");
+        let err = rpo_component_config_from_value(spec).expect_err("bad tag rejected");
         assert_eq!(err.kind, ErrorKind::Parse);
         assert_eq!(err.path.as_deref(), Some("/spec"));
         assert!(
@@ -1700,59 +1272,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn missing_chaser_attitude_rejected_at_the_chaser_spacecraft_path() {
-        let mut spec = example_spec();
-        spec["chaser"]["spacecraft"]
-            .as_object_mut()
-            .expect("spacecraft object")
-            .remove("attitude");
-        let dto: RpoComponentDto =
-            serde_json::from_value(spec).expect("spec without attitude still deserializes");
-        let err = rpo_request_from_dto(dto).expect_err("missing attitude must be rejected");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        assert_eq!(err.path.as_deref(), Some("/spec/chaser/spacecraft"));
-        assert!(
-            err.message.contains("attitude"),
-            "message must name the attitude field: {}",
-            err.message,
-        );
-    }
-
-    /// M9 compatibility: the PREVIOUS example spec shape (no safety /
-    /// docking / burn_model keys) still deserializes and lowers with the
-    /// exact M9-equivalent defaults.
+    /// M9 compatibility: a spec without the M10 keys (safety / docking /
+    /// burn_model / navigation defaults) still deserializes and lowers with
+    /// the exact M9-equivalent defaults.
     #[test]
     fn m9_spec_without_new_keys_lowers_with_m9_equivalent_defaults() {
         let mut spec = example_spec();
         spec.as_object_mut().expect("spec object").remove("safety");
         assert!(spec.get("docking").is_none() && spec.get("burn_model").is_none());
-        let dto: RpoComponentDto =
+        let dto: EmbeddedRpoComponentDto =
             serde_json::from_value(spec).expect("M9-shaped spec still deserializes");
-        let request = rpo_request_from_dto(dto).expect("M9-shaped spec still lowers");
-        assert_eq!(request.safety.conditions, Vec::new());
-        assert!(request.safety.passive_abort.is_none());
-        assert!(request.docking.is_none());
-        assert_eq!(request.burn_model, RpoBurnModelConfig::Impulsive);
-        assert!(matches!(request.navigation, RelativeNavConfig::Truth));
-        request.validate().expect("M9-shaped request validates");
+        let config = rpo_spacecraft_config_from_dto(dto).expect("M9-shaped spec still lowers");
+        assert_eq!(config.safety.conditions, Vec::new());
+        assert!(config.safety.passive_abort.is_none());
+        assert!(config.docking.is_none());
+        assert_eq!(config.burn_model, RpoBurnModelConfig::Impulsive);
+        assert!(matches!(config.navigation, RelativeNavConfig::Truth));
     }
 
-    /// The extended canonical example (log-only spherical KOZ) lowers into
-    /// the exact core safety values.
+    /// The canonical example (log-only spherical KOZ) lowers into the exact
+    /// core safety values.
     #[test]
     fn example_safety_block_lowers_into_the_log_koz_condition() {
-        let dto: RpoComponentDto =
+        let dto: EmbeddedRpoComponentDto =
             serde_json::from_value(example_spec()).expect("example spec deserializes");
-        let request = rpo_request_from_dto(dto).expect("example spec lowers");
+        let config = rpo_spacecraft_config_from_dto(dto).expect("example spec lowers");
         assert_eq!(
-            request.safety.conditions,
+            config.safety.conditions,
             vec![SafetyConditionSpec::KeepOutZone {
                 shape: KeepOutZoneShape::Sphere { radius_km: 0.2 },
                 policy: ViolationPolicy::Log,
             }],
         );
-        assert!(request.safety.passive_abort.is_none());
+        assert!(config.safety.passive_abort.is_none());
     }
 
     /// Every M10 tag round trips: all four safety-condition variants,
@@ -1761,6 +1313,7 @@ mod tests {
     #[test]
     fn m10_tags_round_trip_into_the_exact_core_values() {
         let mut spec = example_spec();
+        spec["target"]["docking_port_name"] = json!("target-port");
         spec["safety"] = json!({
             "conditions": [
                 {
@@ -1815,10 +1368,17 @@ mod tests {
             "max_range_km": 50.0
         });
 
-        let request = rpo_request_from_value(spec).expect("M10 spec lowers");
+        let dto: EmbeddedRpoComponentDto =
+            serde_json::from_value(spec).expect("M10 spec deserializes");
+        let config = rpo_spacecraft_config_from_dto(dto).expect("M10 spec lowers");
+
+        let RpoTargetSource::Object {
+            docking_port_name, ..
+        } = &config.target;
+        assert_eq!(docking_port_name.as_deref(), Some("target-port"));
 
         assert_eq!(
-            request.safety.conditions,
+            config.safety.conditions,
             vec![
                 SafetyConditionSpec::KeepOutZone {
                     shape: KeepOutZoneShape::Ellipsoid {
@@ -1845,7 +1405,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            request.safety.passive_abort,
+            config.safety.passive_abort,
             Some(PassiveAbortConfig {
                 horizon_s: 300.0,
                 sample_count: 30,
@@ -1853,7 +1413,7 @@ mod tests {
             }),
         );
 
-        let docking = request.docking.as_ref().expect("docking block lowered");
+        let docking = config.docking.as_ref().expect("docking block lowered");
         assert_eq!(docking.chaser_port.name(), "chaser-port");
         assert_eq!(docking.chaser_port.position_b_m(), [1.0, 0.0, 0.0]);
         assert_eq!(docking.chaser_port.boresight_b(), [1.0, 0.0, 0.0]);
@@ -1873,7 +1433,7 @@ mod tests {
         );
 
         assert_eq!(
-            request.burn_model,
+            config.burn_model,
             RpoBurnModelConfig::RcsFinite {
                 max_burn_ticks: 3,
                 direction_tolerance_rad: 0.2,
@@ -1882,7 +1442,7 @@ mod tests {
 
         // The omitted biases default to 0 via serde.
         assert_eq!(
-            request.navigation,
+            config.navigation,
             RelativeNavConfig::NoisyRangeBearing(NoisyRangeBearingConfig {
                 sigma_range_km: 0.001,
                 sigma_range_rate_km_s: 1.0e-5,
@@ -1906,7 +1466,7 @@ mod tests {
                 "policy": "explode"
             }]
         });
-        let err = rpo_request_from_value(spec).expect_err("unknown policy rejected");
+        let err = rpo_component_config_from_value(spec).expect_err("unknown policy rejected");
         assert_eq!(err.kind, ErrorKind::Parse);
         let path = err.path.as_deref().expect("error carries a path");
         assert!(
@@ -1922,7 +1482,8 @@ mod tests {
         // Unknown navigation tag names /spec/navigation.
         let mut spec = example_spec();
         spec["navigation"] = json!({ "type": "psychic" });
-        let err = rpo_request_from_value(spec).expect_err("unknown navigation tag rejected");
+        let err =
+            rpo_component_config_from_value(spec).expect_err("unknown navigation tag rejected");
         assert_eq!(err.kind, ErrorKind::Parse);
         let path = err.path.as_deref().expect("error carries a path");
         assert!(
@@ -1933,51 +1494,13 @@ mod tests {
         // Unknown burn_model tag names /spec/burn_model.
         let mut spec = example_spec();
         spec["burn_model"] = json!({ "type": "warp" });
-        let err = rpo_request_from_value(spec).expect_err("unknown burn_model tag rejected");
+        let err =
+            rpo_component_config_from_value(spec).expect_err("unknown burn_model tag rejected");
         assert_eq!(err.kind, ErrorKind::Parse);
         let path = err.path.as_deref().expect("error carries a path");
         assert!(
             path.contains("/spec/burn_model"),
             "path must name the burn_model block, got {path}",
         );
-    }
-
-    /// Validate/run parity: an Abort-policy safety condition without a
-    /// declared abort phase fails the request validation path.
-    #[test]
-    fn abort_policy_condition_without_abort_phase_fails_request_validate() {
-        let mut spec = example_spec();
-        spec["safety"] = json!({
-            "conditions": [{
-                "type": "keep_out_zone",
-                "shape": { "type": "sphere", "radius_km": 0.2 },
-                "policy": "abort"
-            }]
-        });
-        assert!(
-            spec.get("abort").is_none(),
-            "the example must not declare an abort block for this test",
-        );
-        let err = validate_rpo_request_spec(spec)
-            .expect_err("Abort-policy condition without abort_phase_index rejected");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        assert!(
-            err.message.contains("abort_phase_index"),
-            "message must name the missing abort phase index: {}",
-            err.message,
-        );
-    }
-
-    #[test]
-    fn carry_mass_seeds_the_live_mass_state_from_the_spacecraft_mass() {
-        let mut spec = example_spec();
-        spec["chaser"]["carry_mass"] = json!(true);
-        let dto: RpoComponentDto = serde_json::from_value(spec).expect("deserializes");
-        let request = rpo_request_from_dto(dto).expect("carry_mass spec lowers");
-        assert!(request.chaser.rigid_body.layout.has_mass());
-        assert_eq!(request.chaser.mass0_kg, Some(500.0));
-        request
-            .validate()
-            .expect("the carry_mass request passes the core gate");
     }
 }

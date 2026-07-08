@@ -20,9 +20,9 @@ pub use request::{
     MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS, NativeEventConfig, PropagationRequest, validate_t_eval,
 };
 pub use service::{
-    EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-    ManeuverOutcomeStatus, PreparedPropagation, PropagationLaneRuntime, PropagationResponse,
-    PropagationService, PropagationTickInterval, PropagationTickSample,
+    ArmedTickEventSource, EventOutcome, ManeuverExecutionReport, ManeuverOutcome,
+    ManeuverOutcomeKind, ManeuverOutcomeStatus, PreparedPropagation, PropagationLaneRuntime,
+    PropagationResponse, PropagationService, PropagationTickInterval, PropagationTickSample,
 };
 pub(crate) use shared_context::SharedPropagationContext;
 

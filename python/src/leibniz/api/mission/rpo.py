@@ -1,6 +1,6 @@
-"""Closed-loop RPO component spec facade.
+"""Closed-loop RPO component (FSW) spec facade.
 
-Thin wrapper: builds the frozen RPO component JSON spec for
+Thin wrapper: builds the frozen, FSW-only RPO component JSON spec for
 ``Simulation.add_component(..., "rpo", spec)`` or a component list passed to
 ``run_simulation()``.
 
@@ -9,6 +9,20 @@ SINGLE source of truth shared by the CLI, the Python bindings, and the
 golden tests) — this module emits EXACTLY that schema and never grows a
 parallel one; every dataclass ``to_dict()`` mirrors one DTO block
 field-for-field.
+
+K4 conventions: an RPO component carries FSW, guidance, and safety
+configuration ONLY. Everything that was chaser truth is a LANE property:
+
+* Attitude HARDWARE lives on the parent
+  :class:`~leibniz.api.mission.spacecraft.Spacecraft` via
+  ``Spacecraft(..., attitude=AttitudeSubsystem(...))``.
+* The absolute coupled rigid-body TRUTH STATE (inertial position/velocity,
+  attitude, rates, wheel momenta, optional live mass) lives on
+  :meth:`~leibniz.api.mission.spacecraft.SpacecraftState.rigid_body`.
+* The truth DYNAMICS (coupled two-body base, disturbance torques, truth-side
+  magnetic field) live on ``Simulation.add_spacecraft(..., dynamics=...)``.
+* The target is another object in the same simulation, referenced by
+  ``target_object_id``.
 
 Attitude guidance modes reuse the ``leibniz.api.adcs`` dataclasses
 (``InertialHold``, ``LvlhHold``, ``SunPointing``, ...); the two M9
@@ -29,7 +43,7 @@ from typing import Sequence
 import numpy as np
 
 from .._time import tick_count_from_span
-from ..adcs.hardware import AttitudeSubsystem, _quat, _vec3
+from ..adcs.hardware import _quat, _vec3
 
 # ── Target attitude profiles ─────────────────────────────────────────────────
 
@@ -399,6 +413,11 @@ class RpoResult:
 
     Float channels are NumPy arrays allocated on access; ``burns`` and
     ``phase_transitions`` are lists of plain dicts.
+
+    K6 (frozen DECIDED): the LVLH relative-state series is kept as DERIVED
+    NAV TELEMETRY — it is the FSW view of the encounter, not authoritative
+    truth. Authoritative absolute state lives only on the run trace
+    (``SpacecraftSimulationResult.object_state_samples`` / ``trajectory``).
     """
 
     def __init__(self, native) -> None:
@@ -419,13 +438,15 @@ class RpoResult:
     @property
     def position_lvlh_km(self):
         """Chaser position relative to the target, target LVLH,
-        ``n x 3`` km."""
+        ``n x 3`` km. DERIVED NAV TELEMETRY (frozen DECIDED): kept as the
+        FSW-derived relative-navigation view, not authoritative truth."""
         return np.asarray(self._native.position_lvlh_km)
 
     @property
     def velocity_lvlh_km_s(self):
         """Chaser velocity relative to the target, target LVLH,
-        ``n x 3`` km/s."""
+        ``n x 3`` km/s. DERIVED NAV TELEMETRY (frozen DECIDED): kept as the
+        FSW-derived relative-navigation view, not authoritative truth."""
         return np.asarray(self._native.velocity_lvlh_km_s)
 
     @property
@@ -509,41 +530,50 @@ class RpoResult:
 
 
 class RpoComponentSpec:
-    """Closed-loop RPO component spec builder.
+    """Closed-loop RPO component (FSW) spec builder.
 
-    Fluent builder over the frozen RPO component JSON schema
+    Fluent builder over the frozen, FSW-only RPO component JSON schema
     (``native/config/src/dto/rpo.rs``): every setter fills one block of
-    the spec and returns ``self``. Call :meth:`to_spec_dict` for the raw
-    spec dict consumed by :class:`leibniz.api.Simulation`; execution
-    happens only through ``Simulation.run()`` / ``run_simulation()``.
+    the spec and returns ``self``. Call :meth:`to_component_spec_dict` for
+    the raw component spec dict; execution and truth happen only through
+    :class:`leibniz.api.Simulation` (hardware on the parent
+    :class:`~leibniz.api.mission.spacecraft.Spacecraft`, the absolute
+    coupled rigid-body initial state on
+    :meth:`~leibniz.api.mission.spacecraft.SpacecraftState.rigid_body`,
+    truth dynamics on ``add_spacecraft(..., dynamics=...)``).
 
     Usage::
 
         rpo = (
             RpoComponentSpec()
-            .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2,
-                        attitude=attitude)
-            .initial_state(r0_lvlh_km=[0.0, -2.0, 0.0],
-                           v0_lvlh_km_s=[0.0, 0.0, 0.0],
-                           q0_bi=[1, 0, 0, 0], omega0_b_rad_s=[0, 0, 0])
-            .target(mu_km3_s2=398600.4418, r0_km=[7000, 0, 0],
-                    v0_km_s=[0, 7.546053, 0], attitude=TargetLvlhHold())
-            .torques([{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}])
+            .target(mu_km3_s2=398600.4418, attitude=TargetLvlhHold())
             .fsw(control_dt_s=2.0, estimator=PerfectNav(), controller=pd)
             .phases([Phase("hold", HoldPoint([0, -0.5, 0], 600.0),
                            LvlhHold(), exit=[ElapsedInPhase(60.0)])])
         )
-        simulation.add_component("chaser", "rpo", rpo)
-        result = simulation.run(time_span=(0.0, 600.0))
+        simulation.add_spacecraft(
+            Spacecraft("target", mass_kg=500.0),
+            SpacecraftState.translational(target_state, frame="J2000", epoch=0.0),
+        )
+        simulation.add_spacecraft(
+            Spacecraft("chaser", mass_kg=500.0, attitude=attitude),
+            SpacecraftState.rigid_body(
+                q_bi=[1, 0, 0, 0], omega_b_rad_s=[0, 0, 0],
+                frame="J2000", epoch=0.0,
+                position_km=chaser_r0_km, velocity_km_s=chaser_v0_km_s,
+                wheel_momenta_nms=[0.0, 0.0, 0.0],
+            ),
+            components=[{"type": "rpo", "spec": rpo,
+                         "spec_kwargs": {"target_object_id": "target"}}],
+            dynamics={"type": "two_body", "mu_km3_s2": 398600.4418,
+                      "torques": [{"type": "gravity_gradient",
+                                   "mu_km3_s2": 398600.4418}]},
+        )
+        run = simulation.run(time_span=(0.0, 600.0))
     """
 
     def __init__(self) -> None:
-        self._spacecraft: dict | None = None
-        self._initial_state: dict | None = None
-        self._carry_mass: bool = False
         self._target: dict | None = None
-        self._torques: list[dict] = []
-        self._truth_magnetic_field: dict | None = None
         self._environment: dict = {}
         self._fsw: dict | None = None
         self._phases: list[dict] | None = None
@@ -551,98 +581,30 @@ class RpoComponentSpec:
 
     # ── Builder setters ───────────────────────────────────────────────────
 
-    def spacecraft(
-        self,
-        mass_kg: float,
-        area_m2: float,
-        cd: float,
-        cr: float,
-        attitude: AttitudeSubsystem,
-    ) -> RpoComponentSpec:
-        """Set the chaser spacecraft block; the RPO component spec
-        requires the attitude subsystem."""
-        self._spacecraft = {
-            "mass_kg": float(mass_kg),
-            "area_m2": float(area_m2),
-            "cd": float(cd),
-            "cr": float(cr),
-            "attitude": attitude.to_dict(),
-        }
-        return self
-
-    def initial_state(
-        self,
-        r0_lvlh_km: Sequence[float],
-        v0_lvlh_km_s: Sequence[float],
-        q0_bi: Sequence[float],
-        omega0_b_rad_s: Sequence[float],
-        wheel_momenta0_nms: Sequence[float] | None = None,
-    ) -> RpoComponentSpec:
-        """Set the initial chaser state: translational RELATIVE to the
-        target in target LVLH (km, km/s; frozen order ``[x, y, z, vx, vy,
-        vz]``) plus the initial truth attitude (scalar-first Hamilton
-        quaternion; rad/s; wheel momenta N*m*s default to zeros)."""
-        state: dict = {
-            "r0_lvlh_km": _vec3(r0_lvlh_km),
-            "v0_lvlh_km_s": _vec3(v0_lvlh_km_s),
-            "q0_bi": _quat(q0_bi),
-            "omega0_b_rad_s": _vec3(omega0_b_rad_s),
-        }
-        if wheel_momenta0_nms is not None:
-            state["wheel_momenta0_nms"] = [float(h) for h in wheel_momenta0_nms]
-        self._initial_state = state
-        return self
-
-    def carry_mass(self, carry: bool = True) -> RpoComponentSpec:
-        """Carry a live mass state on the coupled chaser truth, seeded
-        from ``spacecraft.mass_kg`` (required for an RCS suite)."""
-        self._carry_mass = bool(carry)
-        return self
-
     def target(
         self,
         mu_km3_s2: float,
-        r0_km: Sequence[float],
-        v0_km_s: Sequence[float],
-        attitude,
-        port: DockingPort | None = None,
+        attitude=None,
+        docking_port_name: str | None = None,
     ) -> RpoComponentSpec:
-        """Set the target vehicle: two-body orbit (the frozen single-mu
-        decision — this ONE ``mu_km3_s2`` drives the target truth, the
-        chaser truth base, and the CW guidance model), a scripted attitude
-        profile (:class:`TargetLvlhHold`, :class:`TargetInertialHold`, or
-        :class:`TargetSpin`), and an optional docking port."""
-        target: dict = {
-            "mu_km3_s2": float(mu_km3_s2),
-            "r0_km": _vec3(r0_km),
-            "v0_km_s": _vec3(v0_km_s),
-            "attitude": attitude.to_dict(),
-        }
-        if port is not None:
-            target["port"] = port.to_dict()
+        """Set the target block: the central-body gravitational parameter
+        (the frozen single-mu decision — this ONE ``mu_km3_s2`` drives the
+        target truth, the chaser truth base, and the CW guidance model), an
+        optional scripted attitude profile (:class:`TargetLvlhHold`,
+        :class:`TargetInertialHold`, or :class:`TargetSpin`; when absent the
+        target object state drives the default attitude source), and an
+        optional docking-port name resolved on the target object model.
+
+        The target's spacecraft model and initial state come from the
+        simulation object referenced by ``target_object_id`` at
+        :meth:`to_component_spec_dict` time.
+        """
+        target: dict = {"mu_km3_s2": float(mu_km3_s2)}
+        if attitude is not None:
+            target["attitude"] = attitude.to_dict()
+        if docking_port_name is not None:
+            target["docking_port_name"] = str(docking_port_name)
         self._target = target
-        return self
-
-    def torques(self, torques: list[dict]) -> RpoComponentSpec:
-        """Set the chaser environmental disturbance torque configurations
-        (raw frozen-schema dicts, e.g.
-        ``{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}``)."""
-        self._torques = [dict(torque) for torque in torques]
-        return self
-
-    def truth_magnetic_field(
-        self,
-        epoch_decimal_year: float,
-        gmst0_rad: float,
-    ) -> RpoComponentSpec:
-        """Set the TRUTH-side tilted-dipole magnetic field the chaser
-        magnetorquers physically actuate against; required exactly when
-        magnetorquers are declared."""
-        self._truth_magnetic_field = {
-            "type": "dipole",
-            "epoch_decimal_year": float(epoch_decimal_year),
-            "gmst0_rad": float(gmst0_rad),
-        }
         return self
 
     def environment(
@@ -652,7 +614,12 @@ class RpoComponentSpec:
         eclipse: dict | None = None,
     ) -> RpoComponentSpec:
         """Set the FSW-side AOCS environment (what the chaser flight
-        software believes); defaults to no sun, no field, no eclipse."""
+        software believes); defaults to no sun, no field, no eclipse.
+
+        The TRUTH-side field the magnetorquers physically actuate against is
+        a lane property; declare it on the lane dynamics block passed to
+        ``Simulation.add_spacecraft(..., dynamics=...)``.
+        """
         env: dict = {}
         if sun is not None:
             env["sun"] = dict(sun)
@@ -711,22 +678,32 @@ class RpoComponentSpec:
 
     # ── Spec assembly ────────────────────────────────────────────────────
 
-    def to_spec_dict(
+    def to_component_spec_dict(
         self,
         tick_count: int | None = None,
         *,
         time_span: tuple[float, float] | None = None,
-        t_start_s: float = 0.0,
         seed: int = 0,
-        integrator: dict | None = None,
+        target_object_id: str = "target",
     ) -> dict:
-        """Assemble the frozen RPO component spec dict consumed by
-        ``Simulation.run()`` / ``run_simulation()``."""
+        """Assemble the frozen embedded RPO component spec consumed by
+        ``Simulation.add_component(..., "rpo", spec)`` or a component list
+        passed to ``add_spacecraft(components=...)``.
+
+        The parent simulation chaser object owns spacecraft hardware,
+        absolute initial state, and (via its ``dynamics`` block) the truth
+        models; the parent simulation clock owns the start time. The target
+        is another object in the same simulation, referenced by
+        ``target_object_id``.
+
+        The ``run`` block carries exactly ``tick_count`` and ``seed``. Truth
+        integration is a lane property — configure the simulation-level
+        propagation options (or ``/spec/simulate/integrator`` for the assess
+        payload); the FSW run block carries no integrator.
+        """
         missing = [
             name
             for name, value in (
-                ("spacecraft", self._spacecraft),
-                ("initial_state", self._initial_state),
                 ("target", self._target),
                 ("fsw", self._fsw),
                 ("phases", self._phases),
@@ -740,94 +717,30 @@ class RpoComponentSpec:
         if time_span is not None:
             if len(time_span) != 2:
                 raise ValueError("RPO time_span must be a two-item tuple")
-            t_start_s = float(time_span[0])
             tick_count = tick_count_from_span(
-                start_s=t_start_s,
+                start_s=float(time_span[0]),
                 end_s=float(time_span[1]),
                 control_dt_s=float(self._fsw["control_dt_s"]),
                 label="RPO",
             )
         if tick_count is None:
-            raise ValueError("RpoComponentSpec.to_spec_dict requires tick_count or time_span")
-        chaser: dict = {
-            "spacecraft": self._spacecraft,
-            "initial_state": self._initial_state,
-            "torques": self._torques,
-            "environment": self._environment,
-            "fsw": self._fsw,
-        }
-        if self._carry_mass:
-            chaser["carry_mass"] = True
-        if self._truth_magnetic_field is not None:
-            chaser["truth_magnetic_field"] = self._truth_magnetic_field
+            raise ValueError(
+                "RpoComponentSpec.to_component_spec_dict requires tick_count or time_span"
+            )
+        target = {"object_id": str(target_object_id), **self._target}
         run: dict = {
-            "t_start_s": float(t_start_s),
             "tick_count": int(tick_count),
             "seed": int(seed),
         }
-        if integrator is not None:
-            run["integrator"] = dict(integrator)
         spec: dict = {
-            "target": self._target,
-            "chaser": chaser,
+            "target": target,
+            "chaser": {
+                "environment": self._environment,
+                "fsw": self._fsw,
+            },
             "phases": self._phases,
             "run": run,
         }
         if self._abort is not None:
             spec["abort"] = self._abort
         return copy.deepcopy(spec)
-
-    def to_component_spec_dict(
-        self,
-        tick_count: int | None = None,
-        *,
-        time_span: tuple[float, float] | None = None,
-        t_start_s: float = 0.0,
-        seed: int = 0,
-        integrator: dict | None = None,
-        target_object_id: str = "target",
-    ) -> dict:
-        """Assemble the embedded RPO component spec consumed by
-        ``Simulation.add_component(..., "rpo", spec)``.
-
-        The parent simulation chaser object owns spacecraft hardware and
-        absolute initial state. The target is another object in the same
-        simulation, referenced by ``target_object_id``.
-        """
-        spec = self.to_spec_dict(
-            tick_count=tick_count,
-            time_span=time_span,
-            t_start_s=t_start_s,
-            seed=seed,
-            integrator=integrator,
-        )
-        target = copy.deepcopy(spec["target"])
-        component_target = {
-            "object_id": str(target_object_id),
-            "mu_km3_s2": target["mu_km3_s2"],
-            "attitude": target["attitude"],
-        }
-        port = target.get("port")
-        if isinstance(port, dict) and "name" in port:
-            component_target["docking_port_name"] = port["name"]
-
-        chaser = copy.deepcopy(spec["chaser"])
-        component_chaser = {
-            "torques": chaser["torques"],
-            "environment": chaser["environment"],
-            "fsw": chaser["fsw"],
-        }
-        if "truth_magnetic_field" in chaser:
-            component_chaser["truth_magnetic_field"] = chaser["truth_magnetic_field"]
-
-        run = copy.deepcopy(spec["run"])
-        run.pop("t_start_s", None)
-        component_spec = {
-            "target": component_target,
-            "chaser": component_chaser,
-            "phases": spec["phases"],
-            "run": run,
-        }
-        if "abort" in spec:
-            component_spec["abort"] = spec["abort"]
-        return copy.deepcopy(component_spec)

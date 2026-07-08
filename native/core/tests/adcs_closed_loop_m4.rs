@@ -10,6 +10,13 @@
 //! allocate; right-continuous ZOH actuation held constant over each truth
 //! segment; determinism (identical requests give bit-identical responses;
 //! M4 draws nothing from the seeded sensor substream).
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number is byte-for-byte
+//! unchanged.
 
 use native_core::{
     adcs::{
@@ -26,7 +33,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M4 closed-loop scenario)
@@ -124,12 +133,9 @@ fn request(
     omega0_b_rad_s: [f64; 3],
     control_dt_s: f64,
     tick_count: usize,
-) -> AocsComponentRunRequest {
-    AocsComponentRunRequest {
+) -> (AocsComponentRunRequest, AdcsHarnessTruth) {
+    let request = AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi,
-        omega0_b_rad_s,
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s,
         tick_count,
@@ -141,13 +147,23 @@ fn request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
-    }
+    };
+    // K5: the lane-truth initial-state seeds and truth-segment integrator
+    // moved from the FSW request onto the harness truth.
+    let truth = AdcsHarnessTruth {
+        q0_bi,
+        omega0_b_rad_s,
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
+    };
+    (request, truth)
 }
 
 fn inertial_hold_timeline() -> ModeTimeline {
@@ -162,13 +178,15 @@ fn inertial_hold_timeline() -> ModeTimeline {
 
 /// Rest-to-rest key-test request: 10 degrees about +z, at rest, dt 1 s,
 /// 300 ticks.
-fn rest_to_rest_request() -> AocsComponentRunRequest {
+fn rest_to_rest_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
     let q0 = quat_from_axis_angle([0.0, 0.0, 1.0], THETA0_RAD).expect("q0 builds");
     request(inertial_hold_timeline(), q0, [0.0; 3], 1.0, 300)
 }
 
-fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component(request).expect("closed-loop simulation succeeds")
+fn simulate(
+    (request, truth): (AocsComponentRunRequest, AdcsHarnessTruth),
+) -> AocsComponentRunResponse {
+    run_adcs_component_attitude_only(request, truth).expect("closed-loop simulation succeeds")
 }
 
 /// Pointing error angle (rad) of `q` relative to `q_ref`.
@@ -421,10 +439,12 @@ fn two_identical_runs_are_bit_identical() {
         &b.wheel_momentum_nms,
     );
     assert_bits_eq_scalar("wheel_torque_nm", &a.wheel_torque_nm, &b.wheel_torque_nm);
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
     assert_bits_eq_scalar(
-        "final_state_flat",
-        &first.final_state_flat,
-        &second.final_state_flat,
+        "final_attitude_flat",
+        &first.final_attitude_flat,
+        &second.final_attitude_flat,
     );
 }
 

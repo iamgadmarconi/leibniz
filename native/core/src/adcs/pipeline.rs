@@ -327,16 +327,6 @@ impl FswPipeline {
         self.estimator.initialize(t_start_s)
     }
 
-    /// Replace the assembled control law with `controller` — the
-    /// bindings-injection seam (M7): `PreparedAocsComponentRun::
-    /// with_controller_override` swaps in e.g. a Python-callback controller
-    /// AFTER the registry built the declared law. The pipeline still calls
-    /// `reset()` on the replacement at every guidance mode transition.
-    #[cfg(test)]
-    pub(crate) fn replace_controller(&mut self, controller: Box<dyn AttitudeController>) {
-        self.controller = controller;
-    }
-
     /// Set (or clear) the per-tick RPO target slot threaded into the
     /// guidance context (M9). Called ONLY by the RPO component lane before
     /// each tick; ADCS-only component runs never call it, so the slot stays
@@ -602,6 +592,38 @@ impl FswPipeline {
             target: self.guidance_target.as_ref(),
         };
         self.mode_manager.active_reference(&ctx)
+    }
+
+    /// Attitude reference for the terminal truth sample when NO control tick
+    /// ever ran (a terminal outcome latched at the start epoch — e.g. an RPO
+    /// Terminate-policy safety condition or capture criterion already
+    /// satisfied at `t_0` — so the pipeline never ticked).
+    ///
+    /// There is no active mode to evaluate ([`ModeManager::active_reference`]
+    /// deliberately rejects an unresolved manager), so this resolves the
+    /// guidance timeline at `truth.t_s` instead: a FIRST activation, which
+    /// never slews and emits no transition record — exactly what tick 0 would
+    /// have activated. As with [`FswPipeline::terminal_reference`], no sensors
+    /// are sampled (zero RNG draws) and no command is produced; only the
+    /// estimate channel advances so the guidance context is coherent at
+    /// `truth.t_s`.
+    pub fn initial_terminal_reference(
+        &mut self,
+        truth: &AttitudeTruth,
+    ) -> LeibnizResult<AttitudeReference> {
+        self.estimator.ingest_truth(truth);
+        self.estimator.propagate_to(truth.t_s, None)?;
+        let nav = self.estimator.navigation_state()?;
+        let ctx = GuidanceContext {
+            t_s: truth.t_s,
+            nav: &nav,
+            orbit_r_i_km: truth.position_i_km,
+            orbit_v_i_km_s: truth.velocity_i_km_s,
+            sun_direction_i: self.environment.sun_direction_i(truth.t_s),
+            target: self.guidance_target.as_ref(),
+        };
+        let (reference, _first_activation) = self.mode_manager.resolve(&ctx)?;
+        Ok(reference)
     }
 }
 

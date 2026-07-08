@@ -113,7 +113,7 @@ mod tests {
         let envelope = leibniz_config::registry::example("assess-payload")
             .expect("assess-payload ships an example");
         let mut spec = envelope["spec"].clone();
-        spec["simulate"]["run"]["tick_count"] = serde_json::json!(tick_count);
+        spec["simulate"]["adcs"]["run"]["tick_count"] = serde_json::json!(tick_count);
         serde_json::to_string(&spec).expect("spec serializes")
     }
 

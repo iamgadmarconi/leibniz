@@ -10,7 +10,7 @@
 //!   configured rate limit (plus 10% feedback margin) and settles,
 //! - (d) MTQ momentum desaturation end-to-end with desat telemetry,
 //! - (e) bit-identical determinism of the detumble run (all telemetry
-//!   channels, desat events, nav channels, final state),
+//!   channels, desat events, nav channels, attitude-only terminal block),
 //! - regression: an M4-shaped request replays bit-identically.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
@@ -19,13 +19,19 @@
 //!
 //! This file compiles as a separate crate: only `pub` items of native-core
 //! are reachable.
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number is byte-for-byte
+//! unchanged.
 
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig,
-        ControllerConfig, CoupledTruthConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
-        ModeTimelineEntry, MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig,
-        WheelAllocatorConfig,
+        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     environment::magnetics::MagneticFieldConfig,
@@ -38,10 +44,14 @@ use native_core::{
         spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
     },
     runtime::rigid_body_layout::RigidBodyLayout,
+    simulation::{LaneDynamicsSpec, SimulationRun},
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component,
+    run_adcs_component_attitude_only, run_adcs_component_with_run,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixtures (plan-frozen M6 scenarios)
@@ -172,8 +182,8 @@ fn soft_pd_controller() -> ControllerConfig {
 
 /// Request skeleton shared by every scenario: attitude-only 3-wheel layout,
 /// rest initial state, PerfectNav, no sensors, inertial-hold guidance.
-fn base_request() -> AocsComponentRunRequest {
-    AocsComponentRunRequest {
+fn base_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
+    let request = AocsComponentRunRequest {
         rigid_body: RigidBodySpec {
             mass_properties: mass_properties(),
             layout: RigidBodyLayout::new(false, false, 3, 0).expect("layout builds"),
@@ -181,9 +191,6 @@ fn base_request() -> AocsComponentRunRequest {
             reference_orbit: Some(equatorial_kepler()),
             actuators: Some(wheel_suite()),
         },
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 10,
@@ -195,17 +202,32 @@ fn base_request() -> AocsComponentRunRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
-    }
+    };
+    // K5: the lane-truth initial-state seeds and truth-segment integrator
+    // moved from the FSW request onto the harness truth.
+    let truth = AdcsHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
+    };
+    (request, truth)
 }
 
-fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component(request).expect("closed-loop run succeeds")
+/// Attitude-only closed-loop run: the lane truth is the request's reference
+/// orbit (K3 lane dynamics), carrying the request torques and (for the MTQ
+/// scenarios) the truth magnetic field.
+fn simulate(
+    (request, truth): (AocsComponentRunRequest, AdcsHarnessTruth),
+) -> AocsComponentRunResponse {
+    run_adcs_component_attitude_only(request, truth).expect("closed-loop run succeeds")
 }
 
 // ---------------------------------------------------------------------------
@@ -240,13 +262,13 @@ const DETUMBLE_GAIN: f64 = 8.0e6;
 /// field; the FSW environment carries the SAME dipole config; B-dot
 /// controller; PerfectNav; single Detumble guidance entry; |omega0| =
 /// 0.087266 rad/s (5 deg/s) about unit([1, 1, 1]); dt = 5 s.
-fn detumble_request() -> AocsComponentRunRequest {
+fn detumble_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
     let axis = 1.0 / 3.0_f64.sqrt();
     let omega0 = 0.087266;
-    let mut request = base_request();
+    let (mut request, mut truth) = base_request();
     request.rigid_body.reference_orbit = Some(inclined_kepler());
     request.rigid_body.actuators = Some(suite_with_mtqs(30.0));
-    request.omega0_b_rad_s = [omega0 * axis; 3];
+    truth.omega0_b_rad_s = [omega0 * axis; 3];
     request.control_dt_s = 5.0;
     request.tick_count = DETUMBLE_TICKS;
     request.environment = AocsEnvironmentSpec {
@@ -263,7 +285,7 @@ fn detumble_request() -> AocsComponentRunRequest {
             filter_time_constant_s: 20.0,
         },
     };
-    request
+    (request, truth)
 }
 
 #[test]
@@ -351,15 +373,11 @@ const COUPLED_MASS0_KG: f64 = 500.0;
 const COUPLED_TICKS: usize = 200;
 
 fn coupled_request() -> AocsComponentRunRequest {
-    let mut request = base_request();
+    let (mut request, _truth) = base_request();
     request.rigid_body.layout = RigidBodyLayout::new(true, true, 3, 0).expect("layout builds");
+    // K3: the coupled two-body base initial state moves onto the lane dynamics
+    // spec (see `simulate_coupled`); the request no longer carries it.
     request.rigid_body.reference_orbit = None;
-    request.coupled = Some(CoupledTruthConfig {
-        mu_km3_s2: MU_EARTH_KM3_S2,
-        r0_km: [ORBIT_RADIUS_KM, 0.0, 0.0],
-        v0_km_s: [0.0, circular_speed_km_s(), 0.0],
-        mass0_kg: Some(COUPLED_MASS0_KG),
-    });
     request.guidance = timeline(vec![ModeTimelineEntry {
         start_s: 0.0,
         mode: GuidanceModeConfig::LvlhHold,
@@ -368,39 +386,71 @@ fn coupled_request() -> AocsComponentRunRequest {
     request
 }
 
+/// Coupled closed-loop run: the lane truth is a two-body base at the M6
+/// reference geometry (`r0`/`v0`/`mass0`), carrying the request torques (K3
+/// lane dynamics). Mirrors the deleted coupled-truth request config. K6: also
+/// returns the whole kernel run — the terminal authoritative state lives only
+/// on the run trace, not the component payload.
+fn simulate_coupled(request: AocsComponentRunRequest) -> (SimulationRun, AocsComponentRunResponse) {
+    let truth = AdcsHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: Some(
+            LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2)
+                .with_torques(request.rigid_body.torques.clone()),
+        ),
+        translational: Some((
+            [ORBIT_RADIUS_KM, 0.0, 0.0],
+            [0.0, circular_speed_km_s(), 0.0],
+        )),
+        mass0_kg: Some(COUPLED_MASS0_KG),
+    };
+    run_adcs_component_with_run(request, truth).expect("coupled closed-loop run succeeds")
+}
+
 #[test]
 fn coupled_truth_base_is_unperturbed_by_the_attitude_stack() {
     let dt_s = 1.0;
-    let response = simulate(coupled_request());
+    let (run, response) = simulate_coupled(coupled_request());
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
 
     let t_final = COUPLED_TICKS as f64 * dt_s;
     assert_eq!(response.t_final_s.to_bits(), t_final.to_bits());
 
-    // Layout [r(3), v(3), m, q(4), omega(3), h(3)]: dim 17.
-    let state = &response.final_state_flat;
-    assert_eq!(state.len(), 17);
+    // K6 (frozen convention 7): the terminal authoritative state lives ONLY
+    // on the run trace; the payload keeps just the attitude-block suffix.
+    let terminal = run
+        .spacecraft_by_id("adcs")
+        .expect("adcs lane result is present")
+        .latest_object_state()
+        .expect("terminal authoritative object state is present");
+    let (r_final, v_final) = terminal
+        .translational_components()
+        .expect("coupled terminal state carries translational components");
 
     // The translational block must match the analytic Kepler oracle: with
     // no RCS the attitude stack (wheels torquing the platform) exerts no
-    // force on the two-body base.
+    // force on the two-body base. Physical tolerances unchanged from the
+    // pre-K6 payload-sourced assertions.
     let (r_oracle, v_oracle) = equatorial_kepler()
         .state_at(t_final)
         .expect("Kepler oracle evaluates");
     for axis in 0..3 {
         assert!(
-            (state[axis] - r_oracle[axis]).abs() <= 1.0e-6,
+            (r_final[axis] - r_oracle[axis]).abs() <= 1.0e-6,
             "position[{axis}] = {} km must match the Kepler oracle {} km \
              within 1e-6",
-            state[axis],
+            r_final[axis],
             r_oracle[axis],
         );
         assert!(
-            (state[3 + axis] - v_oracle[axis]).abs() <= 1.0e-9,
+            (v_final[axis] - v_oracle[axis]).abs() <= 1.0e-9,
             "velocity[{axis}] = {} km/s must match the Kepler oracle {} km/s \
              within 1e-9",
-            state[3 + axis],
+            v_final[axis],
             v_oracle[axis],
         );
     }
@@ -408,10 +458,34 @@ fn coupled_truth_base_is_unperturbed_by_the_attitude_stack() {
     // No RCS: the mass state stays EXACTLY mass0 (zero derivative
     // integrates to a bit-identical constant).
     assert_eq!(
-        state[6].to_bits(),
+        terminal
+            .mass_kg()
+            .expect("coupled terminal state carries a mass block")
+            .to_bits(),
         COUPLED_MASS0_KG.to_bits(),
         "mass must stay exactly mass0 with no RCS commands",
     );
+
+    // K6 MILESTONE KEY TEST: `final_attitude_flat` is the attitude-block
+    // suffix `[q(4), omega(3), h_wheels(3)]` of the terminal authoritative
+    // object state — length 7 + wheel_count(3) + gimbal_count(0) = 10,
+    // bit-identical entry for entry (f64 to_bits, tolerance 0).
+    let terminal_flat = terminal.to_state_vector();
+    assert_eq!(response.final_attitude_flat.len(), 10);
+    let attitude_suffix = &terminal_flat[terminal_flat.len() - 10..];
+    for (index, (payload, truth)) in response
+        .final_attitude_flat
+        .iter()
+        .zip(attitude_suffix)
+        .enumerate()
+    {
+        assert_eq!(
+            payload.to_bits(),
+            truth.to_bits(),
+            "final_attitude_flat[{index}] must be bit-identical to the \
+             terminal object-state attitude suffix",
+        );
+    }
 
     // H bookkeeping (the M4 invariant carried into coupled truth): per
     // wheel, the momentum change over the run equals the sum of the
@@ -445,8 +519,8 @@ fn slew_target() -> Quat {
     quat_from_axis_angle([0.0, 1.0, 0.0], 60.0_f64.to_radians()).expect("target quat builds")
 }
 
-fn slew_request() -> AocsComponentRunRequest {
-    let mut request = base_request();
+fn slew_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
+    let (mut request, truth) = base_request();
     request.tick_count = SLEW_TICKS;
     request.guidance = timeline(vec![
         inertial_hold_at(0.0, QUAT_IDENTITY),
@@ -456,7 +530,7 @@ fn slew_request() -> AocsComponentRunRequest {
         max_rate_rad_s: SLEW_MAX_RATE_RAD_S,
         max_accel_rad_s2: 5.0e-4,
     });
-    request
+    (request, truth)
 }
 
 #[test]
@@ -518,11 +592,11 @@ const DESAT_MTQ_MAX_DIPOLE: f64 = 100.0;
 /// leaves margin for the tilt geometry.
 const B_UPPER_BOUND_T: f64 = 6.0e-5;
 
-fn desat_request() -> AocsComponentRunRequest {
-    let mut request = base_request();
+fn desat_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
+    let (mut request, mut truth) = base_request();
     request.rigid_body.reference_orbit = Some(inclined_kepler());
     request.rigid_body.actuators = Some(suite_with_mtqs(DESAT_MTQ_MAX_DIPOLE));
-    request.wheel_momenta0_nms = vec![4.0, 0.0, 0.0];
+    truth.wheel_momenta0_nms = vec![4.0, 0.0, 0.0];
     request.control_dt_s = DESAT_DT_S;
     request.tick_count = DESAT_TICKS;
     request.environment = AocsEnvironmentSpec {
@@ -536,7 +610,7 @@ fn desat_request() -> AocsComponentRunRequest {
         k_mtq_per_s: 0.002,
         rcs: None,
     });
-    request
+    (request, truth)
 }
 
 #[test]
@@ -714,10 +788,12 @@ fn assert_responses_bit_identical(
     }
     assert_scalar_channel_bits("nav.nees", &na.nees, &nb.nees);
 
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
     assert_scalar_channel_bits(
-        "final_state_flat",
-        &first.final_state_flat,
-        &second.final_state_flat,
+        "final_attitude_flat",
+        &first.final_attitude_flat,
+        &second.final_attitude_flat,
     );
     assert_eq!(first.t_final_s.to_bits(), second.t_final_s.to_bits());
     assert_eq!(first.seed, second.seed);
@@ -745,7 +821,7 @@ fn rcs_suite_without_a_desat_stage_simulates() {
     // simulation/request.rs). The run must not abort at tick 0 on a
     // throttle-channel shape mismatch: with no RCS desat stage the
     // composite allocator zero-fills the suite-shaped throttle channel.
-    let mut request = base_request();
+    let (mut request, truth) = base_request();
     let mut suite = wheel_suite();
     suite.rcs = Some(
         PropulsionSystem::new(
@@ -760,7 +836,7 @@ fn rcs_suite_without_a_desat_stage_simulates() {
     );
     request.rigid_body.actuators = Some(suite);
     request.tick_count = 3;
-    let response = simulate(request);
+    let response = simulate((request, truth));
     response.telemetry.validate().expect("telemetry validates");
     assert_eq!(response.telemetry.len(), 4, "tick_count + 1 samples");
 }

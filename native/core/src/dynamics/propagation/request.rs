@@ -7,7 +7,7 @@ use super::{
 use crate::{
     dynamics::{
         attitude::{RigidBodySpec, ZohCommandSchedule},
-        dynamics::providers::EnvironmentResolutionRequirements,
+        dynamics::{ModelSpec, providers::EnvironmentResolutionRequirements},
         integrators::{EventFn, IntegratorConfig, IntegratorMethod},
         maneuvers::types::ManeuverPlan,
     },
@@ -96,6 +96,11 @@ pub struct PropagationRequest {
     /// M3: right-continuous ZOH actuator command schedule (shared with the
     /// prepared dynamics via `Arc`).
     attitude_commands: Option<Arc<ZohCommandSchedule>>,
+    /// K2: explicit translational base-model override. When present it replaces
+    /// the scenario-derived base model (e.g. a lane dynamics `two_body(mu)`
+    /// coupled truth builds its base at `mu` instead of the scenario central
+    /// body). Ignored for attitude-only rigid bodies (no translational base).
+    base_model_override: Option<ModelSpec>,
 }
 
 impl PropagationRequest {
@@ -152,6 +157,22 @@ impl PropagationRequest {
     pub fn with_rigid_body(mut self, spec: RigidBodySpec) -> Self {
         self.rigid_body = Some(spec);
         self
+    }
+
+    /// K2: attach an explicit translational base-model override.
+    ///
+    /// Replaces the scenario-derived base model when the prepared propagation
+    /// is assembled (see `PropagationService::prepare_with_context`). Used by
+    /// the lane dynamics `two_body(mu)` coupled-truth build so the two-body
+    /// base is realized at the requested `mu`.
+    pub(crate) fn with_base_model_override(mut self, model_spec: ModelSpec) -> Self {
+        self.base_model_override = Some(model_spec);
+        self
+    }
+
+    /// K2: the explicit translational base-model override, if any.
+    pub(crate) fn base_model_override(&self) -> Option<&ModelSpec> {
+        self.base_model_override.as_ref()
     }
 
     /// M3: attach a right-continuous ZOH actuator command schedule.
@@ -352,6 +373,7 @@ impl PropagationRequest {
             options,
             rigid_body: None,
             attitude_commands: None,
+            base_model_override: None,
         }
     }
 
@@ -389,6 +411,7 @@ impl PropagationRequest {
             maneuver_plan,
             rigid_body: None,
             attitude_commands: None,
+            base_model_override: None,
         };
         // M3: rigid-body requests attach their composition spec via the
         // `with_rigid_body` / `with_attitude_commands` builders AFTER
@@ -549,14 +572,21 @@ impl PropagationRequest {
     /// 1. a rigid-body initial-state layout requires a rigid-body spec
     ///    (attached via [`with_rigid_body`](Self::with_rigid_body)),
     /// 2. the spec re-validates at the request boundary,
-    /// 3. the initial-state layout must equal the spec layout exactly,
-    /// 4. only coupled layouts are supported (attitude-only rigid bodies
+    /// 3. a suite with magnetorquers must declare the magnetic field they
+    ///    actuate against: the propagation service evaluates magnetorquer
+    ///    torque `m x B`, and a field-less suite would silently produce zero
+    ///    magnetic torque (`ActuatorSuiteSpec::validate` deliberately allows
+    ///    field-less magnetorquers because FSW-side suites only allocate
+    ///    dipole commands and never evaluate torque; the kernel truth lane
+    ///    enforces its own pairing via `dynamics.truth_magnetic_field`),
+    /// 4. the initial-state layout must equal the spec layout exactly,
+    /// 5. only coupled layouts are supported (attitude-only rigid bodies
     ///    propagate at the dynamics layer),
-    /// 5. the scenario dynamics family must be two-body or n-body (the
+    /// 6. the scenario dynamics family must be two-body or n-body (the
     ///    coupled base must be inertial and dimensional),
-    /// 6. attitude commands require an actuator suite whose per-device
+    /// 7. attitude commands require an actuator suite whose per-device
     ///    counts match the schedule's uniform command shape,
-    /// 7. the schedule's tick times must intersect the closed `t_eval`
+    /// 8. the schedule's tick times must intersect the closed `t_eval`
     ///    span (the time-base mismatch guard: a fully disjoint schedule
     ///    would silently apply the wrong command history under the
     ///    held-indefinitely / zero-before-first-tick ZOH rules).
@@ -585,6 +615,22 @@ impl PropagationRequest {
             return Ok(());
         };
         spec.validate()?;
+        // MTQ/field pairing at the torque-evaluation seam: this request's
+        // suite feeds `ActuatorSuite::evaluate`, which silently skips the
+        // magnetorquer contribution when no field model is present, so a
+        // field-less suite with magnetorquers would propagate with zero
+        // magnetic torque (a B-dot detumble that never detumbles).
+        if let Some(actuators) = spec.actuators.as_ref()
+            && !actuators.magnetorquers.is_empty()
+            && actuators.magnetic_field.is_none()
+        {
+            return Err(LeibnizError::validation(
+                "rigid-body propagation with magnetorquers requires the actuator \
+                 suite to declare the magnetic_field they actuate against; without \
+                 a field model the magnetorquer torque m x B cannot be evaluated \
+                 and would silently be zero",
+            ));
+        }
         if state_layout != crate::runtime::state_layout::StateLayout::RigidBody(spec.layout) {
             return Err(LeibnizError::validation(format!(
                 "rigid-body requests require an initial_state layout \
@@ -593,10 +639,11 @@ impl PropagationRequest {
                 spec.layout,
             )));
         }
-        if !spec.layout.coupled() {
+        if !spec.layout.coupled() && spec.reference_orbit.is_none() {
             return Err(LeibnizError::validation(
                 "attitude-only rigid-body layouts are not supported by \
-                 PropagationService; propagate them at the dynamics layer",
+                 PropagationService unless the rigid-body spec carries a \
+                 reference orbit for the analytic translational context",
             ));
         }
         match self.scenario_spec().dynamics() {

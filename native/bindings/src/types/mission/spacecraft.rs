@@ -8,7 +8,8 @@
 //! element order and units are unambiguous when crossing the Python boundary.
 
 use leibniz_config::{
-    dto::adcs::AttitudeSubsystemDto, translate::attitude_subsystem_dto_into_core,
+    dto::adcs::{AttitudeSubsystemDto, attitude_rcs_propulsion_into_core},
+    translate::attitude_subsystem_dto_into_core,
 };
 use native_core::{
     mission::spacecraft::{
@@ -280,6 +281,7 @@ pub struct PySpacecraftSpec {
 impl PySpacecraftSpec {
     #[new]
     #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None, payloads = None, attitude_json = None))]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         name: String,
         mass_kg: f64,
@@ -324,6 +326,7 @@ impl PySpacecraftSpec {
 }
 
 impl PySpacecraftSpec {
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         name: String,
         mass_kg: f64,
@@ -353,21 +356,19 @@ impl PySpacecraftSpec {
         }
     }
 
-    pub(crate) fn to_core_attitude(
-        &self,
-    ) -> PyResult<Option<native_core::mission::attitude::AttitudeSubsystem>> {
+    fn parse_attitude_dto(&self) -> PyResult<Option<AttitudeSubsystemDto>> {
         let Some(attitude_json) = &self.attitude_json else {
             return Ok(None);
         };
-        let dto: AttitudeSubsystemDto = serde_json::from_str(attitude_json).map_err(|err| {
-            PyValueError::new_err(format!("parse error at /spacecraft/attitude: {err}"))
-        })?;
-        attitude_subsystem_dto_into_core(dto, "/spacecraft/attitude")
+        serde_json::from_str(attitude_json)
             .map(Some)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+            .map_err(|err| {
+                PyValueError::new_err(format!("parse error at /spacecraft/attitude: {err}"))
+            })
     }
 
     pub(crate) fn to_core(&self) -> PyResult<CoreSpacecraft> {
+        const ATTITUDE_PATH: &str = "/spacecraft/attitude";
         let physical = CorePhysicalProperties::new(self.mass_kg, self.area_m2, self.cd, self.cr)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let mut spacecraft =
@@ -377,10 +378,28 @@ impl PySpacecraftSpec {
                 .with_propulsion(propulsion)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
-        if let Some(attitude) = self.to_core_attitude()? {
+        if let Some(attitude_dto) = self.parse_attitude_dto()? {
+            // rcs→propulsion lift, mirroring the JSON/CLI path
+            // (`leibniz_config::translate::spacecraft_into_core`): the RCS
+            // block declared on the attitude subsystem lowers onto the parent
+            // spacecraft's propulsion, because the kernel's ADCS component
+            // sources its RCS suite and momentum desaturation exclusively
+            // from `spacecraft.propulsion()`. As on the JSON/CLI path the
+            // lifted RCS propulsion is attached last, so when both an
+            // explicit `propulsion` argument and an attitude `rcs` block are
+            // present the attitude RCS wins.
+            let rcs_propulsion = attitude_rcs_propulsion_into_core(&attitude_dto, ATTITUDE_PATH)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            let attitude = attitude_subsystem_dto_into_core(attitude_dto, ATTITUDE_PATH)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
             spacecraft = spacecraft
                 .with_attitude(attitude)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            if let Some(propulsion) = rcs_propulsion {
+                spacecraft = spacecraft
+                    .with_propulsion(propulsion)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
         }
         if !self.payloads.is_empty() {
             let payloads = self
@@ -451,6 +470,7 @@ impl PySpacecraftState {
         wheel_momenta_nms = None,
         gimbal_angles_rad = None
     ))]
+    #[expect(clippy::too_many_arguments)]
     fn rigid_body(
         q_bi: Vec<f64>,
         omega_b_rad_s: Vec<f64>,
@@ -846,6 +866,123 @@ mod tests {
             .expect_err("empty thruster list should fail");
 
         assert!(err.to_string().contains("at least one thruster"));
+    }
+
+    /// Minimal attitude subsystem JSON carrying an RCS block (one tank, one
+    /// thruster) so tests can pin the rcs→propulsion lift.
+    fn attitude_json_with_rcs() -> String {
+        r#"{
+            "mass_properties": {
+                "inertia_b_kg_m2": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+                "com_offset_b_m": [0.0, 0.0, 0.0]
+            },
+            "rcs": {
+                "tanks": [{"name": "rcs-tank", "fuel_mass_kg": 5.0}],
+                "thrusters": [{
+                    "name": "rcs-a",
+                    "position_b_m": [0.5, 0.0, 0.0],
+                    "direction_b": [0.0, 0.0, 1.0],
+                    "max_thrust_n": 1.0,
+                    "isp_s": 220.0
+                }],
+                "thruster_tank_map": [0]
+            }
+        }"#
+        .to_string()
+    }
+
+    #[test]
+    fn py_spacecraft_spec_lifts_attitude_rcs_into_core_propulsion() {
+        // MAJOR review fix: an attitude_json rcs block with no explicit
+        // propulsion argument must reach the core spacecraft's propulsion
+        // (the kernel sources RCS exclusively from `spacecraft.propulsion()`),
+        // mirroring the JSON/CLI lift in translate.rs.
+        let spec = PySpacecraftSpec::from_parts(
+            "rcs-sat".into(),
+            500.0,
+            10.0,
+            2.2,
+            1.2,
+            None,
+            None,
+            Some(attitude_json_with_rcs()),
+        )
+        .expect("spacecraft should build");
+
+        let spacecraft = spec
+            .to_core()
+            .expect("attitude-with-rcs spacecraft should convert");
+
+        assert!(spacecraft.attitude().is_some());
+        let propulsion = spacecraft
+            .propulsion()
+            .expect("attitude rcs block should lift into spacecraft propulsion");
+        assert_eq!(propulsion.thrusters().len(), 1);
+        assert_eq!(propulsion.thrusters()[0].name(), "rcs-a");
+        assert_eq!(propulsion.tanks().len(), 1);
+        assert_eq!(propulsion.tanks()[0].name(), "rcs-tank");
+        assert_eq!(propulsion.thruster_tank_map(), &[0]);
+    }
+
+    #[test]
+    fn py_spacecraft_spec_attitude_rcs_takes_precedence_over_explicit_propulsion() {
+        // translate.rs precedence: the lifted RCS propulsion is attached last
+        // (`with_propulsion` replaces), so when both an explicit propulsion
+        // argument and an attitude rcs block are present the rcs wins.
+        let spec = PySpacecraftSpec::from_parts(
+            "rcs-sat".into(),
+            500.0,
+            10.0,
+            2.2,
+            1.2,
+            Some(explicit_propulsion()),
+            None,
+            Some(attitude_json_with_rcs()),
+        )
+        .expect("spacecraft should build");
+
+        let spacecraft = spec
+            .to_core()
+            .expect("spacecraft with both propulsion sources should convert");
+
+        let propulsion = spacecraft
+            .propulsion()
+            .expect("propulsion should be present");
+        assert_eq!(propulsion.thrusters().len(), 1);
+        assert_eq!(propulsion.thrusters()[0].name(), "rcs-a");
+        assert_eq!(propulsion.tanks().len(), 1);
+        assert_eq!(propulsion.tanks()[0].name(), "rcs-tank");
+    }
+
+    #[test]
+    fn py_spacecraft_spec_explicit_propulsion_survives_rcs_free_attitude() {
+        // An attitude block without rcs must leave the explicit propulsion
+        // argument untouched.
+        let attitude_json = r#"{
+            "mass_properties": {
+                "inertia_b_kg_m2": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+                "com_offset_b_m": [0.0, 0.0, 0.0]
+            }
+        }"#;
+        let spec = PySpacecraftSpec::from_parts(
+            "sat".into(),
+            750.0,
+            12.0,
+            2.2,
+            1.3,
+            Some(explicit_propulsion()),
+            None,
+            Some(attitude_json.to_string()),
+        )
+        .expect("spacecraft should build");
+
+        let spacecraft = spec.to_core().expect("spacecraft should convert");
+
+        let propulsion = spacecraft
+            .propulsion()
+            .expect("explicit propulsion should be present");
+        assert_eq!(propulsion.thrusters().len(), 2);
+        assert_eq!(propulsion.thrusters()[0].name(), "RCS-1");
     }
 
     #[test]

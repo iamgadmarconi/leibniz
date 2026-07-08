@@ -223,7 +223,7 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
   [propagation.md](propagation.md)). Batch propagation is covered
   transitively (it validates each request). Trajectory frame conversion
   stays closed: `supports_frame_conversion()` is intentionally false for
-  RigidBody (`native/core/src/dynamics/trajectory/mod.rs:61`), and Lambert
+  RigidBody (`native/core/src/dynamics/trajectory/mod.rs:63`), and Lambert
   transfer trajectory inputs reject rigid-body layouts
   (`native/core/src/dynamics/transfers/request.rs:254`).
 - **Wheel counts unfrozen by M3; gimbal counts unfrozen by M6**:
@@ -286,15 +286,15 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
 |--------------------|----------|-------------|
 | `RigidBodyLayout::new` | `native/core/src/runtime/rigid_body_layout.rs:19` | Build a layout; rejects `has_mass && !coupled` |
 | `RigidBodyLayout` block queries | `native/core/src/runtime/rigid_body_layout.rs:38`-`:97` | `coupled`, `has_mass`, `wheel_count`, `gimbal_count`, `translational_dim`, `dim`, `mass_index`, `quat_offset`, `omega_offset`, `wheel_offset`, `gimbal_offset` |
-| `RigidBodySpec::validate` | `native/core/src/dynamics/attitude/composition.rs:45` | Shape checks: children validate; `coupled == reference_orbit.is_none()`; M3: layout/suite wheel-count agreement; M6: layout gimbal count must equal the suite's CMG count (both counts named) |
+| `RigidBodySpec::validate` | `native/core/src/dynamics/attitude/composition.rs:75` | Shape checks: children validate; `coupled == reference_orbit.is_none()`; M3: layout/suite wheel-count agreement; M6: layout gimbal count must equal the suite's CMG count (both counts named) |
 | `ReferenceOrbit::validate` | `native/core/src/dynamics/attitude/reference_orbit.rs:54` | Kepler: finite positive mu, finite r0/v0, nonzero `abs(r0)`; Sampled: translational trajectory layout |
 | `ReferenceOrbit::state_at` | `native/core/src/dynamics/attitude/reference_orbit.rs:159` | Inertial (r km, v km/s) at propagation time `t` (shared relative-seconds time base) |
 | `TorqueModelConfig::validate` | `native/core/src/dynamics/attitude/torques/config.rs:50` | GravityGradient: mu finite and positive (M2 arms documented in the M2 section) |
-| `SpacecraftState::rigid_body` | `native/core/src/mission/spacecraft.rs:987` | Public constructor: layout + optional (r, v) km + optional mass + unit `q_bi` + ω + wheel/gimbal vectors; populates the formerly dead `attitude`/`angular_rate` fields |
-| `SpacecraftState::from_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1102` | Decodes rigid-body flat vectors through the state codec, then full construction validation |
-| `SpacecraftState::to_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1155` | Encodes the canonical block order bit-exactly (roundtrip invariant) |
-| `SpacecraftState::translational_components` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1249` | (r, v) for coupled layouts; clear error for attitude-only states |
-| `Trajectory::state_at` / `typed_state_at_index` (RigidBody arm) | `native/core/src/dynamics/trajectory/mod.rs:251` / `:235` | Materializes rigid-body `SpacecraftState`s by delegating to `from_state_vector`; since M3, point queries and `sample_at` renormalize interpolated rigid-body quaternion blocks (`native/core/src/dynamics/trajectory/mod.rs:1020`, `:1149`, `:1171`) |
+| `SpacecraftState::rigid_body` | `native/core/src/mission/spacecraft.rs:1022` | Public constructor: layout + optional (r, v) km + optional mass + unit `q_bi` + ω + wheel/gimbal vectors; populates the formerly dead `attitude`/`angular_rate` fields |
+| `SpacecraftState::from_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1096` | Decodes rigid-body flat vectors through the state codec, then full construction validation |
+| `SpacecraftState::to_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1160` | Encodes the canonical block order bit-exactly (roundtrip invariant) |
+| `SpacecraftState::translational_components` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1279` | (r, v) for coupled layouts; clear error for attitude-only states |
+| `Trajectory::state_at` / `typed_state_at_index` (RigidBody arm) | `native/core/src/dynamics/trajectory/mod.rs:253` / `:237` | Materializes rigid-body `SpacecraftState`s by delegating to `from_state_vector`; since M3, point queries and `sample_at` renormalize interpolated rigid-body quaternion blocks (`native/core/src/dynamics/trajectory/mod.rs:1024`, `:1210`, `:1232`) |
 
 ### Internal API (crate-private)
 
@@ -304,16 +304,16 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
 | `RigidBodyState::decode` / `encode` / `encode_into` | `native/core/src/dynamics/attitude/state.rs:32` / `:63` / `:70` | Structural codec; decode does NOT require unit quaternions (RHS operates on drifting norms) |
 | `read_quat` / `read_omega` / `read_wheel_momenta` / `read_gimbal_angles` / `translational_block` / `normalized_quat` | `native/core/src/dynamics/attitude/state.rs:123`-`:171` | Zero-copy hot-path block readers (`read_gimbal_angles` `:146` is the M6 gimbal-block reader); `normalized_quat` projects on read and errors on degenerate norms |
 | `RigidBodyDynamics` | `native/core/src/dynamics/attitude/rigid_body.rs:88` | Decorator over the translational stack: delegates the translational prefix, adds `q̇ = ½ q ⊗ (0, ω)` and the Euler equations; the actuator-free path is the bit-exact M1 EOM `ω̇ = J⁻¹(τ − ω×Jω)`, the M3 actuated path adds internal wheel momentum, the M6 path adds CMG gimbal states and coupled RCS (see the M3/M6 sections) |
-| `RigidBodyDynamics::coupled` / `attitude_only` | `native/core/src/dynamics/attitude/rigid_body.rs:203` / `:279` | Mode constructors; enforce base layout/frame/units and layout/suite wheel- and CMG-count agreement; M3 adds `actuators` and `commands` parameters; M6 `coupled` adds the coupled-RCS-requires-`has_mass` rule |
-| `RigidBodyDynamics::rhs` | `native/core/src/dynamics/attitude/rigid_body.rs:356` | RHS: delegate translational block, quaternion kinematics on raw q, additive torques, Euler equations (M1 path `:382`-`:416`, M3/M6 actuated path `:418`-`:524` incl. the M6 RCS coupling block `:476`-`:501`) |
-| `TorqueDiagnosticsProvider` impl | `native/core/src/dynamics/attitude/rigid_body.rs:558` | Declares/samples `torque.{term_id}.{index}` channels; fail-soft like accel diagnostics |
-| `compose_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:125` | Wraps a composed translational stack in coupled rigid-body dynamics (frozen inside/outside ordering); M2 threads an `Option<&dyn EnvironmentQuery>` through to the torque registry; M3 adds the optional `Arc<dyn ActuatorCommandSource>`; since M6 a thin boxing wrapper over `build_coupled_rigid_body` |
-| `build_attitude_only` | `native/core/src/dynamics/attitude/composition.rs:175` | Builds attitude-only dynamics from spec + reference orbit (no translational base); M2 threads the same optional environment; M3 adds the optional command source |
+| `RigidBodyDynamics::coupled` / `attitude_only` | `native/core/src/dynamics/attitude/rigid_body.rs:203` / `:265` | Mode constructors; enforce base layout/frame/units and layout/suite wheel- and CMG-count agreement; M3 adds `actuators` and `commands` parameters; M6 `coupled` adds the coupled-RCS-requires-`has_mass` rule |
+| `RigidBodyDynamics::rhs` | `native/core/src/dynamics/attitude/rigid_body.rs:346` | RHS: delegate translational block, quaternion kinematics on raw q, additive torques, Euler equations (M1 path `:382`-`:416`, M3/M6 actuated path `:418`-`:524` incl. the M6 RCS coupling block `:476`-`:501`) |
+| `TorqueDiagnosticsProvider` impl | `native/core/src/dynamics/attitude/rigid_body.rs:545` | Declares/samples `torque.{term_id}.{index}` channels; fail-soft like accel diagnostics |
+| `compose_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:142` | Wraps a composed translational stack in coupled rigid-body dynamics (frozen inside/outside ordering); M2 threads an `Option<&dyn EnvironmentQuery>` through to the torque registry; M3 adds the optional `Arc<dyn ActuatorCommandSource>`; since M6 a thin boxing wrapper over `build_coupled_rigid_body` |
+| `build_attitude_only` | `native/core/src/dynamics/attitude/composition.rs:192` | Builds attitude-only dynamics from spec + reference orbit (no translational base); M2 threads the same optional environment; M3 adds the optional command source |
 | `build_torque_models` | `native/core/src/dynamics/attitude/torques/build.rs:32` | Configs + `MassProperties` + `Option<&dyn EnvironmentQuery>` → boxed torque models; duplicates allowed (index-disambiguated channels); environment required only by `Srp` |
 | `GravityGradientTorque` | `native/core/src/dynamics/attitude/torques/gravity_gradient.rs:36` | `τ = 3μ/r³ (û_B × J û_B)` evaluated in the unnormalized `3μ/r⁵ (r_B × J r_B)` form (preserves exact cancellation) |
 | `TorqueDiagnosticsProvider` / `collect_torque_diagnostics` | `native/core/src/dynamics/attitude/torques/diagnostics.rs:29` / `:42` | Trajectory-sampled torque diagnostics: deduplicated term ids, even decimation with endpoints, additive duplicate samples |
-| `DynamicsRequest.rigid_body` / `with_rigid_body` / `validate_rigid_body` | `native/core/src/dynamics/dynamics/request.rs:81` / `:106` / `:121` | Request plumbing: layout must match spec; no maneuver forces; attitude-only forbids perturbations; coupled requires inertial dimensional bases; M3 adds `attitude_commands` (`:84`, `with_attitude_commands` `:113`) requiring a spec with an actuator suite |
-| `prepare_dynamics` (rigid-body arms) | `native/core/src/dynamics/dynamics/service.rs:168`-`:207` | Attitude-only short-circuits to `build_attitude_only`; coupled builds base at `Translational6/Mass7`, composes perturbations inside, wraps rigid body outside; M2 passes `environment.as_deref()` into both composition entry points; M3 forwards `attitude_commands` into both |
+| `DynamicsRequest.rigid_body` / `with_rigid_body` / `validate_rigid_body` | `native/core/src/dynamics/dynamics/request.rs:75` / `:106` / `:121` | Request plumbing: layout must match spec; no maneuver forces; attitude-only forbids perturbations; coupled requires inertial dimensional bases; M3 adds `attitude_commands` (`:84`, `with_attitude_commands` `:113`) requiring a spec with an actuator suite |
+| `prepare_dynamics` (rigid-body arms) | `native/core/src/dynamics/dynamics/service.rs:159`-`:207` | Attitude-only short-circuits to `build_attitude_only`; coupled builds base at `Translational6/Mass7`, composes perturbations inside, wraps rigid body outside; M2 passes `environment.as_deref()` into both composition entry points; M3 forwards `attitude_commands` into both |
 
 ### Validation Rules (M1 additions)
 
@@ -352,7 +352,7 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
   (`native/core/src/dynamics/transfers/request.rs:254`)
 - Trajectory: `supports_frame_conversion()` false for RigidBody, so
   `transform_frame` / `to_target_frame` / dimensionalization reject it
-  (`native/core/src/dynamics/trajectory/mod.rs:61`)
+  (`native/core/src/dynamics/trajectory/mod.rs:63`)
 
 ## Environmental Torques (M2)
 
@@ -434,7 +434,7 @@ clear validation error at preparation time (no panic).
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `TorqueModelConfig::validate` (M2 arms) | `native/core/src/dynamics/attitude/torques/config.rs:61`-`:164` | Magnetic: finite dipole + delegated `MagneticFieldConfig::validate`; Aero: positive `cd`/area, finite CP offset/omega, non-negative radius; Srp: positive `cr`/area, finite CP offset, non-negative radii |
+| `TorqueModelConfig::validate` (M2 arms) | `native/core/src/dynamics/attitude/torques/config.rs:50`-`:164` | Magnetic: finite dipole + delegated `MagneticFieldConfig::validate`; Aero: positive `cd`/area, finite CP offset/omega, non-negative radius; Srp: positive `cr`/area, finite CP offset, non-negative radii |
 
 ### Internal API (crate-private)
 
@@ -444,8 +444,8 @@ clear validation error at preparation time (no panic).
 | `MagneticTorque` | `native/core/src/dynamics/attitude/torques/magnetic.rs:33` | `τ_B = m_res × B_B` with `B_B = quat_rotate_inv(q_bi, B_I)`; field model boxed from `environment/magnetics`; final finite guard fail-softs a non-finite quaternion to zeros |
 | `AeroTorque` | `native/core/src/dynamics/attitude/torques/aero.rs:57` | `τ_B = lever × C_BIᵀ F_I` (lever arm about the COM) with the cannonball drag force on the corotating relative wind (`v − ω × r_rel`); carries the drag path's optional ephemeris (position re-centering) and rotation (body-fixed lat/lon) providers, with the same provider-free fallbacks as drag |
 | `SrpTorque` | `native/core/src/dynamics/attitude/torques/srp.rs:46` | `τ_B = lever × C_BIᵀ F_I` (lever arm about the COM), anti-sunward inverse-square cannonball force scaled by the shared `environment/eclipse` shadow fraction; sun (and optional occulting-body) positions from prepare-time `EphemerisProvider`s |
-| `compose_rigid_body` / `build_attitude_only` (environment threading) | `native/core/src/dynamics/attitude/composition.rs:125` / `:175` | Third parameter `Option<&dyn EnvironmentQuery>` forwarded to `build_torque_models` |
-| `prepare_dynamics` (environment threading) | `native/core/src/dynamics/dynamics/service.rs:155`-`:207` | Passes `environment.as_deref()` into both composition entry points (attitude-only and coupled arms) |
+| `compose_rigid_body` / `build_attitude_only` (environment threading) | `native/core/src/dynamics/attitude/composition.rs:142` / `:192` | Third parameter `Option<&dyn EnvironmentQuery>` forwarded to `build_torque_models` |
+| `prepare_dynamics` (environment threading) | `native/core/src/dynamics/dynamics/service.rs:159`-`:207` | Passes `environment.as_deref()` into both composition entry points (attitude-only and coupled arms) |
 
 ### Validation Rules (M2 additions)
 
@@ -605,8 +605,8 @@ actuator-free path remains the bit-exact M1 EOM
 | Type | Location | Description |
 |------|----------|-------------|
 | `ActuatorCommands` | `native/core/src/dynamics/attitude/commands.rs:55` | THE single per-device command set: `wheel_torques_nm`, `mtq_dipoles_a_m2`, `rcs_throttles`, M6 `cmg_gimbal_rates_rad_s` (`:62`) (public fields, `Default`/`PartialEq`) |
-| `ActuatorCommandSource` (trait) | `native/core/src/dynamics/attitude/commands.rs:128` | `Send + Sync` source of ZOH-held commands: `commands_at(t)` (frozen right-continuous lookup) + `discontinuity_times()` (segmentation seam) |
-| `ZohCommandSchedule` | `native/core/src/dynamics/attitude/commands.rs:142` | Validated replayable schedule: parallel strictly-increasing tick times + uniform-shape commands; implements `ActuatorCommandSource` via binary search (`:325`) |
+| `ActuatorCommandSource` (trait) | `native/core/src/dynamics/attitude/commands.rs:123` | `Send + Sync` source of ZOH-held commands: `commands_at(t)` (frozen right-continuous lookup) + `discontinuity_times()` (segmentation seam) |
+| `ZohCommandSchedule` | `native/core/src/dynamics/attitude/commands.rs:137` | Validated replayable schedule: parallel strictly-increasing tick times + uniform-shape commands; implements `ActuatorCommandSource` via binary search (`:325`) |
 | `ActuatorSuiteSpec` | `native/core/src/dynamics/attitude/actuators/mod.rs:64` | Validated suite composition input (`*Spec` per rules.md): `Vec<ReactionWheelSpec>`, `Vec<MagnetorquerSpec>` + required-iff-present `MagneticFieldConfig`, M6 `cmgs: Vec<CmgSpec>` (`:75`), optional `PropulsionSystem` RCS |
 
 ### Public API
@@ -614,14 +614,14 @@ actuator-free path remains the bit-exact M1 EOM
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
 | `ActuatorCommands::zeros` | `native/core/src/dynamics/attitude/commands.rs:69` | All-zero commands sized for `(wheel, mtq, cmg, rcs)` device counts (M6 adds the `cmg_count` parameter — the 4-count zeros signature) |
-| `ActuatorCommands::validate` | `native/core/src/dynamics/attitude/commands.rs:85` | Every entry finite (incl. gimbal rates); throttles within `[0.0, 1.0]` inclusive; errors name field and index |
+| `ActuatorCommands::validate` | `native/core/src/dynamics/attitude/commands.rs:80` | Every entry finite (incl. gimbal rates); throttles within `[0.0, 1.0]` inclusive; errors name field and index |
 | `ZohCommandSchedule::new` | `native/core/src/dynamics/attitude/commands.rs` | Non-empty equal-length vectors; tick count capped at `MAX_ZOH_COMMAND_TICKS = 250_000`; finite strictly increasing ticks; every command validates; uniform per-device counts across ticks |
-| `ZohCommandSchedule::tick_times_s` / `commands` | `native/core/src/dynamics/attitude/commands.rs:271` / `:276` | Accessors for the parallel tick/command vectors |
-| `ZohCommandSchedule::wheel_count` / `mtq_count` / `cmg_count` / `rcs_count` | `native/core/src/dynamics/attitude/commands.rs:281`-`:306` | Per-device counts from the first command (uniform by construction; `cmg_count` `:295` is the M6 addition) |
+| `ZohCommandSchedule::tick_times_s` / `commands` | `native/core/src/dynamics/attitude/commands.rs:266` / `:276` | Accessors for the parallel tick/command vectors |
+| `ZohCommandSchedule::wheel_count` / `mtq_count` / `cmg_count` / `rcs_count` | `native/core/src/dynamics/attitude/commands.rs:276`-`:297` | Per-device counts from the first command (uniform by construction; `cmg_count` `:290` is the M6 addition) |
 | `ZohCommandSchedule::commands_at` / `discontinuity_times` | `native/core/src/dynamics/attitude/commands.rs` | Frozen right-continuous lookup (allocation-free `partition_point`), resolved at the held segment start while a per-segment hold is active; tick times for segment splitting |
 | `ZohCommandSchedule::begin_segment_hold` / `end_segment_hold` (crate-private) | `native/core/src/dynamics/attitude/commands.rs` | Per-segment ZOH hold set by the propagation service around each split integration segment: `commands_at` resolves at the segment start so endpoint stages never see the NEXT command; interior-mutable (atomic) on the `Arc`-shared schedule; clones never inherit a transient hold |
 | `ActuatorSuiteSpec::validate` | `native/core/src/dynamics/attitude/actuators/mod.rs:88` | Children re-validate (incl. M6 `CmgSpec`s); `magnetic_field` must be `Some` exactly when magnetorquers are declared |
-| `ActuatorSuiteSpec::wheel_count` / `mtq_count` / `cmg_count` / `rcs_thruster_count` | `native/core/src/dynamics/attitude/actuators/mod.rs:120`-`:140` | Declared device counts (used by request-level schedule/suite agreement checks; `cmg_count` `:130` is the M6 addition) |
+| `ActuatorSuiteSpec::wheel_count` / `mtq_count` / `cmg_count` / `rcs_thruster_count` | `native/core/src/dynamics/attitude/actuators/mod.rs:117`-`:132` | Declared device counts (used by request-level schedule/suite agreement checks; `cmg_count` `:127` is the M6 addition) |
 
 ### Internal API (crate-private)
 
@@ -634,10 +634,10 @@ actuator-free path remains the bit-exact M1 EOM
 | `ActuatorSuite::requires_position` / `delta_inertia_b_kg_m2` | `native/core/src/dynamics/attitude/actuators/mod.rs:290` / `:296` | MTQs need the inertial position (torque-free wheel-only propagation never samples the reference orbit); rotor axial dyad sum for `J_eff` (M6: CMG rotors deliberately excluded) |
 | `ActuatorEvaluation` | `native/core/src/dynamics/attitude/actuators/mod.rs:504` | One evaluation result: platform torque about the COM, internal wheel + CMG momentum, RCS force/mass flow (reported in M3; integrated by the M6 coupled RHS) |
 | `RigidBodyDynamics::validate_actuator_support` | `native/core/src/dynamics/attitude/rigid_body.rs:122` | Actuator gating: layout/suite wheel counts AND layout-gimbal/suite-CMG counts must agree (M6 replaced the gimbal freeze); commands require a suite |
-| `RigidBodyDynamics::effective_inertia_pair` | `native/core/src/dynamics/attitude/rigid_body.rs:175` | `J_eff = J_total − Σ I_ws s sᵀ` + inverse; Sylvester positive-definiteness check on the three leading principal minors |
-| `build_actuator_suite` | `native/core/src/dynamics/attitude/composition.rs:98` | Spec → optional runtime suite for both composition entry points; commands without a suite rejected |
+| `RigidBodyDynamics::effective_inertia_pair` | `native/core/src/dynamics/attitude/rigid_body.rs:161` | `J_eff = J_total − Σ I_ws s sᵀ` + inverse; Sylvester positive-definiteness check on the three leading principal minors |
+| `build_actuator_suite` | `native/core/src/dynamics/attitude/composition.rs:115` | Spec → optional runtime suite for both composition entry points; commands without a suite rejected |
 | `DynamicsRequest.attitude_commands` / `with_attitude_commands` | `native/core/src/dynamics/dynamics/request.rs:84` / `:113` | `Arc<dyn ActuatorCommandSource>` threading; `validate_rigid_body` (`:121`) requires a rigid-body spec with an actuator suite |
-| `prepare_dynamics` (command threading) | `native/core/src/dynamics/dynamics/service.rs:155`-`:207` | Forwards `attitude_commands` into `build_attitude_only` and `compose_rigid_body` |
+| `prepare_dynamics` (command threading) | `native/core/src/dynamics/dynamics/service.rs:159`-`:207` | Forwards `attitude_commands` into `build_attitude_only` and `compose_rigid_body` |
 
 ### Validation Rules (M3 additions)
 
@@ -701,8 +701,8 @@ untouched.
 
 | Item | Location | Description |
 |------|----------|-------------|
-| `RigidBodyDynamics::set_command_source` | `native/core/src/dynamics/attitude/rigid_body.rs:315` | Closed-loop command swap BETWEEN integration segments — never during an active segment: the exclusive `&mut self` borrow statically forbids a swap while a `propagate_segment` call on the model is in flight. Re-enforces the same commands-require-a-suite invariant as the constructors. |
-| `build_attitude_only_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:191` | Concrete-typed attitude-only constructor (returns `RigidBodyDynamics`, not the boxed trait object) consumed by the adcs simulation service, which needs `set_command_source` between segments; the boxed `build_attitude_only` wrapper (`native/core/src/dynamics/attitude/composition.rs:175`) remains the propagation-service entry. M6 adds the coupled twin `build_coupled_rigid_body` (see the M6 section). |
+| `RigidBodyDynamics::set_command_source` | `native/core/src/dynamics/attitude/rigid_body.rs:301` | Closed-loop command swap BETWEEN integration segments — never during an active segment: the exclusive `&mut self` borrow statically forbids a swap while a `propagate_segment` call on the model is in flight. Re-enforces the same commands-require-a-suite invariant as the constructors. |
+| `build_attitude_only_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:208` | Concrete-typed attitude-only constructor (returns `RigidBodyDynamics`, not the boxed trait object) consumed by the adcs simulation service, which needs `set_command_source` between segments; the boxed `build_attitude_only` wrapper (`native/core/src/dynamics/attitude/composition.rs:175`) remains the propagation-service entry. M6 adds the coupled twin `build_coupled_rigid_body` (see the M6 section). |
 
 The service holds each tick's allocated `ActuatorCommands` in a constant
 per-segment source (a constant source per segment IS the exact
@@ -820,15 +820,15 @@ torques are external and change it.
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `ActuatorCommands.cmg_gimbal_rates_rad_s` | `native/core/src/dynamics/attitude/commands.rs:62` | Commanded CMG gimbal rates, rad/s, one per CMG (public field on the single shared command struct) |
-| `ActuatorSuiteSpec.cmgs` | `native/core/src/dynamics/attitude/actuators/mod.rs:75` | Declared single-gimbal CMGs (`Vec<CmgSpec>`, hardware single home `native/core/src/mission/attitude.rs:293`) |
+| `ActuatorCommands.cmg_gimbal_rates_rad_s` | `native/core/src/dynamics/attitude/commands.rs:55` | Commanded CMG gimbal rates, rad/s, one per CMG (public field on the single shared command struct) |
+| `ActuatorSuiteSpec.cmgs` | `native/core/src/dynamics/attitude/actuators/mod.rs:64` | Declared single-gimbal CMGs (`Vec<CmgSpec>`, hardware single home `native/core/src/mission/attitude.rs:293`) |
 
 ### Public API
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
 | `ActuatorCommands::zeros` (4-count signature) | `native/core/src/dynamics/attitude/commands.rs:69` | All-zero commands sized for `(wheel_count, mtq_count, cmg_count, rcs_count)` |
-| `ZohCommandSchedule::cmg_count` | `native/core/src/dynamics/attitude/commands.rs:295` | Per-schedule CMG command count (uniform across ticks by construction) |
+| `ZohCommandSchedule::cmg_count` | `native/core/src/dynamics/attitude/commands.rs:290` | Per-schedule CMG command count (uniform across ticks by construction) |
 | `ActuatorSuiteSpec::cmg_count` | `native/core/src/dynamics/attitude/actuators/mod.rs:130` | Declared CMG count (drives the layout gimbal-count agreement rule) |
 
 ### Internal API (crate-private)
@@ -840,10 +840,10 @@ torques are external and change it.
 | `CmgRuntime::spin_direction_b` / `transverse_direction_b` | `native/core/src/dynamics/attitude/actuators/cmg.rs:80` / `:91` | Frozen kinematics `s(δ)` and `t(δ) = ds/dδ` (one sin/cos pair + scaled adds) |
 | `CmgRuntime::realized_gimbal_rate` | `native/core/src/dynamics/attitude/actuators/cmg.rs:108` | Symmetric rate clamp + at-or-beyond stop zeroing (shared truth/FSW realization rule) |
 | `ActuatorSuite::cmg_count` | `native/core/src/dynamics/attitude/actuators/mod.rs:284` | Built-suite CMG count (drives `validate_actuator_support`) |
-| `ActuatorSuite::evaluate` (CMG stage) | `native/core/src/dynamics/attitude/actuators/mod.rs:419`-`:442` | Per CMG: realized rate into the dy gimbal block, torque `−h_rj δ̇_j t_j(δ_j)`, internal momentum `h_rj s_j(δ_j)` (contributes even with `None` commands) |
+| `ActuatorSuite::evaluate` (CMG stage) | `native/core/src/dynamics/attitude/actuators/mod.rs:357`-`:442` | Per CMG: realized rate into the dy gimbal block, torque `−h_rj δ̇_j t_j(δ_j)`, internal momentum `h_rj s_j(δ_j)` (contributes even with `None` commands) |
 | `ActuatorSuite::has_rcs` | `native/core/src/dynamics/attitude/actuators/mod.rs:279` | Whether the suite carries an RCS (drives the coupled-RCS-requires-`has_mass` rule and the RHS coupling arm) |
-| `RigidBodyDynamics::rhs` (M6 arms) | `native/core/src/dynamics/attitude/rigid_body.rs:456`-`:469` / `:471`-`:501` | Wheel/gimbal `dy` split + actuator evaluation; coupled RCS force/mass coupling (named conversion point `:491`) |
-| `build_coupled_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:143` | Concrete-typed coupled constructor (returns `RigidBodyDynamics`) consumed by the M6 coupled AOCS simulation service, which needs `set_command_source`; `compose_rigid_body` (`:125`) is now a thin boxing wrapper over it |
+| `RigidBodyDynamics::rhs` (M6 arms) | `native/core/src/dynamics/attitude/rigid_body.rs:346`-`:469` / `:471`-`:501` | Wheel/gimbal `dy` split + actuator evaluation; coupled RCS force/mass coupling (named conversion point `:491`) |
+| `build_coupled_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:160` | Concrete-typed coupled constructor (returns `RigidBodyDynamics`) consumed by the M6 coupled AOCS simulation service, which needs `set_command_source`; `compose_rigid_body` (`:125`) is now a thin boxing wrapper over it |
 | `read_gimbal_angles` | `native/core/src/dynamics/attitude/state.rs:146` | Zero-copy hot-path reader for the gimbal angle block (rad) |
 
 ### Validation Rules (M6 additions)

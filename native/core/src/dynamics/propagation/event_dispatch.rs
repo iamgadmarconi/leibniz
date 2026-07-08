@@ -138,6 +138,16 @@ impl EventDispatcher {
         self.refined_events
     }
 
+    /// Whether any propagation event locators are registered.
+    ///
+    /// Armed per-tick events (K4 lane-dynamics safety arming) are mutually
+    /// exclusive with locator-driven propagation events: the integrator
+    /// supports a single event function per segment, so an armed coast is
+    /// rejected when locators exist rather than silently masking them.
+    pub(crate) fn has_locators(&self) -> bool {
+        !self.locators.is_empty()
+    }
+
     /// Enrich an already-detected event using the dispatcher's
     /// detection/refinement/characterization API.
     ///

@@ -3,20 +3,33 @@
 //! The native-core surface returns one result per simulated spacecraft. Each
 //! result can carry propagation, maneuver, ADCS, and RPO/guidance payloads;
 //! comms stays an analysis layer over the completed trajectory.
+//!
+//! K6: each result also carries the kernel-authoritative object-state trace
+//! (`object_state_samples` / `object_state_array` / `object_state_layout`) —
+//! the `SimulationRun` trace is the ONLY consumer surface for authoritative
+//! absolute state.
+//!
+//! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
+//! body-to-inertial (`v_I = C_BI(q) v_B`); translational km, km/s;
+//! rotational SI (rad, rad/s, N*m*s, kg).
 
 use std::collections::BTreeMap;
 
 use leibniz_config::dto::{
-    adcs::adcs_component_config_from_json, rpo::rpo_component_config_from_json,
+    adcs::adcs_component_config_from_json, lane_dynamics::lane_dynamics_from_json,
+    rpo::rpo_component_config_from_json,
 };
 use native_core::{
     adcs::AocsComponentRunResponse,
-    dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoComponentRunResponse},
+    dynamics::rpo::RpoComponentRunResponse,
+    runtime::state_layout::StateLayout,
     simulation::{
-        ComponentOutput, SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
-        SimulationRun as CoreSimulationRun, SpacecraftComponentSpec, StateRecordMetadata,
+        ComponentOutput, ObjectStateSample as CoreObjectStateSample, SimulatedObjectId,
+        SimulatedSpacecraft as CoreSimulatedSpacecraft, SimulationRun as CoreSimulationRun,
+        SpacecraftComponentSpec, StateRecordMetadata,
     },
 };
+use numpy::{PyArray1, PyArray2};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -24,7 +37,7 @@ use pyo3::{
 };
 
 use crate::{
-    support::py_errors::to_py_err,
+    support::{py_arrays::flat_to_pyarray2, py_errors::to_py_err},
     types::{
         adcs::result::PyAdcsResult,
         dynamics::trajectory::Trajectory,
@@ -106,7 +119,7 @@ impl SimulationComponentSpec {
                 let plan = self
                     .maneuver_plan
                     .map(|plan| plan.core_plan().clone())
-                    .unwrap_or_else(ManeuverPlan::default);
+                    .unwrap_or_default();
                 SpacecraftComponentSpec::trajectory(
                     self.id.unwrap_or_else(|| "trajectory".to_string()),
                     plan,
@@ -145,23 +158,33 @@ pub struct SimulationSpacecraft {
     pub(crate) spacecraft: PySpacecraftSpec,
     pub(crate) state: PySpacecraftState,
     pub(crate) components: Vec<SimulationComponentSpec>,
+    /// JSON string of the frozen lane-dynamics DTO block, when this lane
+    /// carries truth dynamics. `None` yields a component-only lane.
+    pub(crate) dynamics: Option<String>,
+    /// Maneuver plan folded into the lane dynamics spec (only valid on a
+    /// scenario-derived dynamics model).
+    pub(crate) dynamics_maneuver_plan: Option<PyManeuverPlan>,
 }
 
 #[pymethods]
 impl SimulationSpacecraft {
     #[new]
-    #[pyo3(signature = (id, spacecraft, state, components))]
+    #[pyo3(signature = (id, spacecraft, state, components, dynamics = None, dynamics_maneuver_plan = None))]
     fn new(
         id: String,
         spacecraft: PySpacecraftSpec,
         state: PySpacecraftState,
         components: Vec<SimulationComponentSpec>,
+        dynamics: Option<String>,
+        dynamics_maneuver_plan: Option<PyManeuverPlan>,
     ) -> Self {
         Self {
             id,
             spacecraft,
             state,
             components,
+            dynamics,
+            dynamics_maneuver_plan,
         }
     }
 
@@ -185,8 +208,22 @@ impl SimulationSpacecraft {
         self.components.clone()
     }
 
+    #[getter]
+    fn dynamics(&self) -> Option<String> {
+        self.dynamics.clone()
+    }
+
+    #[getter]
+    fn dynamics_maneuver_plan(&self) -> Option<PyManeuverPlan> {
+        self.dynamics_maneuver_plan.clone()
+    }
+
     fn __repr__(&self) -> String {
-        format!("SimulationSpacecraft(id={})", self.id)
+        format!(
+            "SimulationSpacecraft(id={}, dynamics={})",
+            self.id,
+            self.dynamics.is_some()
+        )
     }
 }
 
@@ -198,11 +235,41 @@ impl SimulationSpacecraft {
             .map(SimulationComponentSpec::into_core)
             .collect::<PyResult<Vec<_>>>()?;
 
-        CoreSimulatedSpacecraft::new(
+        // Lower the dynamics block BEFORE constructing the core object:
+        // `CoreSimulatedSpacecraft` validates on construction, and a
+        // component-free lane is only valid once its dynamics is attached.
+        let dynamics = match self.dynamics {
+            None => {
+                if self.dynamics_maneuver_plan.is_some() {
+                    return Err(PyValueError::new_err(
+                        "dynamics_maneuver_plan requires dynamics=...; a lane without a \
+                         dynamics block has no truth propagation to execute the plan",
+                    ));
+                }
+                None
+            }
+            Some(dynamics_json) => {
+                let mut spec = lane_dynamics_from_json(&dynamics_json)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                if let Some(plan) = self.dynamics_maneuver_plan {
+                    if !spec.maneuver_plan.is_empty() {
+                        return Err(PyValueError::new_err(
+                            "lane dynamics maneuver plan supplied both in the dynamics JSON block \
+                             ('maneuvers') and via dynamics_maneuver_plan; provide it in exactly one place",
+                        ));
+                    }
+                    spec.maneuver_plan = plan.core_plan().clone();
+                }
+                Some(spec)
+            }
+        };
+
+        CoreSimulatedSpacecraft::new_with_dynamics(
             SimulatedObjectId::new(self.id).map_err(to_py_err)?,
             self.spacecraft.to_core()?,
             self.state.to_core()?,
             components,
+            dynamics,
         )
         .map_err(to_py_err)
     }
@@ -408,6 +475,199 @@ impl SimulationStateRecord {
     }
 }
 
+/// One kernel-authoritative object-state sample from the lane trace
+/// (K6: the `SimulationRun` trace is the ONLY consumer surface for
+/// authoritative absolute state).
+///
+/// Carries the typed [`PySpacecraftState`] plus the canonical flat state
+/// vector, precomputed once at marshal time.
+///
+/// FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
+/// body-to-inertial; translational km, km/s; rotational SI units
+/// (rad, rad/s, N*m*s); mass kg.
+#[pyclass(name = "SimulationObjectStateSample", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SimulationObjectStateSample {
+    sample_index: usize,
+    time_s: f64,
+    state: PySpacecraftState,
+    state_vector: Vec<f64>,
+}
+
+#[pymethods]
+impl SimulationObjectStateSample {
+    /// Monotone sample index on the lane control/output grid.
+    #[getter]
+    fn sample_index(&self) -> usize {
+        self.sample_index
+    }
+
+    /// Sample time in simulation-relative seconds on the anchored kernel
+    /// grid (`t_start + n * dt`, never accumulated) — the same time axis as
+    /// `trajectory.times`. The scenario epoch is NOT folded in; convert to
+    /// absolute epochs via the trajectory metadata epoch (`epoch_et`).
+    #[getter]
+    fn time_s(&self) -> f64 {
+        self.time_s
+    }
+
+    /// Typed spacecraft state at this sample.
+    #[getter]
+    fn state(&self) -> PySpacecraftState {
+        self.state.clone()
+    }
+
+    /// Flat canonical state vector as a plain Python list. Units frozen:
+    /// km, km/s, kg; scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
+    /// body-to-inertial; rad/s; N*m*s; rad.
+    #[getter]
+    fn state_vector(&self) -> Vec<f64> {
+        self.state_vector.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("sample_index", self.sample_index)?;
+        d.set_item("time_s", self.time_s)?;
+        d.set_item("state_vector", self.state_vector.clone())?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SimulationObjectStateSample(sample_index={}, time_s={})",
+            self.sample_index, self.time_s
+        )
+    }
+}
+
+impl SimulationObjectStateSample {
+    /// Marshal one core kernel trace sample. The core accessor hands out
+    /// references, so the typed state is cloned once here and the canonical
+    /// flat vector is precomputed from it.
+    fn from_core(sample: &CoreObjectStateSample) -> Self {
+        let state = sample.state.clone();
+        let state_vector = state.to_state_vector();
+        Self {
+            sample_index: sample.sample_index,
+            time_s: sample.time_s,
+            state: PySpacecraftState::from_core(state),
+            state_vector,
+        }
+    }
+}
+
+/// Layout descriptor for the flat object-state trace (K6): names the frozen
+/// block offsets of the canonical flat vector. A lane has a single truth
+/// writer, so every sample of one trace shares this layout.
+///
+/// Layout names mirror the frozen public state-layout name set of the
+/// spacecraft-state binding (`types/mission/spacecraft.rs`):
+/// `translational6`, `translational_mass7`, `variational42`,
+/// `hamiltonian6`, `rigid_body`, `arbitrary`.
+#[derive(Debug, Clone)]
+struct ObjectStateLayoutDescriptor {
+    name: &'static str,
+    dim: usize,
+    position_offset: Option<usize>,
+    velocity_offset: Option<usize>,
+    mass_index: Option<usize>,
+    quat_offset: Option<usize>,
+    omega_offset: Option<usize>,
+    wheel_offset: Option<usize>,
+    gimbal_offset: Option<usize>,
+    wheel_count: usize,
+    gimbal_count: usize,
+}
+
+impl ObjectStateLayoutDescriptor {
+    /// Base descriptor: every offset absent, wheel/gimbal counts zero.
+    fn offsets_none(name: &'static str, dim: usize) -> Self {
+        Self {
+            name,
+            dim,
+            position_offset: None,
+            velocity_offset: None,
+            mass_index: None,
+            quat_offset: None,
+            omega_offset: None,
+            wheel_offset: None,
+            gimbal_offset: None,
+            wheel_count: 0,
+            gimbal_count: 0,
+        }
+    }
+
+    /// Frozen offset table for the canonical flat vector emitted by
+    /// `SpacecraftState::to_state_vector`. `vector_len` is only consulted
+    /// for `Arbitrary` layouts, whose dimension is not layout-implied.
+    fn from_layout(layout: StateLayout, vector_len: usize) -> Self {
+        match layout {
+            StateLayout::Translational6 => Self {
+                position_offset: Some(0),
+                velocity_offset: Some(3),
+                ..Self::offsets_none("translational6", 6)
+            },
+            StateLayout::TranslationalMass7 => Self {
+                position_offset: Some(0),
+                velocity_offset: Some(3),
+                mass_index: Some(6),
+                ..Self::offsets_none("translational_mass7", 7)
+            },
+            // Canonical momenta live in the velocity block; the layout name
+            // disambiguates them from Cartesian velocity.
+            StateLayout::Hamiltonian6 => Self {
+                position_offset: Some(0),
+                velocity_offset: Some(3),
+                ..Self::offsets_none("hamiltonian6", 6)
+            },
+            // `to_state_vector` emits the 36 variational entries first, then
+            // the physical position/velocity blocks.
+            StateLayout::Variational42 => Self {
+                position_offset: Some(36),
+                velocity_offset: Some(39),
+                ..Self::offsets_none("variational42", 42)
+            },
+            StateLayout::RigidBody(layout) => {
+                let (position_offset, velocity_offset, mass_index) = if layout.coupled() {
+                    (Some(0), Some(3), layout.mass_index())
+                } else {
+                    (None, None, None)
+                };
+                Self {
+                    position_offset,
+                    velocity_offset,
+                    mass_index,
+                    quat_offset: Some(layout.quat_offset()),
+                    omega_offset: Some(layout.omega_offset()),
+                    wheel_offset: Some(layout.wheel_offset()),
+                    gimbal_offset: Some(layout.gimbal_offset()),
+                    wheel_count: layout.wheel_count(),
+                    gimbal_count: layout.gimbal_count(),
+                    ..Self::offsets_none("rigid_body", layout.dim())
+                }
+            }
+            StateLayout::Arbitrary => Self::offsets_none("arbitrary", vector_len),
+        }
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("name", self.name)?;
+        d.set_item("dim", self.dim)?;
+        d.set_item("position_offset", self.position_offset)?;
+        d.set_item("velocity_offset", self.velocity_offset)?;
+        d.set_item("mass_index", self.mass_index)?;
+        d.set_item("quat_offset", self.quat_offset)?;
+        d.set_item("omega_offset", self.omega_offset)?;
+        d.set_item("wheel_offset", self.wheel_offset)?;
+        d.set_item("gimbal_offset", self.gimbal_offset)?;
+        d.set_item("wheel_count", self.wheel_count)?;
+        d.set_item("gimbal_count", self.gimbal_count)?;
+        Ok(d)
+    }
+}
+
 #[pyclass(name = "SpacecraftSimulationResult", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SpacecraftSimulationResult {
@@ -420,6 +680,14 @@ pub struct SpacecraftSimulationResult {
     pub(crate) egm_cache_stats: Option<PyCacheStats>,
     state_records: Vec<SimulationStateRecord>,
     components: BTreeMap<String, SimulationComponentOutput>,
+    // K6 kernel trace surface: the authoritative object-state history of the
+    // lane, marshaled once in `from_core` (typed samples, anchored grid
+    // times, row-major flat matrix, and the shared layout descriptor).
+    object_state_samples: Vec<SimulationObjectStateSample>,
+    object_state_times_s: Vec<f64>,
+    object_state_flat: Vec<f64>,
+    object_state_dim: usize,
+    object_state_layout: Option<ObjectStateLayoutDescriptor>,
 }
 
 #[pymethods]
@@ -488,6 +756,54 @@ impl SpacecraftSimulationResult {
         self.state_records.clone()
     }
 
+    /// Kernel-authoritative object-state samples (K6 trace surface): typed
+    /// per-sample record access.
+    #[getter]
+    fn object_state_samples(&self) -> Vec<SimulationObjectStateSample> {
+        self.object_state_samples.clone()
+    }
+
+    /// Sample times for the object-state trace as a NumPy 1-D array, in
+    /// simulation-relative seconds on the anchored kernel grid
+    /// (`t_start + n * dt`, bit-exact) — the same time axis as
+    /// `trajectory.times`. The scenario epoch is NOT folded in; convert to
+    /// absolute epochs via the trajectory metadata epoch (`epoch_et`).
+    #[getter]
+    fn object_state_times_s<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.object_state_times_s.clone())
+    }
+
+    /// Object-state trace as an `(N, dim)` NumPy array (translational km,
+    /// km/s; scalar-first Hamilton quaternion; rotational SI); `(0, 0)`
+    /// when the trace has zero samples. Allocated on access.
+    #[getter]
+    fn object_state_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        // Zero samples yield dim 0 and an empty flat vector: a (0, 0) array.
+        let rows = self
+            .object_state_flat
+            .len()
+            .checked_div(self.object_state_dim)
+            .unwrap_or(0);
+        flat_to_pyarray2(
+            py,
+            self.object_state_flat.clone(),
+            rows,
+            self.object_state_dim,
+        )
+    }
+
+    /// Layout descriptor naming the flat-state block offsets (keys `name`,
+    /// `dim`, `position_offset`, `velocity_offset`, `mass_index`,
+    /// `quat_offset`, `omega_offset`, `wheel_offset`, `gimbal_offset`,
+    /// `wheel_count`, `gimbal_count`); `None` when there are no samples.
+    #[getter]
+    fn object_state_layout<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.object_state_layout
+            .as_ref()
+            .map(|layout| layout.to_dict(py))
+            .transpose()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let components = PyDict::new(py);
@@ -532,6 +848,16 @@ impl SpacecraftSimulationResult {
             state_records.append(record.to_dict(py)?)?;
         }
         d.set_item("state_records", state_records)?;
+        let object_state_samples = PyList::empty(py);
+        for sample in &self.object_state_samples {
+            object_state_samples.append(sample.to_dict(py)?)?;
+        }
+        d.set_item("object_state_samples", object_state_samples)?;
+        if let Some(layout) = &self.object_state_layout {
+            d.set_item("object_state_layout", layout.to_dict(py)?)?;
+        } else {
+            d.set_item("object_state_layout", py.None())?;
+        }
         Ok(d)
     }
 
@@ -549,6 +875,37 @@ impl SpacecraftSimulationResult {
 
 impl SpacecraftSimulationResult {
     fn from_core(run: &native_core::simulation::SpacecraftRun) -> PyResult<Self> {
+        let core_samples = run.object_state_samples();
+        let mut object_state_samples = Vec::with_capacity(core_samples.len());
+        let mut object_state_times_s = Vec::with_capacity(core_samples.len());
+        let mut object_state_flat = Vec::new();
+        let mut object_state_dim = 0usize;
+        let mut object_state_layout = None;
+        for sample in core_samples {
+            let py_sample = SimulationObjectStateSample::from_core(sample);
+            if object_state_layout.is_none() {
+                // A lane has a single truth writer, so every sample shares
+                // the layout (and flat length) of the first one.
+                object_state_dim = py_sample.state_vector.len();
+                object_state_layout = Some(ObjectStateLayoutDescriptor::from_layout(
+                    sample.state.state_layout(),
+                    object_state_dim,
+                ));
+            } else if py_sample.state_vector.len() != object_state_dim {
+                return Err(PyValueError::new_err(format!(
+                    "object-state trace for spacecraft '{}' is not rectangular: \
+                     sample_index {} has flat-state length {}, expected {}",
+                    run.id().as_str(),
+                    sample.sample_index,
+                    py_sample.state_vector.len(),
+                    object_state_dim,
+                )));
+            }
+            object_state_times_s.push(sample.time_s);
+            object_state_flat.extend_from_slice(&py_sample.state_vector);
+            object_state_samples.push(py_sample);
+        }
+
         let mut components = BTreeMap::new();
         for (id, output) in run.components() {
             let Some(payload) = convert_component_payload(output) else {
@@ -593,6 +950,11 @@ impl SpacecraftSimulationResult {
                 .map(SimulationStateRecord::from_core)
                 .collect(),
             components,
+            object_state_samples,
+            object_state_times_s,
+            object_state_flat,
+            object_state_dim,
+            object_state_layout,
         })
     }
 }
@@ -663,5 +1025,50 @@ impl SimulationRun {
             time_grid_s,
             spacecraft,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::dynamics::maneuvers::types::ManeuverPlan as CoreManeuverPlan;
+
+    use super::*;
+
+    #[test]
+    fn simulation_spacecraft_into_core_rejects_maneuver_plan_without_dynamics() {
+        Python::initialize();
+        let spacecraft =
+            PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None, None)
+                .expect("spacecraft spec should build");
+        let state = PySpacecraftState::from_parts(
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            "J2000".into(),
+            Some(0.0),
+            "translational6",
+            "physical_cartesian",
+            "ephemeris_time",
+        )
+        .expect("state should build");
+        let plan = CoreManeuverPlan::new(Vec::new())
+            .map(|validated| validated.into_inner())
+            .expect("empty plan should build");
+        let lane = SimulationSpacecraft {
+            id: "sat".into(),
+            spacecraft,
+            state,
+            components: Vec::new(),
+            dynamics: None,
+            dynamics_maneuver_plan: Some(PyManeuverPlan::from_core(&plan)),
+        };
+
+        let err = lane
+            .into_core()
+            .expect_err("dynamics_maneuver_plan without dynamics must be rejected, not dropped");
+
+        assert!(
+            err.to_string()
+                .contains("dynamics_maneuver_plan requires dynamics"),
+            "unexpected error: {err}"
+        );
     }
 }

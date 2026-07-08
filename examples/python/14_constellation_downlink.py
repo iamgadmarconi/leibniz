@@ -223,9 +223,4 @@ for sat_id, _raan, _arg_lat, _priority in SAT_GEOMETRY:
         f"    {sat_id:<10} contacts={len(contacts):<3} "
         f"contact_time={seconds:>8.0f} s  ideal_volume={volume_gbit:>7.3f} Gbit"
     )
-print(f"    {'min':>10} {np.min(fill_bits) / 1e6:>12.3f} {np.min(battery_wh):>13.2f} "
-      f"{str(bool(np.min(link_closed))):>12}")
-print(f"    {'max':>10} {np.max(fill_bits) / 1e6:>12.3f} {np.max(battery_wh):>13.2f} "
-      f"{str(bool(np.max(link_closed))):>12}")
-
 print("\nDone.")

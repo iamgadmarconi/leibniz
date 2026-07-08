@@ -287,6 +287,64 @@ pub fn hermite_resample_matrix(
     out
 }
 
+/// Resample a trajectory matrix using cubic Hermite interpolation, emitting
+/// the interpolant's first time derivative alongside the states.
+///
+/// Same layout and bracketing conventions as [`hermite_resample_matrix`];
+/// returns `(states_flat, derivatives_flat)`, both `n_target * dim` row-major.
+/// At target times that coincide with source knots the emitted rows reproduce
+/// the stored state AND derivative rows exactly (the cubic Hermite interpolant
+/// matches both endpoint values and endpoint derivatives), so resampling onto
+/// a superset-consistent grid loses no derivative information.
+pub fn hermite_resample_matrix_with_derivatives(
+    source_times: &[f64],
+    source_flat: &[f64],
+    source_derivatives_flat: &[f64],
+    dim: usize,
+    target_times: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let n_src = source_times.len();
+    let n_tgt = target_times.len();
+    if n_src == 0
+        || dim == 0
+        || source_flat.len() < n_src * dim
+        || source_derivatives_flat.len() < n_src * dim
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    let brackets = precompute_brackets(source_times, target_times);
+    let mut states = Vec::with_capacity(n_tgt * dim);
+    let mut derivatives = Vec::with_capacity(n_tgt * dim);
+
+    for &(lo, s) in &brackets {
+        let hi = (lo + 1).min(n_src - 1);
+        let dt = source_times[hi] - source_times[lo];
+
+        if dt == 0.0 {
+            // Degenerate segment — copy the lo state and derivative rows.
+            for j in 0..dim {
+                states.push(source_flat[lo * dim + j]);
+                derivatives.push(source_derivatives_flat[lo * dim + j]);
+            }
+            continue;
+        }
+
+        let (h00, h10, h01, h11) = hermite_basis(s);
+        let (dh00, dh10, dh01, dh11) = hermite_basis_derivative(s);
+        for j in 0..dim {
+            let y0 = source_flat[lo * dim + j];
+            let y1 = source_flat[hi * dim + j];
+            let dy0 = source_derivatives_flat[lo * dim + j];
+            let dy1 = source_derivatives_flat[hi * dim + j];
+            states.push(h00 * y0 + h10 * dy0 * dt + h01 * y1 + h11 * dy1 * dt);
+            // d/dt = (d/ds) / dt of the same interpolant.
+            derivatives.push((dh00 * y0 + dh01 * y1) / dt + dh10 * dy0 + dh11 * dy1);
+        }
+    }
+    (states, derivatives)
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -404,6 +462,66 @@ mod tests {
             assert!(
                 (val - expected).abs() < 1e-12,
                 "t={t}: expected {expected}, got {val} (point {i})"
+            );
+        }
+    }
+
+    #[test]
+    fn hermite_resample_with_derivatives_reproduces_knot_rows_exactly() {
+        // Resampling AT the source knots must copy both the state and the
+        // derivative rows exactly (this is what makes the run-surface
+        // grid resample lossless when the grid times are stitched knots).
+        let times = vec![0.0, 1.5, 4.0];
+        let states = vec![10.0, -2.0, 20.0, 3.5, 30.0, 0.25]; // dim=2
+        let derivs = vec![5.0, 1.0, -4.0, 2.0, 7.0, -0.5];
+        let (s, d) = hermite_resample_matrix_with_derivatives(&times, &states, &derivs, 2, &times);
+        assert_eq!(s.len(), 6);
+        assert_eq!(d.len(), 6);
+        for i in 0..6 {
+            assert!(
+                (s[i] - states[i]).abs() < 1e-14,
+                "state {i}: expected {}, got {}",
+                states[i],
+                s[i]
+            );
+            assert!(
+                (d[i] - derivs[i]).abs() < 1e-14,
+                "derivative {i}: expected {}, got {}",
+                derivs[i],
+                d[i]
+            );
+        }
+    }
+
+    #[test]
+    fn hermite_resample_with_derivatives_states_match_stateonly_resample() {
+        // The state block must be bit-compatible with the existing
+        // state-only resample (same interpolant, same bracketing).
+        let times: Vec<f64> = vec![0.0, 1.0, 2.0, 3.5];
+        let states: Vec<f64> = times.iter().map(|&t| (0.7 * t).sin()).collect();
+        let derivs: Vec<f64> = times.iter().map(|&t| 0.7 * (0.7 * t).cos()).collect();
+        let targets = vec![0.1, 0.9, 1.3, 2.2, 3.4];
+        let (s, _) =
+            hermite_resample_matrix_with_derivatives(&times, &states, &derivs, 1, &targets);
+        let s_only = hermite_resample_matrix(&times, &states, &derivs, 1, &targets);
+        assert_eq!(s, s_only, "state blocks must agree exactly");
+    }
+
+    #[test]
+    fn hermite_resample_with_derivatives_cubic_derivative_exact() {
+        // f(t) = t^3: the interpolant is exact, so the emitted derivative
+        // rows must be f'(t) = 3 t^2 at every off-knot target.
+        let times = vec![0.0, 1.0, 2.0];
+        let states: Vec<f64> = times.iter().map(|&t| t * t * t).collect();
+        let derivs: Vec<f64> = times.iter().map(|&t| 3.0 * t * t).collect();
+        let targets = vec![0.25, 0.5, 0.75, 1.25, 1.5, 1.75];
+        let (_, d) =
+            hermite_resample_matrix_with_derivatives(&times, &states, &derivs, 1, &targets);
+        for (i, (&t, &val)) in targets.iter().zip(d.iter()).enumerate() {
+            let expected = 3.0 * t * t;
+            assert!(
+                (val - expected).abs() < 1e-12,
+                "t={t}: expected derivative {expected}, got {val} (point {i})"
             );
         }
     }

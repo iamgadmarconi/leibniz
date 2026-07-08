@@ -5,6 +5,24 @@
 //! negative), RCS finite-burn trajectory dispersion under attitude error,
 //! budget accounting with finite burns, the noisy-nav closed loop, the
 //! M9 default-compatibility guard, and the M10 request validation gates.
+//!
+//! K4 CUTOVER DELTA RECORD (vs pre-K4 baseline f1b7b3d3): after moving the
+//! RPO chaser truth onto the lane dynamics runtime and re-arming safety
+//! events on the propagation EventDispatcher, this file was left
+//! byte-untouched and every pin passed unchanged — i.e. |Δt_violation_s| = 0
+//! and |Δtotal_dv| = 0 at pin resolution for the KOZ-terminate,
+//! rate-envelope, passive-screen, Impulsive, and RcsFinite cases. The
+//! envelope/screen exit epochs are bit-pinned to the CONTROL_DT_S tick grid
+//! (tick-boundary policy dispatch is grid-exact by construction); the
+//! KOZ-terminate case pins the refined epoch via the 1e-5 km sphere-range
+//! invariant (|range - KOZ_RADIUS_KM| < 1e-5 km at t_violation_s), not an
+//! absolute epoch, and the armed-event refinement under the frozen
+//! SAFETY_EVENT_XTOL_S/GTOL options satisfies it identically.
+//!
+//! K5 NOTE: the fixture moved the chaser truth seeds (initial quaternion,
+//! body rate, wheel momenta, mass) and the truth-segment integrator verbatim
+//! from the deleted FSW-request fields onto the harness `RpoHarnessTruth`
+//! struct with zero numeric change; every K4 pin above holds unchanged.
 
 use native_core::{
     adcs::{
@@ -31,7 +49,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_rpo_component;
+use simulation_component_harness::{RpoHarnessTruth, default_truth_integrator, run_rpo_component};
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 6778.0;
@@ -114,10 +132,6 @@ fn chaser() -> RpoChaserConfig {
         },
         r0_lvlh_km: START_LVLH_KM,
         v0_lvlh_km_s: [0.0; 3],
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
-        mass0_kg: None,
         estimator: EstimatorConfig::PerfectNav,
         sensors: SensorSuiteSpec::default(),
         environment: AocsEnvironmentSpec::default(),
@@ -168,7 +182,8 @@ fn chaser_with_rcs() -> RpoChaserConfig {
     let mut config = chaser();
     config.rigid_body.layout =
         RigidBodyLayout::new(true, true, 3, 0).expect("mass-extended layout builds");
-    config.mass0_kg = Some(100.0);
+    // K5: the 100 kg initial-mass truth seed moved onto the harness truth
+    // (see `rcs_truth`).
     config
         .rigid_body
         .actuators
@@ -276,8 +291,30 @@ fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoComponentRunReque
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count,
-        integrator: RpoComponentRunRequest::default_integrator(),
         seed: SEED,
+    }
+}
+
+/// The shared M10 chaser lane truth: the K5-relocated initial-state seeds
+/// and truth-segment integrator (values moved verbatim from the chaser
+/// config / request).
+fn rpo_truth() -> RpoHarnessTruth {
+    RpoHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        mass0_kg: None,
+        integrator: default_truth_integrator(),
+    }
+}
+
+/// Truth for the RCS-carrying chaser variants (`chaser_with_rcs` /
+/// `chaser_with_com_rcs`): live 100 kg mass state (K5: moved verbatim from
+/// the deleted chaser initial-mass seed).
+fn rcs_truth() -> RpoHarnessTruth {
+    RpoHarnessTruth {
+        mass0_kg: Some(100.0),
+        ..rpo_truth()
     }
 }
 
@@ -300,6 +337,73 @@ fn validate_response(response: &RpoComponentRunResponse) {
 
 fn assert_bits_eq(a: f64, b: f64, label: &str) {
     assert_eq!(a.to_bits(), b.to_bits(), "{label}: {a} vs {b}");
+}
+
+fn assert_scalar_series_bits(a: &[f64], b: &[f64], label: &str) {
+    assert_eq!(a.len(), b.len(), "{label} length");
+    for (index, (x, y)) in a.iter().zip(b).enumerate() {
+        assert_bits_eq(*x, *y, &format!("{label}[{index}]"));
+    }
+}
+
+fn assert_vec3_series_bits(a: &[[f64; 3]], b: &[[f64; 3]], label: &str) {
+    assert_eq!(a.len(), b.len(), "{label} length");
+    for (index, (x, y)) in a.iter().zip(b).enumerate() {
+        for axis in 0..3 {
+            assert_bits_eq(x[axis], y[axis], &format!("{label}[{index}][{axis}]"));
+        }
+    }
+}
+
+/// K6: the authoritative terminal state (`final_chaser_state_flat`) was
+/// removed from the component payload (frozen convention 7 — no component
+/// payload carries authoritative absolute state). Replay determinism is
+/// pinned bit-identically (`f64::to_bits`, tolerance 0) on the full derived
+/// LVLH + inertial nav telemetry series instead; the authoritative terminal
+/// state itself is pinned at the kernel-trace level by
+/// `unified_engine_refactor.rs` (owned by another package).
+fn assert_derived_telemetry_series_bits(
+    first: &RpoComponentRunResponse,
+    second: &RpoComponentRunResponse,
+    label: &str,
+) {
+    let (a, b) = (&first.telemetry, &second.telemetry);
+    assert_scalar_series_bits(&a.times_s, &b.times_s, &format!("{label} times_s"));
+    assert_vec3_series_bits(
+        &a.rel_position_lvlh_km,
+        &b.rel_position_lvlh_km,
+        &format!("{label} rel_position_lvlh_km"),
+    );
+    assert_vec3_series_bits(
+        &a.rel_velocity_lvlh_km_s,
+        &b.rel_velocity_lvlh_km_s,
+        &format!("{label} rel_velocity_lvlh_km_s"),
+    );
+    assert_vec3_series_bits(
+        &a.chaser_r_i_km,
+        &b.chaser_r_i_km,
+        &format!("{label} chaser_r_i_km"),
+    );
+    assert_vec3_series_bits(
+        &a.chaser_v_i_km_s,
+        &b.chaser_v_i_km_s,
+        &format!("{label} chaser_v_i_km_s"),
+    );
+    assert_vec3_series_bits(
+        &a.target_r_i_km,
+        &b.target_r_i_km,
+        &format!("{label} target_r_i_km"),
+    );
+    assert_vec3_series_bits(
+        &a.target_v_i_km_s,
+        &b.target_v_i_km_s,
+        &format!("{label} target_v_i_km_s"),
+    );
+    assert_bits_eq(
+        first.t_final_s,
+        second.t_final_s,
+        &format!("{label} t_final_s"),
+    );
 }
 
 /// Truth relative LVLH position from the recorded inertial channels
@@ -330,7 +434,8 @@ fn koz_terminate_refines_the_violation_epoch() {
     let span_end_s = tick_count as f64 * CONTROL_DT_S;
     let mut terminate_request = request(vec![approach_phase()], tick_count);
     terminate_request.safety.conditions = vec![koz_sphere(ViolationPolicy::Terminate)];
-    let response = run_rpo_component(terminate_request).expect("terminate run succeeds");
+    let response =
+        run_rpo_component(terminate_request, rpo_truth()).expect("terminate run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -398,7 +503,7 @@ fn abort_policy_koz_violation_retreats_and_exits_the_zone() {
         abort_phase_index: Some(1),
     };
     abort_request.safety.conditions = vec![koz_sphere(ViolationPolicy::Abort)];
-    let response = run_rpo_component(abort_request).expect("abort run succeeds");
+    let response = run_rpo_component(abort_request, rpo_truth()).expect("abort run succeeds");
     validate_response(&response);
 
     // The abort transition names the safety condition.
@@ -507,7 +612,7 @@ fn passive_abort_screen_prevents_the_koz_entry() {
             policy: ViolationPolicy::Abort,
         }),
     };
-    let response = run_rpo_component(screen_request).expect("screen run succeeds");
+    let response = run_rpo_component(screen_request, rpo_truth()).expect("screen run succeeds");
     validate_response(&response);
 
     // The screen margin channel is present and goes nonpositive.
@@ -620,8 +725,11 @@ fn generous_criteria() -> CaptureCriteria {
 #[test]
 fn capture_completes_after_the_hold_time() {
     let tick_count = 20;
-    let response = run_rpo_component(docking_request(tick_count, generous_criteria()))
-        .expect("capture run succeeds");
+    let response = run_rpo_component(
+        docking_request(tick_count, generous_criteria()),
+        rpo_truth(),
+    )
+    .expect("capture run succeeds");
     validate_response(&response);
 
     let t_capture_s = match &response.outcome {
@@ -683,8 +791,8 @@ fn unachievable_relative_rate_prevents_capture() {
     let tick_count = 20;
     let mut criteria = generous_criteria();
     criteria.max_relative_rate_rad_s = 1e-12;
-    let response =
-        run_rpo_component(docking_request(tick_count, criteria)).expect("no-capture run succeeds");
+    let response = run_rpo_component(docking_request(tick_count, criteria), rpo_truth())
+        .expect("no-capture run succeeds");
     validate_response(&response);
 
     assert!(
@@ -714,7 +822,7 @@ fn unachievable_relative_rate_prevents_capture() {
 fn dispersion_request(
     omega0_b_rad_s: [f64; 3],
     burn_model: RpoBurnModelConfig,
-) -> RpoComponentRunRequest {
+) -> (RpoComponentRunRequest, RpoHarnessTruth) {
     let mut dispersion_request = request(
         vec![RpoPhaseSpec {
             name: "hop".to_string(),
@@ -734,9 +842,12 @@ fn dispersion_request(
     );
     dispersion_request.chaser = chaser_with_rcs();
     dispersion_request.chaser.r0_lvlh_km = [0.0, -0.5, 0.0];
-    dispersion_request.chaser.omega0_b_rad_s = omega0_b_rad_s;
     dispersion_request.burn_model = burn_model;
-    dispersion_request
+    let truth = RpoHarnessTruth {
+        omega0_b_rad_s,
+        ..rcs_truth()
+    };
+    (dispersion_request, truth)
 }
 
 #[test]
@@ -746,8 +857,9 @@ fn attitude_error_corrupts_rcs_finite_burns() {
         direction_tolerance_rad: 0.5,
     };
     let run = |omega0: [f64; 3], model: RpoBurnModelConfig| -> RpoComponentRunResponse {
+        let (dispersion_request, truth) = dispersion_request(omega0, model);
         let response =
-            run_rpo_component(dispersion_request(omega0, model)).expect("dispersion run succeeds");
+            run_rpo_component(dispersion_request, truth).expect("dispersion run succeeds");
         validate_response(&response);
         response
     };
@@ -756,21 +868,13 @@ fn attitude_error_corrupts_rcs_finite_burns() {
     let base_rcs = run([0.0; 3], rcs_model.clone());
     let tumble_rcs = run(tumble, rcs_model.clone());
 
-    // Bit-identical replay of each RcsFinite run individually.
+    // Bit-identical replay of each RcsFinite run individually. K6 removed
+    // the authoritative terminal state from the payload; the replay pin
+    // moved onto the full derived LVLH + inertial telemetry series (see
+    // `assert_derived_telemetry_series_bits`).
     for (omega0, reference) in [([0.0; 3], &base_rcs), (tumble, &tumble_rcs)] {
         let replay = run(omega0, rcs_model.clone());
-        assert_eq!(
-            replay.final_chaser_state_flat.len(),
-            reference.final_chaser_state_flat.len(),
-        );
-        for (index, (a, b)) in replay
-            .final_chaser_state_flat
-            .iter()
-            .zip(&reference.final_chaser_state_flat)
-            .enumerate()
-        {
-            assert_bits_eq(*a, *b, &format!("replay final state [{index}]"));
-        }
+        assert_derived_telemetry_series_bits(&replay, reference, "replay");
     }
 
     // The RcsFinite ledger holds finite-kind entries with positive
@@ -831,7 +935,7 @@ fn finite_burn_budget_aborts_with_the_m9_outcome() {
         dv_budget_km_s: Some(1e-4),
         abort_phase_index: None,
     };
-    let response = run_rpo_component(budget_request).expect("budget run succeeds");
+    let response = run_rpo_component(budget_request, rcs_truth()).expect("budget run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -877,7 +981,7 @@ fn rcs_finite_velocity_setpoint_defers_to_the_active_burn() {
         dv_budget_km_s: Some(6.0e-3),
         abort_phase_index: None,
     };
-    let response = run_rpo_component(setpoint_request).expect("setpoint run succeeds");
+    let response = run_rpo_component(setpoint_request, rcs_truth()).expect("setpoint run succeeds");
     validate_response(&response);
 
     // No spurious budget abort: the retreat exits its range rule.
@@ -950,7 +1054,6 @@ fn safety_abort_cancels_the_active_finite_burn() {
     };
     let mut abort_request = request(vec![hot_approach, coast_abort], 120);
     abort_request.chaser = chaser_with_com_rcs();
-    abort_request.chaser.mass0_kg = Some(500.0);
     abort_request.burn_model = RpoBurnModelConfig::RcsFinite {
         max_burn_ticks: 10_000,
         direction_tolerance_rad: 0.5,
@@ -963,7 +1066,12 @@ fn safety_abort_cancels_the_active_finite_burn() {
         shape: KeepOutZoneShape::Sphere { radius_km: 1.98 },
         policy: ViolationPolicy::Abort,
     }];
-    let response = run_rpo_component(abort_request).expect("abort run succeeds");
+    // K5: the 500 kg initial-mass truth seed moved onto the harness truth.
+    let truth = RpoHarnessTruth {
+        mass0_kg: Some(500.0),
+        ..rpo_truth()
+    };
+    let response = run_rpo_component(abort_request, truth).expect("abort run succeeds");
     validate_response(&response);
 
     // The abort routed into the Coast abort phase WHILE the first finite
@@ -1042,7 +1150,7 @@ fn burn_induced_envelope_violation_detects_at_the_next_boundary() {
         knots: vec![(0.01, 2.0e-3), (10.0, 2.0e-3)],
         policy: ViolationPolicy::Terminate,
     }];
-    let response = run_rpo_component(envelope_request).expect("envelope run succeeds");
+    let response = run_rpo_component(envelope_request, rpo_truth()).expect("envelope run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -1132,7 +1240,7 @@ fn terminate_screen_crossing_fires_despite_a_same_tick_boundary_abort() {
             policy: ViolationPolicy::Terminate,
         }),
     };
-    let response = run_rpo_component(screen_request).expect("screen run succeeds");
+    let response = run_rpo_component(screen_request, rpo_truth()).expect("screen run succeeds");
     validate_response(&response);
 
     // The Terminate screen wins the tick: the run stops at the tick-1
@@ -1219,7 +1327,7 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
         noisy_request
     };
 
-    let first = run_rpo_component(noisy_request()).expect("noisy run succeeds");
+    let first = run_rpo_component(noisy_request(), rpo_truth()).expect("noisy run succeeds");
     validate_response(&first);
     assert_eq!(
         first.outcome,
@@ -1248,21 +1356,13 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
     );
 
     // Bit-identical replay.
-    let second = run_rpo_component(noisy_request()).expect("replay succeeds");
+    let second = run_rpo_component(noisy_request(), rpo_truth()).expect("replay succeeds");
     assert_eq!(first.outcome, second.outcome, "replayed outcome");
     assert_bits_eq(first.t_final_s, second.t_final_s, "replayed t_final");
-    assert_eq!(
-        first.final_chaser_state_flat.len(),
-        second.final_chaser_state_flat.len(),
-    );
-    for (index, (a, b)) in first
-        .final_chaser_state_flat
-        .iter()
-        .zip(&second.final_chaser_state_flat)
-        .enumerate()
-    {
-        assert_bits_eq(*a, *b, &format!("replayed final state [{index}]"));
-    }
+    // K6 removed the authoritative terminal state from the payload; the
+    // replay pin moved onto the full derived LVLH + inertial telemetry
+    // series (see `assert_derived_telemetry_series_bits`).
+    assert_derived_telemetry_series_bits(&first, &second, "replayed");
     for (index, (a, b)) in first
         .telemetry
         .rel_position_lvlh_km
@@ -1287,8 +1387,8 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
 
 #[test]
 fn m9_defaults_leave_every_m10_surface_empty() {
-    let response =
-        run_rpo_component(request(vec![approach_phase()], 25)).expect("default run succeeds");
+    let response = run_rpo_component(request(vec![approach_phase()], 25), rpo_truth())
+        .expect("default run succeeds");
     validate_response(&response);
 
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);

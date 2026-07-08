@@ -19,14 +19,16 @@ controller, the batch sweep runner, the controller-override seam, the
 `simulate-adcs` transport, the Python bindings, and the `leibniz.api.adcs`
 facade. Module map:
 
-- `simulation/` — validated request (M6 adds `slew`, `cmg_allocator`,
-  `momentum_manager`, and `coupled` fields), `AocsSimulationService`
-  (validate → prepare → run, mirroring `PropagationService`; M6 adds the
-  coupled truth path and the composite allocator chain), crate-private
-  telemetry recorder (M6 folds live desat events in), and
-  `nav_telemetry.rs` (`NavTelemetry` + crate-private recorder). The run
-  loop evaluates each control tick's truth segment on the interior gyro
-  sub-grid and records one navigation row per tick
+- `simulation/` — validated FSW-only request (M6 added `slew`,
+  `cmg_allocator`, `momentum_manager`; K5 deleted the truth seeds and the
+  `coupled` block), the K3 pure-FSW pair `AocsComponentCompiler` +
+  `AocsFswRuntime` (which replaced the deleted `AocsSimulationService`
+  validate → prepare → run split; M6's composite allocator chain
+  survives, the coupled truth path moved to the lane dynamics),
+  crate-private telemetry recorder (M6 folds live desat events in), and
+  `nav_telemetry.rs` (`NavTelemetry` + crate-private recorder). The
+  runtime senses each control tick's kernel-committed dense interval on
+  the interior gyro sub-grid and records one navigation row per tick
 - `pipeline.rs` — `FswPipeline`: one control tick in the frozen order
   sense → estimate → guide → control → MOMENTUM → allocate (M6 inserts the
   momentum stage, skipped bit-identically when no momentum manager is
@@ -97,7 +99,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   kg·m², A·m², T); translational km, km/s. Conversions only at named,
   documented points (the LVLH rate `ω = (r × v)/(r · r)` with r in km and
   v in km/s is rad/s exactly — a named NO-conversion point,
-  `native/core/src/adcs/guidance/modes.rs:130`).
+  `native/core/src/adcs/guidance/modes.rs:163`).
 - **Tick order**: sense → estimate → guide → control → MOMENTUM → allocate
   (`FswPipeline::tick`, `native/core/src/adcs/pipeline.rs:354`; the M6
   momentum stage is skipped bit-identically when no momentum manager is
@@ -133,7 +135,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   stream. The bit-frozen optimization RNG is never touched.
 - **LVLH attitude convention**: desired body axes coincide with the RSW
   triad — body x along R̂ (radial out), body y along Ŝ (along-track), body z
-  along Ŵ (orbit normal) (`native/core/src/adcs/guidance/modes.rs:84`).
+  along Ŵ (orbit normal) (`native/core/src/adcs/guidance/modes.rs:117`).
 - **Layering**: `adcs` depends on `mission`, `dynamics`, `environment`, and
   `math` — never the reverse (per `.agents/architecture/rules.md`).
 - **No serde / no PyO3**: transport stays in `native/config` and
@@ -358,18 +360,36 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   (consumed by CONTROL, MOMENTUM, and ALLOCATE), and `sun_direction_i` from
   `AocsEnvironment::sun_direction_i` populates `GuidanceContext`
   (`native/core/src/adcs/pipeline.rs:426`-`:443`).
-- **Coupled truth (M6)**: `request.coupled` is `Some(CoupledTruthConfig)`
-  exactly when `rigid_body.layout` is coupled; `coupled.mass0_kg` is `Some`
-  exactly when the layout carries a mass state; an RCS suite under coupled
-  truth requires `has_mass` (the truth constructor enforces the same rule).
-  The service wraps a two-body `ModelFactory` base — promoted through the
-  single `align_state_layout` seam for mass-carrying layouts — with
-  `build_coupled_rigid_body`, and `decode_truth` reads r, v from the
-  leading translational block instead of a reference orbit. FROZEN: initial
-  CMG gimbal angles are ZEROS — the request deliberately carries no
-  initial-gimbal field
-  (`native/core/src/adcs/simulation/service.rs:195`-`:208`, `:318`-`:336`,
-  `:570`).
+- **Coupled truth (M6; request surface DELETED by K5)**: pre-K5 the request
+  carried `coupled: Some(CoupledTruthConfig)` exactly when
+  `rigid_body.layout` was coupled (`coupled.mass0_kg` `Some` exactly when
+  the layout carried a mass state). K5 deleted `CoupledTruthConfig` with
+  the truth seeds — coupled truth initial state lives on the lane's
+  `SpacecraftState` and truth integration on the lane dynamics component;
+  `decode_truth` reads r, v from the leading translational block instead
+  of a reference orbit. Still current: an RCS suite under coupled truth
+  requires `has_mass` (the truth constructor enforces the same rule), and
+  FROZEN: initial CMG gimbal angles are ZEROS — the spacecraft-derived
+  compile gates reject non-zero initial gimbal angles
+  (`native/core/src/simulation/adcs.rs`).
+- **Authoritative-state echoes (response surface DELETED by K6)**: pre-K6
+  the response's `final_state_flat` repeated the FULL terminal object state
+  (translational r/v, optional mass, then the attitude block) and
+  `AdcsComponent::tick` re-published the per-tick authoritative object
+  state as a component-state sample on `StateChannel::Attitude`. K6 deleted
+  both (frozen convention 7 — the trace is the only consumer surface): the
+  per-tick echo is GONE (`StateChannel::Attitude` carries FSW-derived
+  telemetry only), and the terminal convenience is renamed
+  `final_attitude_flat` — the attitude-only trailing
+  `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` slice of the terminal
+  authoritative object state (bit-identical suffix; length
+  `7 + wheel_count + gimbal_count`; DECIDED). Authoritative absolute state
+  is read from the kernel trace instead:
+  `SpacecraftRun::object_state_samples()` (Python
+  `SpacecraftSimulationResult.object_state_samples` plus the
+  `object_state_array` / `object_state_times_s` / `object_state_layout`
+  views). Pinned by `native/core/tests/unified_engine_refactor.rs` and
+  `native/core/tests/adcs_closed_loop_m6.rs`.
 
 ## Native Core
 
@@ -377,11 +397,15 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 
 - `native/core/src/adcs/mod.rs` — module home, frozen-convention doc header,
   explicit `pub use` re-export lists
-- `native/core/src/adcs/simulation/request.rs` — `AocsSimulationRequest` +
-  `EstimatorConfig` + M6 `CoupledTruthConfig` (validated executable input)
-- `native/core/src/adcs/simulation/service.rs` — `AocsSimulationService`
-  prepare/run split, coupled/attitude-only truth builds, allocator-chain
-  assembly, `HeldCommands` source, interior gyro sub-grid `t_eval`,
+- `native/core/src/adcs/simulation/request.rs` — `AocsComponentRunRequest`
+  (K3 rename of `AocsSimulationRequest`) + `EstimatorConfig` — validated
+  FSW-ONLY input. K5 deleted the truth seeds (`q0_bi`, `omega0_b_rad_s`,
+  `wheel_momenta0_nms`), the M6 `CoupledTruthConfig`, and the
+  truth-segment integrator (`default_integrator` is GONE): truth initial
+  state and truth integration are lane properties
+- `native/core/src/adcs/simulation/service.rs` — `AocsComponentCompiler`
+  prepare + `AocsFswRuntime` (pure FSW strategy reading kernel truth),
+  allocator-chain assembly, interior gyro sub-grid `t_eval`,
   per-tick navigation recording, segment-handoff renormalization
 - `native/core/src/adcs/simulation/telemetry.rs` — crate-private
   `AocsTelemetryRecorder` emitting the frozen `AdcsTelemetryView` (M6 folds
@@ -421,12 +445,12 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `AocsSimulationRequest` | `native/core/src/adcs/simulation/request.rs:50` | Validated executable input: `RigidBodySpec`, initial q/ω/wheel momenta, tick grid, estimator/sensor/environment/guidance/controller/allocator configs, integrator, master seed; M6 adds `slew` (`:84`), `cmg_allocator` (`:89`), `momentum_manager` (`:94`), `coupled` (`:99`) |
-| `CoupledTruthConfig` | `native/core/src/adcs/simulation/request.rs:110` | M6 coupled truth: two-body `mu_km3_s2`, initial `r0_km`/`v0_km_s`, optional `mass0_kg` (Some exactly when the layout carries a mass state) |
-| `EstimatorConfig` | `native/core/src/adcs/simulation/request.rs:175` | Estimator selection enum (`PerfectNav`, `Mekf(MekfConfig)`) — deliberately NOT a `Default` (explicit-never-default) |
-| `AocsSimulationResponse` | `native/core/src/adcs/simulation/service.rs:90` | Recorded `AdcsTelemetryView` + final flat truth state + final time + seed + `NavTelemetry` (`nav` field, `:103`) |
-| `PreparedAocsSimulation` | `native/core/src/adcs/simulation/service.rs:130` | Compiled simulation: concrete `RigidBodyDynamics` truth (attitude-only or coupled) + assembled `FswPipeline` + interior gyro multiplicity (fields crate-internal) |
-| `AocsSimulationService` | `native/core/src/adcs/simulation/service.rs:163` | Orchestration boundary (unit struct, `run_observed("adcs.simulate", ...)`) |
+| `AocsComponentRunRequest` | `native/core/src/adcs/simulation/request.rs:54` | Validated FSW-ONLY executable input (K3 rename of `AocsSimulationRequest`): `RigidBodySpec` plant knowledge, tick grid (`t_start_s`, `control_dt_s`, `tick_count`), estimator/sensor/environment/guidance/controller/allocator configs, `slew`, `cmg_allocator`, `momentum_manager`, master seed. K5 deleted the truth seeds (`q0_bi`, `omega0_b_rad_s`, `wheel_momenta0_nms`), the M6 `CoupledTruthConfig`, and the truth-segment integrator — truth initial state lives on `SpacecraftState` and truth integration on the lane (`LaneDynamicsSpec` + simulation-level `PropagationOptions`; assess-payload exposes it at `/spec/simulate/integrator`) |
+| `EstimatorConfig` | `native/core/src/adcs/simulation/request.rs:101` | Estimator selection enum (`PerfectNav`, `Mekf(MekfConfig)`) — deliberately NOT a `Default` (explicit-never-default) |
+| `AocsComponentRunResponse` | `native/core/src/adcs/simulation/service.rs:97` | Recorded `AdcsTelemetryView` + `final_attitude_flat` (K6: attitude-only terminal convenience block — the trailing `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` slice of the terminal authoritative object state; the former `final_state_flat` full-truth field is deleted) + final time + seed + `NavTelemetry` (`nav` field). Carries NO authoritative absolute state (frozen convention 7) |
+| `PreparedAocsComponentRun` | `native/core/src/adcs/simulation/service.rs:128` | Prepared (compiled) component run — K3 pure FSW: assembled `FswPipeline`, rigid-body layout, the attitude-only decode context (`reference_orbit`, `None` for coupled layouts), tick grid, interior gyro multiplicity, seed (fields crate-internal). Replaced the K3-deleted `PreparedAocsSimulation`, which still owned concrete `RigidBodyDynamics` truth |
+| `AocsFswRuntime` | `native/core/src/adcs/simulation/service.rs:157` | Kernel-owned execution state for one prepared AOCS component (K3 pure-FSW strategy): reads kernel truth (`ObjectState` + latest dense `TrajectoryInterval`) per tick, runs the pipeline, stages actuator commands + telemetry. Replaced the K3-deleted `AocsSimulationService` orchestration boundary (there is no standalone ADCS run anymore — the unified kernel drives the runtime through `AdcsComponent`) |
+| `AocsComponentCompiler` | `native/core/src/adcs/simulation/service.rs:384` | Compile boundary (unit struct): `prepare(Validated<AocsComponentRunRequest>)` assembles the pipeline + allocator chain into a `PreparedAocsComponentRun` |
 | `FswPipeline` | `native/core/src/adcs/pipeline.rs:187` | The one FSW pipeline: sensor channels (each with its named noise substream + derived cadence), estimator, mode manager, controller, optional momentum manager (`:202`), allocator, environment, tick index |
 | `FswTickOutput` | `native/core/src/adcs/pipeline.rs:48` | Everything one tick produced: nav state, reference, active mode id, commanded torque (post-momentum), allocation, optional transition record, dropouts, update records; M6 adds `desat_events` (`:69`) and `desat_active` (`:72`) |
 | `AttitudeTruth` | `native/core/src/adcs/estimation/mod.rs:28` | Per-tick (or sub-sample) truth snapshot handed across the truth/FSW seam (q_bi, ω, wheel momenta, M6 gimbal angles, r/v km) — FSW never reads raw state offsets; only the CMG allocator consumes the gimbal channel (via `AllocationFeedback`), estimators never read it |
@@ -455,25 +479,25 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `SensorSuiteSpec` | `native/core/src/adcs/sensors/suite.rs:39` | Declarative onboard sensor suite; `Default` empty suite is the M4-equivalent behavior |
 | `NavTelemetry` | `native/core/src/adcs/simulation/nav_telemetry.rs:22` | Navigation telemetry SoA: one row per control tick (no terminal row); estimate + optional covariance-family channels (empty-equals-absent) + chronological update/dropout records |
 | `AttitudeReference` | `native/core/src/adcs/guidance/mod.rs:25` | Commanded reference: q_ri, reference rate (rad/s), reference angular acceleration (rad/s², zero in all steady modes; populated by the M6 eigenaxis slew) |
-| `GuidanceContext` | `native/core/src/adcs/guidance/mod.rs:77` | Per-tick guidance inputs: `t_s`, `nav` estimate, inertial orbit `orbit_r_i_km` (km) / `orbit_v_i_km_s` (km/s), M6 `sun_direction_i` (from the AOCS environment; `None` without a sun model), M9 `pub target` slot (`:92`; see the M9 — RPO Seams section: populated ONLY by the RPO simulation service, always `None` under `simulate-adcs`) |
-| `AttitudeGuidance` (trait) | `native/core/src/adcs/guidance/mod.rs:55` | Guidance mode seam: stable `mode_id` + `reference(ctx)`; fails explicitly on degenerate input, never silently holds identity |
-| `InertialHold` | `native/core/src/adcs/guidance/modes.rs:41` | Fixed reference-to-inertial quaternion hold (canonicalized, normalized at construction) |
-| `LvlhHold` | `native/core/src/adcs/guidance/modes.rs:84` | LVLH tracking via `rsw_basis_from_rv` (frozen body-axes-equal-RSW-triad convention) |
-| `AntennaAlign` | `native/core/src/adcs/guidance/modes.rs:231` | NEW (C9). Antenna-align guidance: the FROZEN deterministic shortest rotation taking the body `boresight_b` onto the inertial `target_dir_i` (the roll about the boresight is pinned by the shortest-rotation choice — deterministic, not physically constrained); both vectors validated and stored EXACTLY unit; the orbit state is ignored (fixed inertial target); `mode_id` = `"antenna_align"` |
+| `GuidanceContext` | `native/core/src/adcs/guidance/mod.rs:77` | Per-tick guidance inputs: `t_s`, `nav` estimate, inertial orbit `orbit_r_i_km` (km) / `orbit_v_i_km_s` (km/s), M6 `sun_direction_i` (from the AOCS environment; `None` without a sun model), M9 `pub target` slot (`:92`; see the M9 — RPO Seams section: populated ONLY by the RPO component lane, always `None` on an ADCS-only lane) |
+| `AttitudeGuidance` (trait) | `native/core/src/adcs/guidance/mod.rs:96` | Guidance mode seam: stable `mode_id` + `reference(ctx)`; fails explicitly on degenerate input, never silently holds identity |
+| `InertialHold` | `native/core/src/adcs/guidance/modes.rs:74` | Fixed reference-to-inertial quaternion hold (canonicalized, normalized at construction) |
+| `LvlhHold` | `native/core/src/adcs/guidance/modes.rs:117` | LVLH tracking via `rsw_basis_from_rv` (frozen body-axes-equal-RSW-triad convention) |
+| `AntennaAlign` | `native/core/src/adcs/guidance/modes.rs:189` | NEW (C9). Antenna-align guidance: the FROZEN deterministic shortest rotation taking the body `boresight_b` onto the inertial `target_dir_i` (the roll about the boresight is pinned by the shortest-rotation choice — deterministic, not physically constrained); both vectors validated and stored EXACTLY unit; the orbit state is ignored (fixed inertial target); `mode_id` = `"antenna_align"` |
 | `SunPointing` | `native/core/src/adcs/guidance/pointing.rs:92` | M6: TRIAD construction pointing `boresight_b` at the environment sun, `secondary_b` toward the orbit normal; zero reference rates (frozen id `sun_pointing`) |
 | `VelocityAligned` | `native/core/src/adcs/guidance/pointing.rs:154` | M6: TRIAD construction aligning `boresight_b` with the inertial velocity direction, secondary toward the orbit normal; zero reference rates (frozen id `velocity_aligned`) |
 | `GroundTargetTrack` | `native/core/src/adcs/guidance/pointing.rs:224` | M6: TRIAD construction pointing `boresight_b` at a fixed surface target on a rotating spherical body, secondary toward the velocity; FROZEN finite-difference rate model (h = 0.1 s, linearized state) (frozen id `ground_target_track`) |
 | `QuaternionProfile` | `native/core/src/adcs/guidance/profile.rs:44` | M6: time-tagged quaternion track with constant-eigenaxis segment interpolation (analytic slerp), endpoint clamping, and frozen hemisphere continuity (frozen id `quaternion_profile`) |
 | `Detumble` | `native/core/src/adcs/guidance/profile.rs:185` | M6: rate-damping reference echoing the attitude estimate with zero rates, pairing a timeline slot with the B-dot controller (frozen id `detumble`) |
 | `SlewConfig` | `native/core/src/adcs/guidance/slew.rs:31` | M6: eigenaxis slew limits — `max_rate_rad_s`, `max_accel_rad_s2` (both strictly positive finite) |
-| `GuidanceModeConfig` | `native/core/src/adcs/guidance/modes.rs:282` | Declarative mode config: `InertialHold`, `LvlhHold`, M6 `SunPointing`, `GroundTargetTrack`, `VelocityAligned`, `QuaternionProfile`, `Detumble`, the C9 comms variant `AntennaAlign` (`:290`), and M9 `TargetPointing` (`:327`) and `PortAlignment` (`:335`) — the RPO variants (see the M9 — RPO Seams section) |
-| `GuidanceModeRegistry` | `native/core/src/adcs/guidance/modes.rs:398` | Closed-set registry, compile-checked match with NO wildcard arm; the C9 comms variant `AntennaAlign` gained its arm in BOTH `build` and `validate` |
+| `GuidanceModeConfig` | `native/core/src/adcs/guidance/modes.rs:240` | Declarative mode config: `InertialHold`, `LvlhHold`, M6 `SunPointing`, `GroundTargetTrack`, `VelocityAligned`, `QuaternionProfile`, `Detumble`, the C9 comms variant `AntennaAlign` (`:248`), and M9 `TargetPointing` (`:285`) and `PortAlignment` (`:293`) — the RPO variants (see the M9 — RPO Seams section) |
+| `GuidanceModeRegistry` | `native/core/src/adcs/guidance/modes.rs:356` | Closed-set registry, compile-checked match with NO wildcard arm; the C9 comms variant `AntennaAlign` gained its arm in BOTH `build` and `validate` |
 | `ModeTimelineEntry` | `native/core/src/adcs/guidance/timeline.rs:22` | One timeline entry: activation time + mode config |
 | `ModeTimeline` | `native/core/src/adcs/guidance/timeline.rs:31` | Validated chronological timeline; frozen right-continuous lookup matching the ZOH convention |
 | `ModeManager` | `native/core/src/adcs/guidance/timeline.rs:81` | Stateful per-tick mode resolution; emits one `ModeTransitionRecord` per mode change (reused from `analysis/adcs` — single home); M6 optionally wraps transitions in planned eigenaxis slews |
-| `ControlInputs` | `native/core/src/adcs/control/mod.rs:38` | Per-tick controller inputs: t, dt, nav, reference, wheel-momenta plant feedback (`:50`, consumed by the momentum manager), M6 `b_field_b_t` (`:55`, FSW-side body field; consumed by B-dot) |
+| `ControlInputs` | `native/core/src/adcs/control/mod.rs:42` | Per-tick controller inputs: t, dt, nav, reference, wheel-momenta plant feedback (`:50`, consumed by the momentum manager), M6 `b_field_b_t` (`:55`, FSW-side body field; consumed by B-dot) |
 | `ControllerOutput` | `native/core/src/adcs/control/mod.rs:66` | `BodyTorque` (PD/PID/LQR) / `Dipole` (B-dot) / `Both` (momentum-manager merge) — scaffold-frozen variant set; downstream matches have NO wildcard arm |
-| `AttitudeController` (trait) | `native/core/src/adcs/control/mod.rs:81` | Controller seam — THE native extension point: `controller_id`, `control`, `reset` (called on every mode transition) |
+| `AttitudeController` (trait) | `native/core/src/adcs/control/mod.rs:85` | Controller seam — THE native extension point: `controller_id`, `control`, `reset` (called on every mode transition) |
 | `PdGains` / `QuaternionFeedbackPd` | `native/core/src/adcs/control/pd.rs:18` / `:91` | M4 PD: frozen law `τ_i = −kp_i e_i − kd_i (ω − ω_ref)_i` with `e = quat_rotation_vector(quat_error(q_ri, q_bi))`; double-cover safe; memoryless |
 | `PidGains` | `native/core/src/adcs/control/pid.rs:21` | M6 PID gains: per-axis kp (N·m/rad), kd (N·m·s/rad), ki (N·m/(rad·s), 0 disables the axis integral), anti-windup `integral_limit_rad_s` (rad·s, strictly positive) |
 | `PidController` | `native/core/src/adcs/control/pid.rs:104` | M6 PID (frozen id `quaternion_feedback_pid`): PD law + advance-then-clamp integral (clamping anti-windup); `reset` zeroes the integral state |
@@ -484,7 +508,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `RcsDesatConfig` / `MomentumManagerConfig` | `native/core/src/adcs/control/momentum.rs:38` / `:45` | M6 momentum-manager config: hysteresis `h_trigger_nms` / `h_target_nms`, MTQ gain `k_mtq_per_s` (0 disables), optional RCS stage gain `k_per_s`; at least one desat authority required |
 | `MomentumManager` | `native/core/src/adcs/control/momentum.rs:131` | M6 stateful momentum manager: hysteresis-windowed MTQ/RCS desaturation staging between CONTROL and ALLOCATE; emits `DesatEventRecord`s on window close |
 | `ControllerConfig` | `native/core/src/adcs/control/registry.rs:14` | Declarative controller config: `QuaternionFeedbackPd`, M6 `Pid`, `Lqr`, `Bdot` |
-| `ControllerRegistry` | `native/core/src/adcs/control/registry.rs:41` | Closed-set registry, compile-checked match with NO wildcard arm |
+| `ControllerRegistry` | `native/core/src/adcs/control/registry.rs:46` | Closed-set registry, compile-checked match with NO wildcard arm |
 | `WheelAllocatorConfig` | `native/core/src/adcs/allocation/mod.rs:44` | `null_space_unload_per_s` (1/s) — zero disables unloading EXACTLY |
 | `AllocationResult` | `native/core/src/adcs/allocation/mod.rs:67` | Commands (frozen seam struct), achieved torque recomputed AFTER clamping, saturation flag, singularity measure (`:82`, the PRIMARY's measure under the composite — frozen telemetry contract) |
 | `AllocationFeedback` | `native/core/src/adcs/allocation/mod.rs:88` | M6 per-tick plant feedback handed to allocators: wheel momenta, gimbal angles, FSW-side body field, momentum-manager RCS torque request, dt |
@@ -500,18 +524,17 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `AocsSimulationService::simulate` | `native/core/src/adcs/simulation/service.rs:167` | Validate + prepare + run in `run_observed("adcs.simulate", ...)` |
-| `AocsSimulationService::prepare` | `native/core/src/adcs/simulation/service.rs:176` | Compile a `Validated` request: attitude-only truth (`build_attitude_only_rigid_body`) or M6 coupled truth (two-body `ModelFactory` base, `align_state_layout` mass promotion, `build_coupled_rigid_body`), assembled pipeline + M6 allocator chain (primary/MTQ/RCS + composite) + momentum manager, encoded initial flat state (gimbal angles ZEROS) |
-| `AocsSimulationService::run` | `native/core/src/adcs/simulation/service.rs:369` | Run loop: per tick decode truth sub-samples → `FswPipeline::tick` → record main + nav telemetry → swap held command source → `propagate_segment` over the interior sub-grid → renormalize quaternion; terminal sample re-evaluates the still-active reference |
-| `AocsSimulationRequest::default_integrator` | `native/core/src/adcs/simulation/request.rs:158` | Plan-frozen DOP853 defaults (rtol 1e-10, atol 1e-12) mirrored from the M3 tests |
-| `AocsSimulationRequest::validate` (`Validatable`) | `native/core/src/adcs/simulation/request.rs:193` | Full request validation (see Validation Rules) |
-| `CoupledTruthConfig::validate` | `native/core/src/adcs/simulation/request.rs:128` | Finite mu/state, positive-finite mass when present, plus the orbit-geometry guards REUSED from `ReferenceOrbit::Kepler` validation (single home for rectilinear/parabolic/degenerate rejections) |
-| `EstimatorConfig::validate` | `native/core/src/adcs/simulation/request.rs:184` | Structural estimator-config validation (delegates to `MekfConfig::validate` for the `Mekf` variant) |
-| `FswPipeline::new` | `native/core/src/adcs/pipeline.rs:233` | Assemble the stages + optional momentum manager + environment + control_dt + master seed; derives one named noise substream and one cadence per sensor; rejects duplicate names, non-integer rate ratios, and more than one distinct interior multiplicity |
-| `FswPipeline::initialize` | `native/core/src/adcs/pipeline.rs:313` | Reset stateful stages at `t_start` (mode manager incl. any in-progress slew, momentum-manager window — no event emitted, controller, estimator, tick index) |
+| `AocsComponentCompiler::prepare` | `native/core/src/adcs/simulation/service.rs:392` | Compile a `Validated` request into a `PreparedAocsComponentRun`: assembled pipeline + M6 allocator chain (primary/MTQ/RCS + composite) + momentum manager + the attitude-only decode context. K3/K4 deleted the truth-construction half of the old `AocsSimulationService::prepare` (`build_attitude_only_rigid_body` / `build_coupled_rigid_body` are lane-dynamics concerns now) and the whole `simulate` / `run` loop (`propagate_segment` stepping, held-command swapping) — truth integration lives on the lane dynamics component |
+| `AocsFswRuntime::new` | `native/core/src/adcs/simulation/service.rs:174` | Build the runtime from a prepared run; initializes the pipeline at `t_start_s` and clamps `interior_multiplicity.max(1)` |
+| `AocsFswRuntime::advance_next_tick` | `native/core/src/adcs/simulation/service.rs:214` | One FSW tick against kernel truth: decode the boundary `ObjectState` (staleness-gated at `1e-9` s), resample the latest `[t_(k-1), t_k]` interval on the frozen interior sub-grid (tick `k > 0`), run `FswPipeline::tick`, record main + nav telemetry; returns `false` when all ticks are consumed |
+| `AocsFswRuntime::finish` | `native/core/src/adcs/simulation/service.rs:332` | Terminal sample (re-evaluates the still-active reference) + validated `AocsComponentRunResponse`; errors unless every tick was consumed |
+| `AocsComponentRunRequest::validate` (`Validatable`) | `native/core/src/adcs/simulation/request.rs:259` | Full request validation (see Validation Rules). K5 deleted `default_integrator` along with the request's truth-segment integrator field — the plan-frozen DOP853 defaults (rtol 1e-10, atol 1e-12) now live with the assess operation's `/spec/simulate/integrator` lowering (`native/config/src/dto/assess.rs`) |
+| `EstimatorConfig::validate` | `native/core/src/adcs/simulation/request.rs:112` | Structural estimator-config validation (delegates to `MekfConfig::validate` for the `Mekf` variant). K5 deleted `CoupledTruthConfig` (and its `validate`) with the request truth seeds — the request carries no coupled-truth block |
+| `FswPipeline::new` | `native/core/src/adcs/pipeline.rs:239` | Assemble the stages + optional momentum manager + environment + control_dt + master seed; derives one named noise substream and one cadence per sensor; rejects duplicate names, non-integer rate ratios, and more than one distinct interior multiplicity |
+| `FswPipeline::initialize` | `native/core/src/adcs/pipeline.rs:320` | Reset stateful stages at `t_start` (mode manager incl. any in-progress slew, momentum-manager window — no event emitted, controller, estimator, tick index) |
 | `FswPipeline::tick` | `native/core/src/adcs/pipeline.rs:354` | One tick in the FROZEN order over the truth sub-samples: interleaved sense/estimate, guide (slew-aware resolve; controller reset on transitions), control, M6 momentum stage (`:469`-`:487`), allocate (with `AllocationFeedback`) |
-| `FswPipeline::terminal_reference` | `native/core/src/adcs/pipeline.rs:549` | Active guidance reference at the terminal truth time (no sensors sampled, no RNG draws, no transition) so the terminal telemetry reference is time-consistent |
-| `FswPipeline::first_gyro_true_bias_rad_s` | `native/core/src/adcs/pipeline.rs:530` | Diagnostic: true simulated gyro bias of the first reporting sensor (6-dof NEES truth; telemetry only) |
+| `FswPipeline::terminal_reference` | `native/core/src/adcs/pipeline.rs:579` | Active guidance reference at the terminal truth time (no sensors sampled, no RNG draws, no transition) so the terminal telemetry reference is time-consistent |
+| `FswPipeline::first_gyro_true_bias_rad_s` | `native/core/src/adcs/pipeline.rs:560` | Diagnostic: true simulated gyro bias of the first reporting sensor (6-dof NEES truth; telemetry only) |
 | `AttitudeEstimator` methods | `native/core/src/adcs/estimation/mod.rs:90`-`:119` | `name`, `initialize`, `ingest_truth` (default no-op), `propagate_to`, `update`, `navigation_state`, `drain_update_records` (default empty) |
 | `PerfectNav::new` | `native/core/src/adcs/estimation/mod.rs:149` | Infallible constructor (house precedent) |
 | `Mekf::new` | `native/core/src/adcs/estimation/mekf.rs:188` | Build from a validated `MekfConfig`; seeds q_ref/bias/covariance to the configured prior |
@@ -525,39 +548,39 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `AocsEnvironmentSpec::validate` | `native/core/src/adcs/sensors/environment.rs:155` | Each configured part validates; an eclipse model requires a sun model |
 | `AnalyticAocsEnvironment::new` / `build_aocs_environment` | `native/core/src/adcs/sensors/environment.rs:207` / `:289` | Build the analytic environment; all-`None` spec builds `NullAocsEnvironment` |
 | `NavTelemetry::validate` | `native/core/src/adcs/simulation/nav_telemetry.rs:56` | Full channels match `times_s`; covariance-family channels all-empty or all-full; update/dropout records chronological |
-| `AttitudeGuidance::reference` | `native/core/src/adcs/guidance/mod.rs:63` | Evaluate the mode's attitude reference for a tick context |
-| `InertialHold::new` / `LvlhHold::new` | `native/core/src/adcs/guidance/modes.rs:52` / `:89` | M4 mode constructors (`InertialHold` validates + canonicalizes the quaternion) |
-| `AntennaAlign::new` | `native/core/src/adcs/guidance/modes.rs:238` | NEW (C9). Validating constructor: `boresight_b` and `target_dir_i` each finite, non-zero, unit within `1e-9` (`UNIT_VEC_TOL`), stored NORMALIZED (exactly unit downstream — the quaternion-home style); degenerate input is rejected explicitly with the field named — guidance never silently holds identity |
-| `AntennaAlign::reference` (`AttitudeGuidance` impl) | `native/core/src/adcs/guidance/modes.rs:270` | NEW (C9). The FROZEN deterministic shortest-rotation construction: with `b = boresight_b`, `t = target_dir_i`, `c = b·t`, `axis = b×t` — `‖axis‖ > 1e-12` rotates about the unit axis by `atan2(‖axis‖, c)`; parallel (`c > 0`) is the identity; ANTIPARALLEL rotates by π about the deterministic perpendicular `unit(b × e)`, `e` the standard basis vector along the smallest-magnitude component of `b` (ties broken by lowest index). The result is canonicalized (`quat_canonicalize`); `omega_ref_b_rad_s` and `alpha_ref_b_rad_s2` are exactly zero (the target is inertially fixed — the orbit state is ignored); the reference is constant and bit-stable across ticks and calls (a test asserts `to_bits` equality) |
+| `AttitudeGuidance::reference` | `native/core/src/adcs/guidance/mod.rs:104` | Evaluate the mode's attitude reference for a tick context |
+| `InertialHold::new` / `LvlhHold::new` | `native/core/src/adcs/guidance/modes.rs:85` / `:122` | M4 mode constructors (`InertialHold` validates + canonicalizes the quaternion) |
+| `AntennaAlign::new` | `native/core/src/adcs/guidance/modes.rs:205` | NEW (C9). Validating constructor: `boresight_b` and `target_dir_i` each finite, non-zero, unit within `1e-9` (`UNIT_VEC_TOL`), stored NORMALIZED (exactly unit downstream — the quaternion-home style); degenerate input is rejected explicitly with the field named — guidance never silently holds identity |
+| `AntennaAlign::reference` (`AttitudeGuidance` impl) | `native/core/src/adcs/guidance/modes.rs:228` | NEW (C9). The FROZEN deterministic shortest-rotation construction: with `b = boresight_b`, `t = target_dir_i`, `c = b·t`, `axis = b×t` — `‖axis‖ > 1e-12` rotates about the unit axis by `atan2(‖axis‖, c)`; parallel (`c > 0`) is the identity; ANTIPARALLEL rotates by π about the deterministic perpendicular `unit(b × e)`, `e` the standard basis vector along the smallest-magnitude component of `b` (ties broken by lowest index). The result is canonicalized (`quat_canonicalize`); `omega_ref_b_rad_s` and `alpha_ref_b_rad_s2` are exactly zero (the target is inertially fixed — the orbit state is ignored); the reference is constant and bit-stable across ticks and calls (a test asserts `to_bits` equality) |
 | `SunPointing::new` / `VelocityAligned::new` | `native/core/src/adcs/guidance/pointing.rs:105` / `:168` | M6 constructors: boresight/secondary finite, unit within 1e-9, mutually orthogonal within 1e-9 |
 | `GroundTargetTrack::new` | `native/core/src/adcs/guidance/pointing.rs:250` | M6 constructor: axes as above; latitude in [−π/2, π/2]; finite longitude/rotation rate/gmst0; strictly positive body radius |
 | `QuaternionProfile::new` | `native/core/src/adcs/guidance/profile.rs:58` | M6 constructor: equal track lengths, at least 2 knots, finite strictly increasing times, unit knots; stores hemisphere-continuous normalized knots |
 | `Detumble::new` | `native/core/src/adcs/guidance/profile.rs:190` | M6 constructor (no configuration) |
 | `SlewConfig::validate` | `native/core/src/adcs/guidance/slew.rs:40` | Both slew limits strictly positive finite |
-| `GuidanceModeConfig::validate` / `GuidanceModeRegistry::build` | `native/core/src/adcs/guidance/modes.rs:344` / `:406` | Per-variant structural validation (M6 variants delegate to their constructors; the C9 `AntennaAlign` arm validates by construct-and-discard through `AntennaAlign::new`, the single validation source); config → boxed mode (the C9 `AntennaAlign` arm boxes `AntennaAlign::new`), NO wildcard arm |
+| `GuidanceModeConfig::validate` / `GuidanceModeRegistry::build` | `native/core/src/adcs/guidance/modes.rs:302` / `:364` | Per-variant structural validation (M6 variants delegate to their constructors; the C9 `AntennaAlign` arm validates by construct-and-discard through `AntennaAlign::new`, the single validation source); config → boxed mode (the C9 `AntennaAlign` arm boxes `AntennaAlign::new`), NO wildcard arm |
 | `ModeTimeline::new` | `native/core/src/adcs/guidance/timeline.rs:40` | Non-empty, finite strictly increasing starts, every mode config validates |
 | `ModeTimeline::entries` / `first_start_s` / `active_index_at` | `native/core/src/adcs/guidance/timeline.rs:54` / `:59` / `:71` | Accessors + frozen right-continuous active-entry lookup (`None` strictly before the first start; last entry active indefinitely) |
-| `ModeManager::new` / `resolve` / `active_mode_id` / `reset` / `active_reference` | `native/core/src/adcs/guidance/timeline.rs:106` / `:146` / `:207` / `:216` / `:231` | Prebuild one mode per entry + optional `SlewConfig`; per-tick resolution with M6 slew wrapping (record emitted once at slew start; `active_mode_id` reports the TARGET id; first activation never slews); reset forgets mode and slew; terminal-reference evaluation is slew-aware |
-| `AttitudeController::control` / `reset` | `native/core/src/adcs/control/mod.rs:86` / `:92` | Compute the tick command; reset internal state (pipeline calls it on every mode transition) |
+| `ModeManager::new` / `resolve` / `active_mode_id` / `reset` / `active_reference` | `native/core/src/adcs/guidance/timeline.rs:106` / `:150` / `:226` / `:235` / `:250` | Prebuild one mode per entry + optional `SlewConfig`; per-tick resolution with M6 slew wrapping (record emitted once at slew start; `active_mode_id` reports the TARGET id; first activation never slews); reset forgets mode and slew; terminal-reference evaluation is slew-aware |
+| `AttitudeController::control` / `reset` | `native/core/src/adcs/control/mod.rs:86` / `:96` | Compute the tick command; reset internal state (pipeline calls it on every mode transition) |
 | `PdGains::validate` / `QuaternionFeedbackPd::new` | `native/core/src/adcs/control/pd.rs:28` / `:97` | Every gain finite and strictly positive; PD constructor (rejects non-finite nav/reference BEFORE computing, `:112`-`:126`) |
 | `PidGains::validate` / `PidController::new` | `native/core/src/adcs/control/pid.rs:38` / `:112` | kp/kd strictly positive finite, ki ≥ 0 finite, integral limits strictly positive finite; constructor zeroes the integral state |
 | `LqrConfig::validate` / `LqrController::new` / `gains` | `native/core/src/adcs/control/lqr.rs:43` / `:108` / `:133` | Every design entry strictly positive finite; constructor solves the per-axis analytic CARE once; solved (kp, kd) diagonals exposed for tests/telemetry |
 | `BdotConfig::validate` / `BdotController::new` | `native/core/src/adcs/control/bdot.rs:42` / `:94` | Gain and filter time constant strictly positive finite; constructor clears the filter state |
 | `MomentumManagerConfig::validate` / `MomentumManager::new` | `native/core/src/adcs/control/momentum.rs:65` / `:143` | Trigger > 0, 0 ≤ target < trigger, `k_mtq_per_s` ≥ 0, RCS gain > 0 when present, at least one desat authority; the manager requires a non-empty wheel set |
-| `ControllerConfig::validate` / `ControllerRegistry::build` | `native/core/src/adcs/control/registry.rs:30` / `:50` | Config validation; config → boxed controller (PD/PID/LQR/B-dot), NO wildcard arm |
+| `ControllerConfig::validate` / `ControllerRegistry::build` | `native/core/src/adcs/control/registry.rs:34` / `:50` | Config validation; config → boxed controller (PD/PID/LQR/B-dot), NO wildcard arm |
 | `WheelAllocatorConfig::validate` / `WheelPseudoinverseAllocator::new` | `native/core/src/adcs/allocation/mod.rs:53` / `:153` | `null_space_unload_per_s` finite non-negative; precompute pseudoinverse/projector (≥3 wheels, gramian determinant guard) |
 | `TorqueAllocator::allocate` (wheel pseudoinverse impl) | `native/core/src/adcs/allocation/mod.rs:257` | `u = −A_pinv τ − k (I − P) h`, per-wheel symmetric clamp, achieved torque recomputed AFTER clamping; rejects `Dipole`/`Both` (they route through the composite, `:270`) |
 | `CmgSteeringConfig::validate` / `CmgSteeringAllocator::new` / `allocate` | `native/core/src/adcs/allocation/cmg.rs:64` / `:94` / `:132` | λ0 ≥ 0 finite + scale > 0; at least 3 validated CMGs; one SR steering tick (measure, damping, adjugate solve, truth-runtime clamp/stops, achieved-after-clamp) |
 | `MtqAllocator::new` / `allocate` | `native/core/src/adcs/allocation/mtq.rs:130` / `:240` | ≥3 magnetorquers with axes spanning three axes (unit-column gramian guard); trait entry accepts ONLY `Dipole` (mixed outputs route through the composite) |
 | `RcsAllocatorConfig::validate` / `RcsAllocator::new` / `allocate` | `native/core/src/adcs/allocation/rcs.rs:45` / `:103` / `:246` | `min_duty` in [0, 1); ≥3 thrusters whose COM-referenced torque columns span three axes (NORMALIZED-column gramian guard, scale-safe); trait entry accepts ONLY `BodyTorque` |
-| `CompositeAllocator::new` / `allocate` | `native/core/src/adcs/allocation/composite.rs:47` / `:79` | Primary + declared channel counts + optional MTQ/RCS stages; frozen dispatch/merge (see FROZEN conventions) |
+| `CompositeAllocator::new` / `allocate` | `native/core/src/adcs/allocation/composite.rs:57` / `:91` | Primary + declared channel counts + optional MTQ/RCS stages; frozen dispatch/merge (see FROZEN conventions) |
 
 ### Internal API (crate-private)
 
 | Item | Location | Description |
 |------|----------|-------------|
 | `AocsTelemetryRecorder` | `native/core/src/adcs/simulation/telemetry.rs:23` | Accumulates per-tick truth + FSW outputs into the frozen SoA contract; wheel channels sample-major flat; recorded wheel torque is the CLAMPED allocated command; M6: folds each tick's completed `desat_events` in tick order (`:107`) |
-| `AocsTelemetryRecorder::record_tick` / `record_terminal` / `finish` | `native/core/src/adcs/simulation/telemetry.rs:71` / `:120` / `:159` | Per-tick record; terminal sample repeats the held command channels (fresh truth momenta) with a re-evaluated reference; `finish` validates |
+| `AocsTelemetryRecorder::record_tick` / `record_terminal` / `finish` | `native/core/src/adcs/simulation/telemetry.rs:71` / `:120` / `:197` | Per-tick record; terminal sample repeats the held command channels (fresh truth momenta) with a re-evaluated reference; `finish` validates |
 | `NavTelemetryRecorder` | `native/core/src/adcs/simulation/nav_telemetry.rs:142` | Per-tick navigation recorder (no terminal row); covariance-family channels are all-or-nothing; `finish` validates |
 | `NavTelemetryRecorder::new` / `record_tick` / `record_events` / `finish` | `native/core/src/adcs/simulation/nav_telemetry.rs:156` / `:174` / `:217` / `:227` | Size for tick capacity; record one row; append chronological update/dropout records; produce the validated view |
 | `NavCovarianceRow` | `native/core/src/adcs/simulation/nav_telemetry.rs:124` | One tick's covariance-family payload (bias estimate, covariance diagonal, true attitude error, NEES) |
@@ -570,28 +593,26 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `RcsAllocation` / `RcsAllocator::allocate_torque` / `thruster_count` | `native/core/src/adcs/allocation/rcs.rs:60` / `:188` / `:176` | Pkg-internal torque-request seam the composite calls directly (duty factors, exact `min_duty` quantization, achieved torque from FINAL throttles) |
 | `gramian_det_and_inverse` / `pinv_rows` | `native/core/src/adcs/allocation/mtq.rs:39` / `:80` | Shared 3xN gramian determinant + adjugate inverse and pseudoinverse rows (the wheel allocator's construction factored for MTQ/RCS reuse) |
 | `EigenaxisSlew` | `native/core/src/adcs/guidance/slew.rs:57` | Planned eigenaxis slew: `plan` (`:92`, trapezoid/triangle closed forms), `end_time_s` (`:141`), `reference_at` (`:179`, `q_ri = q_from ⊗ exp(e, s)`, `omega = e·ṡ`, `alpha = e·s̈`; exact `q_to` with zero rates at/after end) |
-| `decode_truth` | `native/core/src/adcs/simulation/service.rs:614` | Decode one `AttitudeTruth` from a flat rigid-body row (project-on-read quaternion, M6 gimbal block); r, v from the leading translational block (coupled) or the reference orbit at `t_s` (attitude-only); M9 raises it to `pub(crate)` for the RPO run loop |
-| `build_segment_t_eval` | `native/core/src/adcs/simulation/service.rs:660` | Build a tick's truth-segment `t_eval` on the interior gyro sub-grid (FROZEN multiplicative formula; `m = 1` degenerates to the M4 two-point grid); M9 raises it to `pub(crate)` |
-| `record_nav_tick` | `native/core/src/adcs/simulation/service.rs:689` | Record one navigation row: base channels for `PerfectNav`; covariance diagonal + bias + true attitude error + 6-dof NEES for estimators with a covariance; M9 raises it to `pub(crate)` |
-| `HeldCommands` | `native/core/src/adcs/simulation/service.rs:116` | Constant per-segment `ActuatorCommandSource` (one command set for ALL t, no discontinuities) — the exact ZOH; swapped only BETWEEN segments; M9 raises it to `pub(crate)` |
-| `SuiteShapedPrimary` | `native/core/src/adcs/simulation/service.rs:576` | M6 wrapper padding the primary's wheel/CMG command channels with zeros up to the layout counts (a CMG primary zero-fills an idle wheel channel and vice versa); a no-op resize for the M4/M5 wheel-only shape (bit-identical); M9 raises it to `pub(crate)` |
-| `renormalize_quat_block` | `native/core/src/adcs/simulation/service.rs:761` | Segment-handoff quaternion renormalization (mirror of `renormalize_rigid_body_handoff` in `dynamics/propagation/service.rs`); M9 raises it to `pub(crate)` |
-| `RigidBodyDynamics::set_command_source` | `native/core/src/dynamics/attitude/rigid_body.rs:315` | Closed-loop seam: swap the held command source BETWEEN segments; the exclusive `&mut self` borrow statically forbids a swap during an in-flight `propagate_segment` |
-| `build_attitude_only_rigid_body` / `build_coupled_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:191` / `:143` | Concrete-typed truth constructors consumed by the simulation service (which needs `set_command_source`); the coupled twin is the M6 addition |
+| `decode_truth` | `native/core/src/adcs/simulation/service.rs:513` | Decode one `AttitudeTruth` from a flat rigid-body row (project-on-read quaternion, M6 gimbal block); r, v from the leading translational block (coupled) or the reference orbit at `t_s` (attitude-only); M9 raises it to `pub(crate)` for the RPO run loop |
+| `build_segment_t_eval` | `native/core/src/adcs/simulation/service.rs:559` | Build a tick's truth-segment `t_eval` on the interior gyro sub-grid (FROZEN multiplicative formula; `m = 1` degenerates to the M4 two-point grid); M9 raises it to `pub(crate)` |
+| `record_nav_tick` | `native/core/src/adcs/simulation/service.rs:588` | Record one navigation row: base channels for `PerfectNav`; covariance diagonal + bias + true attitude error + 6-dof NEES for estimators with a covariance; M9 raises it to `pub(crate)` |
+| `SuiteShapedPrimary` | `native/core/src/adcs/simulation/service.rs:475` | M6 wrapper padding the primary's wheel/CMG command channels with zeros up to the layout counts (a CMG primary zero-fills an idle wheel channel and vice versa); a no-op resize for the M4/M5 wheel-only shape (bit-identical); M9 raises it to `pub(crate)` |
+| `renormalize_quat_block` | `native/core/src/adcs/simulation/service.rs:660` | Segment-handoff quaternion renormalization (mirror of `renormalize_rigid_body_handoff` in `dynamics/propagation/service.rs`); M9 raises it to `pub(crate)`; consumed by the RPO terminal override. The sibling per-segment ZOH seam `HeldCommands` (and `step_event_free_segment`) ceased to exist at K4 — no FSW runtime integrates truth anymore; the lane holds commands via `PropagationHeldCommands` in `dynamics/propagation/service.rs` |
+| `RigidBodyDynamics::set_command_source` | `native/core/src/dynamics/attitude/rigid_body.rs:301` | Closed-loop seam: swap the held command source BETWEEN segments; the exclusive `&mut self` borrow statically forbids a swap during an in-flight `propagate_segment`; consumed by the lane propagation runtime since K4 |
+| `build_attitude_only_rigid_body` / `build_coupled_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:208` / `:160` | Concrete-typed truth constructors — consumed by the lane dynamics build since K3/K4 (the FSW strategies construct no truth); the coupled twin is the M6 addition |
 
 ## Validation Rules
 
-`AocsSimulationRequest::validate`
-(`native/core/src/adcs/simulation/request.rs:193`):
+`AocsComponentRunRequest::validate`
+(`native/core/src/adcs/simulation/request.rs:257`):
 
 - `rigid_body.validate()` runs first (layout/suite wheel- and CMG-count
   agreement, coupled-xor-reference-orbit pairing — see
   [attitude.md](attitude.md))
-- **M6 coupled-truth pairing**: `coupled` must be `Some` exactly when
-  `rigid_body.layout` is coupled, and `coupled.mass0_kg` must be `Some`
-  exactly when the layout carries a mass state (both directions named)
-  (`native/core/src/adcs/simulation/request.rs:202`-`:230`); the M4/M5
-  attitude-only-layouts-only gate is GONE
+- **K5**: the request is FSW-only — the M6 coupled-truth pairing rules
+  (`coupled`/`mass0_kg`) are GONE with `CoupledTruthConfig`; truth initial
+  state is validated where it lives, on `SpacecraftState` and the lane
+  dynamics compile gates (`kernel/compile.rs`)
 - an actuator suite is required; **primary-allocator rule**: a
   `cmg_allocator` config selects the CMG cluster as the PRIMARY torque
   actuator and requires at least 3 gimbal states (backed by a matching CMG
@@ -608,13 +629,22 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   environment; that plumbing is deferred to a later environment-resolution
   milestone — M7 shipped without it)
   (`native/core/src/adcs/simulation/request.rs`)
-- `q0_bi` finite and unit-norm within `1e-9` (`UNIT_QUAT_TOL`,
-  `native/core/src/adcs/simulation/request.rs:33`, `:291`-`:302`);
-  `omega0_b_rad_s` finite (`:303`)
-- `wheel_momenta0_nms` length equals the layout wheel count; entries finite;
-  each entry within its wheel's `max_momentum_nms`
-  (`native/core/src/adcs/simulation/request.rs:309`-`:345`)
-- `t_start_s` finite; `control_dt_s` positive finite (`:347`, `:348`);
+- **K5**: the truth-seed rules (`q0_bi` unit norm, `omega0_b_rad_s`
+  finite, `wheel_momenta0_nms` suite-shaped) are GONE with the deleted
+  request fields — the initial rigid-body truth state is validated on
+  `SpacecraftState` at lane construction (unit-norm quaternion, finite
+  rates, wheel/gimbal `additional_state` length agreement).
+  `SpacecraftState` has no actuator-suite knowledge, so the
+  within-momentum-limits rule (an initial wheel momentum must not exceed
+  that wheel's `max_momentum_nms`; the truth dynamics zeroes motor torque
+  into a saturated wheel while telemetry records the commanded torque)
+  RELOCATED to the spacecraft-derived compile gates where the initial
+  state meets the actuator suite:
+  `AdcsSpacecraftConfig::compile_request`
+  (`native/core/src/simulation/adcs.rs`) and
+  `RpoSpacecraftConfig::compile_chaser`
+  (`native/core/src/simulation/rpo.rs`)
+- `t_start_s` finite; `control_dt_s` positive finite;
   `tick_count` in `[1, MAX_ZOH_COMMAND_TICKS = 250_000]` (`:350`-`:362`);
   `control_dt_s` must stay above the f64 time-grid resolution across the
   whole run (4-ulp margin) (`:364`-`:393`)
@@ -650,8 +680,10 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   (`native/core/src/adcs/simulation/request.rs:608`-`:620`)
 - controller/allocator configs validate; the null-space unload gain must
   satisfy `k · control_dt_s < 2` (discrete stability of the per-tick
-  `(1 − k·dt) h` update); integrator tolerances/steps validate
-  (`native/core/src/adcs/simulation/request.rs:622`-`:649`)
+  `(1 − k·dt) h` update); the K5-deleted truth-segment integrator took its
+  tolerance/step checks with it — integrator validation happens where the
+  integrator now lives (simulation `PropagationOptions` /
+  `/spec/simulate/integrator`)
 
 Component-level rules:
 
@@ -680,11 +712,11 @@ Component-level rules:
   every mode config validates
   (`native/core/src/adcs/guidance/timeline.rs:40`)
 - `InertialHold` / `GuidanceModeConfig::InertialHold`: finite unit
-  quaternion within `1e-9` (`native/core/src/adcs/guidance/modes.rs:27`)
+  quaternion within `1e-9` (`native/core/src/adcs/guidance/modes.rs:85`)
 - LVLH guidance rejects degenerate geometry BEFORE evaluating the basis
   (non-finite r/v, `|r| <= 1e-6 km`, `|r × v| <= 1e-12 km²/s`) — guidance
   never silently holds identity attitude
-  (`native/core/src/adcs/guidance/modes.rs:104`-`:121`)
+  (`native/core/src/adcs/guidance/modes.rs:136`-`:155`)
 - `AntennaAlign` / `GuidanceModeConfig::AntennaAlign` (C9):
   `boresight_b` and `target_dir_i` each finite, non-zero, unit within
   `1e-9` (`UNIT_VEC_TOL`), normalized on construction; the config arm
@@ -755,6 +787,29 @@ Component-level rules:
 
 ## M7 — ADCS User Surface
 
+> **Historical note (unified-simulation cutover + K3–K5 kernel
+> unification).** Much of the M7 direct-run surface described in this
+> section was deleted: the `AdcsSimulation` Python builder, the
+> `simulate-adcs` operation/CLI subcommand, and the `simulate_adcs` /
+> `simulate_adcs_batch` bindings are GONE — ADCS execution is embedded in
+> the unified `simulate` operation as an FSW-only component
+> (`{environment, fsw, run}`), truth (initial state, torques, truth
+> magnetic field) travels on the parent spacecraft's lane `dynamics`
+> block, and K5 removed the last truth remnants from the FSW surface
+> (request truth seeds and the truth-segment integrator — see the K5
+> notes below). The "retire standalone simulation kernels" cutover also
+> deleted the whole batch sweep tier (`BatchAocsSimulationService`,
+> `BatchAocsSimulationResponse`, `AdcsBatchItemResult`,
+> `MAX_ADCS_BATCH_SIZE`, `adcs/simulation/batch.rs`, the
+> `adcs_batch_m7.rs` key test) and the controller-override seam
+> (`PreparedAocsSimulation::with_controller_override`,
+> `FswPipeline::replace_controller`, the `PyControlInputs` /
+> `PyAttitudeControllerAdapter` Python-callback tier — the bindings
+> register test now pins their ABSENCE). The scripted controller and the
+> DTO building blocks survive as documented; treat every
+> operation/binding/facade/batch/override entry point in this section as
+> milestone history.
+
 ### Overview
 
 M7 opens the M4–M6 closed loop to users across every layer of the stack
@@ -770,13 +825,13 @@ examples. Layer map:
 - `native/core/src/adcs/control/scripted.rs` — `ScriptedController`
   (controller tier 1): three jit-VM expressions over a FROZEN 22-slot
   input vector, registered as `ControllerConfig::Scripted`
-- `native/core/src/adcs/simulation/batch.rs` —
-  `BatchAocsSimulationService`: rayon sweep runner mirroring the
-  `BatchPropagationService` / `CoverageBatchService` precedents
-- `native/core/src/adcs/simulation/service.rs:170` —
-  `PreparedAocsSimulation::with_controller_override`: the post-`prepare`
-  controller-injection seam (controller tier 2, consumed by
-  `native-python`)
+- `native/core/src/adcs/simulation/batch.rs` (DELETED with the
+  unified-simulation cutover) — `BatchAocsSimulationService`: the rayon
+  sweep runner mirroring the `BatchPropagationService` /
+  `CoverageBatchService` precedents
+- `PreparedAocsSimulation::with_controller_override` (DELETED with the
+  standalone runner) — the post-`prepare` controller-injection seam
+  (controller tier 2, consumed by `native-python`)
 - `native/config/src/dto/adcs.rs` — the single FROZEN `simulate-adcs`
   transport schema (CLI, Python bindings, and golden tests all lower
   through it); `native/config/src/output/adcs.rs` — response DTO + ndjson
@@ -847,13 +902,15 @@ examples. Layer map:
   pipeline still calls `reset()` on the replacement at every guidance mode
   transition (`native/core/src/adcs/simulation/service.rs:164`-`:171`,
   `native/core/src/adcs/pipeline.rs:330`-`:336`).
-- **One transport schema**: every JSON `simulate-adcs` spec — CLI, Python
+- **One transport schema**: every JSON ADCS spec — CLI, Python
   bindings, and golden tests alike — lowers through
-  `native/config/src/dto/adcs.rs` and nowhere else (module doc, `:1`-`:8`);
-  `native-python` depends on `leibniz-config` and marshals requests as
-  JSON strings through `adcs_request_from_json`, never a parallel
-  typed-wrapper tree (`native/bindings/src/modules/adcs/mod.rs:1`-`:5`).
-  The Python facade emits exactly this schema
+  `native/config/src/dto/adcs.rs` and nowhere else (module doc, `:1`-`:8`;
+  since the unified-simulation cutover the spec is the embedded component
+  block, lowered by `adcs_component_config_from_json` instead of the
+  deleted `adcs_request_from_json`); `native-python` depends on
+  `leibniz-config` and never builds a parallel typed-wrapper tree
+  (`native/bindings/src/modules/adcs/mod.rs:1`-`:4`). The Python facade
+  emits exactly this schema
   (`python/src/leibniz/api/adcs/__init__.py:1`-`:10`).
 - **Bindings GIL invariant** (code-review guard, enforced by a source-scan
   test; `native/bindings/src/modules/adcs/simulate.rs:9`-`:14`): the
@@ -881,15 +938,14 @@ examples. Layer map:
   (jit-VM expression controller; frozen input-vector table in the module
   doc)
 - `native/core/src/adcs/control/registry.rs` — `ControllerConfig::Scripted`
-  variant (`:28`), validate arm (`:40`), build arm (`:63`; the
+  variant (`:28`), validate arm (`:34`), build arm (`:55`; the
   compile-checked match keeps NO wildcard arm)
-- `native/core/src/adcs/simulation/batch.rs` — `BatchAocsSimulationService`
-  + `BatchAocsSimulationResponse` + `AdcsBatchItemResult` +
-  `MAX_ADCS_BATCH_SIZE`
-- `native/core/src/adcs/simulation/service.rs:130`-`:175` —
-  `PreparedAocsSimulation` + `with_controller_override`;
-  `native/core/src/adcs/pipeline.rs:335` — `FswPipeline::replace_controller`
-  (crate-private half of the seam)
+- `native/core/src/adcs/simulation/batch.rs` — DELETED (batch tier:
+  `BatchAocsSimulationService` + `BatchAocsSimulationResponse` +
+  `AdcsBatchItemResult` + `MAX_ADCS_BATCH_SIZE`)
+- `PreparedAocsSimulation` + `with_controller_override` and
+  `FswPipeline::replace_controller` — DELETED (the override seam and its
+  crate-private half)
 - `native/core/tests/adcs_scripted_controller_m7.rs`,
   `native/core/tests/adcs_batch_m7.rs` — public-API integration tests
   (milestone key tests)
@@ -898,103 +954,120 @@ examples. Layer map:
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `SCRIPTED_INPUT_DIM` | `native/core/src/adcs/control/scripted.rs:48` | `pub const usize = 22` — dimension of the frozen scripted input vector |
-| `ScriptedOutputKind` | `native/core/src/adcs/control/scripted.rs:56` | Output interpretation: `BodyTorque` (N·m) or `Dipole` (A·m²) |
-| `ScriptedControllerConfig` | `native/core/src/adcs/control/scripted.rs:67` | Declarative config (frozen inter-package contract, lowered from JSON by `leibniz-config`): `tau_x`/`tau_y`/`tau_z` expression sources, `params` (ordered name/value pairs resolved at compile time), `output`, `integral_leak_per_s` (1/s), `integral_limit_rad_s` (rad·s), per-axis `output_limit` |
-| `ScriptedController` | `native/core/src/adcs/control/scripted.rs:243` | Compiled controller (frozen id `scripted`): one jit-VM bytecode program per axis over the frozen 22-slot input vector; state = integral slots + `t_in_mode` clock |
+| `SCRIPTED_INPUT_DIM` | `native/core/src/adcs/control/scripted.rs:53` | `pub const usize = 22` — dimension of the frozen scripted input vector |
+| `ScriptedOutputKind` | `native/core/src/adcs/control/scripted.rs:61` | Output interpretation: `BodyTorque` (N·m) or `Dipole` (A·m²) |
+| `ScriptedControllerConfig` | `native/core/src/adcs/control/scripted.rs:72` | Declarative config (frozen inter-package contract, lowered from JSON by `leibniz-config`): `tau_x`/`tau_y`/`tau_z` expression sources, `params` (ordered name/value pairs resolved at compile time), `output`, `integral_leak_per_s` (1/s), `integral_limit_rad_s` (rad·s), per-axis `output_limit` |
+| `ScriptedController` | `native/core/src/adcs/control/scripted.rs:266` | Compiled controller (frozen id `scripted`): one jit-VM bytecode program per axis over the frozen 22-slot input vector; state = integral slots + `t_in_mode` clock |
 | `ControllerConfig::Scripted` | `native/core/src/adcs/control/registry.rs:28` | Registry variant `Scripted { config: ScriptedControllerConfig }` — the closed-set match gains a fifth compiled arm (still NO wildcard) |
-| `MAX_ADCS_BATCH_SIZE` | `native/core/src/adcs/simulation/batch.rs:46` | `pub const usize = 10_000` — each item is a full closed-loop simulation, far heavier than one propagation (propagation's limit is 100_000) |
-| `AdcsBatchItemResult` | `native/core/src/adcs/simulation/batch.rs:54` | Per-item `Ok(AocsSimulationResponse)` / `Err(LeibnizError)` enum (`#[expect(clippy::large_enum_variant)]` per the house batch precedent); `is_ok`/`is_err` helpers |
-| `BatchAocsSimulationResponse` | `native/core/src/adcs/simulation/batch.rs:70` | `results` in input order + `wall_time_ms`; `success_count`/`failure_count` (`:88`/`:93`) |
-| `BatchAocsSimulationService` | `native/core/src/adcs/simulation/batch.rs:110` | Rayon sweep service (unit struct, `run_observed("adcs.batch", ...)`) — Monte Carlo seeds, gain/actuator trade studies, initial-condition sweeps |
+| `MAX_ADCS_BATCH_SIZE` | HISTORY — `adcs/simulation/batch.rs` deleted | Was `pub const usize = 10_000`; deleted with the batch tier by the "retire standalone simulation kernels" cutover |
+| `AdcsBatchItemResult` | HISTORY — `adcs/simulation/batch.rs` deleted | Was the per-item `Ok`/`Err` enum of the deleted batch tier |
+| `BatchAocsSimulationResponse` | HISTORY — `adcs/simulation/batch.rs` deleted | Was `results` in input order + `wall_time_ms`; deleted with the batch tier |
+| `BatchAocsSimulationService` | HISTORY — `adcs/simulation/batch.rs` deleted | Was the rayon sweep service (`run_observed("adcs.batch", ...)`); sweeps now run as ordinary unified-simulation runs driven from Python/Rust callers |
 
-All are re-exported from `native/core/src/adcs/mod.rs` (control list `:41`,
-simulation list `:60`-`:63`) and
-`native/core/src/adcs/simulation/mod.rs:30`-`:36`.
+The scripted-controller types are re-exported from
+`native/core/src/adcs/mod.rs` (control re-export list) and consumed via
+`ControllerConfig::Scripted`; the batch re-exports vanished with
+`adcs/simulation/batch.rs`.
 
 #### Public API
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `ScriptedControllerConfig::validate` | `native/core/src/adcs/control/scripted.rs:178` | Params unique after trim + finite; each axis expression parses, references only `y[0]..y[21]` (an out-of-range `y[index]` is rejected naming the axis, the index, and the 22-slot limit), and compiles against the params map (unknown identifiers surface as compile errors naming the axis); `integral_leak_per_s` finite ≥ 0; `integral_limit_rad_s` strictly positive finite; every `output_limit` component strictly positive finite |
-| `ScriptedController::new` | `native/core/src/adcs/control/scripted.rs:262` | Re-runs `validate`, compiles the three axis programs once; integral slots and `t_in_mode` start at zero |
-| `ScriptedController::control` / `reset` | `native/core/src/adcs/control/scripted.rs:287` / `:387` | The FROZEN 8-step control law (see FROZEN conventions); `reset` zeroes the integral slots and the `t_in_mode` clock (pipeline calls it on every mode transition) |
-| `ControllerConfig::validate` / `ControllerRegistry::build` (Scripted arms) | `native/core/src/adcs/control/registry.rs:40` / `:63` | Delegate to `ScriptedControllerConfig::validate` / `ScriptedController::new` |
-| `BatchAocsSimulationService::run` | `native/core/src/adcs/simulation/batch.rs:119` | Sweep on the global rayon pool; errs only on whole-batch conditions (size above `MAX_ADCS_BATCH_SIZE`); per-item errors are captured in the response |
-| `BatchAocsSimulationService::run_with_parallelism` | `native/core/src/adcs/simulation/batch.rs:132` | Explicit thread cap: `Some(1)` sequential, `Some(n)` bounded `ThreadPoolBuilder` pool, `None` global pool; `Some(0)` rejected naming `max_threads`; empty input returns immediately; pool-build failure maps to `LeibnizError::Runtime` |
-| `PreparedAocsSimulation::with_controller_override` | `native/core/src/adcs/simulation/service.rs:170` | Replace the registry-built control law AFTER `prepare` — the bindings-injection seam consumed by `native-python` for Python-callback controllers; the declared controller config still governs request-pairing validation, and the pipeline still `reset()`s the replacement on every mode transition |
-| `FswPipeline::replace_controller` | `native/core/src/adcs/pipeline.rs:335` | Crate-private half of the override seam (swaps the boxed `AttitudeController`) |
+| `ScriptedControllerConfig::validate` | `native/core/src/adcs/control/scripted.rs:201` | Params unique after trim + finite; each axis expression parses, references only `y[0]..y[21]` (an out-of-range `y[index]` is rejected naming the axis, the index, and the 22-slot limit), and compiles against the params map (unknown identifiers surface as compile errors naming the axis); `integral_leak_per_s` finite ≥ 0; `integral_limit_rad_s` strictly positive finite; every `output_limit` component strictly positive finite |
+| `ScriptedController::new` | `native/core/src/adcs/control/scripted.rs:285` | Re-runs `validate`, compiles the three axis programs once; integral slots and `t_in_mode` start at zero |
+| `ScriptedController::control` / `reset` | `native/core/src/adcs/control/scripted.rs:310` / `:410` | The FROZEN 8-step control law (see FROZEN conventions); `reset` zeroes the integral slots and the `t_in_mode` clock (pipeline calls it on every mode transition) |
+| `ControllerConfig::validate` / `ControllerRegistry::build` (Scripted arms) | `native/core/src/adcs/control/registry.rs:40` / `:55` | Delegate to `ScriptedControllerConfig::validate` / `ScriptedController::new` |
+| `BatchAocsSimulationService::run` / `run_with_parallelism` | HISTORY — `adcs/simulation/batch.rs` deleted | The rayon sweep entry points (thread-cap semantics, per-item failure isolation) went with the batch tier; the unified `SimulationKernel::run` `parallelism` argument carries the same `Some(0)`-rejected / `Some(1)`-sequential / `None`-global-pool contract |
+| `PreparedAocsSimulation::with_controller_override` | HISTORY — deleted | The post-`prepare` controller-injection seam (Python-callback controllers) was deleted with the standalone runner; `PreparedAocsComponentRun` has no override seam |
+| `FswPipeline::replace_controller` | HISTORY — deleted | Crate-private half of the deleted override seam; `native/core/src/adcs/pipeline.rs` keeps only the M9 RPO seams (`set_guidance_target`, `replace_mode_manager`, `reset_controller`) |
 
 ### Transport (`leibniz-config` + CLI)
 
-- **Catalog entry**: `OperationInfo { operation: "simulate-adcs", domain:
-  "adcs", needs_spice: false, implemented: true }` in the static OPS array
-  (`native/config/src/registry.rs:169`), routing to
-  `native/config/src/operations/adcs.rs` — `run` (`:28`: lower via
-  `adcs_request_from_value`, run `AocsSimulationService::simulate`, shape
-  via `build_adcs_output`), `validate` (`:38`), `example` (`:49`). Schema
-  coverage under `--features leibniz-config/schema`:
-  `schema_of::<AdcsSimulationDto>` (`registry.rs:179`), so
-  `leibniz schema simulate-adcs` works like every other implemented op.
-- **Frozen JSON spec** (`AdcsSimulationDto`,
-  `native/config/src/dto/adcs.rs:57`; every DTO derives `Deserialize` with
+- **Catalog entry (HISTORY)**: the standalone `simulate-adcs` operation,
+  its `OperationInfo` catalog row, schema registration, and the `leibniz
+  adcs` CLI subcommand were deleted with the unified-simulation cutover.
+  ADCS transport survives as an EMBEDDED component block under the
+  unified `simulate` operation (`native/config/src/registry.rs:139`) and
+  inside `assess-payload` (`registry.rs:152`);
+  `native/config/src/operations/adcs.rs` is now a crate-internal fixture
+  module carrying only the canonical embedded component spec (`example`,
+  `:18`) and hardware block (`example_spacecraft`, `:47`) used by DTO and
+  unified-simulation tests.
+- **Frozen JSON spec** (`EmbeddedAdcsComponentDto`,
+  `native/config/src/dto/adcs.rs:56`; every DTO derives `Deserialize` with
   `deny_unknown_fields` and delegates structural validation to core
   constructors; lowering failures carry JSON-pointer paths via
-  `CliError::at`). Top-level fields: `spacecraft` (requires the `attitude`
-  block), `initial_state` (`q0_bi`, `omega0_b_rad_s`, optional
-  `wheel_momenta0_nms` defaulting to zeros sized to the wheel count),
-  `truth`, `torques`, optional `truth_magnetic_field` (required exactly
-  when magnetorquers are declared — paired both directions,
-  `:1358`-`:1371`), `environment` (optional `sun` / `magnetic_field` /
-  `eclipse`), `fsw` (`control_dt_s`, `estimator`, `guidance`, optional
-  `slew`, `controller`, optional `allocator` / `cmg_steering` /
-  `momentum_manager`), `run` (`t_start_s` default 0, `tick_count`,
-  optional `integrator` defaulting to
-  `AocsSimulationRequest::default_integrator()`, `seed`). Tagged-enum
-  variant tags (all `tag = "type"`, `snake_case`):
-  - `TruthDto` (`:100`): `attitude_only`, `coupled` (coupled `carry_mass`
-    sets the layout's `has_mass` and seeds `mass0_kg =
-    spacecraft.mass_kg` — the ONLY mass source in this schema, `:1338`)
-  - `ReferenceOrbitDto` (`:128`): `kepler`
-  - `TorqueConfigDto` (`:145`): `gravity_gradient`, `magnetic`
-  - `MagneticFieldDto` (`:165`): `dipole`
-  - `EstimatorDto` (`:251`): `perfect_nav`, `mekf`
-  - `InitialAttitudeDto` (`:276`): `quaternion`, `triad`
-  - `GuidanceModeDto` (`:301`): `inertial_hold`, `lvlh_hold`,
+  `CliError::at`). The component block is FSW-ONLY with exactly three
+  top-level fields: `environment` (optional `sun` / `magnetic_field` /
+  `eclipse`, `EnvironmentDto` `:187`), `fsw` (`FswConfigDto` `:230` —
+  `control_dt_s`, `estimator`, `guidance`, `controller`, optional `slew`
+  / `allocator` / `cmg_steering` / `momentum_manager`), and `run`
+  (`ComponentRunDto` `:71` — `tick_count` + `seed` ONLY; the parent
+  simulation clock owns the start time, and K5's `deny_unknown_fields`
+  contract rejects a stale `run.integrator` key loudly — the truth
+  integrator lives at `/spec/simulate/integrator` on the assess operation
+  or on the simulation-level propagation options). The pre-K3 top-level
+  `spacecraft`, `initial_state`, `truth`, `torques`, and
+  `truth_magnetic_field` keys are likewise rejected loudly (module doc
+  `:47`-`:52`; the guard test pins them at `:1472`-`:1479`): hardware
+  comes from the parent object, and truth is a LANE property on the
+  parent's `dynamics` block (`native/config/src/dto/lane_dynamics.rs`,
+  whose `truth_magnetic_field` field is at `:71`). K3/K5 HISTORY: the
+  `TruthDto` tagged enum (`attitude_only` / `coupled`, whose `coupled`
+  mass-carry flag set the layout's mass state) was deleted with the
+  standalone spec — a coupled-vs-attitude-only layout is now selected by
+  the presence of the optional translational block on the assess
+  operation's `InitialStateDto` (`:89`: `q0_bi`, `omega0_b_rad_s`,
+  optional `wheel_momenta0_nms`, optional both-or-neither `position_km` /
+  `velocity_km_s`, optional `mass_kg` seeding a live mass state). The
+  tagged enums that EXIST in this module (all `tag = "type"`,
+  `snake_case`):
+  - `ReferenceOrbitDto` (`:116`): `kepler`
+  - `TorqueConfigDto` (`:133`): `gravity_gradient`, `magnetic`
+  - `MagneticFieldDto` (`:153`): `dipole`, `igrf` (M12; `n_max` defaults
+    to the full degree 13 via `default_igrf_n_max`, `:179`)
+  - `EstimatorDto` (`:259`): `perfect_nav`, `mekf`
+  - `InitialAttitudeDto` (`:284`): `quaternion`, `triad`
+  - `GuidanceModeDto` (`:309`): `inertial_hold`, `lvlh_hold`,
     `sun_pointing`, `ground_target_track`, `velocity_aligned`,
     `quaternion_profile`, `detumble`, plus the M9 RPO variants
-    `target_pointing` (`:353`) and `port_alignment` (`:363`) — the ONE
-    guidance DTO is shared by `simulate-adcs` and `simulate-rpo`, but the
-    RPO variants are meaningful only under `simulate-rpo`: a
-    `simulate-adcs` spec configuring one deserializes and validates
+    `target_pointing` (`:360`) and `port_alignment` (`:370`) — the ONE
+    guidance DTO is shared by the embedded ADCS and RPO component blocks,
+    but the RPO variants are meaningful only under an RPO component: an
+    ADCS component configuring one deserializes and validates
     structurally, then fails at guidance resolve because the target slot
     is never populated there (see the M9 — RPO Seams section)
-  - `ControllerDto` (`:386`): `pd`, `pid`, `lqr`, `bdot`, `scripted`
+  - `ControllerDto` (`:393`): `pd`, `pid`, `lqr`, `bdot`, `scripted`
     (scripted `output` is the string `"body_torque"` or `"dipole"`;
     `params` is a `BTreeMap` so the lowering to the core's ordered pair
-    list is deterministic, `:435`; defaults `integral_limit_rad_s = 1.0`,
+    list is deterministic, `:442`; defaults `integral_limit_rad_s = 1.0`,
     `output_limit = [1e3; 3]`)
-  - `OrbitKnowledgeDto` (`:708`): `truth`, `gps_noise`
-- **`SpacecraftDto.attitude`**: the shared spacecraft DTO gains an
+  - `OrbitKnowledgeDto` (`:696`): `truth`, `gps_noise`
+- **`SpacecraftDto.attitude`**: the shared spacecraft DTO carries an
   OPTIONAL `attitude: Option<AttitudeSubsystemDto>` field
-  (`native/config/src/dto/spacecraft.rs:29`) — additive, so existing
-  propagate specs are untouched; `AttitudeSubsystemDto`
-  (`native/config/src/dto/adcs.rs:532`) mirrors
+  (`native/config/src/dto/spacecraft.rs:28`) — additive, so
+  attitude-free specs are untouched; `AttitudeSubsystemDto`
+  (`native/config/src/dto/adcs.rs:520`) mirrors
   `mission/attitude.rs::AttitudeSubsystem` (mass properties + wheel / CMG
   / MTQ / gyro / star-tracker / magnetometer / sun-sensor / orbit-knowledge
-  / RCS specs) and lowers through `attitude_subsystem_into_core` (`:944`,
-  also consumed by the propagate lowering for
-  `Spacecraft::with_attitude`). `simulate-adcs` REQUIRES the block
-  (`:1268`-`:1274`).
+  / RCS specs) and lowers through `attitude_subsystem_into_core` (`:932`).
+  A lane carrying an ADCS component REQUIRES the block (enforced by the
+  spacecraft-derived compile gates in `native/core/src/simulation/adcs.rs`).
 - **Lowering entry points** (FROZEN signatures — `native-python` compiles
-  against them): `adcs_request_from_dto`
-  (`native/config/src/dto/adcs.rs:1252`), `adcs_request_from_value`
-  (`:1505`), `adcs_request_from_json` (`:1516`).
+  against them): `adcs_spacecraft_config_from_dto`
+  (`native/config/src/dto/adcs.rs:1382`), `adcs_component_config_from_dto`
+  (`:1415`), `adcs_component_config_from_value` (`:1425`),
+  `adcs_component_config_from_json` (`:1433`). The K3-deleted
+  `adcs_request_from_dto` / `adcs_request_from_value` /
+  `adcs_request_from_json` family lowered the whole standalone spec.
 - **Response shaping** (`build_adcs_output`,
-  `native/config/src/output/adcs.rs:122`): the JSON body
-  (`AdcsResponseDto`, `:91`) carries `ok`, `operation`, `seed`,
-  `t_final_s`, `final_state_flat`, `tick_count`, the full telemetry SoA,
-  `mode_transitions`, `desat_events`, and `nav`. The ndjson rows carry one
+  `native/config/src/output/adcs.rs:118`, consumed by the unified
+  per-component output shaping in `native/config/src/output/mod.rs:345`):
+  the JSON body (`AdcsResponseDto`, `:88`) carries `ok`, `operation`,
+  `seed`, `t_final_s`, `final_attitude_flat` (K6: the attitude-only
+  `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` terminal block — the
+  former `final_state_flat` full-truth key is deleted), `tick_count`, the
+  full telemetry SoA, `mode_transitions`, `desat_events`, and `nav`. The ndjson rows carry one
   object per telemetry sample: `i`, `t`, `q_true`, `omega_true`, `q_ref`
   ALWAYS, plus `omega_ref` / `torque_cmd` / `torque_achieved` /
   `wheel_momentum` / `wheel_torque` ONLY when the channel is present — the
@@ -1002,69 +1075,50 @@ simulation list `:60`-`:63`) and
   empty channel serializes as an empty array in the JSON body and is
   OMITTED from the rows). Per-wheel row values slice `wheel_count` entries
   from the sample-major flat channels.
-- **CLI**: `leibniz adcs --file spec.json` wraps the file in a
-  `simulate-adcs` envelope exactly like the other dedicated subcommands
-  (`native/cli/src/main.rs:71`, `:238`); `leibniz run` / `validate` /
-  `example` / `schema` pick the operation up by catalog lookup.
+- **CLI (HISTORY)**: the dedicated `leibniz adcs` subcommand went with
+  the `simulate-adcs` operation; ADCS runs flow through `leibniz run`
+  with a unified `simulate` spec whose spacecraft carries an embedded
+  ADCS component.
 
 ### Bindings (`native-python`)
 
-- `native-python` depends on `leibniz-config`
-  (`native/bindings/Cargo.toml:12`) and marshals every request as a JSON
-  string through `adcs_request_from_json` — ONE schema for CLI, Python,
-  and golden tests; serde stays confined to `leibniz-config`
-  (`native/bindings/src/modules/adcs/simulate.rs:16`, `:34`).
-- `simulate_adcs(spec_json, controller=None)`
-  (`native/bindings/src/modules/adcs/simulate.rs`): with no controller
-  the whole run executes inside `py.detach`; with a Python controller
-  (an object with a callable `control` attribute or a bare callable) the
-  binding goes through the observed core seam
-  `AocsSimulationService::simulate_with_controller` — the SAME
-  `adcs.simulate` observability span as the controller-free path — which
-  validates, prepares, injects the `PyAttitudeControllerAdapter` via
-  `PreparedAocsSimulation::with_controller_override`, and runs holding
-  the GIL. The request must still declare a syntactically valid built-in
-  controller config (e.g. PD fallback gains) — its pairing validations
-  apply as usual.
-- `simulate_adcs_batch(specs_json, max_threads=None)` (`simulate.rs`):
-  lowers every spec first (a lowering failure names the offending index
-  and raises), runs `BatchAocsSimulationService::run_with_parallelism`
-  inside `py.detach`, and returns one `PyAdcsBatchItem` per input spec
-  (input order preserved) with exactly one of `result` / `error` set —
-  per-item failures are captured on the item, never raised, mirroring the
-  core batch's failure-isolation contract and the frozen
-  `propagate_batch_typed` precedent (one bad seed never discards the
-  other completed results). NO `controller` parameter — callbacks banned
-  in sweeps.
-- `PyAttitudeControllerAdapter`
-  (`native/bindings/src/types/adcs/controller.rs:114`, `controller_id`
-  `"python"`): per tick re-enters Python (`Python::attach`), builds a
-  `PyControlInputs` snapshot, calls `control(inputs)` (or the object
-  itself), and requires a sequence of exactly 3 finite floats — the
-  commanded body torque, N·m (v1 contract; dipole-emitting Python laws
-  deferred). Any exception, wrong-length/non-numeric return, or
-  non-finite component becomes `LeibnizError::validation` — a broken
-  Python law must never leak NaN into the ZOH seam. `reset()` is
-  best-effort: a raising Python `reset` is printed via `PyErr::print` and
-  the run continues (`:170`-`:180`).
-- `PyControlInputs` (`native/bindings/src/types/adcs/controller.rs:47`,
-  get-all pyclass): `t_s`, `dt_s`, `q_est`, `q_ref`, `omega_est`,
-  `omega_ref`, `alpha_ref`, `wheel_momenta`, `b_field` (Python `None`
-  when no magnetic-field model is configured).
+- `native-python` depends on `leibniz-config` and marshals ADCS payloads
+  as JSON through the single frozen transport schema
+  (`leibniz_config::dto::adcs`) — never a parallel typed-wrapper tree;
+  unified simulation owns ADCS execution
+  (`native/bindings/src/modules/adcs/mod.rs:1`-`:4`).
+- **Deleted binding tier (HISTORY, unified-simulation cutover)**: the
+  `simulate_adcs(spec_json, controller=None)` and
+  `simulate_adcs_batch(specs_json, max_threads=None)` pyfunctions, the
+  `PyAdcsBatchItem` DTO, and the whole Python-callback controller tier
+  (`PyAttitudeControllerAdapter`, `PyControlInputs`, the GIL
+  attach/detach split, the sweep callback ban) are GONE. The module
+  register test now pins their ABSENCE
+  (`native/bindings/src/modules/adcs/mod.rs:53`-`:65`: `simulate_adcs`,
+  `simulate_adcs_batch`, and `PyControlInputs` "must stay retired").
+  ADCS execution flows through the unified `run_simulation`
+  (`native/bindings/src/modules/simulation.rs`).
+- Current exports (`EXPECTED_EXPORTS`,
+  `native/bindings/src/modules/adcs/mod.rs:21`): exactly
+  `assess_payload` (the M11 payload-assessment pyfunction,
+  `native/bindings/src/modules/adcs/assess.rs:90`) and `PyAdcsResult`.
 - `PyAdcsResult` (`native/bindings/src/types/adcs/result.rs:85`): NumPy
   getters `times_s`, `q_true`, `q_ref`, `omega_true`, `omega_ref`,
   `torque_cmd`, `torque_achieved`, `wheel_momentum`, `wheel_torque`,
-  `wheel_count`, `final_state`, `t_final_s`, `seed`, `nav_times_s`,
+  `wheel_count`, `final_state` (K6: attitude-only —
+  `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` from
+  `final_attitude_flat`; the translational r/v prefix is deleted, read
+  positions from the run's `object_state_samples` trace), `t_final_s`,
+  `seed`, `nav_times_s`,
   `q_est`, `omega_est`, `bias_est`, `cov_diag`, `attitude_err`, `nees`,
   plus dict-list getters `mode_transitions`, `desat_events`, `dropouts`.
   Optional channels follow empty-equals-absent: an empty underlying `Vec`
   surfaces as Python `None`, never a zero-length array; per-wheel
   channels reshape the sample-major flat vectors into
   `n x wheel_count` matrices.
-- Module registration (`native/bindings/src/modules/adcs/mod.rs`)
-  exports exactly `simulate_adcs`, `simulate_adcs_batch`, `PyAdcsResult`,
-  `PyAdcsBatchItem`, `PyControlInputs` (guarded by the
-  `EXPECTED_EXPORTS` test).
+- Module registration (`native/bindings/src/modules/adcs/mod.rs:14`)
+  adds exactly `assess_payload` and `PyAdcsResult` (guarded by the
+  `EXPECTED_EXPORTS` test plus the retired-surface absence pins).
 
 ### Python Facade and Examples
 
@@ -1083,17 +1137,22 @@ simulation list `:60`-`:63`) and
     `Pid` `:181`, `Lqr` `:204`, `Bdot` `:227`, `Scripted` `:244`),
     estimators (`PerfectNav` `:317`, `Mekf` `:325`), `Allocator` (`:365`),
     `CmgSteering` (`:376`), `MomentumManager` (`:393`)
-  - `simulation.py` — the `AdcsSimulation` builder (`:22`: `spacecraft`,
-    `initial_state`, `truth_attitude_only` / `truth_coupled`, `torques`,
-    `truth_magnetic_field`, `environment`, `fsw`, `run_options`),
-    `run(controller=None)` (`:262`, optional Python control law), and
-    `run_sweep(sims, max_threads=None, seeds=None)` (list of
-    sims/spec-dicts or a single template broadcast over `seeds`; input
-    order preserved; callbacks disallowed; a raw spec dict without a
-    `run` block used with `seeds` is a clear `ValueError`; per-item
-    failures raise `AdcsSweepError` — a `ValueError` subclass carrying
-    `.results` with every completed `AdcsResult` (`None` at failed
-    indices) and `.errors` as `(index, error)` pairs)
+  - `simulation.py` — the `AdcsComponentSpec` builder (K3 replaced the
+    deleted `AdcsSimulation` builder and its truth/hardware setters
+    `spacecraft`, `initial_state`, `truth_attitude_only`, the coupled
+    truth kwarg, `torques`, `truth_magnetic_field` — absence pinned by
+    `python/tests/api/test_adcs.py`): FSW-only setters `environment`,
+    `fsw`, `run_options(tick_count, seed, t_start_s)` plus the assemblers
+    `to_spec_dict()` / `to_component_spec_dict()`. K5: `run_options` and
+    the assemblers no longer accept an `integrator` kwarg (a `TypeError`,
+    test-pinned) and the emitted `run` block carries exactly
+    `t_start_s`/`tick_count`/`seed` (`tick_count`/`seed` in the embedded
+    component form) — truth integration is a lane property, configured on
+    the simulation-level propagation options (or
+    `/spec/simulate/integrator` for the assess payload). Direct `run` /
+    `run_sweep` entry points are GONE; execution flows through
+    `Simulation.add_spacecraft(..., components=[...], dynamics=...)` and
+    `Simulation.run()`
   - `results.py` — `AdcsResult` (`:15`) wrapping `PyAdcsResult` and adding
     derived series such as `pointing_error_rad` (`:160`)
 - Examples (paired, identical numbers): `examples/python/11_adcs_pointing.py`
@@ -1120,80 +1179,81 @@ simulation list `:60`-`:63`) and
   `integral_leak_per_s * control_dt_s` at or above 2 is rejected exactly
   like the allocator's `null_space_unload_per_s * control_dt_s` — the
   identical per-tick update `(1 - leak*dt) i + e*dt` stops bleeding there
-- **Spacecraft physical gate** (transport,
-  `native/config/src/dto/adcs.rs::adcs_request_from_dto`):
-  `spacecraft.mass_kg/area_m2/cd/cr` lower through the core
-  `PhysicalProperties::new` constructor at `/spec/spacecraft` — the same
-  gate as the propagate operation's `spacecraft_into_core`
+- **Spacecraft physical gate** (transport): `spacecraft.mass_kg/area_m2/
+  cd/cr` lower through the core `PhysicalProperties::new` constructor on
+  the unified simulate spec's per-object spacecraft block (the standalone
+  `adcs_request_from_dto` gate at `/spec/spacecraft` went with the
+  `simulate-adcs` operation)
 - **M7 scripted-dipole pairing** (request boundary): a
   `ControllerConfig::Scripted` with `output == Dipole` requires at least
   one suite magnetorquer (the composite allocator hard-errors mid-run on
   a dipole without an MTQ allocator); unlike B-dot, the ENVIRONMENT
   magnetic field is NOT required — the scripted controller legally reads
   `y[16..19]` as zeros when `environment.magnetic_field` is `None`
-  (`native/core/src/adcs/simulation/request.rs:670`-`:689`)
-- Batch guards (`native/core/src/adcs/simulation/batch.rs:139`-`:162`):
-  empty input returns immediately; size above `MAX_ADCS_BATCH_SIZE`
-  rejected naming the limit; `max_threads == Some(0)` rejected naming
-  `max_threads`; thread-pool construction failure is
-  `LeibnizError::Runtime`
-- Transport lowering (`native/config/src/dto/adcs.rs`): missing
-  `spacecraft.attitude` rejected at `/spec/spacecraft` naming `attitude`
-  (`:1268`); wheel/CMG counts above `u8::MAX` rejected (`:1291`, `:1299`);
-  magnetorquer/`truth_magnetic_field` pairing enforced both directions at
-  `/spec/truth_magnetic_field` (`:1358`-`:1371`); every nested lowering
-  validates in place and pins JSON-pointer paths (per-entry guidance
-  paths `{path}/N`, `:1141`); unknown scripted `output` strings rejected
-  naming the supported ids (`:1215`-`:1224`); unknown JSON keys rejected
-  at every level by `deny_unknown_fields`
-- Bindings (`native/bindings/src/types/adcs/controller.rs:90`,
-  `native/bindings/src/modules/adcs/simulate.rs:70`-`:73`): a
-  non-callable `controller` is a `PyTypeError` at entry; a Python law
-  returning anything but 3 finite floats is a validation error naming the
-  defect (wrong length, non-numeric, non-finite index)
+  (`native/core/src/adcs/simulation/request.rs`)
+- Batch guards (HISTORY): the `adcs/simulation/batch.rs` guards
+  (empty-input fast return, `MAX_ADCS_BATCH_SIZE`, `max_threads ==
+  Some(0)` rejection) went with the batch tier; the unified
+  `SimulationKernel::run` keeps the `Some(0)`-rejected parallelism
+  contract
+- Transport lowering (`native/config/src/dto/adcs.rs`): every nested
+  lowering validates in place and pins JSON-pointer paths (per-entry
+  guidance paths `{path}/N`); unknown scripted `output` strings rejected
+  naming the supported ids; unknown JSON keys rejected at every level by
+  `deny_unknown_fields` (including the removed pre-K3 top-level truth and
+  hardware keys — see the Transport section). The old standalone-spec
+  gates (missing `spacecraft.attitude`, wheel/CMG `u8::MAX` counts,
+  magnetorquer/`truth_magnetic_field` pairing) live with the
+  spacecraft-derived compile gates (`native/core/src/simulation/adcs.rs`)
+  and the lane-dynamics lowering now
+- Bindings (HISTORY): the Python-callback validation tier (non-callable
+  `controller` `PyTypeError`, 3-finite-floats return contract) was
+  deleted with `simulate_adcs`
 
 ## M9 — RPO Seams
 
 M9 (RPO guidance and operation, [rpo.md](rpo.md)) threads a small set of
-seams through the ADCS stack so the RPO simulation service can drive the
-SAME `FswPipeline` the ADCS loop uses. FROZEN invariant: ADCS behavior is
-bit-identical when the seams are unused — the target slot is pure field
-threading, the mode-manager/controller seams are never called by any
-`simulate-adcs` path, and no existing channel changed shape.
+seams through the ADCS stack so the RPO component lane (`RpoFswRuntime`)
+can drive the SAME `FswPipeline` the ADCS loop uses. FROZEN invariant:
+ADCS behavior is bit-identical when the seams are unused — the target
+slot is pure field threading, the mode-manager/controller seams are never
+called by any ADCS component path, and no existing channel changed
+shape.
 
 ### The `GuidanceContext` target slot
 
 - `GuidanceContext` gained `pub target: Option<&RpoGuidanceTarget>`
-  (`native/core/src/adcs/guidance/mod.rs:90`): the per-tick RPO target
-  slot the M9 attitude modes read. ALWAYS `None` under `simulate-adcs` —
-  only the RPO simulation service populates it.
-- `RpoGuidanceTarget` (`native/core/src/adcs/guidance/mod.rs:59`): target
+  (`native/core/src/adcs/guidance/mod.rs:92`): the per-tick RPO target
+  slot the M9 attitude modes read. ALWAYS `None` on an ADCS-only lane —
+  only the RPO component lane populates it.
+- `RpoGuidanceTarget` (`native/core/src/adcs/guidance/mod.rs:61`): target
   inertial position (km) / velocity (km/s), target `q_bi` (scalar-first
   Hamilton, body-to-inertial), target body rate (rad/s), and an optional
   `TargetPortGeometry`.
-- `TargetPortGeometry` (`native/core/src/adcs/guidance/mod.rs:43`): the
+- `TargetPortGeometry` (`native/core/src/adcs/guidance/mod.rs:45`): the
   target docking-port geometry in the TARGET body frame — `position_b_m`
   (SI meters lever arm), unit `boresight_b` (outward approach axis) and
   `reference_b` (roll reference). It is the FSW-side mirror of the
   mission-layer `DockingPort` ([spacecraft.md](spacecraft.md)); the RPO
-  service maps one onto the other per tick
-  (`native/core/src/dynamics/rpo/simulation/service.rs:785`).
+  runtime maps one onto the other per tick (`guidance_target`,
+  `native/core/src/dynamics/rpo/simulation/service.rs:1491`).
 - The pipeline stores the slot (`FswPipeline.guidance_target`,
   `native/core/src/adcs/pipeline.rs:214`) and threads it into every
-  guidance context as `target: self.guidance_target.as_ref()` — both in
-  `tick` (`:481`) and in `terminal_reference` (`:601`).
-- Both types are re-exported from `native/core/src/adcs/mod.rs:47`-`:52`.
+  guidance context as `target: self.guidance_target.as_ref()` — in
+  `tick` (`:472`, `:592`) and in `terminal_reference` (`:623`).
+- Both types are re-exported from `native/core/src/adcs/mod.rs:50`-`:51`.
 
 ### `FswPipeline` seams (pub(crate))
 
 | Seam | Location | Caller and contract |
 |------|----------|---------------------|
-| `FswPipeline::set_guidance_target` | `native/core/src/adcs/pipeline.rs:343` | Set (or clear) the per-tick RPO target slot. Called ONLY by the RPO simulation service before each tick (and before the terminal reference); `simulate-adcs` never calls it, so the slot stays `None` there |
-| `FswPipeline::replace_mode_manager` | `native/core/src/adcs/pipeline.rs:350` | The RPO phase-switch seam: the RPO run loop swaps in a fresh single-entry `ModeManager` on every phase transition (a fresh manager's first activation never slews — the documented v1 cross-phase posture, [rpo.md](rpo.md)). `adcs` never calls it |
-| `FswPipeline::reset_controller` | `native/core/src/adcs/pipeline.rs:357` | RPO phase-switch companion: resets the controller so state never leaks across PHASE boundaries, mirroring the pipeline's own reset on guidance MODE transitions. `adcs` never calls it |
+| `FswPipeline::set_guidance_target` | `native/core/src/adcs/pipeline.rs:334` | Set (or clear) the per-tick RPO target slot. Called ONLY by the RPO component lane before each tick (and before the terminal reference); ADCS-only lanes never call it, so the slot stays `None` there |
+| `FswPipeline::replace_mode_manager` | `native/core/src/adcs/pipeline.rs:341` | The RPO phase-switch seam: the RPO run loop swaps in a fresh single-entry `ModeManager` on every phase transition (a fresh manager's first activation never slews — the documented v1 cross-phase posture, [rpo.md](rpo.md)). `adcs` never calls it |
+| `FswPipeline::reset_controller` | `native/core/src/adcs/pipeline.rs:348` | RPO phase-switch companion: resets the controller so state never leaks across PHASE boundaries, mirroring the pipeline's own reset on guidance MODE transitions. `adcs` never calls it |
 
-(The M7 `replace_controller` seam at `native/core/src/adcs/pipeline.rs:335`
-is unchanged.)
+(The M7 `replace_controller` override seam was DELETED with the
+Python-callback controller tier — see the M7 historical note; the three
+seams above are the only pub(crate) pipeline seams left.)
 
 ### `GuidanceModeConfig` RPO variants
 
@@ -1206,30 +1266,36 @@ is unchanged.)
   `crate::dynamics::rpo::attitude_modes::TargetPointing::new` /
   `PortAlignment::new` — the mode implementations live in the rpo module
   ([rpo.md](rpo.md)); adcs only registers them.
-- **`simulate-adcs` runtime rejection**: both modes require the
-  `GuidanceContext` target slot. A `simulate-adcs` request configuring
-  one validates structurally (the axes are checked) but fails at guidance
+- **ADCS-lane runtime rejection**: both modes require the
+  `GuidanceContext` target slot. An ADCS component configuring one
+  validates structurally (the axes are checked) but fails at guidance
   resolve with a validation error naming the mode and stating that only
-  the RPO simulation service populates the slot
-  (`native/core/src/dynamics/rpo/attitude_modes.rs:297`) — the modes
-  never silently hold identity.
+  the RPO component lane populates the slot
+  (`native/core/src/adcs/guidance/rpo_modes.rs:303`, re-exported through
+  `native/core/src/dynamics/rpo/attitude_modes.rs`) — the modes never
+  silently hold identity.
 
 ### Visibility raises reused by the RPO run loop
 
-M9 raises these previously private ADCS simulation internals to
-`pub(crate)` so the RPO service reuses them instead of re-implementing
-them (re-exported via `native/core/src/adcs/simulation/mod.rs:38`-`:45`):
+M9 raised these previously private ADCS simulation internals to
+`pub(crate)` so the RPO FSW runtime reuses them instead of
+re-implementing them (re-export list slimmed by K4,
+`native/core/src/adcs/simulation/mod.rs:32`-`:39`):
 
 | Item | Location | Reused for |
 |------|----------|------------|
-| `decode_truth` | `native/core/src/adcs/simulation/service.rs:614` | Decoding `AttitudeTruth` samples from flat rigid-body rows (coupled arm: r, v from the leading translational block) |
-| `build_segment_t_eval` | `native/core/src/adcs/simulation/service.rs:660` | The FROZEN multiplicative interior-gyro sub-grid per truth segment |
-| `renormalize_quat_block` | `native/core/src/adcs/simulation/service.rs:761` | Quaternion-block renormalization at every segment handoff |
-| `record_nav_tick` | `native/core/src/adcs/simulation/service.rs:689` | One navigation-telemetry row per control tick |
-| `HeldCommands` | `native/core/src/adcs/simulation/service.rs:116` | The constant per-segment `ActuatorCommandSource` (exact ZOH) swapped between segments |
-| `SuiteShapedPrimary` | `native/core/src/adcs/simulation/service.rs:576` | Padding the primary allocator's wheel/CMG channels to the layout counts |
+| `decode_truth` | `native/core/src/adcs/simulation/service.rs:513` | Decoding `AttitudeTruth` samples from flat rigid-body rows (coupled arm: r, v from the leading translational block) |
+| `build_segment_t_eval` | `native/core/src/adcs/simulation/service.rs:559` | The FROZEN multiplicative interior-gyro sub-grid per truth segment |
+| `renormalize_quat_block` | `native/core/src/adcs/simulation/service.rs:660` | Quaternion-block renormalization; consumed by the RPO terminal override since K4 |
+| `record_nav_tick` | `native/core/src/adcs/simulation/service.rs:588` | One navigation-telemetry row per control tick |
+| `build_allocator_chain` / `build_fsw_pipeline` | `native/core/src/adcs/simulation/service.rs:703` / `:766` | FSW assembly (allocator chain + pipeline) shared by both component compilers |
+| `SuiteShapedPrimary` | `native/core/src/adcs/simulation/service.rs:475` | Padding the primary allocator's wheel/CMG channels to the layout counts |
 | `AocsTelemetryRecorder` | `native/core/src/adcs/simulation/telemetry.rs:23` | The chaser's frozen `AdcsTelemetryView` rows (already crate-private; now consumed from the rpo module) |
 | `NavTelemetryRecorder` | `native/core/src/adcs/simulation/nav_telemetry.rs:142` | The chaser's per-tick navigation rows + chronological events |
+
+(K4 HISTORY: the M9-raised `HeldCommands` per-segment ZOH seam was
+deleted with the FSW-side truth stepping — no FSW runtime integrates
+truth anymore.)
 
 None of these raises changes behavior: they are visibility-only, and the
 RPO run loop calls them in exactly the ADCS loop's order (step (h) of the
@@ -1247,10 +1313,10 @@ M12 makes the full IGRF-14 spherical-harmonic field
 
 | Consumer | Location | Notes |
 |----------|----------|-------|
-| `ActuatorSuiteSpec.magnetic_field` | `native/core/src/dynamics/attitude/actuators/mod.rs:71` | Truth-side field the magnetorquers physically actuate against; `Option<MagneticFieldConfig>` — both `Dipole` and `Igrf` variants build through the single `build_magnetic_field` registry entry point |
-| `AocsEnvironmentSpec.magnetic_field` | `native/core/src/adcs/sensors/environment.rs:146` | FSW-side field model (what the flight software believes); same `Option<MagneticFieldConfig>`, same builder |
-| `truth_magnetic_field` DTO field | `native/config/src/dto/adcs.rs:71` | `Option<MagneticFieldDto>` on the `simulate-adcs` spec; `MagneticFieldDto` (`native/config/src/dto/adcs.rs:165`) is internally tagged (`type`) with the M12 `igrf` variant (`:175`) carrying `epoch_decimal_year`, `gmst0_rad`, and `n_max` defaulting to the full degree 13 (`default_igrf_n_max`, `:191`); the same DTO also feeds `environment.magnetic_field` (`:205`) and the residual-dipole torque config (`:156`) |
-| Python `truth_magnetic_field` | `python/src/leibniz/api/adcs/simulation.py:141` | Facade keyword `model` selects `"dipole"` (default) or `"igrf"` (with `n_max`, default 13); `environment(magnetic_field=...)` (`:179`) passes the same raw field dicts through untouched |
+| `ActuatorSuiteSpec.magnetic_field` | `native/core/src/dynamics/attitude/actuators/mod.rs:64` | Truth-side field the magnetorquers physically actuate against; `Option<MagneticFieldConfig>` — both `Dipole` and `Igrf` variants build through the single `build_magnetic_field` registry entry point |
+| `AocsEnvironmentSpec.magnetic_field` | `native/core/src/adcs/sensors/environment.rs:142` | FSW-side field model (what the flight software believes); same `Option<MagneticFieldConfig>`, same builder |
+| `truth_magnetic_field` DTO field | `native/config/src/dto/lane_dynamics.rs:71` | `Option<MagneticFieldDto>` on the lane `dynamics` block (K3 moved it off the deleted standalone ADCS spec — truth is a lane property); `MagneticFieldDto` (`native/config/src/dto/adcs.rs:153`) is internally tagged (`type`) with the M12 `igrf` variant (`:163`) carrying `epoch_decimal_year`, `gmst0_rad`, and `n_max` defaulting to the full degree 13 (`default_igrf_n_max`, `:179`); the same DTO also feeds `environment.magnetic_field` (`:193`) and the residual-dipole torque config (`:144`) |
+| Python `truth_magnetic_field` | `python/src/leibniz/api/mission/simulation.py:496` | Truth-side field travels as a top-level `"truth_magnetic_field"` key on the spacecraft `dynamics` dict (lifted into the lane block); the FSW-side field is the raw dict passed through `AdcsComponentSpec.environment(magnetic_field=...)` (`python/src/leibniz/api/adcs/simulation.py:103`, `"igrf"` documented at `:112`) |
 
 Epoch windows differ per variant and are enforced by the single core
 `MagneticFieldConfig::validate` (Dipole `[2020, 2035]`, Igrf `[1900, 2030]`);
@@ -1271,11 +1337,12 @@ the DTO layer does no numeric validation of its own beyond the serde shape
 `validation/baselines/leibniz_adcs/detumble_bdot.csv` freezes the
 closed-loop B-dot magnetic detumble baseline (the M6 milestone scenario
 plus a gravity-gradient truth torque), driven through the public
-`AocsSimulationService::simulate` API with master seed 42; its sibling
+unified simulation surface (an ADCS FSW component on a lane whose
+dynamics supply truth) with master seed 42; its sibling
 `validation/baselines/leibniz_adcs/gg_capture_libration.csv` freezes the
 open-loop gravity-gradient capture/libration scenario. The exact frozen
 reproduction configuration (inertia, wheels, magnetorquers, dipole field,
-controller gains, integrator, sampling) lives in
+controller gains, lane truth-integration options, sampling) lives in
 `validation/baselines/leibniz_adcs/README.md`; regeneration is
 `LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test
 validation_baselines_adcs_m12`. The external Basilisk / NASA-42 halves of
@@ -1306,20 +1373,23 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
   (`native/core/src/environment/magnetics/`) and the shared eclipse shadow
   functions (`native/core/src/environment/eclipse/`):
   [environment.md](environment.md)
-- Truth segments run through `propagate_segment` and the integrator stack;
-  the coupled truth base builds through `ModelFactory` +
-  `align_state_layout` (`native/core/src/dynamics/dynamics/service.rs:214`):
+- Truth integration is a lane property (K5): the lane `TrajectoryComponent`
+  drives `PropagationLaneRuntime` and the integrator stack — the ADCS FSW
+  strategy only reads kernel truth; the coupled truth base builds through
+  `ModelFactory` + `align_state_layout`
+  (`native/core/src/dynamics/dynamics/service.rs:214`):
   [dynamics.md](dynamics.md), [propagation.md](propagation.md)
-- M7 user surface homes: the single frozen `simulate-adcs` transport
-  schema (`native/config/src/dto/adcs.rs`) + response shaping
-  (`native/config/src/output/adcs.rs`) + operation
-  (`native/config/src/operations/adcs.rs`, catalog entry
-  `native/config/src/registry.rs:169`); the `leibniz adcs` CLI subcommand
-  (`native/cli/src/main.rs:71`); the Python bindings
+- Surviving M7 user-surface homes: the single frozen embedded-component
+  transport schema (`native/config/src/dto/adcs.rs`) + response shaping
+  (`native/config/src/output/adcs.rs`) + the crate-internal fixture
+  module (`native/config/src/operations/adcs.rs`); the Python bindings
   (`native/bindings/src/modules/adcs/`, `native/bindings/src/types/adcs/`)
-  and the `leibniz.api.adcs` facade (`python/src/leibniz/api/adcs/`);
-  examples `examples/python/11_adcs_pointing.py` and
-  `examples/rust/examples/11_adcs_pointing.rs` (see the M7 section above)
+  and the `leibniz.api.adcs` spec-builder facade
+  (`python/src/leibniz/api/adcs/`); examples
+  `examples/python/11_adcs_pointing.py` and
+  `examples/rust/examples/11_adcs_pointing.rs`. The `simulate-adcs`
+  operation, its catalog entry, and the `leibniz adcs` CLI subcommand are
+  milestone history (see the M7 historical note)
 - Comms C9 coupling: the closed-loop ground-station-tracking deliverable
   is the ADCS M6 mode `GroundTargetTrack` (a self-contained
   rotating-spherical-body station model that resolves its target
@@ -1354,9 +1424,10 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
   `adcs_mekf_m5.rs`, `adcs_closed_loop_m5.rs`,
   `adcs_closed_loop_m5_montecarlo.rs`, `adcs_closed_loop_m6.rs`,
   `attitude_cmg_rcs_m6.rs`, `adcs_scripted_controller_m7.rs`,
-  `adcs_batch_m7.rs`, `adcs_antenna_align_c9.rs`; transport tests
-  `native/config/tests/roundtrip_examples.rs` (auto-covers
-  `simulate-adcs`) and `native/config/tests/adcs_golden.rs`; Python tests
+  `adcs_antenna_align_c9.rs` (the `adcs_batch_m7.rs` key test was deleted
+  with the batch tier); transport coverage lives in the `leibniz-config`
+  DTO tests (`native/config/src/dto/adcs.rs` in-module tests) and the
+  unified-simulation golden tests; Python tests
   `python/tests/api/test_adcs.py`
 - M12 validation coverage: `validation/VALIDATION_MATRIX.md`, section
   "High-Fidelity Field and External-Comparison Baselines (M12)"; baseline
@@ -1364,9 +1435,13 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
 - Implemented-operation catalog index (`native/config/src/registry.rs` OPS
   array; guarded by
   `python/tests/validation/test_component_docs.py::test_every_implemented_operation_is_documented`).
-  This component owns `simulate-adcs` and `assess-payload`; the sibling
-  implemented operations and their owning component pages are: `propagate`
-  ([propagation.md](propagation.md)); `simulate-rpo` ([rpo.md](rpo.md));
+  This component owns `assess-payload` and the embedded ADCS component
+  block of the unified `simulate` operation (the standalone
+  `simulate-adcs` and `simulate-rpo` operations were retired, and
+  `propagate` folded into `simulate`, by the unified-simulation cutover);
+  the sibling implemented operations and their owning component pages
+  are: `simulate` (this page + [rpo.md](rpo.md) +
+  [propagation.md](propagation.md) + [scenario.md](scenario.md));
   `transfer-lambert`, `transfer-porkchop`, `transfer-mga-enumeration`,
   `transfer-flyby`, `transfer-tisserand` ([transfers.md](transfers.md));
   `cr3bp-libration-points`, `cr3bp-initial-condition`, `cr3bp-orbit-family`,

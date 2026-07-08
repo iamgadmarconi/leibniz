@@ -3,10 +3,10 @@
 //! This is the spacecraft-centric config surface over
 //! [`native_core::simulation`]: deserialize one scenario plus a list of named
 //! spacecraft, lower through [`native_core::simulation::SimulationSpec`], run
-//! [`native_core::simulation::SimulationService`], and shape per-spacecraft
+//! [`native_core::simulation::SimulationKernel`], and shape per-spacecraft
 //! telemetry for JSON/NDJSON output.
 
-use native_core::{runtime::context::Context, simulation::SimulationService};
+use native_core::{runtime::context::Context, simulation::SimulationKernel};
 use serde_json::{Value, json};
 
 use crate::{
@@ -42,7 +42,7 @@ fn spec_from_value(
 /// Run a unified spacecraft-centric simulation.
 pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
     let spec = spec_from_value(spec, backend)?;
-    let run = SimulationService::run_with_parallelism(spec, ctx, None).map_err(CliError::from)?;
+    let run = SimulationKernel::run(spec, ctx, None).map_err(CliError::from)?;
     build_simulation_output(run)
 }
 
@@ -209,47 +209,19 @@ mod tests {
                 })
             };
 
+        // The embedded ADCS component is FSW-only ({environment, fsw, run});
+        // truth is a LANE property carried on the spacecraft `dynamics` block.
         let mut adcs = crate::operations::adcs::example();
-        {
-            let adcs_object = adcs.as_object_mut().expect("adcs spec is object");
-            adcs_object
-                .remove("initial_state")
-                .expect("adcs example has initial_state");
-            adcs_object
-                .get_mut("run")
-                .and_then(Value::as_object_mut)
-                .expect("adcs run is object")
-                .remove("t_start_s");
-        }
-        let adcs_spacecraft = adcs
-            .as_object_mut()
-            .expect("adcs spec is object")
-            .remove("spacecraft")
-            .expect("adcs example has spacecraft");
-        adcs["truth"] = json!({ "type": "coupled", "mu_km3_s2": 398600.4418 });
         adcs["fsw"]["control_dt_s"] = json!(2.0);
         adcs["run"]["tick_count"] = json!(3);
+        let adcs_spacecraft = crate::operations::adcs::example_spacecraft();
 
+        // The embedded RPO component is FSW/guidance/safety-only; the chaser
+        // object carries hardware + coupled rigid-body initial state directly
+        // (the translational block realizes the example's 0.5 km v-bar LVLH
+        // offset from the `rpo-target` orbit in inertial axes) and its truth
+        // (two-body base + torques) rides on the lane `dynamics` block.
         let mut rpo = crate::operations::rpo::example();
-        rpo["target"] = json!({
-            "object_id": "rpo-target",
-            "mu_km3_s2": 398600.4418,
-            "attitude": { "type": "lvlh_hold" }
-        });
-        let rpo_spacecraft = rpo["chaser"]
-            .as_object_mut()
-            .expect("rpo chaser is object")
-            .remove("spacecraft")
-            .expect("rpo example chaser has spacecraft");
-        rpo["chaser"]
-            .as_object_mut()
-            .expect("rpo chaser is object")
-            .remove("initial_state")
-            .expect("rpo example chaser has initial_state");
-        rpo["run"]
-            .as_object_mut()
-            .expect("rpo run is object")
-            .remove("t_start_s");
         rpo["run"]["tick_count"] = json!(3);
 
         spec["spacecraft"] = json!([
@@ -262,26 +234,32 @@ mod tests {
                     [0.01, -0.005, 0.02]
                 ),
                 "components": [
-                    { "type": "trajectory" },
                     { "type": "adcs", "spec": adcs }
-                ]
+                ],
+                "dynamics": {
+                    "model": { "type": "two_body", "mu_km3_s2": 398600.4418 },
+                    "torques": [ { "type": "gravity_gradient", "mu_km3_s2": 398600.4418 } ]
+                }
             },
             {
                 "id": "rpo-chaser",
-                "spacecraft": rpo_spacecraft,
+                "spacecraft": adcs_spacecraft,
                 "initial_state": rigid_body_initial_state(
                     [7000.0, -0.5, 0.0],
                     [0.0, 7.546053, 0.0],
                     [0.0, 0.0, 0.0]
                 ),
                 "components": [
-                    { "type": "trajectory" },
                     { "type": "rpo", "spec": rpo }
-                ]
+                ],
+                "dynamics": {
+                    "model": { "type": "two_body", "mu_km3_s2": 398600.4418 },
+                    "torques": [ { "type": "gravity_gradient", "mu_km3_s2": 398600.4418 } ]
+                }
             },
             {
                 "id": "rpo-target",
-                "spacecraft": adcs_spacecraft.clone(),
+                "spacecraft": adcs_spacecraft,
                 "initial_state": translational_initial_state,
                 "components": [
                     { "type": "trajectory" }
@@ -344,15 +322,19 @@ mod tests {
     }
 
     #[test]
-    fn embedded_adcs_component_errors_keep_component_paths() {
+    fn legacy_embedded_adcs_truth_key_is_rejected_as_unknown_field() {
         let mut spec = mixed_component_spec();
-        spec["spacecraft"][0]["components"][1]["spec"]["truth"]["mu_km3_s2"] = json!(0.0);
+        // A legacy `truth` block on the embedded ADCS spec (truth is now a lane
+        // property) must be rejected loudly by deny_unknown_fields.
+        spec["spacecraft"][0]["components"][0]["spec"]["truth"] =
+            json!({ "type": "coupled", "mu_km3_s2": 398600.4418 });
 
-        let err = validate(spec).expect_err("bad embedded ADCS truth should fail");
-        assert_eq!(
-            err.path.as_deref(),
-            Some("/spec/spacecraft/0/components/1/spec/truth"),
-            "embedded component path should be rebased: {err}"
+        let err = validate(spec).expect_err("a legacy embedded ADCS truth key must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Parse);
+        assert!(
+            err.message.contains("truth") || err.message.contains("unknown field"),
+            "the unknown-field rejection must name the offending key: {}",
+            err.message
         );
     }
 
@@ -422,12 +404,35 @@ mod tests {
     }
 
     #[test]
+    fn dynamics_bearing_spacecraft_lowers_with_dynamics_attached() {
+        use crate::{dto::SimulationDto, translate::simulation_spec_from_dto};
+
+        // The ADCS lane's truth comes from its lane dynamics block (the ADCS
+        // component is the FSW strategy; the dynamics block owns truth).
+        let spec = mixed_component_spec();
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let validated =
+            simulation_spec_from_dto(dto).expect("dynamics-bearing spec should lower and validate");
+
+        let sat = &validated.spacecraft()[0];
+        assert_eq!(sat.id().as_str(), "adcs-sat");
+        let dynamics = sat.dynamics().expect("lane dynamics should be attached");
+        assert!(matches!(
+            dynamics.model,
+            native_core::simulation::LaneDynamicsModel::TwoBody { .. }
+        ));
+        assert_eq!(dynamics.torques.len(), 1);
+        // Sibling lanes without a dynamics block keep None.
+        assert!(validated.spacecraft()[2].dynamics().is_none());
+    }
+
+    #[test]
     fn run_preserves_component_identity_as_generic_output_key() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let mut spec = mixed_component_spec();
-        spec["spacecraft"][0]["components"][1]["id"] = json!("body-loop");
+        spec["spacecraft"][0]["components"][0]["id"] = json!("body-loop");
 
         let output = run(spec, ctx, Backend::AnalyticOnly)
             .expect("custom-id ADCS component simulate run should succeed");

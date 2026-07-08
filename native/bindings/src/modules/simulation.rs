@@ -1,6 +1,6 @@
 //! Unified simulation pyfunction backed by `native_core::simulation`.
 
-use native_core::simulation::{SimulationService, SimulationSpec};
+use native_core::simulation::{SimulationKernel, SimulationSpec};
 use pyo3::{prelude::*, types::PyModule, wrap_pyfunction};
 
 use crate::{
@@ -33,7 +33,7 @@ pub(crate) fn run_simulation(
     let ctx = ctx.inner;
 
     let run = py
-        .detach(move || SimulationService::run_with_parallelism(spec, ctx, max_threads))
+        .detach(move || SimulationKernel::run(spec, ctx, max_threads))
         .map_err(to_py_err)?;
     SimulationRun::from_core(run)
 }
@@ -167,6 +167,40 @@ mod tests {
                 spec_json: None,
                 maneuver_plan: None,
             }],
+            dynamics: None,
+            dynamics_maneuver_plan: None,
+        }
+    }
+
+    /// A spacecraft carrying a lane-dynamics JSON block instead of an explicit
+    /// trajectory component; the kernel synthesizes the single dynamics
+    /// component from the block.
+    fn spacecraft_with_dynamics(id: &str, dynamics_json: Option<&str>) -> SimulationSpacecraft {
+        SimulationSpacecraft {
+            id: id.to_string(),
+            spacecraft: PySpacecraftSpec::from_parts(
+                id.to_string(),
+                500.0,
+                10.0,
+                2.2,
+                1.2,
+                None,
+                None,
+                None,
+            )
+            .expect("spacecraft should build"),
+            state: PySpacecraftState::from_parts(
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                "J2000".into(),
+                Some(0.0),
+                "translational6",
+                "physical_cartesian",
+                "ephemeris_time",
+            )
+            .expect("state should build"),
+            components: vec![],
+            dynamics: dynamics_json.map(str::to_string),
+            dynamics_maneuver_plan: None,
         }
     }
 
@@ -251,8 +285,37 @@ mod tests {
             "run_simulation must accept max_threads as an Option<usize>",
         );
         assert!(
-            source.contains("SimulationService::run_with_parallelism(spec, ctx, max_threads)"),
-            "run_simulation must forward max_threads to the core simulation service",
+            source.contains("SimulationKernel::run(spec, ctx, max_threads)"),
+            "run_simulation must forward max_threads to the core simulation kernel",
         );
+    }
+
+    #[test]
+    fn spacecraft_with_two_body_dynamics_json_lowers_successfully() {
+        Python::initialize();
+        Python::attach(|_py| {
+            let dynamics_json = r#"{"model": {"type": "two_body", "mu_km3_s2": 398600.4418}}"#;
+            let object = spacecraft_with_dynamics("dyn-sat", Some(dynamics_json))
+                .into_core()
+                .expect("two-body lane dynamics JSON should lower into a core spacecraft");
+            assert!(
+                object.dynamics().is_some(),
+                "lowered spacecraft should carry the attached lane dynamics spec",
+            );
+        });
+    }
+
+    #[test]
+    fn spacecraft_with_bad_dynamics_json_surfaces_value_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let err = spacecraft_with_dynamics("dyn-sat", Some("{not valid json"))
+                .into_core()
+                .expect_err("malformed lane dynamics JSON must be rejected");
+            assert!(
+                err.is_instance_of::<pyo3::exceptions::PyValueError>(py),
+                "malformed lane dynamics JSON must surface a Python ValueError",
+            );
+        });
     }
 }

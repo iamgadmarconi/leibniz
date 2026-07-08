@@ -42,6 +42,7 @@ use crate::{
         adcs::{AttitudeSubsystemDto, adcs_component_config_from_dto},
         analysis::AnalysisPropagationDto,
         cr3bp::Cr3bpSystemDto,
+        lane_dynamics::lane_dynamics_into_core,
         maneuvers::{
             BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
         },
@@ -90,11 +91,26 @@ pub fn spacecraft_into_core(dto: SpacecraftDto, path: &str) -> Result<Spacecraft
         None => Ok(spacecraft),
         Some(attitude_dto) => {
             let attitude_path = format!("{path}/attitude");
+            // RCS propulsion is declared on the attitude subsystem DTO but lives
+            // on the core `Spacecraft` (the ADCS component reads it via
+            // `spacecraft.propulsion()` for its RCS actuator suite and momentum
+            // desaturation), so lower it onto the parent spacecraft here.
+            let propulsion = attitude_dto
+                .rcs
+                .as_ref()
+                .map(|rcs| crate::dto::adcs::rcs_into_core(rcs, &attitude_path))
+                .transpose()?;
             let attitude =
                 crate::dto::adcs::attitude_subsystem_into_core(&attitude_dto, &attitude_path)?;
-            spacecraft
+            let spacecraft = spacecraft
                 .with_attitude(attitude)
-                .map_err(|e| CliError::from(e).at(&attitude_path))
+                .map_err(|e| CliError::from(e).at(&attitude_path))?;
+            match propulsion {
+                None => Ok(spacecraft),
+                Some(propulsion) => spacecraft
+                    .with_propulsion(propulsion)
+                    .map_err(|e| CliError::from(e).at(&attitude_path)),
+            }
         }
     }
 }
@@ -565,8 +581,37 @@ fn simulated_spacecraft_into_core(
     }
     validate_component_parent_spacecraft(&spacecraft, &components, &format!("{path}/spacecraft"))?;
 
-    SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
-        .map_err(|e| CliError::from(e).at(path))
+    match dto.dynamics {
+        None => SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+            .map_err(|e| CliError::from(e).at(path)),
+        Some(dynamics_dto) => {
+            let dynamics_path = format!("{path}/dynamics");
+            let dynamics = lane_dynamics_into_core(dynamics_dto, &dynamics_path)?;
+            if components.is_empty() {
+                // A component-free lane is only valid once its dynamics is
+                // attached, so it must go through the single-validation
+                // constructor (`new(...)` would reject the empty lane before
+                // `with_dynamics` could run).
+                SimulatedSpacecraft::new_with_dynamics(
+                    id,
+                    spacecraft,
+                    initial_state,
+                    components,
+                    Some(dynamics),
+                )
+                .map_err(|e| CliError::from(e).at(path))
+            } else {
+                // Two-stage construction keeps error attribution precise:
+                // base-lane rejections annotate at the lane path, and
+                // dynamics-dependent rejections (e.g. the two-truth conflict)
+                // annotate at the dynamics block.
+                SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+                    .map_err(|e| CliError::from(e).at(path))?
+                    .with_dynamics(dynamics)
+                    .map_err(|e| CliError::from(e).at(&dynamics_path))
+            }
+        }
+    }
 }
 
 fn validate_component_parent_spacecraft(
@@ -763,5 +808,50 @@ mod tests {
                 .contains("coupled RigidBody layouts require translational_km"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A lane may carry EITHER an explicit trajectory component OR a lane
+    /// dynamics block, never both: the K2 dynamics block synthesizes its own
+    /// trajectory, so pairing it with an explicit trajectory component is two
+    /// truth sources. The rejection is surfaced by the core validator and
+    /// path-annotated at the lane's `dynamics` block.
+    #[test]
+    fn dynamics_block_and_trajectory_component_conflict_is_rejected() {
+        // The `observer` spacecraft in the canonical simulate example already
+        // carries a trajectory component and a purely translational state, so no
+        // attitude hardware is needed to construct the conflict.
+        let mut spec = crate::operations::simulate::example()["spec"].clone();
+        spec["spacecraft"][0]["dynamics"] = serde_json::json!({
+            "model": { "type": "two_body", "mu_km3_s2": 398600.4418 }
+        });
+
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let err = simulation_spec_from_dto(dto)
+            .expect_err("a dynamics block plus a trajectory component must be rejected");
+        assert!(
+            err.message.contains("dynamics") && err.message.contains("trajectory"),
+            "the conflict error must mention both truth sources: {}",
+            err.message
+        );
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/0/dynamics"));
+    }
+
+    /// A component-free lane with a dynamics block is a valid dynamics-only
+    /// lane: the dynamics must be attached BEFORE spacecraft-level validation
+    /// runs (`new(...).with_dynamics(...)` would reject the empty lane first).
+    #[test]
+    fn dynamics_only_lane_with_empty_components_lowers() {
+        let mut spec = crate::operations::simulate::example()["spec"].clone();
+        spec["spacecraft"][0]["components"] = serde_json::json!([]);
+        spec["spacecraft"][0]["dynamics"] = serde_json::json!({
+            "model": { "type": "two_body", "mu_km3_s2": 398600.4418 }
+        });
+
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let translated = simulation_spec_from_dto(dto)
+            .expect("a component-free lane with a dynamics block must lower successfully");
+        let object = &translated.as_ref().spacecraft()[0];
+        assert!(object.components().is_empty());
+        assert!(object.dynamics().is_some());
     }
 }

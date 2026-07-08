@@ -56,7 +56,20 @@ use native_core::{
 const SCENARIO_ID: &str = "fov_access_windows_m12";
 /// Frozen generation stamp written into the CSV header (fixed so
 /// regeneration of unchanged physics produces a byte-identical artifact).
-const GENERATED: &str = "2026-07-03";
+/// Bumped 2026-07-03 -> 2026-07-08 at K8 (kernel unification): the window
+/// artifact was re-frozen with a ULP-level oracle-verified delta (max
+/// 1.9e-12 s per window edge). ATTRIBUTION: this delta is same-source
+/// environmental drift, NOT a kernel-unification effect — this scenario's
+/// entire computation chain (analytic in-test telemetry, closed-form Kepler
+/// `ReferenceOrbitProvider` observer, `analysis::access` Brent refinement)
+/// executes no simulation-kernel or lane-dynamics code and is byte-identical
+/// to the pre-K0 merge base; the plausible mechanism is a floating-`nightly`
+/// rustc codegen change between the 2026-07-03 and 2026-07-08 generation
+/// environments (edges are Brent roots resolved to 1e-6 s, so 1e-12-level
+/// sensitivity to codegen is expected). Same-environment reruns remain
+/// bit-identical; acceptance was via the independent closed-form
+/// cone-crossing oracle, never by comparison against the previous CSV.
+const GENERATED: &str = "2026-07-08";
 /// Two-body gravitational parameter, km^3/s^2 (frozen; the plan's textbook
 /// value so external tools can reproduce it exactly).
 const MU_KM3_S2: f64 = 398600.4418;

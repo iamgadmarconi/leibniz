@@ -3,7 +3,7 @@
 //! This module is the public simulation surface: callers provide one
 //! [`SimulationSpec`] containing all modeled spacecraft and receive one
 //! [`SimulationRun`] with per-object telemetry. Execution is owned by the
-//! engine module, which builds object lanes over one shared simulation clock.
+//! kernel module, which builds object lanes over one shared simulation clock.
 
 use std::{
     any::Any,
@@ -14,21 +14,25 @@ use std::{
 
 pub mod adcs;
 pub mod comms;
-pub mod engine;
 pub mod kernel;
+pub mod lane_dynamics;
 pub mod rpo;
-pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
+pub mod trajectory;
+pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig};
 pub use comms::SimulationRunCommsAdapter;
-pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
-    ActuatorCommandSample, ComponentCadence, ComponentContract, ComponentKind, ComponentOutput,
-    ComponentState, ComponentStateSample, ComponentStateValue, CrossObjectStateRead,
-    ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
-    SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
-    StateProvenance, StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata,
-    StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
+    ActuatorCommandSample, ClockPlan, ComponentCadence, ComponentContract, ComponentKind,
+    ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,
+    CrossObjectStateRead, EventArmingSample, LocatedEventSample, ObjectStateSample,
+    ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationKernel, SimulationPhase,
+    SimulationStateSnapshot, SimulationTick, SimulationTickContext, SpacecraftLane, StateChannel,
+    StateKey, StateProvenance, StateReadDependency, StateReadTiming, StateRecord,
+    StateRecordMetadata, StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample,
+    TranslationalCommandSample,
 };
+pub use lane_dynamics::{LaneDynamicsModel, LaneDynamicsSpec};
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
+pub use trajectory::TrajectoryComponentConfig;
 
 use crate::{
     dynamics::{
@@ -41,7 +45,6 @@ use crate::{
         spacecraft::{Spacecraft, SpacecraftState},
     },
     runtime::{
-        context::Context,
         errors::{LeibnizError, LeibnizResult},
         validation::{Validatable, Validated},
     },
@@ -77,6 +80,7 @@ pub struct SimulatedSpacecraft {
     spacecraft: Spacecraft,
     initial_state: SpacecraftState,
     components: Vec<SpacecraftComponentSpec>,
+    dynamics: Option<LaneDynamicsSpec>,
 }
 
 impl SimulatedSpacecraft {
@@ -87,19 +91,67 @@ impl SimulatedSpacecraft {
         initial_state: SpacecraftState,
         components: Vec<SpacecraftComponentSpec>,
     ) -> LeibnizResult<Self> {
+        Self::new_with_dynamics(id, spacecraft, initial_state, components, None)
+    }
+
+    /// Create a spacecraft entry with an optional lane dynamics spec attached
+    /// BEFORE validation runs.
+    ///
+    /// This is the single-validation entry point for lowering layers
+    /// (bindings, config): a component-free lane with a dynamics block is
+    /// valid, but `Self::new(...).with_dynamics(...)` would reject it because
+    /// `new` validates before the dynamics is attached.
+    pub fn new_with_dynamics(
+        id: SimulatedObjectId,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        components: Vec<SpacecraftComponentSpec>,
+        dynamics: Option<LaneDynamicsSpec>,
+    ) -> LeibnizResult<Self> {
         let object = Self {
             id,
             spacecraft,
             initial_state,
             components,
+            dynamics,
         };
         object.validate()?;
         Ok(object)
     }
 
+    /// Attach a lane dynamics spec to this spacecraft.
+    ///
+    /// Validates the dynamics spec, then re-runs the spacecraft-level
+    /// validation so the object always upholds its invariants.
+    pub fn with_dynamics(mut self, dynamics: LaneDynamicsSpec) -> LeibnizResult<Self> {
+        dynamics.validate()?;
+        self.dynamics = Some(dynamics);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Build a dynamics-only spacecraft lane (no FSW components).
+    ///
+    /// The compiler synthesizes the single `trajectory` dynamics component from
+    /// `dynamics`; this is the K2 replacement for attaching an explicit
+    /// trajectory component to a truth-only lane.
+    pub fn from_dynamics(
+        id: SimulatedObjectId,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        dynamics: LaneDynamicsSpec,
+    ) -> LeibnizResult<Self> {
+        Self::new_with_dynamics(id, spacecraft, initial_state, Vec::new(), Some(dynamics))
+    }
+
     /// Stable object id.
     pub fn id(&self) -> &SimulatedObjectId {
         &self.id
+    }
+
+    /// Lane dynamics spec attached to this spacecraft, when present.
+    pub fn dynamics(&self) -> Option<&LaneDynamicsSpec> {
+        self.dynamics.as_ref()
     }
 
     /// Canonical spacecraft model.
@@ -120,14 +172,17 @@ impl SimulatedSpacecraft {
     fn validate(&self) -> LeibnizResult<()> {
         self.spacecraft.validate()?;
         self.initial_state.validate()?;
-        if self.components.is_empty() {
+        if let Some(dynamics) = &self.dynamics {
+            dynamics.validate()?;
+        }
+        if self.components.is_empty() && self.dynamics.is_none() {
             return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' requires at least one component",
+                "simulation spacecraft '{}' requires at least one component or a lane dynamics spec",
                 self.id.as_str()
             )));
         }
         let mut ids = HashSet::with_capacity(self.components.len());
-        let mut primary_object_state_authority_count = 0_usize;
+        let mut trajectory_component_count = 0_usize;
         for component in &self.components {
             component.validate()?;
             if !ids.insert(component.id()) {
@@ -137,17 +192,51 @@ impl SimulatedSpacecraft {
                     component.id()
                 )));
             }
-            if component.object_state_role() == ComponentObjectStateRole::Primary {
-                primary_object_state_authority_count += 1;
+            if component.kind() == ComponentKind::Trajectory {
+                trajectory_component_count += 1;
             }
         }
-        if primary_object_state_authority_count > 1 {
+        if trajectory_component_count > 1 {
             return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' accepts at most one primary object-state authority component, got {primary_object_state_authority_count}",
+                "simulation spacecraft '{}' accepts at most one trajectory (truth-writer) component, got {trajectory_component_count}",
                 self.id.as_str()
             )));
         }
-        validate_planned_trajectory_has_no_live_command_sources(&self.id, &self.components)?;
+        if self.dynamics.is_some()
+            && self
+                .components
+                .iter()
+                .any(|component| component.kind() == ComponentKind::Trajectory)
+        {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' declares both an explicit lane dynamics block and a \
+                 trajectory component; lane truth comes from exactly one source (the dynamics \
+                 block synthesizes its own trajectory)",
+                self.id.as_str()
+            )));
+        }
+        if self.dynamics.is_some()
+            && self
+                .components
+                .iter()
+                .any(|component| component.id() == trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID)
+        {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' component id '{}' is reserved for the dynamics \
+                 component synthesized from the lane dynamics block; rename the component",
+                self.id.as_str(),
+                trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID
+            )));
+        }
+        let dynamics_has_plan = self
+            .dynamics
+            .as_ref()
+            .is_some_and(|dynamics| !dynamics.maneuver_plan.is_empty());
+        validate_planned_trajectory_has_no_live_command_sources(
+            &self.id,
+            &self.components,
+            dynamics_has_plan,
+        )?;
         Ok(())
     }
 
@@ -158,25 +247,16 @@ impl SimulatedSpacecraft {
         Spacecraft,
         SpacecraftState,
         Vec<SpacecraftComponentSpec>,
+        Option<LaneDynamicsSpec>,
     ) {
         (
             self.id,
             self.spacecraft,
             self.initial_state,
             self.components,
+            self.dynamics,
         )
     }
-}
-
-/// Component role for producing authoritative object state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComponentObjectStateRole {
-    /// Component does not own object-state authority.
-    None,
-    /// Component is the primary object-state authority when present.
-    Primary,
-    /// Component can internally advance object state when no primary authority exists.
-    InternalFallback,
 }
 
 /// Command channels a component can publish for trajectory realization.
@@ -274,9 +354,6 @@ pub trait SpacecraftComponentBlueprint: fmt::Debug + Send + Sync {
     /// Shared-clock requirement declared by this component config, when it is tick-driven.
     fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement>;
 
-    /// Object-state authority role declared by this component config.
-    fn object_state_role(&self) -> ComponentObjectStateRole;
-
     /// Command outputs declared by this component config.
     fn command_outputs(&self) -> ComponentCommandOutputs;
 
@@ -296,54 +373,6 @@ impl dyn SpacecraftComponentBlueprint + '_ {
         T: SpacecraftComponentBlueprint + 'static,
     {
         self.as_any().downcast_ref::<T>()
-    }
-}
-
-/// Trajectory component configuration accepted by the unified simulation API.
-#[derive(Debug, Clone)]
-pub struct TrajectoryComponentConfig {
-    maneuver_plan: ManeuverPlan,
-}
-
-impl TrajectoryComponentConfig {
-    /// Build a trajectory component config.
-    pub fn new(maneuver_plan: ManeuverPlan) -> Self {
-        Self { maneuver_plan }
-    }
-
-    /// Maneuver plan executed by the trajectory runtime.
-    pub fn maneuver_plan(&self) -> &ManeuverPlan {
-        &self.maneuver_plan
-    }
-}
-
-impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn kind(&self) -> ComponentKind {
-        ComponentKind::Trajectory
-    }
-
-    fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-        None
-    }
-
-    fn object_state_role(&self) -> ComponentObjectStateRole {
-        ComponentObjectStateRole::Primary
-    }
-
-    fn command_outputs(&self) -> ComponentCommandOutputs {
-        ComponentCommandOutputs::none()
-    }
-
-    fn has_planned_trajectory(&self) -> bool {
-        !self.maneuver_plan.is_empty()
-    }
-
-    fn validate(&self) -> LeibnizResult<()> {
-        self.maneuver_plan.clone().validate().map(|_| ())
     }
 }
 
@@ -403,11 +432,6 @@ impl SpacecraftComponentSpec {
         self.blueprint.clock_requirement(simulation_start_s)
     }
 
-    /// Object-state authority role declared by this component.
-    pub fn object_state_role(&self) -> ComponentObjectStateRole {
-        self.blueprint.object_state_role()
-    }
-
     /// Command outputs declared by this component.
     pub fn command_outputs(&self) -> ComponentCommandOutputs {
         self.blueprint.command_outputs()
@@ -434,12 +458,16 @@ impl SpacecraftComponentSpec {
 fn validate_planned_trajectory_has_no_live_command_sources(
     spacecraft_id: &SimulatedObjectId,
     components: &[SpacecraftComponentSpec],
+    dynamics_has_plan: bool,
 ) -> LeibnizResult<()> {
-    let Some(trajectory_id) = components
+    let trajectory_id = components
         .iter()
         .find(|component| component.has_planned_trajectory())
-        .map(|component| component.id())
-    else {
+        .map(|component| component.id().to_string())
+        .or_else(|| {
+            dynamics_has_plan.then(|| trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID.to_string())
+        });
+    let Some(trajectory_id) = trajectory_id else {
         return Ok(());
     };
 
@@ -658,16 +686,6 @@ impl SpacecraftRun {
     }
 }
 
-impl ObjectStateStore {
-    /// Borrow one component output payload by component id and concrete type.
-    pub fn component_payload<T>(&self, id: &str) -> Option<&T>
-    where
-        T: std::any::Any,
-    {
-        self.component(id).and_then(ComponentOutput::payload::<T>)
-    }
-}
-
 /// Unified result of one simulation execution.
 #[derive(Debug, Clone)]
 pub struct SimulationRun {
@@ -694,51 +712,28 @@ impl SimulationRun {
     }
 }
 
-const DEFAULT_SPACECRAFT_LANE_PARALLELISM: Option<usize> = None;
-
-/// Unified simulation orchestration service.
-pub struct SimulationService;
-
-impl SimulationService {
-    /// Run a validated simulation spec on the default parallel spacecraft-lane scheduler.
-    pub fn run(spec: Validated<SimulationSpec>, ctx: Context<'_>) -> LeibnizResult<SimulationRun> {
-        Self::run_with_parallelism(spec, ctx, DEFAULT_SPACECRAFT_LANE_PARALLELISM)
-    }
-
-    /// Run a validated simulation spec with parallel spacecraft lanes.
-    ///
-    /// `None` uses rayon's global pool. `Some(1)` is deterministic sequential
-    /// execution. `Some(0)` is invalid.
-    pub fn run_with_parallelism(
-        spec: Validated<SimulationSpec>,
-        ctx: Context<'_>,
-        max_threads: Option<usize>,
-    ) -> LeibnizResult<SimulationRun> {
-        SimulationEngine::run_with_parallelism(spec, ctx, max_threads)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         adcs::{
-            AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec,
-            ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-            PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+            AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
+            GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, WheelAllocatorConfig,
         },
         dynamics::{
-            attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
+            attitude::ReferenceOrbit,
             integrators::{IntegratorConfig, IntegratorMethod},
             maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
             propagation::{
                 DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
             },
         },
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        environment::{bodies::BodyRegistry, magnetics::MagneticFieldConfig, spice::SpiceBackend},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{
-            attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
+            attitude::{
+                AttitudeSubsystem, GyroSpec, MagnetorquerSpec, MassProperties, ReactionWheelSpec,
+            },
             scenario::{BodyId, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
@@ -864,35 +859,6 @@ mod tests {
     }
 
     #[derive(Debug, Clone)]
-    struct UnregisteredInternalComponentConfig;
-
-    impl SpacecraftComponentBlueprint for UnregisteredInternalComponentConfig {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        fn kind(&self) -> ComponentKind {
-            ComponentKind::Extension
-        }
-
-        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-            None
-        }
-
-        fn object_state_role(&self) -> ComponentObjectStateRole {
-            ComponentObjectStateRole::InternalFallback
-        }
-
-        fn command_outputs(&self) -> ComponentCommandOutputs {
-            ComponentCommandOutputs::none()
-        }
-
-        fn validate(&self) -> LeibnizResult<()> {
-            Ok(())
-        }
-    }
-
-    #[derive(Debug, Clone)]
     struct LiveCommandComponentConfig;
 
     impl SpacecraftComponentBlueprint for LiveCommandComponentConfig {
@@ -906,10 +872,6 @@ mod tests {
 
         fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
             None
-        }
-
-        fn object_state_role(&self) -> ComponentObjectStateRole {
-            ComponentObjectStateRole::None
         }
 
         fn command_outputs(&self) -> ComponentCommandOutputs {
@@ -940,76 +902,23 @@ mod tests {
             .collect()
     }
 
-    fn adcs_request(tick_count: usize) -> AocsComponentRunRequest {
-        let actuators = ActuatorSuiteSpec {
-            reaction_wheels: adcs_reaction_wheels(),
-            magnetorquers: Vec::new(),
-            magnetic_field: None,
-            rcs: None,
-            cmgs: Vec::new(),
-        };
-        AocsComponentRunRequest {
-            rigid_body: RigidBodySpec {
-                mass_properties: adcs_mass_properties(),
-                layout: RigidBodyLayout::new(false, false, 3, 0)
-                    .expect("rigid-body layout should validate"),
-                torques: Vec::new(),
-                reference_orbit: Some(ReferenceOrbit::Kepler {
-                    mu_km3_s2: 398600.4418,
-                    r0_km: [7000.0, 0.0, 0.0],
-                    v0_km_s: [0.0, (398600.4418_f64 / 7000.0).sqrt(), 0.0],
-                }),
-                actuators: Some(actuators),
-            },
-            q0_bi: QUAT_IDENTITY,
-            omega0_b_rad_s: [0.0; 3],
-            wheel_momenta0_nms: vec![0.0; 3],
-            t_start_s: 0.0,
-            control_dt_s: 1.0,
-            tick_count,
-            estimator: EstimatorConfig::PerfectNav,
-            sensors: SensorSuiteSpec::default(),
-            environment: AocsEnvironmentSpec::default(),
-            guidance: ModeTimeline::new(vec![ModeTimelineEntry {
-                start_s: 0.0,
-                mode: GuidanceModeConfig::InertialHold {
-                    q_ri: QUAT_IDENTITY,
-                },
-            }])
-            .expect("mode timeline should validate"),
-            controller: ControllerConfig::QuaternionFeedbackPd {
-                gains: PdGains {
-                    kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
-                    kd_nms_per_rad: [1.99, 1.99, 1.59],
-                },
-            },
-            allocator: WheelAllocatorConfig {
-                null_space_unload_per_s: 0.0,
-            },
-            integrator: AocsComponentRunRequest::default_integrator(),
-            slew: None,
-            cmg_allocator: None,
-            momentum_manager: None,
-            coupled: None,
-            seed: 42,
+    const EARTH_MU_KM3_S2: f64 = 398600.4418;
+
+    fn circular_reference_orbit() -> ReferenceOrbit {
+        ReferenceOrbit::Kepler {
+            mu_km3_s2: EARTH_MU_KM3_S2,
+            r0_km: [7000.0, 0.0, 0.0],
+            v0_km_s: [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
         }
     }
 
+    /// ADCS FSW config (K3: no truth fields — truth is a lane property).
     fn adcs_spacecraft_config(tick_count: usize) -> AdcsSpacecraftConfig {
         AdcsSpacecraftConfig {
-            truth: AdcsTruthConfig::AttitudeOnly {
-                reference_orbit: ReferenceOrbit::Kepler {
-                    mu_km3_s2: 398600.4418,
-                    r0_km: [7000.0, 0.0, 0.0],
-                    v0_km_s: [0.0, (398600.4418_f64 / 7000.0).sqrt(), 0.0],
-                },
-            },
-            torques: Vec::new(),
             control_dt_s: 1.0,
             tick_count,
             estimator: EstimatorConfig::PerfectNav,
             environment: AocsEnvironmentSpec::default(),
-            truth_magnetic_field: None,
             guidance: ModeTimeline::new(vec![ModeTimelineEntry {
                 start_s: 0.0,
                 mode: GuidanceModeConfig::InertialHold {
@@ -1026,7 +935,6 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
@@ -1034,39 +942,11 @@ mod tests {
         }
     }
 
+    /// The ADCS FSW config is truth-agnostic in K3, so the coupled and
+    /// attitude-only lanes share one config; the lane's initial state layout and
+    /// attached dynamics select the truth model.
     fn coupled_adcs_spacecraft_config(tick_count: usize) -> AdcsSpacecraftConfig {
-        AdcsSpacecraftConfig {
-            truth: AdcsTruthConfig::Coupled {
-                mu_km3_s2: 398600.4418,
-            },
-            torques: Vec::new(),
-            control_dt_s: 1.0,
-            tick_count,
-            estimator: EstimatorConfig::PerfectNav,
-            environment: AocsEnvironmentSpec::default(),
-            truth_magnetic_field: None,
-            guidance: ModeTimeline::new(vec![ModeTimelineEntry {
-                start_s: 0.0,
-                mode: GuidanceModeConfig::InertialHold {
-                    q_ri: QUAT_IDENTITY,
-                },
-            }])
-            .expect("mode timeline should validate"),
-            controller: ControllerConfig::QuaternionFeedbackPd {
-                gains: PdGains {
-                    kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
-                    kd_nms_per_rad: [1.99, 1.99, 1.59],
-                },
-            },
-            allocator: WheelAllocatorConfig {
-                null_space_unload_per_s: 0.0,
-            },
-            integrator: AocsComponentRunRequest::default_integrator(),
-            slew: None,
-            cmg_allocator: None,
-            momentum_manager: None,
-            seed: 42,
-        }
+        adcs_spacecraft_config(tick_count)
     }
 
     fn spacecraft_with_canonical_adcs(id: &str, tick_count: usize) -> SimulatedSpacecraft {
@@ -1101,9 +981,18 @@ mod tests {
             ],
         )
         .expect("simulated spacecraft should validate")
+        // K3: the attitude-only ADCS lane needs a truth writer; attach
+        // reference-orbit lane dynamics to supply position/velocity truth.
+        .with_dynamics(LaneDynamicsSpec::reference_orbit(circular_reference_orbit()))
+        .expect("reference-orbit lane dynamics should attach")
     }
 
-    fn spacecraft_with_two_internal_adcs(id: &str, tick_count: usize) -> SimulatedSpacecraft {
+    /// An attitude-only spacecraft carrying an ADCS component but NO truth writer
+    /// (no lane dynamics, no trajectory component).
+    fn spacecraft_with_adcs_and_no_truth_writer(
+        id: &str,
+        tick_count: usize,
+    ) -> SimulatedSpacecraft {
         let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
             .expect("physical properties should validate");
         let attitude = AttitudeSubsystem::new(adcs_mass_properties())
@@ -1130,10 +1019,8 @@ mod tests {
             spacecraft,
             state,
             vec![
-                SpacecraftComponentSpec::adcs("adcs-a", adcs_spacecraft_config(tick_count).into())
-                    .expect("first ADCS component should validate"),
-                SpacecraftComponentSpec::adcs("adcs-b", adcs_spacecraft_config(tick_count).into())
-                    .expect("second ADCS component should validate"),
+                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count).into())
+                    .expect("ADCS component should validate"),
             ],
         )
         .expect("simulated spacecraft should validate")
@@ -1155,35 +1042,6 @@ mod tests {
         assert_eq!(clock.tick_count(), 60);
         assert_eq!(clock.t_final_s(), 72.5);
         assert_eq!(trajectory.clock_requirement(12.5), None);
-    }
-
-    #[test]
-    fn simulation_service_rejects_unregistered_component_blueprints() {
-        let component =
-            SpacecraftComponentSpec::new("extension", UnregisteredInternalComponentConfig)
-                .expect("extension component should validate");
-        let spec = SimulationSpec::new(
-            earth_two_body_scenario(),
-            vec![spacecraft_with_components("sat-extension", vec![component])],
-            options(),
-        )
-        .expect("simulation spec should validate");
-
-        let spice = NoOpSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let ctx = Context::new(&spice, &bodies);
-        let err = SimulationService::run(spec, ctx)
-            .expect_err("unregistered component blueprints must fail loudly");
-        let msg = err.to_string();
-
-        assert!(
-            msg.contains("no registered runtime factory"),
-            "unexpected error: {msg}"
-        );
-        assert!(
-            msg.contains("kind 'extension'"),
-            "error should include the generic component kind: {msg}"
-        );
     }
 
     fn spacecraft_with_canonical_trajectory_and_adcs(
@@ -1298,12 +1156,15 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("canonical ADCS component should run");
+        let run =
+            SimulationKernel::run(spec, ctx, None).expect("canonical ADCS component should run");
 
         let sat = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
-        assert!(sat.trajectory().is_none());
+        // K3: the reference-orbit lane dynamics is the truth writer, so the lane
+        // publishes an (attitude) trajectory; the ADCS component only reads it.
+        assert!(sat.trajectory().is_some());
         let adcs = sat
             .component_payload::<AocsComponentRunResponse>("adcs")
             .expect("sat-1 should include ADCS output");
@@ -1320,15 +1181,22 @@ mod tests {
         let latest_object_record = sat
             .state()
             .latest(&StateKey::object_state())
-            .expect("latest ADCS-owned object state should be present");
+            .expect("latest lane-dynamics object state should be present");
         assert_eq!(
             latest_object_record.provenance().component_id.as_str(),
-            "adcs"
+            "trajectory"
         );
+        // K6 (frozen convention 7): the ADCS component no longer echoes the
+        // authoritative object state on `StateChannel::Attitude` per tick —
+        // the run trace (`object_state_samples` above) is the only carrier of
+        // absolute state, so no per-tick component-state samples exist.
         let samples = sat
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
-        assert_eq!(samples.len(), 60);
+        assert!(
+            samples.is_empty(),
+            "K6: no per-tick Attitude component-state samples may exist"
+        );
     }
 
     #[test]
@@ -1358,7 +1226,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("orbit-only simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("orbit-only simulation should run");
 
         assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         assert_eq!(run.spacecraft().len(), 2);
@@ -1376,10 +1244,53 @@ mod tests {
 
     #[test]
     fn simulation_service_run_uses_parallel_lane_scheduler_by_default() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft("sat-1"), spacecraft("sat-2")],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let default_run =
+            SimulationKernel::run(spec.clone(), ctx, None).expect("default scheduler should run");
+        let sequential_run =
+            SimulationKernel::run(spec, ctx, Some(1)).expect("sequential scheduler should run");
+        let default_signature = default_run
+            .spacecraft()
+            .iter()
+            .map(|spacecraft| {
+                let trajectory = spacecraft
+                    .trajectory()
+                    .expect("orbit-only spacecraft should include trajectory output");
+                (
+                    spacecraft.id().as_str(),
+                    trajectory.times(),
+                    trajectory.states_flat(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sequential_signature = sequential_run
+            .spacecraft()
+            .iter()
+            .map(|spacecraft| {
+                let trajectory = spacecraft
+                    .trajectory()
+                    .expect("orbit-only spacecraft should include trajectory output");
+                (
+                    spacecraft.id().as_str(),
+                    trajectory.times(),
+                    trajectory.states_flat(),
+                )
+            })
+            .collect::<Vec<_>>();
+
         assert_eq!(
-            DEFAULT_SPACECRAFT_LANE_PARALLELISM, None,
-            "SimulationService::run should use the default parallel lane scheduler; \
-             callers can still request deterministic sequential execution through run_with_parallelism(..., Some(1))"
+            default_signature, sequential_signature,
+            "SimulationKernel::run(..., None) should match the explicit sequential \
+             scheduler override SimulationKernel::run(..., Some(1)) for deterministic specs"
         );
     }
 
@@ -1395,7 +1306,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("simulation should run");
 
         assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         let sat = run
@@ -1449,7 +1360,7 @@ mod tests {
         assert_eq!(first.sample_index, 0);
         assert_eq!(first.time_s, 0.0);
         assert_eq!(records[0].provenance().component_id.as_str(), "trajectory");
-        assert_eq!(records[0].provenance().phase, SimulationPhase::Trajectory);
+        assert_eq!(records[0].provenance().phase, SimulationPhase::Integrate);
         assert_eq!(records[0].provenance().tick_index, Some(0));
         assert_eq!(records[0].provenance().time_s, Some(0.0));
 
@@ -1477,7 +1388,7 @@ mod tests {
         );
         assert_eq!(
             interval_records[0].provenance().phase,
-            SimulationPhase::Trajectory
+            SimulationPhase::Integrate
         );
         assert_eq!(interval_records[0].provenance().tick_index, None);
         assert!(sat.state().trajectory().is_some());
@@ -1496,7 +1407,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("mixed simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("mixed simulation should run");
 
         assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         let sat_1 = run
@@ -1552,40 +1463,29 @@ mod tests {
         );
         assert_eq!(adcs_via_generic.telemetry.len(), 61);
         assert_eq!(adcs_via_generic.nav.times_s.len(), 60);
+        // K6 (frozen convention 7): the per-tick Attitude echo of the
+        // authoritative object state is deleted — `StateChannel::Attitude`
+        // carries only the finalize-staged `ComponentOutput` pinned above; the
+        // run trace (`object_state_samples` below) is the only carrier of
+        // absolute state.
         let adcs_samples = sat_1
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
-        assert_eq!(adcs_samples.len(), 60);
-        assert_eq!(adcs_samples[0].component_id.as_str(), "adcs");
-        assert_eq!(adcs_samples[0].sample_index, 0);
-        assert_eq!(adcs_samples[0].time_s, 0.0);
-        assert_eq!(adcs_samples[0].channel, StateChannel::Attitude);
         assert!(
-            adcs_samples[0].numeric_vector_values().is_some(),
-            "ADCS component state should expose a numeric vector payload"
+            adcs_samples.is_empty(),
+            "K6: no per-tick Attitude component-state samples may exist"
         );
-        let adcs_state_records = sat_1
-            .state()
-            .history(&StateKey::for_component(
-                StateChannel::Attitude,
-                "adcs",
-                "state",
-            ))
-            .expect(
-                "ADCS state samples should be published through the generic component state store",
-            );
-        assert_eq!(adcs_state_records.len(), 60);
-        let first_adcs_state = adcs_state_records[0]
-            .payload::<ComponentState>()
-            .expect("ADCS state record should carry a ComponentState payload");
-        assert_eq!(first_adcs_state.component_id.as_str(), "adcs");
-        assert_eq!(first_adcs_state.sample_index, 0);
-        assert_eq!(first_adcs_state.time_s, 0.0);
-        assert_eq!(
-            adcs_state_records[0].provenance().component_id.as_str(),
-            "adcs"
+        assert!(
+            sat_1
+                .state()
+                .history(&StateKey::for_component(
+                    StateChannel::Attitude,
+                    "adcs",
+                    "state",
+                ))
+                .is_none(),
+            "K6: the for_component(Attitude, adcs, state) history key must be absent",
         );
-        assert_eq!(adcs_state_records[0].provenance().tick_index, Some(0));
 
         let trajectory_records = sat_1
             .state()
@@ -1650,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn simulation_service_returns_component_outputs_without_forcing_trajectory() {
+    fn adcs_lane_with_reference_orbit_dynamics_runs_over_the_shared_grid() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
             vec![spacecraft_with_canonical_adcs("sat-adcs-only", 60)],
@@ -1661,12 +1561,13 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("adcs-only simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("adcs-only simulation should run");
 
         let sat = run
             .spacecraft_by_id("sat-adcs-only")
             .expect("sat-adcs-only result should be present");
-        assert!(sat.trajectory().is_none());
+        // K3: the reference-orbit dynamics writes the (attitude) trajectory truth.
+        assert!(sat.trajectory().is_some());
         let object_state_samples = sat.object_state_samples();
         assert_eq!(object_state_samples.len(), 61);
         assert_eq!(object_state_samples[0].time_s, 0.0);
@@ -1679,10 +1580,12 @@ mod tests {
     }
 
     #[test]
-    fn simulation_service_rejects_multiple_internal_object_state_authorities() {
+    fn adcs_lane_without_a_truth_writer_is_rejected() {
+        // K3: the ADCS component never owns object-state truth, so an ADCS lane
+        // with no lane dynamics and no trajectory component has no truth writer.
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![spacecraft_with_two_internal_adcs("sat-double-adcs", 60)],
+            vec![spacecraft_with_adcs_and_no_truth_writer("sat-no-truth", 60)],
             options(),
         )
         .expect("simulation spec should validate before lane authority resolution");
@@ -1690,16 +1593,16 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let err = SimulationService::run(spec, ctx)
-            .expect_err("multiple internal truth owners must be rejected");
+        let err = SimulationKernel::run(spec, ctx, None)
+            .expect_err("an ADCS lane with no truth writer must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("multiple internal object-state authorities"),
+            msg.contains("no object-state authority"),
             "unexpected error: {msg}"
         );
         assert!(
-            msg.contains("adcs-a") && msg.contains("adcs-b"),
-            "error should name both internal truth owners: {msg}"
+            msg.contains("lane dynamics") && msg.contains("trajectory component"),
+            "error should point at attaching lane dynamics or a trajectory component: {msg}"
         );
     }
 
@@ -1721,7 +1624,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("maneuver simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("maneuver simulation should run");
 
         let sat = run
             .spacecraft_by_id("sat-burn")
@@ -1737,5 +1640,357 @@ mod tests {
         );
         assert_eq!(report.outcomes.len(), 1);
         assert!(report.executed_delta_v_mps > 0.0);
+    }
+
+    // ── K2 lane-dynamics synthesis + model variants ─────────────────────────
+
+    fn coupled_rigid_body_spacecraft() -> Spacecraft {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate")
+    }
+
+    fn coupled_rigid_body_state() -> SpacecraftState {
+        SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(true, false, 3, 0).expect("layout should validate"),
+            Some((
+                [7000.0, 0.0, 0.0],
+                [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
+            )),
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.0, 0.0, 0.0],
+            Vec::new(),
+        )
+        .expect("coupled rigid-body state should validate")
+    }
+
+    fn run_single(object: SimulatedSpacecraft) -> LeibnizResult<SimulationRun> {
+        let spec = SimulationSpec::new(earth_two_body_scenario(), vec![object], options())?;
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+    }
+
+    #[test]
+    fn lane_dynamics_synthesizes_single_trajectory_component_with_empty_components() {
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2),
+        )
+        .expect("dynamics-only spacecraft should validate");
+        let run = run_single(object).expect("two-body coupled dynamics lane should run");
+        let sat = run
+            .spacecraft_by_id("dyn")
+            .expect("dyn result should be present");
+        assert!(
+            sat.trajectory().is_some(),
+            "dynamics lane should publish a trajectory"
+        );
+        let latest = sat
+            .state()
+            .latest(&StateKey::object_state())
+            .expect("dynamics lane should publish object state");
+        assert_eq!(
+            latest.provenance().component_id.as_str(),
+            "trajectory",
+            "the synthesized dynamics component id is frozen to 'trajectory'"
+        );
+    }
+
+    #[test]
+    fn lane_dynamics_with_explicit_trajectory_component_is_rejected() {
+        let err = SimulatedSpacecraft::new(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+                    .expect("trajectory component should validate"),
+            ],
+        )
+        .expect("base spacecraft should validate")
+        .with_dynamics(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2))
+        .expect_err("dynamics plus an explicit trajectory component must be rejected");
+        assert!(
+            err.to_string().contains("trajectory") && err.to_string().contains("dynamics"),
+            "error should name both truth sources: {err}"
+        );
+    }
+
+    #[test]
+    fn new_with_dynamics_accepts_component_free_lane() {
+        // The single-validation constructor used by bindings/config lowering:
+        // a component-free lane is valid because the dynamics is attached
+        // BEFORE validation runs (new(...).with_dynamics(...) would reject it).
+        let object = SimulatedSpacecraft::new_with_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            Vec::new(),
+            Some(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2)),
+        )
+        .expect("component-free lane with dynamics should validate");
+        assert!(object.components().is_empty());
+        assert!(object.dynamics().is_some());
+    }
+
+    #[test]
+    fn new_with_dynamics_without_dynamics_still_rejects_empty_lane() {
+        let err = SimulatedSpacecraft::new_with_dynamics(
+            SimulatedObjectId::new("empty").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            Vec::new(),
+            None,
+        )
+        .expect_err("a lane with neither components nor dynamics must be rejected");
+        assert!(
+            err.to_string().contains("at least one component"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn dynamics_reserves_synthesized_trajectory_component_id() {
+        let component = SpacecraftComponentSpec::new("trajectory", LiveCommandComponentConfig)
+            .expect("live-command component should validate");
+        let err = SimulatedSpacecraft::new_with_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            vec![component],
+            Some(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2)),
+        )
+        .expect_err(
+            "a user component id colliding with the synthesized dynamics id must be rejected",
+        );
+        assert!(
+            err.to_string().contains("reserved"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn reference_orbit_lane_dynamics_compiles_and_runs() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(false, false, 3, 0).expect("layout should validate"),
+            None,
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.0, 0.0, 0.0],
+            Vec::new(),
+        )
+        .expect("attitude-only state should validate");
+        let orbit = ReferenceOrbit::Kepler {
+            mu_km3_s2: EARTH_MU_KM3_S2,
+            r0_km: [7000.0, 0.0, 0.0],
+            v0_km_s: [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
+        };
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("ref").expect("id should validate"),
+            spacecraft,
+            state,
+            LaneDynamicsSpec::reference_orbit(orbit),
+        )
+        .expect("reference-orbit dynamics-only spacecraft should validate");
+        let run = run_single(object).expect("reference-orbit dynamics lane should run");
+        let sat = run
+            .spacecraft_by_id("ref")
+            .expect("ref result should be present");
+        assert!(
+            !sat.object_state_samples().is_empty(),
+            "reference-orbit lane should publish attitude object-state samples"
+        );
+    }
+
+    fn magnetorquer_attitude() -> AttitudeSubsystem {
+        AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate")
+            .with_magnetorquers(vec![
+                MagnetorquerSpec::new("mtq-x", [1.0, 0.0, 0.0], 10.0)
+                    .expect("magnetorquer should validate"),
+                MagnetorquerSpec::new("mtq-y", [0.0, 1.0, 0.0], 10.0)
+                    .expect("magnetorquer should validate"),
+                MagnetorquerSpec::new("mtq-z", [0.0, 0.0, 1.0], 10.0)
+                    .expect("magnetorquer should validate"),
+            ])
+            .expect("magnetorquer suite should validate")
+    }
+
+    #[test]
+    fn magnetorquer_dynamics_without_truth_field_is_rejected() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(magnetorquer_attitude())
+            .expect("spacecraft attitude should validate");
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("mtq").expect("id should validate"),
+            spacecraft,
+            coupled_rigid_body_state(),
+            LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2),
+        )
+        .expect("dynamics-only spacecraft should validate");
+        let err = run_single(object)
+            .expect_err("magnetorquers without a truth magnetic field must be rejected");
+        assert!(
+            err.to_string().contains("truth_magnetic_field")
+                || err.to_string().contains("magnetic field"),
+            "error should point at the missing truth magnetic field: {err}"
+        );
+    }
+
+    #[test]
+    fn magnetorquer_dynamics_with_truth_field_propagates() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(magnetorquer_attitude())
+            .expect("spacecraft attitude should validate");
+        let field = MagneticFieldConfig::Dipole {
+            epoch_decimal_year: 2020.0,
+            gmst0_rad: 0.0,
+        };
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("mtq").expect("id should validate"),
+            spacecraft,
+            coupled_rigid_body_state(),
+            LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2).with_truth_magnetic_field(field),
+        )
+        .expect("dynamics-only spacecraft should validate");
+        let run =
+            run_single(object).expect("magnetorquers with a truth magnetic field should propagate");
+        assert!(
+            run.spacecraft_by_id("mtq")
+                .and_then(|sat| sat.trajectory())
+                .is_some(),
+            "magnetorquer lane should publish a trajectory"
+        );
+    }
+
+    #[test]
+    fn command_free_lane_dynamics_seeds_tick_zero_interval() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical).expect("spacecraft should validate");
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [7000.0, 0.0, 0.0],
+            [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
+        )
+        .expect("translational state should validate");
+        let dynamics_lane = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            spacecraft,
+            state,
+            LaneDynamicsSpec::scenario(),
+        )
+        .expect("dynamics-only lane should validate");
+        // A sibling ADCS lane forces the shared control grid, so the dynamics
+        // lane runs command-free on a control grid (the seeded path).
+        let grid_lane = spacecraft_with_canonical_adcs("grid", 60);
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![dynamics_lane, grid_lane],
+            options(),
+        )
+        .expect("simulation spec should validate");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect("command-free control-grid lane should run");
+        let sat = run
+            .spacecraft_by_id("dyn")
+            .expect("dyn result should be present");
+        let intervals = sat.state().trajectory_intervals();
+        assert_eq!(
+            intervals.len(),
+            60,
+            "command-free control-grid lane emits one interval per tick"
+        );
+        // The tick-0 interval [t_0, t_1] is the compile-time seed product,
+        // present before any tick and observable to a latest-available reader.
+        assert_eq!(intervals[0].start_time_s, 0.0);
+        assert_eq!(intervals[0].end_time_s, 1.0);
+    }
+
+    #[test]
+    fn sub_cadence_interior_grid_present_in_intervals() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate")
+            .with_gyros(vec![
+                GyroSpec::new("gyro", 4.0, 0.0, 0.0, 0.0, None).expect("gyro should validate"),
+            ])
+            .expect("gyro suite should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let object = SimulatedSpacecraft::new(
+            SimulatedObjectId::new("dyn-gyro").expect("id should validate"),
+            spacecraft,
+            coupled_rigid_body_state(),
+            vec![
+                SpacecraftComponentSpec::adcs("adcs", coupled_adcs_spacecraft_config(60).into())
+                    .expect("ADCS component should validate"),
+            ],
+        )
+        .expect("base spacecraft should validate")
+        .with_dynamics(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2))
+        .expect("two-body dynamics should attach");
+        let spec = SimulationSpec::new(earth_two_body_scenario(), vec![object], options())
+            .expect("simulation spec should validate");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect("sub-cadence dynamics lane should run");
+        let sat = run
+            .spacecraft_by_id("dyn-gyro")
+            .expect("dyn-gyro result should be present");
+        let intervals = sat.state().trajectory_intervals();
+        assert!(
+            !intervals.is_empty(),
+            "lane should publish trajectory intervals"
+        );
+        // The gyro's 4 Hz sample rate declares interior multiplicity 4, so each
+        // [t_k, t_{k+1}] interval must contain the interior grid t_k + j*dt/4.
+        let times = intervals[0].trajectory.times();
+        for target in [0.25_f64, 0.5, 0.75] {
+            assert!(
+                times.iter().any(|t| (t - target).abs() <= 1.0e-9),
+                "interval times {times:?} must contain interior grid point {target}"
+            );
+        }
     }
 }

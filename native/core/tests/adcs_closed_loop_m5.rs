@@ -11,6 +11,13 @@
 //! M5 interior gyro sub-sample cadence; determinism (identical requests
 //! give bit-identical telemetry AND navigation telemetry, now with live
 //! RNG draws).
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number and the M5
+//! pointing/estimation tolerances are byte-for-byte unchanged.
 
 use std::time::{Duration, Instant};
 
@@ -30,7 +37,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M5 closed-loop scenario)
@@ -147,9 +156,6 @@ fn m5_request(
 ) -> AocsComponentRunRequest {
     AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi: q0_bi(),
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count,
@@ -165,12 +171,24 @@ fn m5_request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed,
+    }
+}
+
+/// The shared M5 lane truth: the K5-relocated initial-state seeds and
+/// truth-segment integrator (identical for every M5 request variant).
+fn m5_truth() -> AdcsHarnessTruth {
+    AdcsHarnessTruth {
+        q0_bi: q0_bi(),
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
     }
 }
 
@@ -185,7 +203,7 @@ fn perfect_nav_request(seed: u64, tick_count: usize) -> AocsComponentRunRequest 
 }
 
 fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component(request).expect("closed-loop simulation succeeds")
+    run_adcs_component_attitude_only(request, m5_truth()).expect("closed-loop simulation succeeds")
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +264,13 @@ fn assert_telemetry_bit_identical(a: &AocsComponentRunResponse, b: &AocsComponen
         &tb.wheel_momentum_nms,
     );
     assert_bits_eq_scalar("wheel_torque_nm", &ta.wheel_torque_nm, &tb.wheel_torque_nm);
-    assert_bits_eq_scalar("final_state_flat", &a.final_state_flat, &b.final_state_flat);
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
+    assert_bits_eq_scalar(
+        "final_attitude_flat",
+        &a.final_attitude_flat,
+        &b.final_attitude_flat,
+    );
 }
 
 /// Assert every navigation telemetry channel of two responses is
@@ -450,7 +474,8 @@ fn perf_smoke_segment_overhead() {
     request.sensors.star_trackers = vec![star_tracker_spec(1.0, 0.0)];
 
     let start = Instant::now();
-    let response = run_adcs_component(request).expect("perf smoke run succeeds");
+    let response =
+        run_adcs_component_attitude_only(request, m5_truth()).expect("perf smoke run succeeds");
     let elapsed = start.elapsed();
 
     assert_eq!(response.nav.times_s.len(), tick_count);

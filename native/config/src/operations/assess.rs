@@ -1,8 +1,8 @@
 //! The `assess-payload` operation (owned by the assess-config-transport
 //! package): deserialize the envelope `spec` through the single frozen schema
-//! in `dto/assess.rs`, run the embedded closed-loop AOCS component, fan out
-//! to the core payload-assessment service, and shape the response via
-//! `output/assess.rs`.
+//! in `dto/assess.rs`, run the embedded closed-loop AOCS component on its lane
+//! dynamics, fan out to the core payload-assessment service, and shape the
+//! response via `output/assess.rs`.
 //!
 //! Like the embedded ADCS component, NO backend-capability gap check is needed:
 //! the truth orbit and target ephemeris are analytic, so the registry entry
@@ -17,7 +17,7 @@
 //! window epoch in the output is a simulation-relative second.
 
 use native_core::{
-    adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
+    adcs::AocsComponentRunResponse,
     analysis::{
         access::{AccessConfig, StateProvider},
         adcs::{
@@ -27,17 +27,18 @@ use native_core::{
     },
     dynamics::{
         attitude::ReferenceOrbit,
+        integrators::IntegratorConfig,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     mission::{
-        attitude::AttitudeSubsystem,
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        spacecraft::{Spacecraft, SpacecraftState},
     },
-    runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
+    runtime::{context::Context, errors::LeibnizResult},
     simulation::{
-        AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId,
-        SimulatedSpacecraft, SimulationService, SimulationSpec, SpacecraftComponentSpec,
+        AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsModel, LaneDynamicsSpec,
+        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationSpec,
+        SpacecraftComponentSpec,
     },
 };
 use serde_json::{Value, json};
@@ -51,139 +52,74 @@ use crate::{
 
 /// Truth orbit the observer provider samples — `(orbit, epoch0_s)` where
 /// `epoch0_s` anchors the orbit's internal clock on the simulation-seconds
-/// axis — reconstructed from the lowered component-run request BEFORE the
-/// request moves into the service.
+/// axis — re-derived from the lane dynamics model BEFORE the lowered pieces
+/// move into the embedded run.
 ///
-/// - Attitude-only truth: the declared `rigid_body.reference_orbit` clone,
-///   anchored at 0 — exact by construction (the truth samples that same
-///   orbit at absolute simulation time).
-/// - Coupled truth: `ReferenceOrbit::Kepler` from the coupled config's
-///   `mu/r0/v0`, anchored at `t_start_s` — the coupled simulation seeds its
-///   translational state with `r0/v0` AT `t_start`, so the flown truth at
-///   simulation time `t` is `kepler(r0, v0, t - t_start)`. The Kepler
-///   reconstruction is exact: RCS desaturation under coupled truth (the one
-///   configuration that would perturb the orbit away from this arc) is
-///   rejected with the access metric at the lowering gate (`dto/assess.rs`).
-fn observer_orbit(lowered: &AssessLowered) -> Option<(ReferenceOrbit, f64)> {
-    if let Some(orbit) = &lowered.simulate.rigid_body.reference_orbit {
-        return Some((orbit.clone(), 0.0));
-    }
-    lowered.simulate.coupled.as_ref().map(|coupled| {
-        (
-            ReferenceOrbit::Kepler {
-                mu_km3_s2: coupled.mu_km3_s2,
-                r0_km: coupled.r0_km,
-                v0_km_s: coupled.v0_km_s,
-            },
-            lowered.simulate.t_start_s,
-        )
-    })
-}
-
-fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizResult<Spacecraft> {
-    let actuators = request.rigid_body.actuators.as_ref();
-    let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
-    if let Some(actuators) = actuators {
-        attitude = attitude
-            .with_reaction_wheels(actuators.reaction_wheels.clone())?
-            .with_cmgs(actuators.cmgs.clone())?
-            .with_magnetorquers(actuators.magnetorquers.clone())?;
-    }
-    attitude = attitude
-        .with_gyros(request.sensors.gyros.clone())?
-        .with_star_trackers(request.sensors.star_trackers.clone())?
-        .with_magnetometers(request.sensors.magnetometers.clone())?
-        .with_sun_sensors(request.sensors.sun_sensors.clone())?;
-    if let Some(orbit_knowledge) = request.sensors.orbit.clone() {
-        attitude = attitude.with_orbit_knowledge(orbit_knowledge)?;
-    }
-
-    let mass_kg = request
-        .coupled
-        .as_ref()
-        .and_then(|coupled| coupled.mass0_kg)
-        .unwrap_or(1.0);
-    let mut spacecraft = Spacecraft::new(PhysicalProperties::new(mass_kg, 0.0, 0.0, 0.0)?)?
-        .with_attitude(attitude)?;
-    if let Some(propulsion) = actuators.and_then(|actuators| actuators.rcs.clone()) {
-        spacecraft = spacecraft.with_propulsion(propulsion)?;
-    }
-    Ok(spacecraft)
-}
-
-fn initial_state_from_adcs_request(
-    request: &AocsComponentRunRequest,
-) -> LeibnizResult<SpacecraftState> {
-    let translational_km = request
-        .coupled
-        .as_ref()
-        .map(|coupled| (coupled.r0_km, coupled.v0_km_s));
-    let mass_kg = request
-        .coupled
-        .as_ref()
-        .and_then(|coupled| coupled.mass0_kg);
-    SpacecraftState::rigid_body(
-        TimeTag::EphemerisTime(request.t_start_s),
-        FrameSpec::physical("J2000"),
-        request.rigid_body.layout,
-        translational_km,
-        mass_kg,
-        request.q0_bi,
-        request.omega0_b_rad_s,
-        request.wheel_momenta0_nms.clone(),
-        vec![0.0; request.rigid_body.layout.gimbal_count()],
-    )
-}
-
-fn adcs_component_config_from_request(
-    request: &AocsComponentRunRequest,
-) -> LeibnizResult<AdcsComponentConfig> {
-    let truth = if let Some(coupled) = &request.coupled {
-        AdcsTruthConfig::Coupled {
-            mu_km3_s2: coupled.mu_km3_s2,
+/// - Reference-orbit model: the declared orbit clone, anchored at 0 — exact by
+///   construction (the truth samples that same analytic orbit at absolute
+///   simulation time).
+/// - Two-body model: `ReferenceOrbit::Kepler` from the model `mu` and the
+///   coupled initial `r0/v0`, anchored at `t_start_s` — the coupled simulation
+///   seeds its translational state with `r0/v0` AT `t_start`, so the flown
+///   truth at simulation time `t` is `kepler(r0, v0, t - t_start)`. The Kepler
+///   reconstruction is exact: RCS desaturation under a two-body lane (the one
+///   configuration that would perturb the orbit away from this arc) is rejected
+///   with the access metric at the lowering gate (`dto/assess.rs`).
+/// - Scenario model: no analytic orbit (`None`); the access metric rejects a
+///   scenario-model lane at validate time.
+fn observer_orbit(lowered: &AssessLowered) -> LeibnizResult<Option<(ReferenceOrbit, f64)>> {
+    match &lowered.lane_dynamics.model {
+        LaneDynamicsModel::ReferenceOrbit { orbit } => Ok(Some((orbit.clone(), 0.0))),
+        LaneDynamicsModel::TwoBody { mu_km3_s2 } => {
+            let (r0_km, v0_km_s) = lowered.initial_state.translational_components()?;
+            Ok(Some((
+                ReferenceOrbit::Kepler {
+                    mu_km3_s2: *mu_km3_s2,
+                    r0_km,
+                    v0_km_s,
+                },
+                lowered.t_start_s,
+            )))
         }
-    } else {
-        AdcsTruthConfig::AttitudeOnly {
-            reference_orbit: request.rigid_body.reference_orbit.clone().ok_or_else(|| {
-                native_core::runtime::errors::LeibnizError::validation(
-                    "assess-payload ADCS adapter requires reference_orbit for attitude-only truth",
-                )
-            })?,
-        }
-    };
-    Ok(AdcsSpacecraftConfig {
-        truth,
-        torques: request.rigid_body.torques.clone(),
-        control_dt_s: request.control_dt_s,
-        tick_count: request.tick_count,
-        estimator: request.estimator.clone(),
-        environment: request.environment.clone(),
-        truth_magnetic_field: request
-            .rigid_body
-            .actuators
-            .as_ref()
-            .and_then(|actuators| actuators.magnetic_field),
-        guidance: request.guidance.clone(),
-        controller: request.controller.clone(),
-        allocator: request.allocator.clone(),
-        integrator: request.integrator,
-        slew: request.slew.clone(),
-        cmg_allocator: request.cmg_allocator.clone(),
-        momentum_manager: request.momentum_manager.clone(),
-        seed: request.seed,
+        LaneDynamicsModel::Scenario => Ok(None),
     }
-    .into())
 }
 
+/// Build the single-spacecraft simulated object for the embedded assessment
+/// run: the assessed spacecraft, its rigid-body initial state, the single ADCS
+/// FSW component, and the lane dynamics supplying truth.
+fn build_assessed_object(
+    spacecraft: Spacecraft,
+    initial_state: SpacecraftState,
+    lane_dynamics: LaneDynamicsSpec,
+    adcs: AdcsSpacecraftConfig,
+) -> LeibnizResult<SimulatedSpacecraft> {
+    let object = SimulatedSpacecraft::new(
+        SimulatedObjectId::new("assessed-spacecraft")?,
+        spacecraft,
+        initial_state,
+        vec![SpacecraftComponentSpec::adcs(
+            "adcs",
+            AdcsComponentConfig::from_spacecraft(adcs),
+        )?],
+    )?;
+    object.with_dynamics(lane_dynamics)
+}
+
+/// Run the embedded closed-loop ADCS simulation. `integrator` is the
+/// truth-segment integrator lowered from `/spec/simulate/integrator` (K5: the
+/// truth integrator is a lane/simulation property, not an FSW run control —
+/// omitted specs get the frozen DOP853 default from `dto/assess.rs`).
 fn run_embedded_adcs_component(
-    request: AocsComponentRunRequest,
+    object: SimulatedSpacecraft,
+    t_start_s: f64,
+    t_end_s: f64,
+    integrator: IntegratorConfig,
     ctx: Context<'_>,
 ) -> LeibnizResult<AocsComponentRunResponse> {
-    let t_start_s = request.t_start_s;
-    let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = PropagationOptions::new(
         vec![t_start_s, t_end_s],
-        request.integrator,
+        integrator,
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),
     )?;
@@ -195,17 +131,8 @@ fn run_embedded_adcs_component(
         vec![BodyId::new("earth")?],
         Vec::new(),
     )?;
-    let spacecraft = spacecraft_from_adcs_request(&request)?;
-    let initial_state = initial_state_from_adcs_request(&request)?;
-    let component_config = adcs_component_config_from_request(&request)?;
-    let object = SimulatedSpacecraft::new(
-        SimulatedObjectId::new("assessed-spacecraft")?,
-        spacecraft,
-        initial_state,
-        vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
-    )?;
     let spec = SimulationSpec::new(scenario, vec![object], options)?;
-    let run = SimulationService::run(spec, ctx)?;
+    let run = SimulationKernel::run(spec, ctx, None)?;
     run.spacecraft_by_id("assessed-spacecraft")
         .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
@@ -217,21 +144,28 @@ fn run_embedded_adcs_component(
 }
 
 /// Run an `assess-payload` operation: lower the spec through the frozen
-/// schema, run the embedded simulation (which re-validates the request
+/// schema, run the embedded simulation (which re-validates the config
 /// internally), and assess the payload metrics.
 pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<OperationOutput, CliError> {
     let dto = assess_dto_from_value(spec)?;
     let lowered = assess_lowered_from_dto(dto)?;
 
-    // Capture the pieces of the simulate request the assessment needs before
-    // the request moves into the service.
-    let t_start_s = lowered.simulate.t_start_s;
-    let control_dt_s = lowered.simulate.control_dt_s;
-    let tick_count = lowered.simulate.tick_count;
-    let truth_orbit = observer_orbit(&lowered);
+    // Capture the run clock and re-derive the observer orbit before the lowered
+    // pieces move into the embedded run.
+    let t_start_s = lowered.t_start_s;
+    let control_dt_s = lowered.adcs.control_dt_s;
+    let tick_count = lowered.adcs.tick_count;
+    let t_end_s = t_start_s + tick_count as f64 * control_dt_s;
+    let truth_orbit =
+        observer_orbit(&lowered).map_err(|e| CliError::from(e).at("/spec/simulate"))?;
 
     let AssessLowered {
-        simulate,
+        spacecraft,
+        initial_state,
+        lane_dynamics,
+        t_start_s: _,
+        integrator,
+        adcs,
         payload,
         pointing,
         agility,
@@ -239,26 +173,26 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
         access,
     } = lowered;
 
-    let response = run_embedded_adcs_component(simulate, ctx)
+    let object = build_assessed_object(spacecraft, initial_state, lane_dynamics, adcs)
+        .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
+    let response = run_embedded_adcs_component(object, t_start_s, t_end_s, integrator, ctx)
         .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
 
     let access = match access {
         Some(access) => {
             let access_path = "/spec/metrics/access";
             let (orbit, orbit_epoch0_s) = truth_orbit.ok_or_else(|| {
-                // Unreachable after the simulate request validated (coupled
-                // xor reference-orbit is enforced there); kept as a guard.
                 CliError::validation(
-                    "the access metric needs a truth orbit, but the simulate \
-                     spec declares neither a reference orbit nor a coupled \
-                     truth config",
+                    "the access metric needs an analytic observer orbit, but the lane \
+                     dynamics model is scenario-derived (assess stays analytic — use a \
+                     reference_orbit or two_body lane dynamics model)",
                 )
                 .at(access_path)
             })?;
             // FROZEN op convention: the access epoch axis is simulation time
             // in seconds (see the module docs) — `orbit_epoch0_s` anchors
             // the reconstructed orbit's internal clock on that axis (0 for
-            // a declared reference orbit, t_start_s for a coupled truth).
+            // a declared reference orbit, t_start_s for a two-body lane).
             let observer = ReferenceOrbitProvider::new(orbit, orbit_epoch0_s)
                 .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
             let target: Box<dyn StateProvider> = match access.target {
@@ -319,28 +253,57 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
 /// identical deserialize+lower chain (which enforces the metric
 /// prerequisites — pointing requires a boresight; access requires boresight
 /// plus FOV, the statically checkable access preconditions, and no
-/// coupled-truth RCS desaturation), plus the core `AocsComponentRunRequest`
-/// validation gate, result discarded.
+/// two-body-lane RCS desaturation), the analytic-observer requirement for the
+/// access metric, plus the core ADCS/lane-dynamics validation gate (via
+/// building the simulated object), result discarded.
 pub fn validate(spec: Value) -> Result<(), CliError> {
     let dto = assess_dto_from_value(spec)?;
     let lowered = assess_lowered_from_dto(dto)?;
-    lowered
-        .simulate
-        .validate()
+
+    // The access metric needs an analytic observer orbit; a scenario-model lane
+    // cannot supply one (assess stays analytic). Reject at validate time.
+    if lowered.access.is_some()
+        && observer_orbit(&lowered)
+            .map_err(|e| CliError::from(e).at("/spec/simulate"))?
+            .is_none()
+    {
+        return Err(CliError::validation(
+            "the access metric needs an analytic observer orbit, but the lane dynamics \
+             model is scenario-derived (assess stays analytic — use a reference_orbit or \
+             two_body lane dynamics model)",
+        )
+        .at("/spec/metrics/access"));
+    }
+
+    let AssessLowered {
+        spacecraft,
+        initial_state,
+        lane_dynamics,
+        adcs,
+        ..
+    } = lowered;
+    build_assessed_object(spacecraft, initial_state, lane_dynamics, adcs)
         .map(|_| ())
         .map_err(|e| CliError::from(e).at("/spec/simulate"))
 }
 
-/// Canonical example envelope for `assess-payload`: the canonical
-/// ADCS component spec embedded under `simulate` (single source), a
-/// circular-FOV camera payload with an accuracy+stability pointing
-/// requirement, and the pointing/budgets/achieved-access metrics selected.
+/// Canonical example envelope for `assess-payload`: an attitude-only ADCS lane
+/// (a Kepler reference-orbit `dynamics` block under gravity-gradient torque)
+/// with the canonical FSW-only ADCS component embedded under `simulate.adcs`, a
+/// circular-FOV camera payload with an accuracy+stability pointing requirement,
+/// and the pointing/budgets/achieved-access metrics selected.
 pub fn example() -> Value {
     json!({
         "schema_version": "1",
         "operation": "assess-payload",
         "spec": {
-            "simulate": crate::operations::adcs::example(),
+            "simulate": {
+                "spacecraft": crate::operations::adcs::example_spacecraft(),
+                "initial_state": crate::operations::adcs::example_initial_state(),
+                "dynamics": crate::operations::adcs::example_dynamics(),
+                "t_start_s": 0.0,
+                "adcs": crate::operations::adcs::example()
+            },
             "payload": {
                 "name": "camera",
                 "boresight_b": [1.0, 0.0, 0.0],
@@ -393,9 +356,9 @@ mod tests {
     #[test]
     fn simulate_subtree_errors_are_rebased_under_spec_simulate() {
         let mut spec = example_spec();
-        // Break the embedded simulate spec structurally but past serde: an
-        // empty guidance timeline fails the core lowering.
-        spec["simulate"]["run"]["tick_count"] = json!(0);
+        // Break the embedded simulate spec structurally but past serde: a zero
+        // tick_count fails the core lowering/validation.
+        spec["simulate"]["adcs"]["run"]["tick_count"] = json!(0);
         let err = validate(spec).expect_err("tick_count 0 must be rejected");
         let path = err.path.as_deref().unwrap_or_default();
         assert!(

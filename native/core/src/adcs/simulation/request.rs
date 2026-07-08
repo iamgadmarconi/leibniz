@@ -4,6 +4,12 @@
 //! kernel. DTO lowering and the unified simulation API compile it into an ADCS
 //! component lane.
 //!
+//! K5: FSW requests carry no truth seeds and no truth-segment integration
+//! configuration; the lane dynamics component is the single writer of truth
+//! and performs all truth integration. The request describes flight
+//! software only (estimator, sensors, environment belief, guidance,
+//! controller, allocators, cadence, seed).
+//!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI units (rad,
 //! rad/s, N*m*s); seeded RNG substreams derive from `seed` via
@@ -17,24 +23,14 @@ use super::super::{
     sensors::{AocsEnvironmentSpec, SensorSuiteSpec},
 };
 use crate::{
-    dynamics::{
-        attitude::{
-            ReferenceOrbit, RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS,
-            torques::TorqueModelConfig,
-        },
-        integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
+    dynamics::attitude::{
+        RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS, torques::TorqueModelConfig,
     },
-    math::numerics::{math::is_finite_vec3, quaternion::quat_norm},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        validation::{
-            Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
-        },
+        validation::{Validatable, Validated, require_finite, require_positive_finite},
     },
 };
-
-/// Maximum allowed deviation of the initial quaternion norm from unity.
-const UNIT_QUAT_TOL: f64 = 1e-9;
 
 /// Absolute tolerance for the integer sensor-cadence checks (FROZEN
 /// cadence model, mirrored by the FSW pipeline's `classify_cadence`).
@@ -50,16 +46,18 @@ const MAX_INTERIOR_MULTIPLICITY: f64 = 100.0;
 const MAX_SENSOR_DIVISOR: f64 = 1_000_000.0;
 
 /// Validated executable input for one closed-loop ADCS component run.
+///
+/// FSW-only (K5): the request carries the estimator, sensor suite,
+/// environment belief, guidance timeline, controller, allocators, control
+/// cadence, and determinism seed. Truth initial state and truth integration
+/// are lane properties (`LaneDynamicsSpec` plus the `SimulationSpec`
+/// `PropagationOptions`), never request fields.
 #[derive(Debug, Clone)]
 pub struct AocsComponentRunRequest {
-    /// Rigid-body truth dynamics spec (attitude-only layout).
+    /// Rigid-body plant specification (attitude-only layout): the FSW's
+    /// knowledge of the vehicle (actuator suites, layout) used for
+    /// allocation and estimation. Truth dynamics live on the lane.
     pub rigid_body: RigidBodySpec,
-    /// Initial body-to-inertial quaternion, scalar-first Hamilton.
-    pub q0_bi: [f64; 4],
-    /// Initial body angular rate, rad/s.
-    pub omega0_b_rad_s: [f64; 3],
-    /// Initial stored wheel momenta, N*m*s, one per wheel.
-    pub wheel_momenta0_nms: Vec<f64>,
     /// Simulation start time, seconds.
     pub t_start_s: f64,
     /// Control tick length, seconds.
@@ -80,8 +78,6 @@ pub struct AocsComponentRunRequest {
     pub controller: ControllerConfig,
     /// Torque allocator configuration.
     pub allocator: WheelAllocatorConfig,
-    /// Truth-segment integrator configuration.
-    pub integrator: IntegratorConfig,
     /// Eigenaxis slew shaping configuration applied on guidance mode
     /// transitions (M6); `None` preserves the M5 instantaneous-reference
     /// behavior.
@@ -96,80 +92,8 @@ pub struct AocsComponentRunRequest {
     /// authority (MTQs plus an FSW environment field, or an RCS stage plus
     /// an RCS suite).
     pub momentum_manager: Option<MomentumManagerConfig>,
-    /// Coupled orbit+attitude truth configuration (M6): `Some` exactly when
-    /// `rigid_body.layout` is coupled (the two-body translational base the
-    /// rigid-body decorator wraps); `None` keeps the attitude-only truth
-    /// sampling the reference orbit.
-    pub coupled: Option<CoupledTruthConfig>,
     /// Master determinism seed (all RNG substreams derive from it).
     pub seed: u64,
-}
-
-/// Coupled orbit+attitude truth configuration (M6): the two-body
-/// translational base the rigid-body decorator wraps.
-///
-/// Units: mu km^3/s^2, position km, velocity km/s, mass kg (frozen
-/// translational-km convention).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CoupledTruthConfig {
-    /// Central-body gravitational parameter, km^3/s^2.
-    pub mu_km3_s2: f64,
-    /// Initial inertial position, km.
-    pub r0_km: [f64; 3],
-    /// Initial inertial velocity, km/s.
-    pub v0_km_s: [f64; 3],
-    /// Initial spacecraft mass, kg; `Some` selects a mass-carrying layout
-    /// (RCS mass flow coupling), `None` a massless 6-state base.
-    pub mass0_kg: Option<f64>,
-}
-
-impl CoupledTruthConfig {
-    /// Structural validation: finite mu/state, positive-finite mass when
-    /// present, plus the orbit-geometry guards REUSED from
-    /// [`ReferenceOrbit::Kepler`] validation — the single home for the
-    /// rectilinear / exactly-parabolic / degenerate-state rejections (the
-    /// coupled two-body base would silently propagate NaN otherwise).
-    pub fn validate(&self) -> LeibnizResult<()> {
-        require_positive_finite(self.mu_km3_s2, "coupled truth config mu_km3_s2")?;
-        if !is_finite_vec3(self.r0_km) {
-            return Err(LeibnizError::validation(
-                "coupled truth config: r0_km components must be finite",
-            ));
-        }
-        if !is_finite_vec3(self.v0_km_s) {
-            return Err(LeibnizError::validation(
-                "coupled truth config: v0_km_s components must be finite",
-            ));
-        }
-        // Single home for the orbit-geometry guards (rectilinear, exactly
-        // parabolic, zero-radius): the Kepler reference-orbit validation.
-        ReferenceOrbit::Kepler {
-            mu_km3_s2: self.mu_km3_s2,
-            r0_km: self.r0_km,
-            v0_km_s: self.v0_km_s,
-        }
-        .validate()?;
-        if let Some(mass0_kg) = self.mass0_kg {
-            require_positive_finite(mass0_kg, "coupled truth config mass0_kg")?;
-        }
-        Ok(())
-    }
-}
-
-impl AocsComponentRunRequest {
-    /// Default truth-segment integrator configuration: the plan-frozen
-    /// DOP853 values mirrored from `tests/attitude_actuators_m3.rs`.
-    pub fn default_integrator() -> IntegratorConfig {
-        IntegratorConfig {
-            method: IntegratorMethod::Dop853,
-            order: 4,
-            rtol: 1.0e-10,
-            atol: 1.0e-12,
-            max_step: 1.0e6,
-            min_step: 1.0e-12,
-            max_steps: 1_000_000,
-        }
-    }
 }
 
 /// Estimator configuration: the explicit debug estimator, deliberately NOT
@@ -339,39 +263,6 @@ impl Validatable for AocsComponentRunRequest {
         // enforced there.
         self.rigid_body.validate()?;
 
-        // Coupled-truth pairing: `coupled` is Some exactly when the layout
-        // is coupled (RigidBodySpec::validate already pairs the layout with
-        // reference_orbit None), and the mass slot pairs with has_mass.
-        match (&self.coupled, self.rigid_body.layout.coupled()) {
-            (None, true) => {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: a coupled rigid_body.layout \
-                     requires a coupled truth config (request.coupled) — the \
-                     translational base needs mu and an initial r0/v0 state",
-                ));
-            }
-            (Some(_), false) => {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: request.coupled requires a \
-                     coupled rigid_body.layout — attitude-only truth samples \
-                     the reference orbit instead",
-                ));
-            }
-            _ => {}
-        }
-        if let Some(coupled) = &self.coupled {
-            coupled.validate()?;
-            if coupled.mass0_kg.is_some() != self.rigid_body.layout.has_mass() {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: coupled.mass0_kg must be Some \
-                     exactly when the layout carries a mass state (layout \
-                     has_mass = {}, mass0_kg = {:?})",
-                    self.rigid_body.layout.has_mass(),
-                    coupled.mass0_kg,
-                )));
-            }
-        }
-
         let Some(actuators) = self.rigid_body.actuators.as_ref() else {
             return Err(LeibnizError::validation(
                 "aocs component-run request: rigid_body.actuators must declare an \
@@ -447,62 +338,6 @@ impl Validatable for AocsComponentRunRequest {
             }
         }
 
-        if !self.q0_bi.iter().all(|component| component.is_finite()) {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: q0_bi components must be finite",
-            ));
-        }
-        if (quat_norm(self.q0_bi) - 1.0).abs() > UNIT_QUAT_TOL {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: q0_bi must have unit norm within \
-                 {UNIT_QUAT_TOL:e} (got norm {})",
-                quat_norm(self.q0_bi),
-            )));
-        }
-        if !is_finite_vec3(self.omega0_b_rad_s) {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: omega0_b_rad_s components must be finite",
-            ));
-        }
-
-        let layout_wheel_count = self.rigid_body.layout.wheel_count();
-        if self.wheel_momenta0_nms.len() != layout_wheel_count {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: wheel_momenta0_nms length {} does not \
-                 match the layout wheel count {layout_wheel_count}",
-                self.wheel_momenta0_nms.len(),
-            )));
-        }
-        require_all_finite(
-            &self.wheel_momenta0_nms,
-            "aocs component-run request wheel_momenta0_nms",
-        )?;
-        // Initial wheel momenta must respect each wheel's momentum limit:
-        // the truth dynamics zeroes motor torque commanded into a saturated
-        // wheel while the FSW allocator knows only the torque limit, so a
-        // wheel starting beyond its limit would make telemetry silently
-        // diverge from truth (commanded/achieved torque recorded, zero
-        // torque applied) from tick 0. RigidBodySpec::validate has already
-        // enforced suite/layout wheel-count agreement, so the zip is total.
-        for (index, (momentum, wheel)) in self
-            .wheel_momenta0_nms
-            .iter()
-            .zip(&actuators.reaction_wheels)
-            .enumerate()
-        {
-            if momentum.abs() > wheel.max_momentum_nms() {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: wheel_momenta0_nms[{index}] = \
-                     {momentum} N*m*s exceeds the max_momentum_nms {} of \
-                     wheel '{}' — the wheel would be saturated from tick 0 \
-                     (truth applies zero motor torque while telemetry \
-                     records the commanded torque)",
-                    wheel.max_momentum_nms(),
-                    wheel.name(),
-                )));
-            }
-        }
-
         require_finite(self.t_start_s, "aocs component-run request t_start_s")?;
         require_positive_finite(self.control_dt_s, "aocs component-run request control_dt_s")?;
 
@@ -524,9 +359,9 @@ impl Validatable for AocsComponentRunRequest {
         // the whole run: tick times are t_k = t_start_s + k * control_dt_s.
         // When control_dt_s falls near or below the floating-point
         // resolution (ulp) at either end of the grid, consecutive tick
-        // times collapse to the same f64 (or leave the integrator an
-        // unresolvable sliver) and the run dies mid-flight with a
-        // misleading truth-corruption or step-underflow diagnosis. Reject
+        // times collapse to the same f64 (or leave the lane's truth
+        // integration an unresolvable sliver) and the run dies mid-flight
+        // with a misleading truth-corruption or step-underflow diagnosis. Reject
         // at the request boundary instead, with a 4-ulp margin (mirroring
         // the strictly-increasing guard on timeline starts).
         let t_end_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
@@ -777,12 +612,6 @@ impl Validatable for AocsComponentRunRequest {
                 )));
             }
         }
-        validate_tol(self.integrator.rtol, self.integrator.atol)?;
-        validate_steps(
-            self.integrator.max_step,
-            self.integrator.min_step,
-            self.integrator.max_steps,
-        )?;
 
         Ok(Validated::new(self))
     }
@@ -796,7 +625,7 @@ mod tests {
             control::{BdotConfig, PdGains, RcsDesatConfig, ScriptedControllerConfig},
             guidance::ModeTimelineEntry,
         },
-        dynamics::attitude::ActuatorSuiteSpec,
+        dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit},
         environment::{eclipse::EclipseModel, magnetics::MagneticFieldConfig},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{
@@ -872,9 +701,6 @@ mod tests {
     fn base_request() -> AocsComponentRunRequest {
         AocsComponentRunRequest {
             rigid_body: rigid_body(3),
-            q0_bi: QUAT_IDENTITY,
-            omega0_b_rad_s: [0.0; 3],
-            wheel_momenta0_nms: vec![0.0; 3],
             t_start_s: 0.0,
             control_dt_s: 1.0,
             tick_count: 10,
@@ -891,11 +717,9 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
-            coupled: None,
             seed: 42,
         }
     }
@@ -923,100 +747,6 @@ mod tests {
     #[test]
     fn well_formed_request_validates() {
         base_request().validate().expect("baseline validates");
-    }
-
-    /// Coupled config for the base 7000-km circular orbit.
-    fn coupled_config(mass0_kg: Option<f64>) -> CoupledTruthConfig {
-        CoupledTruthConfig {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-            r0_km: [7000.0, 0.0, 0.0],
-            v0_km_s: [0.0, (MU_EARTH_KM3_S2 / 7000.0).sqrt(), 0.0],
-            mass0_kg,
-        }
-    }
-
-    /// Base request reshaped onto a coupled layout (no reference orbit).
-    fn coupled_request(has_mass: bool, mass0_kg: Option<f64>) -> AocsComponentRunRequest {
-        let mut request = base_request();
-        request.rigid_body.layout =
-            RigidBodyLayout::new(true, has_mass, 3, 0).expect("coupled layout builds");
-        request.rigid_body.reference_orbit = None;
-        request.coupled = Some(coupled_config(mass0_kg));
-        request
-    }
-
-    #[test]
-    fn coupled_layout_and_coupled_config_must_pair() {
-        // Happy path: coupled layout plus a coupled config validates.
-        coupled_request(false, None)
-            .validate()
-            .expect("coupled request validates");
-        coupled_request(true, Some(500.0))
-            .validate()
-            .expect("coupled mass-carrying request validates");
-
-        // Coupled layout WITHOUT a coupled config.
-        let mut missing = coupled_request(false, None);
-        missing.coupled = None;
-        expect_validation_containing(missing, &["coupled", "request.coupled"]);
-
-        // Coupled config on an attitude-only layout.
-        let mut extra = base_request();
-        extra.coupled = Some(coupled_config(None));
-        expect_validation_containing(extra, &["request.coupled", "attitude-only"]);
-    }
-
-    #[test]
-    fn coupled_mass_slot_must_pair_with_has_mass() {
-        // mass0 present without a mass state.
-        expect_validation_containing(
-            coupled_request(false, Some(500.0)),
-            &["mass0_kg", "has_mass"],
-        );
-        // mass state without mass0.
-        expect_validation_containing(coupled_request(true, None), &["mass0_kg", "has_mass"]);
-    }
-
-    #[test]
-    fn coupled_config_reuses_the_kepler_orbit_geometry_guards() {
-        // Rectilinear (v0 parallel to r0): the Kepler single home rejects.
-        let mut rectilinear = coupled_request(false, None);
-        rectilinear.coupled = Some(CoupledTruthConfig {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-            r0_km: [7000.0, 0.0, 0.0],
-            v0_km_s: [1.0, 0.0, 0.0],
-            mass0_kg: None,
-        });
-        expect_validation_containing(rectilinear, &["rectilinear"]);
-
-        // Non-finite state components are named.
-        let mut non_finite = coupled_request(false, None);
-        non_finite.coupled = Some(CoupledTruthConfig {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-            r0_km: [f64::NAN, 0.0, 0.0],
-            v0_km_s: [0.0, 7.5, 0.0],
-            mass0_kg: None,
-        });
-        expect_validation_containing(non_finite, &["r0_km", "finite"]);
-    }
-
-    #[test]
-    fn coupled_rcs_without_mass_state_rejected_naming_has_mass() {
-        let mut request = coupled_request(false, None);
-        let mut actuators = suite(3);
-        actuators.rcs = Some(
-            PropulsionSystem::new(
-                vec![FuelTank::new("tank", 10.0).expect("tank builds")],
-                vec![
-                    ThrusterSpec::new("thr", [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 220.0)
-                        .expect("thruster builds"),
-                ],
-                vec![0],
-            )
-            .expect("propulsion system builds"),
-        );
-        request.rigid_body.actuators = Some(actuators);
-        expect_validation_containing(request, &["RCS", "has_mass"]);
     }
 
     #[test]
@@ -1361,7 +1091,6 @@ mod tests {
         request.rigid_body.layout =
             RigidBodyLayout::new(false, false, 0, 4).expect("cmg layout builds");
         request.rigid_body.actuators = Some(cmg_suite(4));
-        request.wheel_momenta0_nms = Vec::new();
         request.cmg_allocator = Some(CmgSteeringConfig {
             lambda0_n2m2s2: 0.01,
             singularity_measure_scale: 0.5,
@@ -1417,7 +1146,6 @@ mod tests {
         cmg_request.rigid_body.layout =
             RigidBodyLayout::new(false, false, 0, 4).expect("cmg layout builds");
         cmg_request.rigid_body.actuators = Some(cmg_suite(4));
-        cmg_request.wheel_momenta0_nms = Vec::new();
         cmg_request.cmg_allocator = Some(CmgSteeringConfig {
             lambda0_n2m2s2: 0.01,
             singularity_measure_scale: 0.5,
@@ -1445,7 +1173,6 @@ mod tests {
     fn fewer_than_three_wheels_rejected() {
         let mut request = base_request();
         request.rigid_body = rigid_body(2);
-        request.wheel_momenta0_nms = vec![0.0; 2];
         expect_validation_containing(request, &["at least 3", "got 2"]);
     }
 
@@ -1461,47 +1188,10 @@ mod tests {
     }
 
     #[test]
-    fn non_unit_q0_rejected() {
-        let mut request = base_request();
-        request.q0_bi = [1.01, 0.0, 0.0, 0.0];
-        expect_validation_containing(request, &["q0_bi", "unit norm"]);
-
-        let mut non_finite = base_request();
-        non_finite.q0_bi = [f64::NAN, 0.0, 0.0, 0.0];
-        expect_validation_containing(non_finite, &["q0_bi", "finite"]);
-    }
-
-    #[test]
     fn timeline_starting_after_t_start_rejected() {
         let mut request = base_request();
         request.guidance = timeline_at(10.0);
         expect_validation_containing(request, &["guidance timeline", "t_start_s"]);
-    }
-
-    #[test]
-    fn wheel_momenta_length_mismatch_rejected() {
-        let mut request = base_request();
-        request.wheel_momenta0_nms = vec![0.0; 2];
-        expect_validation_containing(request, &["wheel_momenta0_nms", "wheel count 3"]);
-    }
-
-    #[test]
-    fn wheel_momenta_beyond_spec_limit_rejected() {
-        // The fixture wheels carry max_momentum_nms = 50.
-        let mut over = base_request();
-        over.wheel_momenta0_nms = vec![0.0, 60.0, 0.0];
-        expect_validation_containing(over, &["wheel_momenta0_nms[1]", "max_momentum_nms", "rw-1"]);
-
-        let mut negative_over = base_request();
-        negative_over.wheel_momenta0_nms = vec![-50.001, 0.0, 0.0];
-        expect_validation_containing(negative_over, &["wheel_momenta0_nms[0]"]);
-
-        // Exactly at the limit is allowed (saturated but consistent).
-        let mut at_limit = base_request();
-        at_limit.wheel_momenta0_nms = vec![50.0, -50.0, 0.0];
-        at_limit
-            .validate()
-            .expect("momenta at exactly the limit validate");
     }
 
     #[test]

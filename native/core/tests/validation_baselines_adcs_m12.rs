@@ -35,6 +35,14 @@
 //!
 //! This file compiles as a separate crate: only `pub` items of native-core
 //! are reachable.
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number, the frozen GENERATED
+//! stamps, and the committed CSV baselines are byte-for-byte unchanged (the
+//! guards pass without `LEIBNIZ_WRITE_BASELINES`).
 
 use std::{fs, path::PathBuf};
 
@@ -74,7 +82,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Frozen shared constants
@@ -88,7 +98,11 @@ const MU_KM3_S2: f64 = 398600.4418;
 const ORBIT_RADIUS_KM: f64 = 7000.0;
 /// Frozen generation stamp written into the CSV headers (fixed so
 /// regeneration of unchanged physics produces a byte-identical artifact).
-const GENERATED: &str = "2026-07-03";
+/// Bumped 2026-07-03 -> 2026-07-08 at K8 (kernel unification): the detumble
+/// artifact was re-frozen through the unified lane dynamics writer with a
+/// ULP-level oracle-verified delta (max 3.0e-12 per quaternion column,
+/// 2.9e-14 rad/s per omega column); gg_capture data rows are unchanged.
+const GENERATED: &str = "2026-07-08";
 /// Body wheel/MTQ axes: x, y, z.
 const TRIAD_AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
@@ -288,7 +302,6 @@ fn inclined_kepler() -> ReferenceOrbit {
 /// The frozen scenario-A request: the M6 detumble fixture plus the
 /// gravity-gradient truth torque.
 fn detumble_request() -> AocsComponentRunRequest {
-    let axis = 1.0 / 3.0_f64.sqrt();
     AocsComponentRunRequest {
         rigid_body: RigidBodySpec {
             mass_properties: detumble_mass_properties(),
@@ -299,9 +312,6 @@ fn detumble_request() -> AocsComponentRunRequest {
             reference_orbit: Some(inclined_kepler()),
             actuators: Some(detumble_suite()),
         },
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [DETUMBLE_OMEGA0_RAD_S * axis; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: DETUMBLE_DT_S,
         tick_count: DETUMBLE_TICKS,
@@ -325,12 +335,25 @@ fn detumble_request() -> AocsComponentRunRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: DETUMBLE_SEED,
+    }
+}
+
+/// The frozen scenario-A lane truth: the K5-relocated initial-state seeds
+/// and truth-segment integrator (values moved verbatim from the request).
+fn detumble_truth() -> AdcsHarnessTruth {
+    let axis = 1.0 / 3.0_f64.sqrt();
+    AdcsHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [DETUMBLE_OMEGA0_RAD_S * axis; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
     }
 }
 
@@ -373,7 +396,8 @@ fn detumble_header() -> Vec<String> {
 
 #[test]
 fn detumble_bdot_baseline_matches_stored_artifact() {
-    let response = run_adcs_component(detumble_request()).expect("closed-loop run succeeds");
+    let response = run_adcs_component_attitude_only(detumble_request(), detumble_truth())
+        .expect("closed-loop run succeeds");
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
     assert_eq!(view.len(), DETUMBLE_TICKS + 1, "tick_count + 1 samples");

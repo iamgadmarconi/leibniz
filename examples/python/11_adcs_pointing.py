@@ -18,7 +18,7 @@ import math
 
 import numpy as np
 
-from leibniz.api import AdcsComponentSpec
+from leibniz.api import AdcsComponentSpec, Spacecraft, SpacecraftState
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     LvlhHold,
@@ -30,7 +30,7 @@ from leibniz.api.adcs import (
     TimelineEntry,
 )
 
-from _adcs_example_common import run_adcs_component
+from _adcs_example_common import adcs_result, run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Attitude hardware: inertia tensor and a 3-wheel orthogonal cluster
@@ -56,17 +56,34 @@ KP = [0.02, 0.02, 0.016]  # N*m per rad
 KD = [0.4, 0.4, 0.32]     # N*m*s per rad
 MU = 398600.4418          # km^3/s^2
 
+# Truth is a LANE property under the K3 contract: the spacecraft hardware and
+# initial rigid-body state live on the parent object, and the attitude-only
+# truth orbit + disturbance torques ride the lane dynamics mapping.
+spacecraft = Spacecraft(
+    "sat", mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude
+)
+state = SpacecraftState.rigid_body(
+    q_bi=[1.0, 0.0, 0.0, 0.0],
+    omega_b_rad_s=[0.01, -0.005, 0.02],
+    frame="J2000",
+    epoch=0.0,
+    wheel_momenta_nms=[0.0, 0.0, 0.0],
+)
+dynamics = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": [7000.0, 0.0, 0.0],
+        "v0_km_s": [0.0, 7.546053, 0.0],
+    },
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+}
+
 
 def build_sim(controller) -> AdcsComponentSpec:
     return (
         AdcsComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
-                       omega0_b_rad_s=[0.01, -0.005, 0.02])
-        .truth_attitude_only(mu_km3_s2=MU,
-                             r0_km=[7000.0, 0.0, 0.0],
-                             v0_km_s=[0.0, 7.546053, 0.0])
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
         .fsw(
             control_dt_s=1.0,
             estimator=PerfectNav(),
@@ -77,7 +94,18 @@ def build_sim(controller) -> AdcsComponentSpec:
     )
 
 
-result = run_adcs_component(build_sim(Pd(kp_nm_per_rad=KP, kd_nms_per_rad=KD)))
+def run_case(controller):
+    return adcs_result(
+        run_adcs_component(
+            build_sim(controller),
+            spacecraft=spacecraft,
+            state=state,
+            dynamics=dynamics,
+        )
+    )
+
+
+result = run_case(Pd(kp_nm_per_rad=KP, kd_nms_per_rad=KD))
 
 final_error_deg = math.degrees(result.pointing_error_rad[-1])
 peak_momentum_nms = float(np.max(np.abs(result.wheel_momentum)))
@@ -100,7 +128,7 @@ scripted = Scripted(
     },
     output="body_torque",
 )
-scripted_result = run_adcs_component(build_sim(scripted))
+scripted_result = run_case(scripted)
 
 assert np.allclose(scripted_result.q_true, result.q_true)
 assert np.allclose(scripted_result.torque_cmd, result.torque_cmd)
@@ -110,11 +138,10 @@ print("\nScripted PD reproduces the native PD (allclose parity holds)")
 # 4. Parameter sweep: proportional-gain scalings via the unified run surface
 # ---------------------------------------------------------------------------
 scales = [0.5, 1.0, 2.0]
-sims = [
-    build_sim(Pd(kp_nm_per_rad=[scale * kp for kp in KP], kd_nms_per_rad=KD))
+sweep = [
+    run_case(Pd(kp_nm_per_rad=[scale * kp for kp in KP], kd_nms_per_rad=KD))
     for scale in scales
 ]
-sweep = [run_adcs_component(sim) for sim in sims]
 
 print("\n--- kp scaling sweep ---")
 for scale, item in zip(scales, sweep):
