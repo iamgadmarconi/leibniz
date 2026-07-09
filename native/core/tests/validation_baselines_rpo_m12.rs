@@ -38,7 +38,7 @@ use native_core::{
         rpo::{CwModel, RelativeMotionModel, RelativeState},
     },
     environment::{
-        bodies::{BodyPhysicalData, BodyRegistry, CelestialBody},
+        bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource},
         spice::SpiceBackend,
     },
     mission::{
@@ -152,6 +152,7 @@ fn baseline_registry() -> BodyRegistry {
         mu_km3_s2: MU_KM3_S2,
         radius_km: 6378.1366,
         physical: BodyPhysicalData::default(),
+        ephemeris: EphemerisSource::Spice,
     });
     registry
 }

@@ -115,8 +115,8 @@ pub fn build_nbody_ephemeris_from_registry(
     ctx: &Context<'_>,
 ) -> LeibnizResult<NBodyEphemerisData> {
     let registry = ctx.bodies();
-    let spice = ctx.spice();
     let mut body_specs = Vec::with_capacity(body_names.len());
+    let mut bodies = Vec::with_capacity(body_names.len());
     let mut body_radii = Vec::with_capacity(body_names.len());
     let mut soi_radii = Vec::with_capacity(body_names.len());
     for &name in body_names {
@@ -130,6 +130,7 @@ pub fn build_nbody_ephemeris_from_registry(
             spice_id: body.naif_id.to_string(),
             mu: body.mu_km3_s2,
         });
+        bodies.push(body);
     }
 
     // Compute absolute sample times.
@@ -151,22 +152,18 @@ pub fn build_nbody_ephemeris_from_registry(
                 "central body '{central_body}' not found in bodies list"
             ))
         })?;
-    let central_spice_id = &body_specs[central_idx].spice_id;
+    let central_body = bodies[central_idx];
 
-    // Sample positions for every body relative to the central body.
+    // Sample positions for every body relative to the central body. Routing
+    // through `CelestialBody::states_at` supports element-based custom
+    // bodies (Keplerian/TLE) alongside SPICE-backed catalog bodies.
     let mut all_positions_flat: Vec<f64> = Vec::with_capacity(body_specs.len() * n_samples * 3);
 
-    for spec in &body_specs {
-        if spec.spice_id == *central_spice_id {
+    for body in &bodies {
+        if body.key == central_body.key {
             all_positions_flat.extend(std::iter::repeat_n(0.0, n_samples * 3));
         } else {
-            let states = spice.spkezr_batch(
-                &spec.spice_id,
-                &sample_times_abs,
-                "ECLIPJ2000",
-                "NONE",
-                central_spice_id,
-            )?;
+            let states = body.states_at(&sample_times_abs, central_body, "ECLIPJ2000", ctx)?;
             for st in &states {
                 all_positions_flat.push(st[0]);
                 all_positions_flat.push(st[1]);

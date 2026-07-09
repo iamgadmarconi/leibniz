@@ -9,7 +9,7 @@
 //!
 //! Run with: `cargo run --example 08_body_registry`
 
-use native_core::environment::bodies::{BodyPhysicalData, BodyRegistry, CelestialBody};
+use native_core::environment::bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = BodyRegistry::default_solar_system();
@@ -124,6 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             orbital_parent_key: Some("sun".to_string()),
             ..Default::default()
         },
+        ephemeris: EphemerisSource::Spice,
     });
     let apophis = custom_registry.get("apophis").unwrap();
     println!(
