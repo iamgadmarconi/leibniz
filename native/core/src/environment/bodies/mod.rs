@@ -258,12 +258,27 @@ fn element_offsets_and_anchor(
 
     if !native_frame.eq_ignore_ascii_case(frame) {
         for (offset, &et) in offsets.iter_mut().zip(epochs) {
-            let xform = ctx.spice().sxform(native_frame, frame, et)?;
-            let mut rotated = [0.0; 6];
-            for (i, row) in xform.iter().enumerate() {
-                rotated[i] = row.iter().zip(offset.iter()).map(|(a, b)| a * b).sum();
+            // Prefer the closed-form ECLIPJ2000 ↔ J2000/ICRF reduction.
+            // Analytic / NullSpice backends return identity for every sxform,
+            // which would silently leave a ~23.4° obliquity error on
+            // element-based bodies (Keplerian native ECLIPJ2000, TLE native
+            // J2000 after TEME). Fall through to SPICE for any other pair.
+            if let Some(xform) =
+                crate::environment::frames::ecliptic::inertial_state_transform(native_frame, frame)
+            {
+                let mut rotated = [0.0; 6];
+                for (i, row) in xform.iter().enumerate() {
+                    rotated[i] = row.iter().zip(offset.iter()).map(|(a, b)| a * b).sum();
+                }
+                *offset = rotated;
+            } else {
+                let xform = ctx.spice().sxform(native_frame, frame, et)?;
+                let mut rotated = [0.0; 6];
+                for (i, row) in xform.iter().enumerate() {
+                    rotated[i] = row.iter().zip(offset.iter()).map(|(a, b)| a * b).sum();
+                }
+                *offset = rotated;
             }
-            *offset = rotated;
         }
     }
 
@@ -920,6 +935,84 @@ mod tests {
         // Self-observation of an element-based body is exactly zero.
         let self_rel = yf4.state_at(et, yf4, "ECLIPJ2000", &ctx).unwrap();
         assert_eq!(self_rel, [0.0; 6]);
+    }
+
+    #[test]
+    fn keplerian_j2000_query_uses_closed_form_obliquity_not_identity_sxform() {
+        // ArithmeticSpice.sxform is identity — without the closed-form
+        // ECLIPJ2000→J2000 reduction this would return the ecliptic state
+        // unchanged and silently mislabel it as equatorial.
+        let mut reg = test_registry();
+        // Mean anomaly π/2 puts the body on the ecliptic Y-axis so the
+        // obliquity tilt about X produces a material equatorial Z.
+        let elements = MeanOrbitalElements::new(2.2e8, 0.0, 0.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2);
+        reg.register_keplerian("circ", None, 0.0, 0.05, elements, 0.0, "sun")
+            .unwrap();
+        let spice = ArithmeticSpice;
+        let ctx = Context::new(&spice, &reg);
+        let body = reg.get("circ").unwrap();
+        let sun = reg.get("sun").unwrap();
+
+        let ecl = body.state_at(0.0, sun, "ECLIPJ2000", &ctx).unwrap();
+        let eq = body.state_at(0.0, sun, "J2000", &ctx).unwrap();
+        let expected =
+            crate::environment::frames::ecliptic::rotate_inertial_state("ECLIPJ2000", "J2000", &ecl)
+                .unwrap();
+        for k in 0..6 {
+            assert!(
+                (eq[k] - expected[k]).abs() < 1e-9,
+                "component {k}: got {}, want {} (identity sxform must not win)",
+                eq[k],
+                expected[k]
+            );
+        }
+        assert!(
+            eq[2].abs() > 1.0e7,
+            "J2000 z-component {} should reflect ~23° obliquity",
+            eq[2]
+        );
+        assert!(
+            (ecl[2] - eq[2]).abs() > 1.0e7,
+            "ECLIPJ2000 and J2000 z must differ under obliquity"
+        );
+    }
+
+    #[test]
+    fn tle_eclipj2000_query_uses_closed_form_obliquity_not_identity_sxform() {
+        // TLE states are native J2000 after TEME; N-body / transfer sampling
+        // requests ECLIPJ2000. Identity sxform would leave equatorial
+        // coordinates labeled as ecliptic.
+        let mut reg = test_registry();
+        let source = TleSource::from_lines(
+            "1 25544U 98067A   24061.54890046  .00016717  00000-0  30777-3 0  9998",
+            "2 25544  51.6392 199.3855 0005730  92.6265 267.5387 15.49926727441574",
+            None,
+        )
+        .unwrap();
+        let epoch = source.epoch_et_s();
+        reg.register_tle("iss", None, 0.0, 0.0, source).unwrap();
+        let spice = ArithmeticSpice;
+        let ctx = Context::new(&spice, &reg);
+        let body = reg.get("iss").unwrap();
+        let earth = reg.get("earth").unwrap();
+
+        let j2000 = body.state_at(epoch, earth, "J2000", &ctx).unwrap();
+        let eclip = body.state_at(epoch, earth, "ECLIPJ2000", &ctx).unwrap();
+        let expected =
+            crate::environment::frames::ecliptic::rotate_inertial_state("J2000", "ECLIPJ2000", &j2000)
+                .unwrap();
+        for k in 0..6 {
+            assert!(
+                (eclip[k] - expected[k]).abs() < 1e-9,
+                "component {k}: got {}, want {}",
+                eclip[k],
+                expected[k]
+            );
+        }
+        assert!(
+            (j2000[2] - eclip[2]).abs() > 1.0e2,
+            "ECLIPJ2000 and J2000 z must differ under obliquity"
+        );
     }
 
     #[test]
