@@ -14,45 +14,19 @@
 
 use std::f64::consts::PI;
 
+use crate::math::numerics::math::{mul_mat3, mul_mat3_vec3, rot_x, rot_y, rot_z, transpose3};
+
 const ARCSEC_TO_RAD: f64 = PI / (180.0 * 3600.0);
 const DEG_TO_RAD: f64 = PI / 180.0;
 const JULIAN_CENTURY_S: f64 = 36525.0 * 86400.0;
 
 type Mat3 = [[f64; 3]; 3];
 
-fn rotx(a: f64) -> Mat3 {
-    let (s, c) = a.sin_cos();
-    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
-}
-
-fn rotz(a: f64) -> Mat3 {
-    let (s, c) = a.sin_cos();
-    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
-}
-
-fn roty(a: f64) -> Mat3 {
-    let (s, c) = a.sin_cos();
-    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
-}
-
-fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
-    let mut m = [[0.0; 3]; 3];
-    for (i, row) in m.iter_mut().enumerate() {
-        for (j, cell) in row.iter_mut().enumerate() {
-            *cell = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
-    m
-}
-
 /// Apply a 3×3 rotation to both halves of a 6-component state.
 pub(crate) fn rotate_state(m: &Mat3, state: &[f64; 6]) -> [f64; 6] {
-    let mut out = [0.0; 6];
-    for i in 0..3 {
-        out[i] = m[i][0] * state[0] + m[i][1] * state[1] + m[i][2] * state[2];
-        out[i + 3] = m[i][0] * state[3] + m[i][1] * state[4] + m[i][2] * state[5];
-    }
-    out
+    let r = mul_mat3_vec3(*m, [state[0], state[1], state[2]]);
+    let v = mul_mat3_vec3(*m, [state[3], state[4], state[5]]);
+    [r[0], r[1], r[2], v[0], v[1], v[2]]
 }
 
 /// IAU-1980 nutation angles (truncated series) and mean obliquity, radians.
@@ -125,27 +99,20 @@ pub fn teme_to_j2000_matrix(et_s: f64) -> Mat3 {
 
     // Build the inverse (J2000 → TEME) product, then transpose. Composition
     // and signs are pinned by the astropy golden vectors in the tests below.
-    let prec = mat_mul(&mat_mul(&rotz(zeta), &roty(-theta)), &rotz(z));
+    let prec = mul_mat3(mul_mat3(rot_z(zeta), rot_y(-theta)), rot_z(z));
 
     let nut = nutation_iau1980(t);
-    let nut_m = mat_mul(
-        &mat_mul(&rotx(-nut.eps0), &rotz(-nut.dpsi)),
-        &rotx(nut.eps0 + nut.deps),
+    let nut_m = mul_mat3(
+        mul_mat3(rot_x(-nut.eps0), rot_z(-nut.dpsi)),
+        rot_x(nut.eps0 + nut.deps),
     );
 
     // Equation of the equinoxes, with the post-1997 kinematic terms.
     let eqe = nut.dpsi * nut.eps0.cos()
         + (0.00264 * nut.omega.sin() + 0.000063 * (2.0 * nut.omega).sin()) * ARCSEC_TO_RAD;
-    let st = rotz(eqe);
+    let st = rot_z(eqe);
 
-    let j2000_to_teme = mat_mul(&mat_mul(&prec, &nut_m), &st);
-    let mut m = [[0.0; 3]; 3];
-    for (i, row) in m.iter_mut().enumerate() {
-        for (j, cell) in row.iter_mut().enumerate() {
-            *cell = j2000_to_teme[j][i];
-        }
-    }
-    m
+    transpose3(mul_mat3(mul_mat3(prec, nut_m), st))
 }
 
 /// Rotate a TEME state `[x, y, z, vx, vy, vz]` (km, km/s) into J2000.

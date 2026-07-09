@@ -10,7 +10,10 @@
 use std::f64::consts::PI;
 
 use super::teme::rotate_state;
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    math::numerics::math::rot_x,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 const ARCSEC_TO_RAD: f64 = PI / (180.0 * 3600.0);
 
@@ -19,11 +22,6 @@ const MEAN_OBLIQUITY_J2000_ARCSEC: f64 = 84_381.448;
 
 type Mat3 = [[f64; 3]; 3];
 
-fn rotx(a: f64) -> Mat3 {
-    let (s, c) = a.sin_cos();
-    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
-}
-
 fn mean_obliquity_j2000() -> f64 {
     MEAN_OBLIQUITY_J2000_ARCSEC * ARCSEC_TO_RAD
 }
@@ -31,12 +29,12 @@ fn mean_obliquity_j2000() -> f64 {
 /// Rotation matrix taking ECLIPJ2000 vector components to J2000 components.
 pub fn eclipj2000_to_j2000_matrix() -> Mat3 {
     // Equatorial = R_x(+ε) · ecliptic (standard mean-obliquity reduction).
-    rotx(mean_obliquity_j2000())
+    rot_x(mean_obliquity_j2000())
 }
 
 /// Rotation matrix taking J2000 vector components to ECLIPJ2000 components.
 pub fn j2000_to_eclipj2000_matrix() -> Mat3 {
-    rotx(-mean_obliquity_j2000())
+    rot_x(-mean_obliquity_j2000())
 }
 
 fn normalize_inertial_frame(name: &str) -> Option<&'static str> {

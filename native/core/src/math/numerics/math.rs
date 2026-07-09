@@ -265,6 +265,27 @@ pub fn transpose3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// Elementary rotation about the X-axis by `angle` radians.
+#[inline]
+pub fn rot_x(angle: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle.sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+/// Elementary rotation about the Y-axis by `angle` radians.
+#[inline]
+pub fn rot_y(angle: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle.sin_cos();
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+/// Elementary rotation about the Z-axis by `angle` radians.
+#[inline]
+pub fn rot_z(angle: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle.sin_cos();
+    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+}
+
 /// Apply `mᵀ · v` (transpose-multiply) without materialising the transpose.
 ///
 /// Used in coverage / access hot paths where the rotation matrix is stored
