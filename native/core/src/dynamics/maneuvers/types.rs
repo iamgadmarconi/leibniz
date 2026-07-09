@@ -420,38 +420,73 @@ impl ManeuverPlan {
         Ok(body_ids)
     }
 
-    /// Copy of this plan with every fixed time-axis reference shifted by
-    /// `-shift_s`: burn trigger epochs and event-trigger search windows.
-    /// Durations and post-event offsets are time DELTAS and stay unchanged.
+    /// Copy of this plan with absolute-axis fixed times shifted by `-shift_s`:
+    /// burn trigger epochs and event-trigger search windows that ride the
+    /// absolute `et` axis. Durations and post-event offsets are time DELTAS
+    /// and stay unchanged. Relative-axis times (O(mission span)) pass through
+    /// — see [`crate::dynamics::propagation::time_axis::is_absolute_axis_time`].
     ///
     /// Part of the FROZEN input time-axis normalization
-    /// (`dynamics/propagation/time_axis.rs`): plans attached to an
-    /// absolute-axis request ride the same axis as its `t_eval` and must be
-    /// rebased by the same shift. A uniform shift preserves command ordering,
-    /// so a validated plan stays valid.
-    pub(crate) fn rebased_by_s(&self, shift_s: f64) -> Self {
-        Self {
+    /// (`dynamics/propagation/time_axis.rs`): when `t_eval` was absolute,
+    /// only co-absolute plan times rebase with it. `span_s` is the
+    /// epoch-relative grid span, used to detect and REJECT payload times
+    /// that are ambiguous under the magnitude heuristic (a time within one
+    /// span of both axis origins — see
+    /// [`crate::dynamics::propagation::time_axis::is_ambiguous_axis_time`])
+    /// instead of silently misclassifying them. A selective shift preserves
+    /// command ordering for realistic inputs, so a validated plan stays
+    /// valid.
+    pub(crate) fn rebased_by_s(&self, shift_s: f64, span_s: f64) -> LeibnizResult<Self> {
+        Ok(Self {
             commands: self
                 .commands
                 .iter()
-                .map(|command| command.rebased_by_s(shift_s))
-                .collect(),
-        }
+                .map(|command| command.rebased_by_s(shift_s, span_s))
+                .collect::<LeibnizResult<Vec<_>>>()?,
+        })
     }
 }
 
 impl BurnTrigger {
-    /// Time-axis rebase: fixed epochs and event search windows shift by
-    /// `-shift_s`; the post-detection `offset` is a delta and is unchanged.
-    fn rebased_by_s(&self, shift_s: f64) -> Self {
+    /// Time-axis rebase: absolute-axis fixed epochs and event search windows
+    /// shift by `-shift_s`; relative-axis times and the post-detection
+    /// `offset` (a delta) are unchanged. Errors when a fixed epoch or window
+    /// bound is ambiguous under the magnitude heuristic for the given
+    /// `span_s` (see [`ManeuverPlan::rebased_by_s`]), and when a rebased
+    /// event window would no longer satisfy `t_min < t_max`.
+    fn rebased_by_s(&self, shift_s: f64, span_s: f64) -> LeibnizResult<Self> {
+        use crate::dynamics::propagation::time_axis::rebase_time_checked;
         match self {
-            Self::Epoch(epoch) => Self::Epoch(epoch - shift_s),
-            Self::Event(trigger) => Self::Event(EventTrigger {
-                window: trigger
+            Self::Epoch(epoch) => Ok(Self::Epoch(rebase_time_checked(
+                *epoch,
+                shift_s,
+                span_s,
+                "maneuver burn epoch",
+            )?)),
+            Self::Event(trigger) => {
+                let window = trigger
                     .window
-                    .map(|[t_min, t_max]| [t_min - shift_s, t_max - shift_s]),
-                ..trigger.clone()
-            }),
+                    .map(|[t_min, t_max]| {
+                        let t_min =
+                            rebase_time_checked(t_min, shift_s, span_s, "event window bound")?;
+                        let t_max =
+                            rebase_time_checked(t_max, shift_s, span_s, "event window bound")?;
+                        if t_min >= t_max {
+                            return Err(LeibnizError::validation(format!(
+                                "time-axis normalization inverted the event window: rebased \
+                                 bounds [{t_min}, {t_max}] no longer satisfy t_min < t_max \
+                                 (shift {shift_s} s); author event window bounds on ONE axis \
+                                 (epoch-relative seconds recommended)"
+                            )));
+                        }
+                        Ok([t_min, t_max])
+                    })
+                    .transpose()?;
+                Ok(Self::Event(EventTrigger {
+                    window,
+                    ..trigger.clone()
+                }))
+            }
         }
     }
 }
@@ -459,17 +494,17 @@ impl BurnTrigger {
 impl ManeuverCommand {
     /// Time-axis rebase over the command's trigger (see
     /// [`ManeuverPlan::rebased_by_s`]).
-    fn rebased_by_s(&self, shift_s: f64) -> Self {
-        match self {
+    fn rebased_by_s(&self, shift_s: f64, span_s: f64) -> LeibnizResult<Self> {
+        Ok(match self {
             Self::Impulsive(burn) => Self::Impulsive(ImpulsiveBurnSpec {
-                trigger: burn.trigger.rebased_by_s(shift_s),
+                trigger: burn.trigger.rebased_by_s(shift_s, span_s)?,
                 ..burn.clone()
             }),
             Self::Finite(burn) => Self::Finite(FiniteBurnSpec {
-                trigger: burn.trigger.rebased_by_s(shift_s),
+                trigger: burn.trigger.rebased_by_s(shift_s, span_s)?,
                 ..burn.clone()
             }),
-        }
+        })
     }
 }
 

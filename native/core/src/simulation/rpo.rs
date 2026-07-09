@@ -1192,7 +1192,13 @@ mod tests {
         // Exactly at the limit is allowed (the gate is strict-greater).
         let at_limit = coupled_chaser_state_with_momenta(vec![50.0, -50.0, 0.0], 0, Vec::new());
         config
-            .compile_request(&chaser, &at_limit, Some((&target, &target_state())), None, 0.0)
+            .compile_request(
+                &chaser,
+                &at_limit,
+                Some((&target, &target_state())),
+                None,
+                0.0,
+            )
             .expect("at-limit initial wheel momenta compile");
     }
 
