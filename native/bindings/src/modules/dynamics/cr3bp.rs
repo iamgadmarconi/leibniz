@@ -71,7 +71,7 @@ fn cr3bp_state_geometry<'py>(
         state: full,
     };
     let geometry = py
-        .detach(move || Cr3bpService::state_geometry(request, ctx.inner))
+        .detach(move || Cr3bpService::state_geometry(request, ctx.get()))
         .map_err(to_py_err)?;
     Ok(Cr3bpStateGeometry {
         x: geometry.x,
@@ -197,7 +197,7 @@ fn generate_cr3bp_orbit_family(
         propagation_steps,
     };
     let result = py
-        .detach(move || Cr3bpService::generate_orbit_family(request, ctx.inner))
+        .detach(move || Cr3bpService::generate_orbit_family(request, ctx.get()))
         .map_err(to_py_err)?;
     let trajectories = result
         .members
@@ -461,7 +461,7 @@ fn generate_cr3bp_heteroclinic_connections(
         eps2d,
     };
     let result = py
-        .detach(move || Cr3bpService::generate_heteroclinic_connections(request, ctx.inner))
+        .detach(move || Cr3bpService::generate_heteroclinic_connections(request, ctx.get()))
         .map_err(to_py_err)?;
     Ok(PyTransferResult::from_core(result))
 }
@@ -709,9 +709,7 @@ mod tests {
     fn test_context() -> PyContext {
         let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
         let bodies = global_body_registry();
-        PyContext {
-            inner: Context::new(spice, bodies),
-        }
+        PyContext::from_context(Context::new(spice, bodies))
     }
 
     #[test]
@@ -925,7 +923,7 @@ mod tests {
                     max_members: 2,
                     propagation_steps: 32,
                 },
-                ctx.inner,
+                ctx.get(),
             )
             .expect("core orbit-family service should succeed");
 
@@ -1223,7 +1221,7 @@ mod tests {
                         .try_into()
                         .expect("geometry test state should stay 6D"),
                 },
-                ctx.inner,
+                ctx.get(),
             )
             .expect("core state-geometry service should succeed");
 

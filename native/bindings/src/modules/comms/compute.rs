@@ -154,7 +154,7 @@ fn compute_comms_link_budget(
         Some(span) => span,
         None => absolute_time_span(&trajectory)?,
     };
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let series = py
         .detach(move || {
@@ -238,7 +238,7 @@ fn compute_comms_contacts(
         Some(span) => span,
         None => absolute_time_span(&trajectory)?,
     };
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let results = py
         .detach(move || -> LeibnizResult<Vec<(String, ContactResult)>> {
@@ -423,7 +423,7 @@ fn compute_comms_schedule(
             (start, end)
         }
     };
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let (schedule, metrics) = py
         .detach(move || -> LeibnizResult<(Schedule, ScheduleMetrics)> {

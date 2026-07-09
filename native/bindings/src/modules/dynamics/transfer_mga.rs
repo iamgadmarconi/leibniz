@@ -1,64 +1,6 @@
-use native_core::{
-    dynamics::transfers::{MgaTransferSolution, mga::MgaCustomTargetSpec},
-    math::numerics::math::norm3,
-};
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use native_core::{dynamics::transfers::MgaTransferSolution, math::numerics::math::norm3};
 
 use crate::types::dynamics::transfer::{MgaDecisionVector, MgaLeg, MgaSolution, MgaSolutionFlyby};
-
-pub(super) fn parse_custom_target_spec(dict: &Bound<'_, PyDict>) -> PyResult<MgaCustomTargetSpec> {
-    let body_id: String = dict
-        .get_item("body_id")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or_else(|| "custom_target".to_string());
-    let epoch: f64 = dict
-        .get_item("epoch")?
-        .ok_or_else(|| PyValueError::new_err("custom_target missing 'epoch'"))?
-        .extract()?;
-    let keplerian_vec: Vec<f64> = dict
-        .get_item("keplerian")?
-        .ok_or_else(|| PyValueError::new_err("custom_target missing 'keplerian'"))?
-        .extract()?;
-    if keplerian_vec.len() != 6 {
-        return Err(PyValueError::new_err(
-            "custom_target.keplerian must have exactly 6 elements",
-        ));
-    }
-    let mut keplerian = [0.0_f64; 6];
-    for (idx, value) in keplerian_vec.into_iter().enumerate() {
-        if !value.is_finite() {
-            return Err(PyValueError::new_err(
-                "custom_target.keplerian must contain only finite values",
-            ));
-        }
-        keplerian[idx] = value;
-    }
-    let mu: f64 = dict
-        .get_item("mu")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or(0.0);
-    let radius_km: f64 = dict
-        .get_item("radius_km")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or(0.0);
-    let min_flyby_altitude_km: f64 = dict
-        .get_item("min_flyby_altitude_km")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or(0.0);
-
-    Ok(MgaCustomTargetSpec {
-        body_id: super::transfers::normalize_body_id(&body_id),
-        keplerian,
-        epoch,
-        mu,
-        radius_km,
-        min_flyby_altitude_km,
-    })
-}
 
 pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution {
     let is_mgadsm = matches!(
@@ -173,39 +115,5 @@ pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution 
         flybys,
         departure_state: solution.departure_state.to_state_vector(),
         arrival_state: solution.arrival_state.to_state_vector(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pyo3::{
-        Python,
-        types::{PyDict, PyDictMethods},
-    };
-
-    use super::parse_custom_target_spec;
-
-    #[test]
-    fn parse_custom_target_spec_normalizes_body_id() {
-        Python::initialize();
-        Python::attach(|py| {
-            let target = PyDict::new(py);
-            target.set_item("body_id", "Custom_Target").unwrap();
-            target.set_item("epoch", 1234.5).unwrap();
-            target
-                .set_item("keplerian", vec![1.0, 0.1, 2.0, 3.0, 4.0, 5.0])
-                .unwrap();
-            target.set_item("mu", 7.0).unwrap();
-            target.set_item("radius_km", 8.0).unwrap();
-            target.set_item("min_flyby_altitude_km", 9.0).unwrap();
-
-            let spec = parse_custom_target_spec(&target).expect("custom target should parse");
-            assert_eq!(spec.body_id, "custom_target");
-            assert_eq!(spec.epoch, 1234.5);
-            assert_eq!(spec.keplerian, [1.0, 0.1, 2.0, 3.0, 4.0, 5.0]);
-            assert_eq!(spec.mu, 7.0);
-            assert_eq!(spec.radius_km, 8.0);
-            assert_eq!(spec.min_flyby_altitude_km, 9.0);
-        });
     }
 }

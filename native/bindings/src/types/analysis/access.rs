@@ -120,7 +120,7 @@ impl PyStateProvider {
     #[staticmethod]
     #[pyo3(signature = (name, ctx))]
     fn celestial_body(name: &str, ctx: &PyContext) -> PyResult<Self> {
-        let registry = ctx.inner.bodies();
+        let registry = ctx.get().bodies();
         let body = registry
             .get(name)
             .ok_or_else(|| {

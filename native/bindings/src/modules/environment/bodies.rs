@@ -120,7 +120,7 @@ impl PyCelestialBody {
         ctx: &PyContext,
         frame: &str,
     ) -> PyResult<[f64; 6]> {
-        let ctx = ctx.inner;
+        let ctx = ctx.get();
         self.inner
             .state_at(epoch_et, &observer.inner, frame, &ctx)
             .map_err(to_py_err)
@@ -136,7 +136,7 @@ impl PyCelestialBody {
         ctx: &PyContext,
         frame: &str,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let ctx = ctx.inner;
+        let ctx = ctx.get();
         let body = self.inner.clone();
         let observer_inner = observer.inner.clone();
         let frame = frame.to_owned();
@@ -157,7 +157,7 @@ impl PyCelestialBody {
     ///
     /// Returns None if the body has no PCK/frame coverage in SPICE.
     fn spin_angle_at(&self, epoch_et: f64, ctx: &PyContext) -> Option<f64> {
-        self.inner.spin_angle_at(epoch_et, &ctx.inner)
+        self.inner.spin_angle_at(epoch_et, &ctx.get())
     }
 
     fn __repr__(&self) -> String {
@@ -316,7 +316,7 @@ impl PyBodyRegistry {
         ctx: &PyContext,
         frame: &str,
     ) -> PyResult<PyMultiBodyStates> {
-        let ctx = ctx.inner;
+        let ctx = ctx.get();
         let registry = self.inner;
         let observer = observer.to_owned();
         let frame = frame.to_owned();
@@ -340,7 +340,7 @@ impl PyBodyRegistry {
         epoch_et: f64,
         ctx: &PyContext,
     ) -> SpiceSpinAngles {
-        let ctx = ctx.inner;
+        let ctx = ctx.get();
         let registry = self.inner;
         let (out_names, out_angles) = py.detach(move || {
             let mut out_names = Vec::new();

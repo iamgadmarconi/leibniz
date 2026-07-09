@@ -41,7 +41,7 @@ fn compute_frame_xyz_basis<'py>(
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameXyzBasisResult> {
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let times = validate_finite_array("sample_times", sample_times)?;
     let frame_params_map = extract_frame_params(frame_params)?;
     let states = parse_state_row_list(
@@ -144,7 +144,7 @@ fn compute_frame_vectors<'py>(
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameVectorsBundleResult> {
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let times = validate_finite_array("sample_times", sample_times)?;
     let frame_params_map = extract_frame_params(frame_params)?;
     let states = parse_state_row_list(

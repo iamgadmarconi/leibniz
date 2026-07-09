@@ -30,7 +30,7 @@ pub(crate) fn run_simulation(
         .collect::<PyResult<Vec<_>>>()?;
     let options = options.to_core()?;
     let spec = SimulationSpec::new(scenario, spacecraft, options).map_err(to_py_err)?;
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let run = py
         .detach(move || SimulationKernel::run(spec, ctx, max_threads))
@@ -121,9 +121,7 @@ mod tests {
         let spice: &'static dyn SpiceBackend = Box::leak(Box::new(NoOpSpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
-        PyContext {
-            inner: Context::new(spice, bodies),
-        }
+        PyContext::from_context(Context::new(spice, bodies))
     }
 
     fn earth_two_body_scenario() -> PyScenarioSpec {

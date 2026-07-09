@@ -73,7 +73,7 @@ fn reframe_accel_diagnostics<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_index: usize,
 ) -> PyResult<Vec<Option<crate::types::runtime::result::AccelerationDiagnostics>>> {
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let frame_params_map = extract_frame_params(frame_params)?;
 
     // Parse all diagnostics up-front (GIL held).
@@ -146,7 +146,7 @@ fn reframe_accel_spice_constant<'py>(
     epoch: f64,
     ctx: &PyContext,
 ) -> PyResult<crate::types::runtime::result::AccelerationDiagnostics> {
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let diag = parse_accel_dict(diagnostics)?;
     let from_frame = from_frame.to_owned();
     let to_frame = to_frame.to_owned();

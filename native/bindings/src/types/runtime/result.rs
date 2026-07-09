@@ -541,7 +541,7 @@ impl AccelerationDiagnostics {
         epoch_et: f64,
         ctx: &PyContext,
     ) -> PyResult<AccelerationDiagnostics> {
-        let spice = ctx.inner.spice();
+        let spice = ctx.get().spice();
         let rot = spice
             .pxform(source_frame, target_frame, epoch_et)
             .map_err(to_py_err)?;
