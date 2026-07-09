@@ -319,16 +319,18 @@ fn propagate_tick(
     let request = rigid_body_request(
         t_k,
         rigid_body_state(t_k, position_km, velocity_km_s, q_bi, omega_rad_s),
-        vec![t_k, t_k + TICK_DT_S],
+        vec![0.0, TICK_DT_S],
         schedule,
     );
     let response = PropagationService::propagate(request, ctx)
         .expect("per-tick rigid-body propagation should succeed");
     let trajectory = &response.trajectory;
-    // FROZEN time-axis convention: the request rides the absolute axis
-    // (t_eval starts at the scenario epoch t_k), so the emitted trajectory
-    // is rebased to epoch-RELATIVE sample times with `metadata.epoch_et`
-    // carrying the anchor (absolute et = epoch_et + times).
+    // FROZEN time-axis convention: the request is authored epoch-RELATIVE
+    // (t_eval `[0, dt]`, the recommended single-axis form — an absolute grid
+    // starting at a mid-span epoch like t_k = 10 s makes payload ticks
+    // ambiguous and is rejected at the request boundary), with
+    // `metadata.epoch_et` carrying the absolute anchor from the scenario
+    // epoch (absolute et = epoch_et + times).
     assert_eq!(
         trajectory.times(),
         &[0.0, TICK_DT_S],
@@ -350,9 +352,10 @@ fn propagate_tick(
 ///
 /// 1. CHAIN: 600 single-tick `PropagationService` calls, each re-anchoring
 ///    the scenario epoch, the rigid-body initial state, AND the internal
-///    dipole-field GMST at `t_k` (the frozen input time-axis normalization
-///    rebases each absolute-axis tick request onto epoch-relative
-///    integration time, so the field anchor must advance with the epoch),
+///    dipole-field GMST at `t_k` (each tick request is authored on the
+///    epoch-RELATIVE axis — grid `[0, dt]`, schedule tick 0 — with the
+///    absolute anchor riding the scenario epoch, so the field anchor must
+///    advance with the epoch),
 ///    computing the B-dot dipole command from the public dipole field model
 ///    (`m_j = -k * ((B_B(t_k) - B_B(t_{k-1})) / dt) . axis_j`, first tick
 ///    zero) and holding it through the tick via a single-tick
@@ -430,7 +433,9 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
         tick_times_s.push(t_k);
         recorded_commands.push(command.clone());
 
-        let schedule = ZohCommandSchedule::new(vec![t_k], vec![command])
+        // Epoch-relative authoring: the tick request's clock starts at its
+        // own scenario epoch t_k, so the single hold segment begins at 0.
+        let schedule = ZohCommandSchedule::new(vec![0.0], vec![command])
             .expect("single-tick schedule should build");
         let row = propagate_tick(
             ctx,
@@ -472,9 +477,11 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
     let mut chain_final_row = vec![0.0; dim];
     for tick in 0..TICK_COUNT {
         let t_k = TICK_DT_S * tick as f64;
+        // Epoch-relative authoring (each tick request's clock starts at its
+        // own scenario epoch t_k): segment boundaries at 0 and TICK_DT_S.
         let schedule = if tick + 1 < TICK_COUNT {
             ZohCommandSchedule::new(
-                vec![t_k, TICK_DT_S * (tick + 1) as f64],
+                vec![0.0, TICK_DT_S],
                 vec![
                     recorded_commands[tick].clone(),
                     recorded_commands[tick + 1].clone(),
@@ -484,7 +491,7 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
         } else {
             // Final tick: the last command is held indefinitely in both the
             // per-tick chain and the full-schedule replay.
-            ZohCommandSchedule::new(vec![t_k], vec![recorded_commands[tick].clone()])
+            ZohCommandSchedule::new(vec![0.0], vec![recorded_commands[tick].clone()])
                 .expect("single-tick schedule should build")
         };
         let row = propagate_tick(
