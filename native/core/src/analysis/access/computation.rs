@@ -9,7 +9,9 @@
 //!    (AND semantics: `g = max(g_i)`).
 //! 3. Detect sign changes in `g` (falling = access start, rising = access end).
 //! 4. Refine each crossing with Brent's method.
-//! 5. Characterize each pass (TCA via golden section, range at TCA).
+//! 5. Probe positive local minima of the sampled `g` for windows narrower
+//!    than the sample step (dips that open and close between two samples).
+//! 6. Characterize each pass (TCA via golden section, range at TCA).
 
 use crate::{
     analysis::access::{AccessConstraint, StateProvider},
@@ -99,7 +101,16 @@ pub struct AccessWindow {
 ///    (AND semantics: `g = max(g_i)`).
 /// 3. Detect sign changes in `g` (falling = access start, rising = access end).
 /// 4. Refine each crossing with Brent's method (via [`rootfinding::brent`]).
-/// 5. Characterize each pass (TCA via golden section, range at TCA).
+/// 5. Probe positive local minima of the sampled `g` for windows narrower
+///    than the sample step (dips that open and close between two samples,
+///    which leave no sign change on the grid).
+/// 6. Characterize each pass (TCA via golden section, range at TCA).
+///
+/// Completeness caveat: the sub-step probe fires where the sampled `g` shows
+/// a local minimum, so `sample_step_s` must still resolve the *variation* of
+/// `g` around a pass — a dip buried inside a stretch whose samples are
+/// strictly monotone remains invisible. Choose `sample_step_s` below the
+/// timescale on which the constraint geometry changes.
 ///
 /// # Arguments
 ///
@@ -216,6 +227,51 @@ pub fn compute_access(
         let window = characterize_window(t_start, t_end, observer, target, config, ctx);
         windows.push(window);
     }
+
+    // Phase 3: probe positive local minima for windows narrower than the
+    // sample step. A contact that opens and closes entirely between two
+    // consecutive samples leaves both endpoints out of access — no sign
+    // change, and the scan above drops the window silently. Wherever the
+    // sampled g dips to a local minimum while staying non-negative, search
+    // the surrounding two-step bracket for an interior minimum below zero
+    // and refine both crossings when one exists. The triples probed here are
+    // fully out-of-access at the samples, so these windows are disjoint from
+    // everything the sign-change scan found.
+    let mut i = 1;
+    while i + 1 < n_samples {
+        let (g_prev, g_curr, g_next) = (g_values[i - 1], g_values[i], g_values[i + 1]);
+        if g_curr.is_finite()
+            && g_prev >= 0.0
+            && g_curr >= 0.0
+            && g_next >= 0.0
+            && g_curr <= g_prev
+            && g_curr <= g_next
+            // An exactly-flat triple carries no dip signal; skipping it keeps
+            // constant-g spans (fixed geometry, clamped constraints) from
+            // paying for a probe at every sample.
+            && (g_prev > g_curr || g_curr < g_next)
+        {
+            let t_min = rootfinding::golden_section_max(
+                &mut |t| -eval_g(t),
+                times[i - 1],
+                times[i + 1],
+                config.brent_tol_s,
+                config.tca_max_iter,
+            );
+            if eval_g(t_min) < 0.0 {
+                let t_start = refine_crossing(&eval_g, times[i - 1], t_min, config);
+                let t_end = refine_crossing(&eval_g, t_min, times[i + 1], config);
+                windows.push(characterize_window(t_start, t_end, observer, target, config, ctx));
+                // A plateau (g_curr == g_next) would re-probe the same dip
+                // from the neighboring triple; skip past it.
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    windows.sort_by(|a, b| a.start_epoch_et.total_cmp(&b.start_epoch_et));
 
     Ok(windows)
 }
@@ -739,6 +795,154 @@ mod tests {
             "AND end should be near t=130, got {}",
             w.end_epoch_et
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Windows narrower than the sample step
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn detects_window_narrower_than_sample_step() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        // Target crosses the 50 km range sphere between t=95 and t=105 — a
+        // 10 s window sampled at 40 s steps (samples at 80 and 120 are both
+        // out of access), so sign-change detection alone drops it.
+        let observer = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let target = LinearProvider {
+            pos_start: [1000.0, 0.0, 0.0],
+            vel: [-10.0, 0.0, 0.0],
+        };
+
+        let range = RangeConstraint::new(50.0);
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let config = AccessConfig::default();
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            40.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(
+            windows.len(),
+            1,
+            "sub-step window must be detected, got {}",
+            windows.len()
+        );
+        let w = &windows[0];
+        assert!(
+            (w.start_epoch_et - 95.0).abs() < 0.5,
+            "start should be near t=95, got {}",
+            w.start_epoch_et
+        );
+        assert!(
+            (w.end_epoch_et - 105.0).abs() < 0.5,
+            "end should be near t=105, got {}",
+            w.end_epoch_et
+        );
+        assert!(
+            (w.tca_epoch_et - 100.0).abs() < 2.0,
+            "TCA should be near t=100, got {}",
+            w.tca_epoch_et
+        );
+    }
+
+    #[test]
+    fn sub_step_probe_does_not_duplicate_resolved_windows() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        // Same geometry as above but sampled finely enough that the window is
+        // caught by the sign-change scan; the probe must not add a duplicate.
+        let observer = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let target = LinearProvider {
+            pos_start: [1000.0, 0.0, 0.0],
+            vel: [-10.0, 0.0, 0.0],
+        };
+
+        let range = RangeConstraint::new(50.0);
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let config = AccessConfig::default();
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            1.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(windows.len(), 1, "expected exactly one window");
+        assert!((windows[0].start_epoch_et - 95.0).abs() < 0.5);
+        assert!((windows[0].end_epoch_et - 105.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn detects_repeated_sub_step_windows() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        // Oscillating target dips inside the 40 km range sphere for ~2 s
+        // around t = 25, 75, 125, 175; sampled at 10 s every dip falls
+        // between samples.
+        let observer = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let target = OscillatingProvider {
+            center: [0.0, 0.0, 0.0],
+            amplitude: 600.0,
+            period: 100.0,
+        };
+
+        let range = RangeConstraint::new(40.0);
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let config = AccessConfig::default();
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            10.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(
+            windows.len(),
+            4,
+            "expected 4 sub-step windows over 2 periods, got {}",
+            windows.len()
+        );
+        for (k, w) in windows.iter().enumerate() {
+            let expected_center = 25.0 + 50.0 * k as f64;
+            assert!(
+                (w.tca_epoch_et - expected_center).abs() < 2.0,
+                "window {k} TCA should be near t={expected_center}, got {}",
+                w.tca_epoch_et
+            );
+            assert!(
+                w.duration_s > 1.0 && w.duration_s < 4.0,
+                "window {k} duration should be ~2 s, got {}",
+                w.duration_s
+            );
+        }
+        // Sorted output.
+        for pair in windows.windows(2) {
+            assert!(pair[0].start_epoch_et < pair[1].start_epoch_et);
+        }
     }
 
     // -----------------------------------------------------------------------
