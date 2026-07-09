@@ -277,7 +277,6 @@ pub enum TransferStrategySpec {
         total_tof_bounds_days: Option<[f64; 2]>,
         trajectory_model: super::mga::MgaTrajectoryModel,
         mission_mode: super::mga::MgaMissionMode,
-        custom_target: Option<super::mga::MgaCustomTargetSpec>,
         departure_altitude_km: f64,
         arrival_altitude_km: f64,
         arrival_eccentricity: f64,

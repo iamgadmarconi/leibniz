@@ -180,15 +180,7 @@ pub(super) fn evaluate_mgadsm_trajectory(
                 body.radius_km,
                 body.minimum_flyby_radius(),
             ),
-            Err(_) => match problem.custom_target.as_ref() {
-                Some(target) => (
-                    target.body_id.as_str(),
-                    target.mu,
-                    target.radius_km,
-                    target.radius_km + target.min_flyby_altitude_km,
-                ),
-                None => return infeasible_result(vars, problem),
-            },
+            Err(_) => return infeasible_result(vars, problem),
         };
     if problem.mission_mode == MgaMissionMode::AsteroidTarget
         && !is_asteroid_body_id(arrival_body_id)

@@ -144,10 +144,7 @@ pub(super) fn evaluate_mga_trajectory(
     };
     let (arrival_body_id, arrival_mu, arrival_radius_km) = match provider.body(*last_body_idx) {
         Ok(body) => (body.body_id.as_str(), body.mu, body.radius_km),
-        Err(_) => match problem.custom_target.as_ref() {
-            Some(target) => (target.body_id.as_str(), target.mu, target.radius_km),
-            None => return infeasible_result(vars, problem),
-        },
+        Err(_) => return infeasible_result(vars, problem),
     };
     if problem.mission_mode == MgaMissionMode::AsteroidTarget
         && !is_asteroid_body_id(arrival_body_id)

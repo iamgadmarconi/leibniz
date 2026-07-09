@@ -1,7 +1,6 @@
 /// MGA-family trajectory models, optimization, and sequence enumeration.
 mod bounds;
 mod constraints;
-mod custom_target;
 mod domain;
 mod ephemeris;
 mod family;
@@ -29,7 +28,7 @@ pub(crate) use mapping::to_transfer_solutions;
 pub use optimize::{
     MgaAlgorithmKind, MgaAlgorithmOptions, MgaOptimizationResult, optimize_problem_with_provider,
 };
-pub use problem::{MgaCustomTargetSpec, MgaProblemDefinition, MgaTimeToAusConfig};
+pub use problem::{MgaProblemDefinition, MgaTimeToAusConfig};
 pub use provider::{MgaStateProvider, SharedStateProvider, TableStateProvider};
 pub use results::{MgaFlybyResult, MgaLegResult, MgaResult};
 pub use sequence::{EnumerationConfig, SequenceSpec, enumerate_sequences};

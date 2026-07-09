@@ -263,12 +263,7 @@ where
         .map(|offset| launch_epoch + *offset)
         .collect::<Vec<_>>();
     let mut render_bodies = Vec::<String>::new();
-    for body in std::iter::once(central_body).chain(
-        sequence
-            .iter()
-            .map(String::as_str)
-            .filter(|body| *body != "custom_target"),
-    ) {
+    for body in std::iter::once(central_body).chain(sequence.iter().map(String::as_str)) {
         if !render_bodies.iter().any(|existing| existing == body) {
             render_bodies.push(body.to_string());
         }
@@ -1096,15 +1091,10 @@ fn prepare_mga_solution_propagation(
 fn sequence_from_names(
     sequence: &[String],
     ephemeris: &[BodyEphemerisTable],
-    custom_target_body_id: Option<&str>,
 ) -> LeibnizResult<(SequenceSpec, Vec<String>)> {
-    let mut index_by_body = HashMap::with_capacity(ephemeris.len() + 1);
+    let mut index_by_body = HashMap::with_capacity(ephemeris.len());
     for (idx, table) in ephemeris.iter().enumerate() {
         index_by_body.insert(table.body_id.to_ascii_lowercase(), idx);
-    }
-    if let Some(custom_target_body_id) = custom_target_body_id {
-        index_by_body.insert(custom_target_body_id.to_ascii_lowercase(), ephemeris.len());
-        index_by_body.insert("custom_target".to_string(), ephemeris.len());
     }
 
     let mut body_indices = Vec::with_capacity(sequence.len());
@@ -1133,15 +1123,8 @@ fn prepare_mga_named_sequence(
         .map(|idx| t_start + (t_end - t_start) * (idx as f64) / ((n_samples - 1) as f64))
         .collect();
 
-    let custom_target_body_id = request
-        .custom_target
-        .as_ref()
-        .map(|target| target.body_id.as_str());
     let mut unique_bodies = Vec::new();
     for name in &request.sequence {
-        if custom_target_body_id.is_some_and(|target| name == target || name == "custom_target") {
-            continue;
-        }
         if !unique_bodies
             .iter()
             .any(|existing: &&str| *existing == name.as_str())
@@ -1161,7 +1144,7 @@ fn prepare_mga_named_sequence(
         &sample_times,
     )?;
     let (sequence_spec, sequence_body_ids) =
-        sequence_from_names(&request.sequence, &ephemeris_tables, custom_target_body_id)?;
+        sequence_from_names(&request.sequence, &ephemeris_tables)?;
 
     let tof_bounds = seconds_bounds_from_days(request.tof_bounds_days);
     let tof_bounds_per_leg = request.tof_bounds_per_leg_days.as_ref().map(|bounds| {
@@ -1207,7 +1190,6 @@ fn prepare_mga_named_sequence(
             max_arrival_vinf: request.max_arrival_vinf,
         },
         ephemeris_tables.clone(),
-        request.custom_target.clone(),
     )?;
 
     Ok(PreparedMgaNamedSequence {
@@ -1774,7 +1756,6 @@ mod tests {
                     trajectory_model: crate::dynamics::transfers::mga::MgaTrajectoryModel::Mga,
                     mission_mode:
                         crate::dynamics::transfers::mga::MgaMissionMode::TotalDvOrbitInsertion,
-                    custom_target: None,
                     departure_altitude_km: 200.0,
                     arrival_altitude_km: 300.0,
                     arrival_eccentricity: 0.0,
