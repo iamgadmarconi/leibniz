@@ -328,23 +328,33 @@ impl SpacecraftComponentBlueprint for AdcsComponentConfig {
     fn rebased_by_s(
         &self,
         shift_s: f64,
+        span_s: f64,
     ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
         // Time-axis normalization: absolute-axis guidance starts
         // (`epoch + offset`) rebase with an absolute `t_eval`; relative-axis
         // starts (the common Python/CLI form: `0`, `100`, …) pass through so
-        // they still fire on the rebased clock. Cadence (`control_dt_s`,
-        // `tick_count`) is axis-free and unchanged.
-        use crate::dynamics::propagation::time_axis::rebase_time_if_absolute;
+        // they still fire on the rebased clock. Ambiguous starts (within one
+        // grid span of both axis origins) are rejected rather than
+        // misclassified. Cadence (`control_dt_s`, `tick_count`) is axis-free
+        // and unchanged.
+        use crate::dynamics::propagation::time_axis::rebase_time_checked;
         let entries: Vec<ModeTimelineEntry> = self
             .config
             .guidance
             .entries()
             .iter()
-            .map(|entry| ModeTimelineEntry {
-                start_s: rebase_time_if_absolute(entry.start_s, shift_s),
-                mode: entry.mode.clone(),
+            .map(|entry| {
+                Ok(ModeTimelineEntry {
+                    start_s: rebase_time_checked(
+                        entry.start_s,
+                        shift_s,
+                        span_s,
+                        "guidance mode start",
+                    )?,
+                    mode: entry.mode.clone(),
+                })
             })
-            .collect();
+            .collect::<LeibnizResult<_>>()?;
         // No absolute-axis starts → nothing changed; keep the existing Arc.
         if entries
             .iter()
@@ -354,6 +364,9 @@ impl SpacecraftComponentBlueprint for AdcsComponentConfig {
             return Ok(None);
         }
         let mut config = self.config.clone();
+        // Re-validate ordering: ModeTimeline::new requires finite, strictly
+        // increasing starts, guarding against a mixed rebase/pass-through
+        // classification inverting the timeline order.
         config.guidance = ModeTimeline::new(entries)?;
         Ok(Some(
             Arc::new(Self::from_spacecraft(config)) as Arc<dyn SpacecraftComponentBlueprint>
@@ -672,7 +685,7 @@ mod tests {
         let component = AdcsComponentConfig::from_spacecraft(absolute_config);
 
         let rebased = component
-            .rebased_by_s(epoch)
+            .rebased_by_s(epoch, 600.0)
             .expect("uniform shift preserves timeline validity")
             .expect("absolute-axis ADCS guidance starts must rebase");
         let rebased = rebased
@@ -716,12 +729,46 @@ mod tests {
         let component = AdcsComponentConfig::from_spacecraft(relative_config);
 
         let rebased = component
-            .rebased_by_s(epoch)
+            .rebased_by_s(epoch, 600.0)
             .expect("relative-axis starts are a no-op rebase");
         assert!(
             rebased.is_none(),
             "relative-axis ADCS guidance must not be rewritten"
         );
+    }
+
+    /// An epoch magnitude comparable to the span makes a guidance start
+    /// ambiguous under the magnitude heuristic: it must be rejected instead
+    /// of silently rebased onto the wrong axis.
+    #[test]
+    fn rebased_adcs_blueprint_rejects_an_ambiguous_guidance_start() {
+        let epoch = 86_400.0;
+        let span = 86_400.0;
+        let mut ambiguous_config = config();
+        ambiguous_config.guidance = ModeTimeline::new(vec![
+            ModeTimelineEntry {
+                start_s: 0.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            },
+            ModeTimelineEntry {
+                start_s: 50_000.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            },
+        ])
+        .expect("timeline builds");
+        let component = AdcsComponentConfig::from_spacecraft(ambiguous_config);
+
+        let err = component
+            .rebased_by_s(epoch, span)
+            .expect_err("an ambiguous guidance start must be rejected");
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "message was: {msg}");
+        assert!(msg.contains("guidance mode start"), "message was: {msg}");
     }
 
     #[test]

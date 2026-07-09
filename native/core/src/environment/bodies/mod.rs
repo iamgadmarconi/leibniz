@@ -956,7 +956,8 @@ mod tests {
         let mut reg = test_registry();
         // Mean anomaly π/2 puts the body on the ecliptic Y-axis so the
         // obliquity tilt about X produces a material equatorial Z.
-        let elements = MeanOrbitalElements::new(2.2e8, 0.0, 0.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2);
+        let elements =
+            MeanOrbitalElements::new(2.2e8, 0.0, 0.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2);
         reg.register_keplerian("circ", None, 0.0, 0.05, elements, 0.0, "sun")
             .unwrap();
         let spice = ArithmeticSpice;
@@ -966,9 +967,12 @@ mod tests {
 
         let ecl = body.state_at(0.0, sun, "ECLIPJ2000", &ctx).unwrap();
         let eq = body.state_at(0.0, sun, "J2000", &ctx).unwrap();
-        let expected =
-            crate::environment::frames::ecliptic::rotate_inertial_state("ECLIPJ2000", "J2000", &ecl)
-                .unwrap();
+        let expected = crate::environment::frames::ecliptic::rotate_inertial_state(
+            "ECLIPJ2000",
+            "J2000",
+            &ecl,
+        )
+        .unwrap();
         for k in 0..6 {
             assert!(
                 (eq[k] - expected[k]).abs() < 1e-9,
@@ -1009,9 +1013,12 @@ mod tests {
 
         let j2000 = body.state_at(epoch, earth, "J2000", &ctx).unwrap();
         let eclip = body.state_at(epoch, earth, "ECLIPJ2000", &ctx).unwrap();
-        let expected =
-            crate::environment::frames::ecliptic::rotate_inertial_state("J2000", "ECLIPJ2000", &j2000)
-                .unwrap();
+        let expected = crate::environment::frames::ecliptic::rotate_inertial_state(
+            "J2000",
+            "ECLIPJ2000",
+            &j2000,
+        )
+        .unwrap();
         for k in 0..6 {
             assert!(
                 (eclip[k] - expected[k]).abs() < 1e-9,

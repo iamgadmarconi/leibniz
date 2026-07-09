@@ -273,21 +273,32 @@ impl ZohCommandSchedule {
     ///
     /// Part of the FROZEN input time-axis normalization
     /// (`dynamics/propagation/time_axis.rs`): when `t_eval` was absolute, only
-    /// co-absolute schedule ticks rebase with it. A selective shift preserves
-    /// finiteness and strict ordering for realistic inputs, so a validated
-    /// schedule stays valid; like `clone`, the transient per-segment hold is
+    /// co-absolute schedule ticks rebase with it. `span_s` is the
+    /// epoch-relative grid span, used to REJECT ticks that are ambiguous
+    /// under the magnitude heuristic (see
+    /// [`crate::dynamics::propagation::time_axis::is_ambiguous_axis_time`])
+    /// instead of silently misclassifying them. A selective shift preserves
+    /// finiteness for realistic inputs, but a MIX of rebased and
+    /// pass-through ticks could still break strict ordering (the ZOH
+    /// `active()`/lookup logic requires monotonic ticks), so the result is
+    /// re-validated with [`require_strictly_increasing`] before it is
+    /// returned. Like `clone`, the transient per-segment hold is
     /// deliberately NOT inherited.
-    pub(crate) fn rebased_by_s(&self, shift_s: f64) -> Self {
-        use crate::dynamics::propagation::time_axis::rebase_time_if_absolute;
-        Self {
-            tick_times_s: self
-                .tick_times_s
-                .iter()
-                .map(|tick_time_s| rebase_time_if_absolute(*tick_time_s, shift_s))
-                .collect(),
+    pub(crate) fn rebased_by_s(&self, shift_s: f64, span_s: f64) -> LeibnizResult<Self> {
+        use crate::dynamics::propagation::time_axis::rebase_time_checked;
+        let tick_times_s: Vec<f64> = self
+            .tick_times_s
+            .iter()
+            .map(|tick_time_s| {
+                rebase_time_checked(*tick_time_s, shift_s, span_s, "zoh schedule tick")
+            })
+            .collect::<LeibnizResult<_>>()?;
+        require_strictly_increasing(&tick_times_s, "zoh schedule tick_times_s")?;
+        Ok(Self {
+            tick_times_s,
             commands: self.commands.clone(),
             segment_hold_start_bits: AtomicU64::new(f64::NAN.to_bits()),
-        }
+        })
     }
 
     /// Commands, one per tick time (same order).
@@ -634,6 +645,38 @@ mod tests {
         };
         edge.validate()
             .expect("inclusive throttle bounds and signed commands are valid");
+    }
+
+    /// Mixed selective-rebase classification must not silently produce a
+    /// non-monotonic schedule: with `shift = 8e8` and a small epoch-relative
+    /// span, tick `2.4e8` is classified relative (`|2.4e8 - 8e8| > |2.4e8|`,
+    /// passes through unchanged) while tick `4.8e8` is classified absolute
+    /// (`|4.8e8 - 8e8| < |4.8e8|`, rebases to `-3.2e8`), which would invert
+    /// the tick order. `rebased_by_s` must error instead of returning the
+    /// corrupted schedule.
+    #[test]
+    fn rebase_erroring_on_broken_ordering_instead_of_corrupting_the_schedule() {
+        let schedule = ZohCommandSchedule::new(
+            vec![2.4e8, 4.8e8],
+            vec![cmd(0.1, 0.0, 0.0), cmd(0.2, 0.0, 0.0)],
+        )
+        .expect("valid schedule");
+
+        let shift_s = 8.0e8;
+        let span_s = 1_000.0;
+        // Confirm the arithmetic against the heuristic before asserting.
+        assert!(
+            (2.4e8_f64 - shift_s).abs() > 2.4e8_f64,
+            "tick 0 stays relative"
+        );
+        assert!((4.8e8_f64 - shift_s).abs() < 4.8e8_f64, "tick 1 rebases");
+
+        let err = schedule
+            .rebased_by_s(shift_s, span_s)
+            .expect_err("mixed classification must not silently invert tick order");
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("strictly increasing"), "message was: {msg}");
     }
 
     #[test]

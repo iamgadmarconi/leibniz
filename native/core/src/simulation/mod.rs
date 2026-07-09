@@ -173,15 +173,17 @@ impl SimulatedSpacecraft {
     /// component blueprints (see
     /// [`SpacecraftComponentBlueprint::rebased_by_s`]) and the lane dynamics
     /// block's maneuver plan. The initial state's epoch tag is an ANCHOR, not
-    /// an axis time, and stays unchanged.
-    fn rebase_time_axis(&mut self, shift_s: f64) -> LeibnizResult<()> {
+    /// an axis time, and stays unchanged. `span_s` is the epoch-relative
+    /// grid span, forwarded so ambiguous payload times are rejected rather
+    /// than misclassified.
+    fn rebase_time_axis(&mut self, shift_s: f64, span_s: f64) -> LeibnizResult<()> {
         for component in &mut self.components {
-            component.rebase_time_axis(shift_s)?;
+            component.rebase_time_axis(shift_s, span_s)?;
         }
         if let Some(dynamics) = &mut self.dynamics
             && !dynamics.maneuver_plan.is_empty()
         {
-            dynamics.maneuver_plan = dynamics.maneuver_plan.rebased_by_s(shift_s);
+            dynamics.maneuver_plan = dynamics.maneuver_plan.rebased_by_s(shift_s, span_s)?;
         }
         Ok(())
     }
@@ -388,15 +390,21 @@ pub trait SpacecraftComponentBlueprint: fmt::Debug + Send + Sync {
     /// (`dynamics/propagation/time_axis.rs`): when the run's `t_eval` rides
     /// the absolute `et` axis, every component payload anchored to that same
     /// axis (maneuver-plan epochs, guidance-timeline starts) is rebased by
-    /// the same shift at the [`SimulationSpec`] boundary.
+    /// the same shift at the [`SimulationSpec`] boundary. `span_s` is the
+    /// epoch-relative grid span (`t_eval.last() - shift_s`), passed through
+    /// so implementors can reject payload times that are ambiguous under the
+    /// magnitude heuristic (see
+    /// [`crate::dynamics::propagation::time_axis::is_ambiguous_axis_time`])
+    /// instead of silently misclassifying them.
     ///
     /// # Errors
-    /// Returns a validation error when the shifted payload no longer
-    /// upholds its own invariants (degenerate float spacing only; a uniform
-    /// shift preserves ordering for all realistic inputs).
+    /// Returns a validation error when a payload time is ambiguous for the
+    /// given `span_s`, or when the shifted payload no longer upholds its own
+    /// ordering invariants.
     fn rebased_by_s(
         &self,
         _shift_s: f64,
+        _span_s: f64,
     ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
         Ok(None)
     }
@@ -481,9 +489,9 @@ impl SpacecraftComponentSpec {
 
     /// Rebase this component's clock-anchored payload times by `-shift_s`
     /// (see [`SpacecraftComponentBlueprint::rebased_by_s`]); a no-op for
-    /// blueprints that carry none.
-    fn rebase_time_axis(&mut self, shift_s: f64) -> LeibnizResult<()> {
-        if let Some(blueprint) = self.blueprint.rebased_by_s(shift_s)? {
+    /// blueprints that carry none. `span_s` is the epoch-relative grid span.
+    fn rebase_time_axis(&mut self, shift_s: f64, span_s: f64) -> LeibnizResult<()> {
+        if let Some(blueprint) = self.blueprint.rebased_by_s(shift_s, span_s)? {
             self.blueprint = blueprint;
         }
         Ok(())
@@ -591,12 +599,16 @@ impl SimulationSpec {
         ) else {
             return Ok(());
         };
+        // Grid first sample == shift_s (the absolute-axis detection rule),
+        // so the last sample minus the shift is the full epoch-relative
+        // span; compute it BEFORE rebasing the grid in place.
+        let span_s = self.options.t_eval.last().copied().unwrap_or(shift_s) - shift_s;
         crate::dynamics::propagation::time_axis::rebase_times_in_place(
             &mut self.options.t_eval,
             shift_s,
         );
         for object in &mut self.spacecraft {
-            object.rebase_time_axis(shift_s)?;
+            object.rebase_time_axis(shift_s, span_s)?;
         }
         Ok(())
     }
@@ -1463,11 +1475,7 @@ mod tests {
         let run_with_grid = |t_eval: Vec<f64>| {
             let spec = SimulationSpec::new(
                 anchored_two_body_scenario(epoch),
-                vec![anchored_spacecraft(
-                    "sat-1",
-                    epoch,
-                    ManeuverPlan::default(),
-                )],
+                vec![anchored_spacecraft("sat-1", epoch, ManeuverPlan::default())],
                 anchored_options(t_eval),
             )
             .expect("simulation spec should validate");

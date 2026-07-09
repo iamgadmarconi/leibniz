@@ -746,20 +746,32 @@ impl PropagationRequest {
     ///
     /// Idempotent: a rebased grid starts at 0.0, which never re-matches a
     /// non-zero epoch; a zero epoch is the identity and is skipped.
-    fn normalize_time_axis(&mut self) {
-        let Some(shift_s) = super::time_axis::absolute_axis_shift_s(
-            self.scenario_epoch_et(),
-            &self.options.t_eval,
-        ) else {
-            return;
+    ///
+    /// # Errors
+    /// Propagates [`crate::dynamics::propagation::time_axis::rebase_time_checked`]
+    /// errors when a payload time is ambiguous under the magnitude heuristic
+    /// for the request's epoch-relative span, and ordering-invariant errors
+    /// (strictly increasing ZOH ticks, `t_min < t_max` event windows) when a
+    /// mixed rebase/pass-through classification would otherwise corrupt
+    /// ordering.
+    fn normalize_time_axis(&mut self) -> LeibnizResult<()> {
+        let Some(shift_s) =
+            super::time_axis::absolute_axis_shift_s(self.scenario_epoch_et(), &self.options.t_eval)
+        else {
+            return Ok(());
         };
+        // Grid first sample == shift_s (the absolute-axis detection rule),
+        // so the last sample minus the shift is the full epoch-relative
+        // span; compute it BEFORE rebasing the grid in place.
+        let span_s = self.options.t_eval.last().copied().unwrap_or(shift_s) - shift_s;
         super::time_axis::rebase_times_in_place(&mut self.options.t_eval, shift_s);
         if !self.maneuver_plan.is_empty() {
-            self.maneuver_plan = self.maneuver_plan.rebased_by_s(shift_s);
+            self.maneuver_plan = self.maneuver_plan.rebased_by_s(shift_s, span_s)?;
         }
         if let Some(schedule) = self.attitude_commands.take() {
-            self.attitude_commands = Some(Arc::new(schedule.rebased_by_s(shift_s)));
+            self.attitude_commands = Some(Arc::new(schedule.rebased_by_s(shift_s, span_s)?));
         }
+        Ok(())
     }
 }
 
@@ -767,7 +779,7 @@ impl Validatable for PropagationRequest {
     fn validate(mut self) -> LeibnizResult<Validated<Self>> {
         // Normalize the request onto the epoch-relative time axis BEFORE
         // validation so every prepared propagation runs on one frozen axis.
-        self.normalize_time_axis();
+        self.normalize_time_axis()?;
         // Delegate to the inherent by-ref validation.
         PropagationRequest::validate(&self)?;
         Ok(Validated::new(self))
@@ -1790,16 +1802,37 @@ mod tests {
         assert_eq!(burn_epoch, 30.0);
     }
 
+    /// A scenario anchored one day after J2000 (`epoch = span = 86400 s`)
+    /// makes a relative-looking burn at `t = 50000` ambiguous under the
+    /// magnitude heuristic: it lies within one grid span of both axis
+    /// origins. Validation must reject the request instead of silently
+    /// rebasing the burn onto a time that never fires.
+    #[test]
+    fn ambiguous_maneuver_epoch_fails_validation() {
+        let epoch = 86_400.0;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            50_000.0,
+            [1.0e-3, 0.0, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let request = anchored_request(epoch, vec![epoch, epoch + epoch], plan);
+
+        let err = match Validatable::validate(request) {
+            Err(err) => err,
+            Ok(_) => panic!("ambiguous burn must be rejected"),
+        };
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "message was: {msg}");
+    }
+
     /// Normalization is idempotent through repeated validation: the rebased
     /// grid starts at 0, which never re-matches a non-zero epoch.
     #[test]
     fn time_axis_normalization_is_idempotent_across_revalidation() {
         let epoch = 8.0e8;
-        let request = anchored_request(
-            epoch,
-            vec![epoch, epoch + 60.0],
-            ManeuverPlan::default(),
-        );
+        let request = anchored_request(epoch, vec![epoch, epoch + 60.0], ManeuverPlan::default());
 
         let once = Validatable::validate(request)
             .expect("request should validate")

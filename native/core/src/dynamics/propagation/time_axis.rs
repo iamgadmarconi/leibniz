@@ -27,6 +27,21 @@
 //! they still fire on the rebased clock when callers mix an absolute
 //! `time_span` with relative component schedules.
 //!
+//! The magnitude heuristic is GUARDED, not blindly trusted: it cannot
+//! distinguish the two axes when a payload time lies within one grid span of
+//! BOTH the relative origin (`0`) and the epoch (`shift_s`) — e.g. a scenario
+//! anchored one day after J2000 (`epoch = 86400 s`) with a mission span
+//! comparable to the epoch magnitude. [`is_ambiguous_axis_time`] detects that
+//! case and [`rebase_time_checked`] REJECTS it at the request boundary with
+//! an actionable error instead of silently misclassifying the time (which
+//! can drop a burn that never fires, or invert an event-trigger window).
+//! Payload times outside that band are unambiguous and rebase (or pass
+//! through) exactly as before; either way, callers re-validate ordering
+//! invariants (strictly increasing ZOH ticks, `t_min < t_max` event windows)
+//! AFTER the selective rebase, since a mix of rebased and pass-through times
+//! — even when each one is individually unambiguous — could otherwise
+//! silently corrupt ordering.
+//!
 //! Normalizing at the input boundary (rather than relabeling outputs) keeps
 //! ONE internal axis: environment/ephemeris providers anchor absolute lookups
 //! as `epoch_et + t` (`dynamics/providers/resolution.rs`), so an absolute
@@ -84,11 +99,52 @@ pub(crate) fn rebase_time_if_absolute(time: f64, shift_s: f64) -> f64 {
     }
 }
 
+/// Whether a payload time is AMBIGUOUS under a pending rebase of `shift_s`
+/// with epoch-relative grid span `span_s`: it lies within one grid span of
+/// BOTH axis origins (`|t| <= span_s` AND `|t - shift_s| <= span_s`), so the
+/// [`is_absolute_axis_time`] magnitude heuristic cannot tell which axis it
+/// rides.
+///
+/// This happens when the epoch magnitude is comparable to (or smaller than)
+/// the mission span: e.g. a scenario anchored one day after J2000
+/// (`shift_s = 86400`) with an 86400 s span makes a relative-axis burn at
+/// `t = 50000` closer to the epoch than to zero, so the heuristic would
+/// rebase it to `50000 - 86400 = -36400` and it would never fire.
+pub(crate) fn is_ambiguous_axis_time(time: f64, shift_s: f64, span_s: f64) -> bool {
+    time.abs() <= span_s && (time - shift_s).abs() <= span_s
+}
+
+/// Rebase `time` onto the relative axis if it rides the absolute axis;
+/// error when the classification is ambiguous (see
+/// [`is_ambiguous_axis_time`]). `what` is a short noun identifying the
+/// payload for the error message (e.g. "maneuver burn epoch", "event window
+/// bound", "zoh schedule tick", "guidance mode start").
+pub(crate) fn rebase_time_checked(
+    time: f64,
+    shift_s: f64,
+    span_s: f64,
+    what: &str,
+) -> crate::runtime::errors::LeibnizResult<f64> {
+    if is_ambiguous_axis_time(time, shift_s, span_s) {
+        return Err(crate::runtime::errors::LeibnizError::validation(format!(
+            "time-axis normalization: {what} {time} s is ambiguous — the \
+             absolute t_eval grid is rebased by the scenario epoch {shift_s} \
+             s, but this time lies within one grid span ({span_s} s) of both \
+             the relative origin 0 and the epoch; author payload times on \
+             ONE axis (epoch-relative seconds recommended) or separate the \
+             epoch from the mission span"
+        )));
+    }
+    Ok(rebase_time_if_absolute(time, shift_s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        absolute_axis_shift_s, is_absolute_axis_time, rebase_time_if_absolute, rebase_times_in_place,
+        absolute_axis_shift_s, is_absolute_axis_time, is_ambiguous_axis_time, rebase_time_checked,
+        rebase_time_if_absolute, rebase_times_in_place,
     };
+    use crate::runtime::errors::LeibnizError;
 
     /// FROZEN detection rule: the grid rides the absolute axis iff its first
     /// sample equals a non-zero epoch anchor exactly.
@@ -157,5 +213,68 @@ mod tests {
         assert!(!is_absolute_axis_time(60.0, neg));
         assert_eq!(rebase_time_if_absolute(neg + 60.0, neg), 60.0);
         assert_eq!(rebase_time_if_absolute(60.0, neg), 60.0);
+    }
+
+    /// AMBIGUOUS: the epoch magnitude is comparable to the mission span, so
+    /// a payload time can sit within one span of both axis origins at once.
+    /// A scenario anchored one day after J2000 with a day-long span is the
+    /// canonical failure case from the review: a relative burn at
+    /// `t = 50000` would otherwise silently rebase to `-36400` and never
+    /// fire.
+    #[test]
+    fn epoch_comparable_to_span_is_ambiguous() {
+        let epoch = 86_400.0;
+        let span = 86_400.0;
+        assert!(is_ambiguous_axis_time(50_000.0, epoch, span));
+        assert!(is_ambiguous_axis_time(0.0, epoch, span));
+        assert!(is_ambiguous_axis_time(epoch, epoch, span));
+    }
+
+    /// NOT ambiguous: a small span keeps the relative-origin band tight
+    /// enough that a relative-looking time (near 0) is far outside the
+    /// epoch band, whether the epoch is small or large in magnitude.
+    #[test]
+    fn small_span_relative_to_epoch_is_not_ambiguous() {
+        assert!(!is_ambiguous_axis_time(30.0, 86_400.0, 600.0));
+        assert!(!is_ambiguous_axis_time(30.0, 8.0e8, 600.0));
+        assert!(!is_ambiguous_axis_time(8.0e8 + 30.0, 8.0e8, 600.0));
+    }
+
+    /// Negative-epoch symmetry: the ambiguity band mirrors around a
+    /// negative (pre-J2000) epoch just as it does around a positive one.
+    #[test]
+    fn negative_epoch_ambiguity_is_symmetric() {
+        assert!(is_ambiguous_axis_time(-50_000.0, -86_400.0, 86_400.0));
+        assert!(!is_ambiguous_axis_time(60.0, -3.0e7, 60.0));
+    }
+
+    /// [`rebase_time_checked`] rejects the ambiguous band with an
+    /// actionable message naming the payload (`what`) and mentioning
+    /// "ambiguous".
+    #[test]
+    fn rebase_time_checked_rejects_ambiguous_times() {
+        let err = rebase_time_checked(50_000.0, 86_400.0, 86_400.0, "maneuver burn epoch")
+            .expect_err("ambiguous time must be rejected");
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "message was: {msg}");
+        assert!(msg.contains("maneuver burn epoch"), "message was: {msg}");
+    }
+
+    /// [`rebase_time_checked`] passes unambiguous times through
+    /// [`rebase_time_if_absolute`] unchanged in outcome.
+    #[test]
+    fn rebase_time_checked_matches_unchecked_when_unambiguous() {
+        let epoch = 8.0e8;
+        let span = 600.0;
+        assert_eq!(
+            rebase_time_checked(30.0, epoch, span, "event window bound").expect("unambiguous"),
+            30.0
+        );
+        assert_eq!(
+            rebase_time_checked(epoch + 30.0, epoch, span, "event window bound")
+                .expect("unambiguous"),
+            30.0
+        );
     }
 }
