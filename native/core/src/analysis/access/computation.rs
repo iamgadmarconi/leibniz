@@ -262,9 +262,14 @@ pub fn compute_access(
                 let t_start = refine_crossing(&eval_g, times[i - 1], t_min, config);
                 let t_end = refine_crossing(&eval_g, t_min, times[i + 1], config);
                 windows.push(characterize_window(t_start, t_end, observer, target, config, ctx));
-                // A plateau (g_curr == g_next) would re-probe the same dip
-                // from the neighboring triple; skip past it.
-                i += 2;
+                // Advance until the next probe bracket starts at or after
+                // this window's end. A flat plateau (g_curr == g_next) would
+                // otherwise re-detect the same dip from the neighboring
+                // triple, but a hard `i += 2` also skips a later disjoint
+                // sub-step window whose samples sit on that plateau.
+                while i + 1 < n_samples && times[i - 1] < t_end {
+                    i += 1;
+                }
                 continue;
             }
         }
@@ -943,6 +948,88 @@ mod tests {
         for pair in windows.windows(2) {
             assert!(pair[0].start_epoch_et < pair[1].start_epoch_et);
         }
+    }
+
+    #[test]
+    fn plateau_skip_does_not_drop_adjacent_sub_step_window() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        // Two short access dips separated by a flat out-of-access plateau on
+        // the sample grid:
+        //   dip A in (5, 9), dip B in (21, 25), samples every 10 s.
+        // Sampled g is [+, 3, 3, +] — a plateau local minimum at the first
+        // interior sample. Advancing with a hard `i += 2` after recovering
+        // dip A would skip the triple that brackets dip B.
+        struct TwinDipConstraint;
+        impl AccessConstraint for TwinDipConstraint {
+            fn g(
+                &self,
+                epoch_et: f64,
+                _observer: &[f64; 6],
+                _target: &[f64; 6],
+                _ctx: &Context<'_>,
+            ) -> f64 {
+                let in_a = (5.0..9.0).contains(&epoch_et);
+                let in_b = (21.0..25.0).contains(&epoch_et);
+                if in_a {
+                    (epoch_et - 7.0).powi(2) - 4.0
+                } else if in_b {
+                    (epoch_et - 23.0).powi(2) - 4.0
+                } else if (9.0..=21.0).contains(&epoch_et) {
+                    3.0
+                } else {
+                    5.0 + (epoch_et - 15.0).abs() * 0.1
+                }
+            }
+
+            fn name(&self) -> &str {
+                "twin_dip"
+            }
+        }
+
+        let observer = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let target = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let dip = TwinDipConstraint;
+        let constraints: Vec<&dyn AccessConstraint> = vec![&dip];
+        let config = AccessConfig::default();
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 30.0),
+            10.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(
+            windows.len(),
+            2,
+            "both plateau-adjacent sub-step windows must be kept, got {}",
+            windows.len()
+        );
+        // Providers are co-located; TCA/range are meaningless here — assert
+        // the recovered boundaries of each dip instead.
+        assert!(
+            (windows[0].start_epoch_et - 5.0).abs() < 0.5
+                && (windows[0].end_epoch_et - 9.0).abs() < 0.5,
+            "first window should cover (5, 9), got [{}, {}]",
+            windows[0].start_epoch_et,
+            windows[0].end_epoch_et
+        );
+        assert!(
+            (windows[1].start_epoch_et - 21.0).abs() < 0.5
+                && (windows[1].end_epoch_et - 25.0).abs() < 0.5,
+            "second window should cover (21, 25), got [{}, {}]",
+            windows[1].start_epoch_et,
+            windows[1].end_epoch_et
+        );
     }
 
     // -----------------------------------------------------------------------
