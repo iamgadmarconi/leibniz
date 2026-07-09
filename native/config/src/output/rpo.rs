@@ -36,6 +36,9 @@ struct TelemetryDto {
     torque_cmd_b_nm: Vec<[f64; 3]>,
     /// Achieved body control torque per sample, N*m (empty = absent).
     torque_achieved_b_nm: Vec<[f64; 3]>,
+    /// Commanded TOTAL body-frame magnetorquer dipole per sample, A*m^2
+    /// (empty = absent — no magnetorquers configured).
+    mtq_dipole_cmd_b_a_m2: Vec<[f64; 3]>,
     /// Number of reaction wheels (columns of the flat wheel channels).
     wheel_count: usize,
     /// Per-wheel momentum, N*m*s, sample-major flat (empty = absent).
@@ -419,6 +422,7 @@ pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOu
             omega_ref_b_rad_s: adcs.omega_ref_b_rad_s.clone(),
             torque_cmd_b_nm: adcs.torque_cmd_b_nm.clone(),
             torque_achieved_b_nm: adcs.torque_achieved_b_nm.clone(),
+            mtq_dipole_cmd_b_a_m2: adcs.mtq_dipole_cmd_b_a_m2.clone(),
             wheel_count: adcs.wheel_count,
             wheel_momentum_nms: adcs.wheel_momentum_nms.clone(),
             wheel_torque_nm: adcs.wheel_torque_nm.clone(),
@@ -541,6 +545,15 @@ mod tests {
         assert_eq!(body["capture"]["t_capture_s"], 2.0);
         assert_eq!(body["capture"]["hold_entry_t_s"], 0.0);
         assert_eq!(body["capture"]["last_violated"], "lateral");
+
+        // The attitude telemetry summary reuses the frozen ADCS telemetry
+        // shape, including the commanded-dipole channel (empty = absent
+        // serializes as []).
+        assert_eq!(
+            body["attitude_telemetry"]["mtq_dipole_cmd_b_a_m2"],
+            serde_json::json!([]),
+            "attitude_telemetry must carry the mtq_dipole_cmd_b_a_m2 key",
+        );
 
         // The declared safety condition ids surface in the JSON body (the
         // per-row safety_margins column order).

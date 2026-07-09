@@ -32,7 +32,10 @@ use super::{
     control::{AttitudeController, ControlInputs, ControllerOutput, MomentumManager},
     estimation::{AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, NavigationState},
     guidance::{AttitudeReference, GuidanceContext, ModeManager, RpoGuidanceTarget},
-    sensors::{AocsEnvironment, AttitudeSensor, Measurement, SensorDropoutRecord},
+    sensors::{
+        AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorDropoutRecord,
+        SensorKind, SensorTickSample,
+    },
 };
 use crate::{
     analysis::adcs::{DesatEventRecord, ModeTransitionRecord},
@@ -54,6 +57,12 @@ pub struct FswTickOutput {
     pub active_mode: &'static str,
     /// Commanded body torque, N*m.
     pub torque_cmd_b_nm: [f64; 3],
+    /// Commanded TOTAL body-frame magnetorquer dipole, A*m^2: the dipole
+    /// component of the POST-momentum controller output (the exact request
+    /// the MTQ allocator distributes). Zeros when the output carries no
+    /// dipole this tick — mirroring `torque_cmd_b_nm`, which records zeros
+    /// for a pure Dipole command.
+    pub mtq_dipole_cmd_b_a_m2: [f64; 3],
     /// Allocation result (commands, achieved torque, saturation).
     pub allocation: AllocationResult,
     /// Mode transition that occurred this tick, if any.
@@ -61,6 +70,12 @@ pub struct FswTickOutput {
     /// Sensor dropouts this tick (scheduled samples the sensors did not
     /// produce), logged for navigation telemetry.
     pub dropouts: Vec<SensorDropoutRecord>,
+    /// Raw per-sensor measurement outcomes this tick, in sensor declaration
+    /// order: one entry per sensor DUE this tick, carrying the measurement
+    /// of its LAST due truth sample (or `None` when that sample dropped
+    /// out). Recorded at the point the FSW consumed the samples — the
+    /// exported sensor telemetry mirrors what the estimator experienced.
+    pub sensor_samples: Vec<SensorTickSample>,
     /// Estimator per-update diagnostics drained this tick.
     pub update_records: Vec<EstimatorUpdateRecord>,
     /// Momentum-manager desaturation events completed this tick (REUSED
@@ -405,10 +420,17 @@ impl FswPipeline {
         let last_sample_index = truths.len() - 1;
         let mut queued: Vec<Measurement> = Vec::with_capacity(self.sensors.len());
         let mut dropouts: Vec<SensorDropoutRecord> = Vec::new();
+        // Per-channel raw-measurement outcome at the channel's LAST due
+        // truth sample this tick: outer `None` = never due, `Some(None)` =
+        // due but dropped out, `Some(Some(kind))` = measurement produced.
+        // Later due samples overwrite earlier ones, so the recorded outcome
+        // is the tick-boundary sample for every due channel.
+        let mut tick_outcomes: Vec<Option<Option<MeasurementKind>>> =
+            vec![None; self.sensors.len()];
         for (sample_index, sample_truth) in truths.iter().enumerate() {
             let is_boundary = sample_index == last_sample_index;
             let mut gyro: Option<Measurement> = None;
-            for channel in &mut self.sensors {
+            for (channel_index, channel) in self.sensors.iter_mut().enumerate() {
                 let due = match channel.cadence {
                     SensorCadence::EverySubSample => true,
                     // Due-ness is pure INDEX arithmetic (frozen): a
@@ -425,16 +447,20 @@ impl FswPipeline {
                     &mut channel.rng,
                 ) {
                     Some(measurement) => {
+                        tick_outcomes[channel_index] = Some(Some(measurement.kind.clone()));
                         if gyro.is_none() && measurement.kind.drives_propagation() {
                             gyro = Some(measurement);
                         } else {
                             queued.push(measurement);
                         }
                     }
-                    None => dropouts.push(SensorDropoutRecord {
-                        t_s: sample_truth.t_s,
-                        sensor: channel.sensor.name().to_string(),
-                    }),
+                    None => {
+                        tick_outcomes[channel_index] = Some(None);
+                        dropouts.push(SensorDropoutRecord {
+                            t_s: sample_truth.t_s,
+                            sensor: channel.sensor.name().to_string(),
+                        });
+                    }
                 }
             }
             if let Some(gyro) = &gyro {
@@ -451,6 +477,21 @@ impl FswPipeline {
         }
         let update_records = self.estimator.drain_update_records();
         let nav = self.estimator.navigation_state()?;
+
+        // Raw per-sensor telemetry: one record per DUE channel, declaration
+        // order, carrying the boundary-sample outcome collected above.
+        let sensor_samples: Vec<SensorTickSample> = self
+            .sensors
+            .iter()
+            .zip(tick_outcomes)
+            .filter_map(|(channel, outcome)| {
+                outcome.map(|measurement| SensorTickSample {
+                    sensor: channel.sensor.name().to_string(),
+                    kind: channel.sensor.kind(),
+                    measurement,
+                })
+            })
+            .collect();
 
         // FSW-side environment channels (both computed from the ESTIMATED
         // attitude / the AOCS environment, never from raw truth attitude):
@@ -526,6 +567,15 @@ impl FswPipeline {
             | ControllerOutput::Both { torque_b_nm, .. } => *torque_b_nm,
             ControllerOutput::Dipole { .. } => [0.0; 3],
         };
+        // Commanded-dipole telemetry is the dipole component of the SAME
+        // post-momentum output (the desat dipole merged by the momentum
+        // stage is included). A pure BodyTorque command carries no dipole
+        // and records zeros — the mirror of torque_cmd_b_nm above.
+        let mtq_dipole_cmd_b_a_m2 = match &output {
+            ControllerOutput::Dipole { dipole_a_m2 }
+            | ControllerOutput::Both { dipole_a_m2, .. } => *dipole_a_m2,
+            ControllerOutput::BodyTorque { .. } => [0.0; 3],
+        };
 
         // (6) ALLOCATE.
         let allocation = self.allocator.allocate(
@@ -544,13 +594,25 @@ impl FswPipeline {
             reference,
             active_mode,
             torque_cmd_b_nm,
+            mtq_dipole_cmd_b_a_m2,
             allocation,
             mode_transition,
             dropouts,
+            sensor_samples,
             update_records,
             desat_events,
             desat_active,
         })
+    }
+
+    /// Name and kind of every assembled sensor channel, in declaration
+    /// order — the seam the sensor-telemetry recorder is initialized from
+    /// (`adcs/simulation/sensor_telemetry.rs`).
+    pub(crate) fn sensor_channel_summaries(&self) -> Vec<(String, SensorKind)> {
+        self.sensors
+            .iter()
+            .map(|channel| (channel.sensor.name().to_string(), channel.sensor.kind()))
+            .collect()
     }
 
     /// Diagnostic TRUTH channel for 6-dof NEES telemetry: the true
@@ -736,6 +798,10 @@ mod tests {
             &self.name
         }
 
+        fn kind(&self) -> SensorKind {
+            self.kind.sensor_kind()
+        }
+
         fn sample_rate_hz(&self) -> f64 {
             self.rate_hz
         }
@@ -791,6 +857,10 @@ mod tests {
     impl AttitudeSensor for AlwaysDropoutSensor {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn kind(&self) -> SensorKind {
+            SensorKind::StarTracker
         }
 
         fn sample_rate_hz(&self) -> f64 {
@@ -1234,6 +1304,66 @@ mod tests {
     }
 
     #[test]
+    fn tick_records_raw_sensor_samples_with_cadence_and_dropout_validity() {
+        // Three channels: a control-rate star tracker (divisor 1), a
+        // divisor-2 star tracker, and an always-dropping sensor. The raw
+        // sensor-sample records must carry declaration order, kind, the
+        // boundary measurement for produced samples, `None` for dropouts,
+        // and OMIT channels that were not due this tick.
+        let (fast, _) = logging_sensor_at_rate("fast", star_kind(), 1.0);
+        let (slow, _) = logging_sensor_at_rate("slow", star_kind(), 0.5);
+        let mut pipeline = FswPipeline::new(
+            vec![
+                fast,
+                slow,
+                Box::new(AlwaysDropoutSensor {
+                    name: "drop".to_string(),
+                    rate_hz: 1.0,
+                }),
+            ],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            None,
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+
+        assert_eq!(
+            pipeline.sensor_channel_summaries(),
+            vec![
+                ("fast".to_string(), SensorKind::StarTracker),
+                ("slow".to_string(), SensorKind::StarTracker),
+                ("drop".to_string(), SensorKind::StarTracker),
+            ],
+        );
+
+        // Tick 0: every channel is due (tick 0 is due for every divisor).
+        let tick0 = pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick 0");
+        assert_eq!(tick0.sensor_samples.len(), 3);
+        assert_eq!(tick0.sensor_samples[0].sensor, "fast");
+        assert_eq!(tick0.sensor_samples[0].kind, SensorKind::StarTracker);
+        assert_eq!(tick0.sensor_samples[0].measurement, Some(star_kind()));
+        assert_eq!(tick0.sensor_samples[1].sensor, "slow");
+        assert_eq!(tick0.sensor_samples[1].measurement, Some(star_kind()));
+        assert_eq!(tick0.sensor_samples[2].sensor, "drop");
+        assert_eq!(
+            tick0.sensor_samples[2].measurement, None,
+            "a due sample that dropped out records None",
+        );
+
+        // Tick 1: the divisor-2 channel is NOT due and must be omitted.
+        let tick1 = pipeline.tick(&[truth_at(1.0)], 1.0).expect("tick 1");
+        assert_eq!(tick1.sensor_samples.len(), 2);
+        assert_eq!(tick1.sensor_samples[0].sensor, "fast");
+        assert_eq!(tick1.sensor_samples[1].sensor, "drop");
+    }
+
+    #[test]
     fn non_increasing_truth_times_rejected() {
         let mut pipeline = FswPipeline::new(
             Vec::new(),
@@ -1457,6 +1587,15 @@ mod tests {
             "desat dipole on +z, got {}",
             dipoles[2],
         );
+        // The commanded-dipole telemetry carries the post-momentum TOTAL
+        // body dipole (the identity MTQ triad realizes it bit-for-bit).
+        for (commanded, realized) in over.mtq_dipole_cmd_b_a_m2.iter().zip(dipoles) {
+            assert_eq!(
+                commanded.to_bits(),
+                realized.to_bits(),
+                "mtq_dipole_cmd_b_a_m2 is the merged desat dipole command",
+            );
+        }
 
         // Tick 1: |h| = 0.5 under the target 1 closes the window; the
         // completed event surfaces on THIS tick.
@@ -1464,6 +1603,10 @@ mod tests {
             .tick(&[truth_with_momenta(1.0, vec![0.5, 0.0, 0.0])], 1.0)
             .expect("tick 1");
         assert!(!closing.desat_active);
+        assert_eq!(
+            closing.mtq_dipole_cmd_b_a_m2, [0.0; 3],
+            "a pure BodyTorque tick records a zero commanded dipole",
+        );
         assert_eq!(
             closing.desat_events.len(),
             1,

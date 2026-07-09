@@ -9,7 +9,7 @@
 //! draws; a produced sample consumes EXACTLY 3 Gaussian draws (one per
 //! body axis, renormalized).
 
-use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind};
+use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorKind};
 use crate::{
     adcs::estimation::AttitudeTruth,
     math::{
@@ -56,6 +56,10 @@ impl SunSensor {
 impl AttitudeSensor for SunSensor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kind(&self) -> SensorKind {
+        SensorKind::SunSensor
     }
 
     fn sample_rate_hz(&self) -> f64 {

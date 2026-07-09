@@ -21,15 +21,20 @@ from leibniz.api.adcs import (
     Bdot,
     Detumble,
     FuelTank,
+    Gyro,
     InertialHold,
+    Magnetometer,
     Magnetorquer,
     MassProperties,
     MomentumManager,
+    OrbitKnowledge,
     Pd,
     PerfectNav,
     Rcs,
     RcsThruster,
     ReactionWheel,
+    StarTracker,
+    SunSensor,
     TimelineEntry,
 )
 from leibniz.api.runtime.context import Context
@@ -403,6 +408,285 @@ def test_python_declared_rcs_reaches_kernel_and_desaturates_wheels() -> None:
     assert result.desat_events, (
         "the RCS desat stage should close at least one desaturation window"
     )
+
+
+# ── Raw sensor telemetry + commanded-dipole pins ──────────────────────────────
+
+
+def _sensor_attitude(star_max_rate_rad_s: float = 0.5) -> AttitudeSubsystem:
+    """Wheels plus a gyro, a star tracker, and a magnetometer (the raw
+    sensor-telemetry fixture; the FSW magnetic field rides on the component
+    environment)."""
+    return AttitudeSubsystem(
+        mass_properties=MassProperties(
+            inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        ),
+        reaction_wheels=_wheels(),
+        gyros=[
+            Gyro(
+                "imu",
+                sample_rate_hz=10.0,
+                arw_rad_per_sqrt_s=1.0e-4,
+                rrw_rad_per_s_per_sqrt_s=1.0e-6,
+                initial_bias_sigma_rad_s=2.0e-4,
+            ),
+        ],
+        star_trackers=[
+            StarTracker(
+                "st",
+                sample_rate_hz=1.0,
+                q_bs=[1.0, 0.0, 0.0, 0.0],
+                sigma_cross_rad=8.0e-5,
+                sigma_roll_rad=2.5e-4,
+                sun_exclusion_rad=0.0,
+                earth_exclusion_rad=0.0,
+                max_rate_rad_s=star_max_rate_rad_s,
+            ),
+        ],
+        magnetometers=[
+            Magnetometer("mag", sample_rate_hz=1.0, sigma_t=5.0e-8),
+        ],
+    )
+
+
+def _sensor_spec() -> AdcsComponentSpec:
+    """PerfectNav inertial-hold spec with an FSW magnetic-field model so the
+    magnetometer produces samples."""
+    return (
+        AdcsComponentSpec()
+        .environment(magnetic_field=dict(IGRF_FIELD_DICT))
+        .fsw(
+            control_dt_s=1.0,
+            estimator=PerfectNav(),
+            guidance=[TimelineEntry(0.0, InertialHold([1.0, 0.0, 0.0, 0.0]))],
+            controller=Pd(KP, KD),
+        )
+        .run_options(tick_count=TICK_COUNT, seed=SEED)
+    )
+
+
+def test_sensor_run_exports_raw_measurement_telemetry() -> None:
+    # No truth magnetic field on the lane (that channel drives magnetorquer
+    # ACTUATION and demands MTQs); the magnetometer senses the FSW-side
+    # environment field configured on the component spec.
+    result = _run_adcs(
+        _sensor_spec(),
+        _sensor_attitude(),
+        _reference_orbit_dynamics(),
+        _attitude_only_state([0.01, -0.005, 0.02]),
+        time_span=(0.0, float(TICK_COUNT)),
+    )
+
+    sensors = result.sensors
+    assert [entry["id"] for entry in sensors] == ["imu", "st", "mag"], (
+        "sensor order is the frozen suite build order"
+    )
+    assert [entry["kind"] for entry in sensors] == [
+        "gyro",
+        "star_tracker",
+        "magnetometer",
+    ]
+
+    imu, st, mag = sensors
+    # Every sensor here is due at every control tick (10 Hz gyro records
+    # its tick-boundary sub-sample); no terminal row.
+    for entry in sensors:
+        assert entry["times_s"].shape == (TICK_COUNT,)
+        assert entry["valid"].shape == (TICK_COUNT,)
+        assert entry["valid"].dtype == np.bool_
+        assert bool(entry["valid"].all()), "no dropout is forced in this run"
+
+    assert imu["omega_meas_b_rad_s"].shape == (TICK_COUNT, 3)
+    assert np.isfinite(imu["omega_meas_b_rad_s"]).all()
+    # The measured rate tracks truth within sensor noise at the start.
+    assert np.linalg.norm(imu["omega_meas_b_rad_s"][0]) > 0.0
+
+    assert st["q_meas_bi"].shape == (TICK_COUNT, 4)
+    norms = np.linalg.norm(st["q_meas_bi"], axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-9), "measured attitudes are unit"
+
+    assert mag["b_meas_b_t"].shape == (TICK_COUNT, 3)
+    field_norms = np.linalg.norm(mag["b_meas_b_t"], axis=1)
+    assert (field_norms > 1.0e-6).all(), "LEO field is tens of microtesla"
+
+    # No magnetorquers: the commanded-dipole channel is absent.
+    assert result.mtq_dipole_cmd is None
+
+
+def test_forced_star_tracker_dropout_marks_rows_invalid() -> None:
+    # A star tracker whose rate gate sits far below the body rate drops out
+    # at EVERY due sample: valid is all False, the measurement rows hold the
+    # identity-quaternion seed, and the dropout ledger names the sensor.
+    result = _run_adcs(
+        _sensor_spec(),
+        _sensor_attitude(star_max_rate_rad_s=1.0e-6),
+        _reference_orbit_dynamics(),
+        _attitude_only_state([0.05, -0.03, 0.04]),
+        time_span=(0.0, float(TICK_COUNT)),
+    )
+
+    st = next(entry for entry in result.sensors if entry["id"] == "st")
+    assert st["times_s"].shape == (TICK_COUNT,)
+    assert not bool(st["valid"].any()), "every due sample dropped out"
+    assert np.array_equal(
+        st["q_meas_bi"],
+        np.tile([1.0, 0.0, 0.0, 0.0], (TICK_COUNT, 1)),
+    ), "invalid rows hold the identity seed, never invented readings"
+    assert any(record["sensor"] == "st" for record in result.dropouts)
+
+    # The gyro keeps producing: its channel is unaffected by the star
+    # tracker's dropouts (per-sensor isolation).
+    imu = next(entry for entry in result.sensors if entry["id"] == "imu")
+    assert bool(imu["valid"].all())
+
+
+def _sun_orbit_attitude() -> AttitudeSubsystem:
+    """Wheels plus a sun sensor and the onboard orbit-knowledge channel
+    (the sun/orbit raw sensor-telemetry fixture)."""
+    return AttitudeSubsystem(
+        mass_properties=MassProperties(
+            inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        ),
+        reaction_wheels=_wheels(),
+        sun_sensors=[
+            SunSensor(
+                "css",
+                sample_rate_hz=1.0,
+                boresight_b=[1.0, 0.0, 0.0],
+                fov_half_angle_rad=np.pi,  # full sky: only eclipse can blind it
+                sigma_rad=1.0e-3,
+            ),
+        ],
+        orbit_knowledge=OrbitKnowledge(),
+    )
+
+
+def _sun_orbit_spec() -> AdcsComponentSpec:
+    """PerfectNav inertial-hold spec with a fixed +x sun and a cylindrical
+    Earth-shadow eclipse model on the FSW-side environment."""
+    return (
+        AdcsComponentSpec()
+        .environment(
+            sun={"direction_i": [1.0, 0.0, 0.0], "distance_km": 1.496e8},
+            eclipse={
+                "model": "cylindrical",
+                "occulting_body_radius_km": 6378.137,
+                "sun_radius_km": 696000.0,
+            },
+        )
+        .fsw(
+            control_dt_s=1.0,
+            estimator=PerfectNav(),
+            guidance=[TimelineEntry(0.0, InertialHold([1.0, 0.0, 0.0, 0.0]))],
+            controller=Pd(KP, KD),
+        )
+        .run_options(tick_count=TICK_COUNT, seed=SEED)
+    )
+
+
+def _sun_orbit_dynamics(r0_km, v0_km_s) -> dict:
+    return {
+        "type": "reference_orbit",
+        "orbit": {
+            "type": "kepler",
+            "mu_km3_s2": MU,
+            "r0_km": list(r0_km),
+            "v0_km_s": list(v0_km_s),
+        },
+        "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+    }
+
+
+def test_sunlit_sun_and_orbit_sensors_export_measurement_telemetry() -> None:
+    # Craft on the sun side of the orbit (+x, sun at +x): fully sunlit, so
+    # every due sun sample produces a measurement; the truth orbit-knowledge
+    # channel reports the exact inertial position/velocity.
+    result = _run_adcs(
+        _sun_orbit_spec(),
+        _sun_orbit_attitude(),
+        _sun_orbit_dynamics([7000.0, 0.0, 0.0], [0.0, 7.546053, 0.0]),
+        _attitude_only_state([0.001, -0.0005, 0.002]),
+        time_span=(0.0, float(TICK_COUNT)),
+    )
+
+    assert [entry["id"] for entry in result.sensors] == ["css", "orbit_knowledge"], (
+        "frozen suite build order puts the orbit channel last"
+    )
+    assert [entry["kind"] for entry in result.sensors] == ["sun_sensor", "orbit"]
+
+    css, orbit = result.sensors
+    assert css["times_s"].shape == (TICK_COUNT,)
+    assert bool(css["valid"].all()), "fully sunlit: no eclipse dropout"
+    assert css["sun_meas_b"].shape == (TICK_COUNT, 3)
+    norms = np.linalg.norm(css["sun_meas_b"], axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-9), "measured sun directions are unit"
+    # Body ~ identity attitude, sun at inertial +x: the measured body sun
+    # direction stays near +x within the configured noise.
+    assert (css["sun_meas_b"][:, 0] > 0.99).all()
+
+    assert orbit["times_s"].shape == (TICK_COUNT,)
+    assert bool(orbit["valid"].all())
+    assert orbit["r_meas_i_km"].shape == (TICK_COUNT, 3)
+    assert orbit["v_meas_i_km_s"].shape == (TICK_COUNT, 3)
+    radii = np.linalg.norm(orbit["r_meas_i_km"], axis=1)
+    assert np.allclose(radii, 7000.0, rtol=1e-3), (
+        "truth orbit knowledge reports the circular-orbit radius"
+    )
+    speeds = np.linalg.norm(orbit["v_meas_i_km_s"], axis=1)
+    assert np.allclose(speeds, 7.546053, rtol=1e-3)
+
+
+def test_eclipsed_sun_sensor_drops_out_and_holds_rows() -> None:
+    # Craft on the anti-sun side (-x, sun at +x) inside the cylindrical
+    # Earth shadow: shadow_factor 0 < 0.5 blinds the sensor at EVERY due
+    # sample — the exported valid mask is all False, the measurement rows
+    # hold the pre-first-valid zero seed, and the nav dropout ledger names
+    # the sensor (the end-to-end eclipse -> dropout -> valid=false chain).
+    result = _run_adcs(
+        _sun_orbit_spec(),
+        _sun_orbit_attitude(),
+        _sun_orbit_dynamics([-7000.0, 0.0, 0.0], [0.0, -7.546053, 0.0]),
+        _attitude_only_state([0.001, -0.0005, 0.002]),
+        time_span=(0.0, float(TICK_COUNT)),
+    )
+
+    css = next(entry for entry in result.sensors if entry["id"] == "css")
+    assert css["times_s"].shape == (TICK_COUNT,)
+    assert not bool(css["valid"].any()), "every due sample is eclipse-blinded"
+    assert np.array_equal(css["sun_meas_b"], np.zeros((TICK_COUNT, 3))), (
+        "invalid rows hold the zero seed, never invented readings"
+    )
+    assert sum(1 for record in result.dropouts if record["sensor"] == "css") == (
+        TICK_COUNT
+    ), "the nav dropout ledger records every eclipse-blinded due sample"
+
+    # The orbit channel is eclipse-independent (per-sensor isolation).
+    orbit = next(entry for entry in result.sensors if entry["id"] == "orbit_knowledge")
+    assert bool(orbit["valid"].all())
+
+
+def test_bdot_run_exports_commanded_dipole_channel() -> None:
+    result = _run_adcs(
+        build_bdot_sim(),
+        _bdot_attitude(),
+        _reference_orbit_dynamics(truth_magnetic_field=dict(IGRF_FIELD_DICT)),
+        _attitude_only_state([0.05, -0.03, 0.04]),
+        time_span=(0.0, 50.0),
+    )
+
+    dipole = result.mtq_dipole_cmd
+    assert dipole is not None, "magnetorquers are configured"
+    # One row per control tick plus the ZOH-held terminal row.
+    assert dipole.shape == (11, 3)
+    assert np.isfinite(dipole).all()
+    assert np.linalg.norm(dipole, axis=1).max() > 0.0, (
+        "B-dot commands a nonzero dipole while detumbling"
+    )
+    assert np.array_equal(dipole[-1], dipole[-2]), (
+        "the terminal sample repeats the held command"
+    )
+    # No attitude sensors configured on this run: sensors is empty.
+    assert result.sensors == []
 
 
 def test_bdot_detumble_run_uses_lane_truth_magnetic_field() -> None:

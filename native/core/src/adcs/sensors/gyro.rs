@@ -33,7 +33,7 @@
 //! rate (identity when `None`) — this is the frozen reading of the M0 spec
 //! field; scale factors live on the diagonal, misalignment off-diagonal.
 
-use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind};
+use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorKind};
 use crate::{
     adcs::estimation::AttitudeTruth,
     math::{
@@ -107,6 +107,10 @@ impl GyroSensor {
 impl AttitudeSensor for GyroSensor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kind(&self) -> SensorKind {
+        SensorKind::Gyro
     }
 
     fn sample_rate_hz(&self) -> f64 {

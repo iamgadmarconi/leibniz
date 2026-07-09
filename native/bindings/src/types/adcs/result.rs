@@ -13,7 +13,7 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; rotational SI units (rad, rad/s, N*m, N*m*s).
 
-use native_core::adcs::AocsComponentRunResponse;
+use native_core::adcs::{AocsComponentRunResponse, SensorTelemetryData};
 use numpy::{PyArray1, PyArray2};
 use pyo3::{
     exceptions::PyValueError,
@@ -141,6 +141,66 @@ impl PyAdcsResult {
     #[getter]
     fn torque_achieved<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         optional_rows_to_pyarray2(py, &self.inner.telemetry.torque_achieved_b_nm)
+    }
+
+    /// Commanded TOTAL body-frame magnetorquer dipole per sample, `n x 3`
+    /// A*m^2; `None` when absent (no magnetorquers configured).
+    #[getter]
+    fn mtq_dipole_cmd<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        optional_rows_to_pyarray2(py, &self.inner.telemetry.mtq_dipole_cmd_b_a_m2)
+    }
+
+    /// Raw per-sensor measurement telemetry as a list of dicts, one per
+    /// configured sensor: `id`, `kind` (`gyro` / `star_tracker` /
+    /// `magnetometer` / `sun_sensor` / `orbit`), `times_s` (due control
+    /// ticks, seconds), `valid` (per-row bool; false = the due sample
+    /// dropped out and the measurement row repeats the last valid value —
+    /// gate on `valid`; for sensors sampling faster than the control tick
+    /// each row reflects ONLY the tick-boundary sub-sample, while the
+    /// `dropouts` ledger records every sub-sample dropout, so the two can
+    /// disagree — reconcile dropout statistics against `dropouts`), plus
+    /// the kind-specific measurement arrays:
+    /// gyro `omega_meas_b_rad_s` (`n x 3` rad/s), star tracker `q_meas_bi`
+    /// (`n x 4` scalar-first Hamilton), magnetometer `b_meas_b_t`
+    /// (`n x 3` tesla), sun sensor `sun_meas_b` (`n x 3` unit body
+    /// direction), orbit `r_meas_i_km` / `v_meas_i_km_s` (`n x 3` km,
+    /// km/s). Empty list = no sensors configured.
+    #[getter]
+    fn sensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for sensor in &self.inner.sensors {
+            let entry = PyDict::new(py);
+            entry.set_item("id", &sensor.id)?;
+            entry.set_item("kind", sensor.kind.as_str())?;
+            entry.set_item("times_s", PyArray1::from_vec(py, sensor.times_s.clone()))?;
+            entry.set_item("valid", PyArray1::from_vec(py, sensor.valid.clone()))?;
+            match &sensor.data {
+                SensorTelemetryData::Gyro { omega_meas_b_rad_s } => {
+                    entry.set_item(
+                        "omega_meas_b_rad_s",
+                        rows_to_pyarray2(py, omega_meas_b_rad_s)?,
+                    )?;
+                }
+                SensorTelemetryData::StarTracker { q_meas_bi } => {
+                    entry.set_item("q_meas_bi", rows_to_pyarray2(py, q_meas_bi)?)?;
+                }
+                SensorTelemetryData::Magnetometer { b_meas_b_t } => {
+                    entry.set_item("b_meas_b_t", rows_to_pyarray2(py, b_meas_b_t)?)?;
+                }
+                SensorTelemetryData::SunSensor { sun_meas_b } => {
+                    entry.set_item("sun_meas_b", rows_to_pyarray2(py, sun_meas_b)?)?;
+                }
+                SensorTelemetryData::Orbit {
+                    r_meas_i_km,
+                    v_meas_i_km_s,
+                } => {
+                    entry.set_item("r_meas_i_km", rows_to_pyarray2(py, r_meas_i_km)?)?;
+                    entry.set_item("v_meas_i_km_s", rows_to_pyarray2(py, v_meas_i_km_s)?)?;
+                }
+            }
+            list.append(entry)?;
+        }
+        Ok(list)
     }
 
     /// Per-wheel momentum, `n x wheel_count` N*m*s (reshaped from the
@@ -308,6 +368,8 @@ impl PyAdcsResult {
         out.set_item("omega_ref", self.omega_ref(py)?)?;
         out.set_item("torque_cmd", self.torque_cmd(py)?)?;
         out.set_item("torque_achieved", self.torque_achieved(py)?)?;
+        out.set_item("mtq_dipole_cmd", self.mtq_dipole_cmd(py)?)?;
+        out.set_item("sensors", self.sensors(py)?)?;
         out.set_item("wheel_momentum", self.wheel_momentum(py)?)?;
         out.set_item("wheel_torque", self.wheel_torque(py)?)?;
         out.set_item("wheel_count", self.wheel_count())?;

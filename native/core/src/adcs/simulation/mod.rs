@@ -22,6 +22,7 @@
 
 pub mod nav_telemetry;
 pub mod request;
+pub mod sensor_telemetry;
 mod service;
 pub(crate) mod telemetry;
 
@@ -31,6 +32,7 @@ pub use nav_telemetry::NavTelemetry;
 // segment-grid / telemetry internals instead of re-implementing them.
 pub(crate) use nav_telemetry::NavTelemetryRecorder;
 pub use request::{AocsComponentRunRequest, EstimatorConfig};
+pub use sensor_telemetry::{SensorTelemetry, SensorTelemetryData};
 pub use service::AocsComponentRunResponse;
 pub(crate) use service::{
     AocsComponentCompiler, AocsFswRuntime, build_allocator_chain, build_fsw_pipeline,

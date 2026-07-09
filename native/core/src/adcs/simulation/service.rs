@@ -46,6 +46,7 @@ use nalgebra::{Cholesky, SMatrix, SVector};
 use super::{
     nav_telemetry::{NavCovarianceRow, NavTelemetry, NavTelemetryRecorder},
     request::{AocsComponentRunRequest, EstimatorConfig},
+    sensor_telemetry::{SensorTelemetry, SensorTelemetryRecorder},
     telemetry::AocsTelemetryRecorder,
 };
 use crate::{
@@ -117,6 +118,11 @@ pub struct AocsComponentRunResponse {
     /// row; covariance-family channels empty for estimators without a
     /// covariance (`PerfectNav`).
     pub nav: NavTelemetry,
+    /// Raw per-sensor measurement telemetry: one channel per configured
+    /// attitude sensor (`adcs/simulation/sensor_telemetry.rs`), rows on the
+    /// sensor's due control ticks, no terminal row. Empty = no sensors
+    /// configured (empty-equals-absent).
+    pub sensors: Vec<SensorTelemetry>,
 }
 
 /// Prepared (compiled) closed-loop ADCS component run. Internal representation
@@ -144,6 +150,10 @@ pub struct PreparedAocsComponentRun {
     /// (gyro rate over the control rate; 1 when no gyros — the M4
     /// two-point `t_eval`).
     interior_multiplicity: usize,
+    /// Whether the actuator suite declares magnetorquers (fixes the
+    /// commanded-dipole telemetry channel's presence mode — construction
+    /// truth, never inferred from tick evidence).
+    has_mtq: bool,
     /// Master determinism seed.
     seed: u64,
 }
@@ -165,6 +175,7 @@ pub struct AocsFswRuntime {
     seed: u64,
     recorder: AocsTelemetryRecorder,
     nav_recorder: NavTelemetryRecorder,
+    sensor_recorder: SensorTelemetryRecorder,
     last_actuator_commands: Option<ActuatorCommands>,
     next_tick_index: usize,
 }
@@ -180,12 +191,15 @@ impl AocsFswRuntime {
             control_dt_s,
             tick_count,
             interior_multiplicity,
+            has_mtq,
             seed,
         } = prepared;
 
         let interior_multiplicity = interior_multiplicity.max(1);
         let wheel_count = layout.wheel_count();
         pipeline.initialize(t_start_s)?;
+        let sensor_recorder =
+            SensorTelemetryRecorder::new(pipeline.sensor_channel_summaries(), tick_count);
 
         Ok(Self {
             pipeline,
@@ -196,8 +210,9 @@ impl AocsFswRuntime {
             tick_count,
             interior_multiplicity,
             seed,
-            recorder: AocsTelemetryRecorder::new(wheel_count, tick_count + 1),
+            recorder: AocsTelemetryRecorder::new(wheel_count, has_mtq, tick_count + 1),
             nav_recorder: NavTelemetryRecorder::new(tick_count),
+            sensor_recorder,
             last_actuator_commands: None,
             next_tick_index: 0,
         })
@@ -305,6 +320,8 @@ impl AocsFswRuntime {
             std::mem::take(&mut tick_output.update_records),
             std::mem::take(&mut tick_output.dropouts),
         );
+        self.sensor_recorder
+            .record_tick(t_k, &tick_output.sensor_samples)?;
 
         self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
         self.next_tick_index += 1;
@@ -363,6 +380,7 @@ impl AocsFswRuntime {
         )?;
         let telemetry = self.recorder.finish()?;
         let nav = self.nav_recorder.finish()?;
+        let sensors = self.sensor_recorder.finish()?;
 
         // K6 (frozen convention 7): the response carries only the attitude
         // block of the terminal authoritative state — the suffix of the
@@ -376,6 +394,7 @@ impl AocsFswRuntime {
             t_final_s,
             seed: self.seed,
             nav,
+            sensors,
         })
     }
 }
@@ -460,6 +479,7 @@ impl AocsComponentCompiler {
             control_dt_s: request.control_dt_s,
             tick_count: request.tick_count,
             interior_multiplicity,
+            has_mtq: !actuators.magnetorquers.is_empty(),
             seed: request.seed,
         })
     }

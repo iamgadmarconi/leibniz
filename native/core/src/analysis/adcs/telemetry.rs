@@ -115,6 +115,11 @@ pub struct AdcsTelemetryView {
     pub torque_cmd_b_nm: Vec<[f64; 3]>,
     /// Achieved body control torque per sample, N·m. Empty == absent.
     pub torque_achieved_b_nm: Vec<[f64; 3]>,
+    /// Commanded TOTAL body-frame magnetorquer dipole per sample, A·m².
+    /// Present (times-length) exactly when the run's actuator suite carries
+    /// magnetorquers; ticks whose controller output carried no dipole
+    /// record zeros. Empty == absent (no magnetorquers configured).
+    pub mtq_dipole_cmd_b_a_m2: Vec<[f64; 3]>,
     /// Number of reaction wheels (columns of the flat wheel arrays).
     pub wheel_count: usize,
     /// Per-wheel momentum, N·m·s, sample-major flat: `[sample * wheel_count + wheel]`.
@@ -136,8 +141,8 @@ impl AdcsTelemetryView {
     /// - `times_s` is non-empty, finite and strictly increasing;
     /// - `q_true_bi`, `q_ref_bi`, `omega_true_b_rad_s` are parallel to
     ///   `times_s` (required channels);
-    /// - `omega_ref_b_rad_s`, `torque_cmd_b_nm`, `torque_achieved_b_nm` are
-    ///   parallel to `times_s` or empty (absent);
+    /// - `omega_ref_b_rad_s`, `torque_cmd_b_nm`, `torque_achieved_b_nm`,
+    ///   `mtq_dipole_cmd_b_a_m2` are parallel to `times_s` or empty (absent);
     /// - all quaternions are finite and unit within `1e-9`;
     /// - wheel channels have `len() * wheel_count` entries or are empty, and
     ///   must be empty when `wheel_count == 0`;
@@ -187,6 +192,12 @@ impl AdcsTelemetryView {
             n,
             true,
         )?;
+        check_channel_len(
+            "mtq_dipole_cmd_b_a_m2",
+            self.mtq_dipole_cmd_b_a_m2.len(),
+            n,
+            true,
+        )?;
 
         for (i, &q) in self.q_true_bi.iter().enumerate() {
             check_unit_quat("q_true_bi", i, q)?;
@@ -198,6 +209,7 @@ impl AdcsTelemetryView {
         check_finite_vec3_channel("omega_ref_b_rad_s", &self.omega_ref_b_rad_s)?;
         check_finite_vec3_channel("torque_cmd_b_nm", &self.torque_cmd_b_nm)?;
         check_finite_vec3_channel("torque_achieved_b_nm", &self.torque_achieved_b_nm)?;
+        check_finite_vec3_channel("mtq_dipole_cmd_b_a_m2", &self.mtq_dipole_cmd_b_a_m2)?;
 
         // Wheel channels: sample-major flat, one column per wheel.
         if self.wheel_count == 0 {

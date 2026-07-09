@@ -9,7 +9,7 @@
 //! draws; a produced sample consumes EXACTLY 3 Gaussian draws (cross,
 //! cross, roll — a rotation vector in sensor axes, z = boresight).
 
-use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind};
+use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorKind};
 use crate::{
     adcs::estimation::AttitudeTruth,
     math::{
@@ -101,6 +101,10 @@ fn unit_angle_rad(a: [f64; 3], b: [f64; 3]) -> f64 {
 impl AttitudeSensor for StarTrackerSensor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kind(&self) -> SensorKind {
+        SensorKind::StarTracker
     }
 
     fn sample_rate_hz(&self) -> f64 {

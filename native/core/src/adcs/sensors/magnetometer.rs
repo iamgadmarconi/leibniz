@@ -14,7 +14,7 @@
 //! truth and FSW share the M5 dipole. A separate (imperfect) FSW field
 //! model is a later-milestone seam.
 
-use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind};
+use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorKind};
 use crate::{
     adcs::estimation::AttitudeTruth,
     math::{
@@ -60,6 +60,10 @@ impl MagnetometerSensor {
 impl AttitudeSensor for MagnetometerSensor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kind(&self) -> SensorKind {
+        SensorKind::Magnetometer
     }
 
     fn sample_rate_hz(&self) -> f64 {

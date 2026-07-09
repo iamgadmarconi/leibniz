@@ -259,6 +259,11 @@ pub struct PreparedRpoComponentRun {
     /// Interior gyro multiplicity `m` (truth sub-samples per control tick;
     /// 1 when no gyros).
     interior_multiplicity: usize,
+    /// Whether the chaser actuator suite declares magnetorquers (fixes the
+    /// commanded-dipole telemetry channel's presence mode — construction
+    /// truth, never inferred from tick evidence; a zero-tick terminal row
+    /// still records the channel when true).
+    has_mtq: bool,
     /// Master determinism seed.
     seed: u64,
 }
@@ -406,6 +411,7 @@ impl RpoComponentCompiler {
                 .is_some(),
             request.chaser.rigid_body.mass_properties.com_offset_b_m(),
         )?;
+        let has_mtq = !actuators.magnetorquers.is_empty();
         let pipeline = build_fsw_pipeline(
             &request.chaser.estimator,
             &request.chaser.sensors,
@@ -521,6 +527,7 @@ impl RpoComponentCompiler {
             control_dt_s: request.control_dt_s,
             tick_count: request.tick_count,
             interior_multiplicity,
+            has_mtq,
             seed: request.seed,
         })
     }
@@ -548,6 +555,7 @@ impl RpoFswRuntime {
             control_dt_s,
             tick_count,
             interior_multiplicity,
+            has_mtq,
             seed,
         } = prepared;
 
@@ -583,7 +591,7 @@ impl RpoFswRuntime {
             tick_count,
             interior_multiplicity,
             seed,
-            recorder: AocsTelemetryRecorder::new(wheel_count, tick_count + 1),
+            recorder: AocsTelemetryRecorder::new(wheel_count, has_mtq, tick_count + 1),
             nav_recorder: NavTelemetryRecorder::new(tick_count),
             rpo_recorder: RpoTelemetryRecorder::new(tick_count + 1, safety_condition_ids),
             transitions: Vec::new(),

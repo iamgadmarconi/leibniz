@@ -11,7 +11,7 @@
 //! The M5 MEKF ignores `MeasurementKind::OrbitState` (documented no-op);
 //! the sensor exists for telemetry and the M6+ consumers.
 
-use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind};
+use super::{AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorKind};
 use crate::{
     adcs::estimation::AttitudeTruth,
     math::rng::SeededRng,
@@ -52,6 +52,10 @@ impl OrbitKnowledgeSensor {
 impl AttitudeSensor for OrbitKnowledgeSensor {
     fn name(&self) -> &str {
         ORBIT_KNOWLEDGE_SENSOR_NAME
+    }
+
+    fn kind(&self) -> SensorKind {
+        SensorKind::Orbit
     }
 
     fn sample_rate_hz(&self) -> f64 {

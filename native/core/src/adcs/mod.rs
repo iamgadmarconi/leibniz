@@ -54,9 +54,10 @@ pub use pipeline::{FswPipeline, FswTickOutput};
 pub use sensors::{
     AnalyticAocsEnvironment, AocsEnvironment, AocsEnvironmentSpec, AttitudeSensor, EclipseSpec,
     GyroSensor, MagnetometerSensor, Measurement, MeasurementKind, NullAocsEnvironment,
-    OrbitKnowledgeSensor, SensorDropoutRecord, SensorSuiteSpec, StarTrackerSensor, SunModelSpec,
-    SunSensor, build_aocs_environment, build_sensor_suite,
+    OrbitKnowledgeSensor, SensorDropoutRecord, SensorKind, SensorSuiteSpec, SensorTickSample,
+    StarTrackerSensor, SunModelSpec, SunSensor, build_aocs_environment, build_sensor_suite,
 };
 pub use simulation::{
     AocsComponentRunRequest, AocsComponentRunResponse, EstimatorConfig, NavTelemetry,
+    SensorTelemetry, SensorTelemetryData,
 };

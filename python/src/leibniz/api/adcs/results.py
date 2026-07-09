@@ -68,6 +68,13 @@ class AdcsResult:
         return self._optional(self._native.torque_achieved)
 
     @property
+    def mtq_dipole_cmd(self) -> np.ndarray | None:
+        """Commanded TOTAL body-frame magnetorquer dipole, ``n x 3`` A*m^2;
+        ``None`` when absent (no magnetorquers configured). Ticks whose
+        controller output carried no dipole record zeros."""
+        return self._optional(self._native.mtq_dipole_cmd)
+
+    @property
     def wheel_momentum(self) -> np.ndarray | None:
         """Per-wheel momentum, ``n x wheel_count`` N*m*s; ``None`` when absent."""
         return self._optional(self._native.wheel_momentum)
@@ -143,6 +150,29 @@ class AdcsResult:
         estimators without a covariance."""
         return self._optional(self._native.nees)
 
+    # ── Raw sensor telemetry (rows on each sensor's due control ticks) ────
+
+    @property
+    def sensors(self) -> list:
+        """Raw per-sensor measurement telemetry: a list of dicts, one per
+        configured sensor, with keys ``id``, ``kind`` (``gyro`` /
+        ``star_tracker`` / ``magnetometer`` / ``sun_sensor`` / ``orbit``),
+        ``times_s`` (due control-tick times, seconds), ``valid`` (per-row
+        bool array; ``False`` = the due sample dropped out and the
+        measurement row repeats the last valid value — gate on ``valid``;
+        for sensors sampling faster than the control tick each row
+        reflects ONLY the tick-boundary sub-sample, while ``dropouts``
+        records every sub-sample dropout, so the two can disagree —
+        reconcile dropout statistics against ``dropouts``),
+        plus the kind-specific measurement arrays in the BODY frame with SI
+        units: gyro ``omega_meas_b_rad_s`` (``n x 3`` rad/s), star tracker
+        ``q_meas_bi`` (``n x 4`` scalar-first Hamilton, body-to-inertial),
+        magnetometer ``b_meas_b_t`` (``n x 3`` tesla), sun sensor
+        ``sun_meas_b`` (``n x 3`` unit body direction), orbit
+        ``r_meas_i_km`` / ``v_meas_i_km_s`` (``n x 3`` inertial km, km/s).
+        Empty list = no sensors configured."""
+        return list(self._native.sensors)
+
     # ── Event records ─────────────────────────────────────────────────────
 
     @property
@@ -159,7 +189,13 @@ class AdcsResult:
 
     @property
     def dropouts(self) -> list:
-        """Sensor dropouts as dicts with keys ``t_s``, ``sensor``."""
+        """Sensor dropouts as dicts with keys ``t_s``, ``sensor``.
+
+        This ledger records EVERY dropped sub-sample (sensors sampling
+        faster than the control tick contribute one record per dropped
+        interior sub-sample), so per-sensor counts here are the
+        authoritative dropout statistics — the per-sensor ``valid`` masks
+        in :attr:`sensors` reflect only tick-boundary sub-samples."""
         return list(self._native.dropouts)
 
     # ── Derived metrics ───────────────────────────────────────────────────
