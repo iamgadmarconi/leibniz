@@ -27,7 +27,9 @@ use crate::{
 
 /// Validate a dimensionless fraction in the half-open interval (0, 1]:
 /// finite, strictly above `0.0`, at most `1.0` (boundary `1.0` accepted).
-fn validate_fraction_in_unit_interval(value: f64, what: &str) -> LeibnizResult<()> {
+// REUSE (P1): also consumed by `power/electrical` (thermal absorptivity,
+// battery coulombic efficiency) — the single fraction-validation home.
+pub(crate) fn validate_fraction_in_unit_interval(value: f64, what: &str) -> LeibnizResult<()> {
     if !value.is_finite() || value <= 0.0 || value > 1.0 {
         return Err(LeibnizError::validation(format!(
             "{what} must be finite, > 0, and <= 1, got {value}"

@@ -13,10 +13,11 @@
 //! `native/config` and `native/bindings` only). Fully deterministic —
 //! no RNG anywhere in this domain.
 //!
-//! Future submodules per the plan: `electrical/` (P1), `eps/` (P2),
-//! `geometry/` (P4), `loads/` (P5), `simulation/` (P6),
+//! Submodules per the plan: `electrical/` landed in P1; still future are
+//! `eps/` (P2), `geometry/` (P4), `loads/` (P5), `simulation/` (P6),
 //! `degradation/` (P9).
 
+pub mod electrical;
 pub mod energy;
 
 pub use energy::{
