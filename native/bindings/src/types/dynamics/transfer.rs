@@ -1724,6 +1724,12 @@ impl MgaSolution {
     fn mu_central(&self) -> Option<f64> {
         self.mu_central
     }
+    /// Inertial axes every state and v-infinity/DSM vector in this solution
+    /// is expressed in, centered on `central_body`.
+    #[getter]
+    fn frame(&self) -> &str {
+        self.runtime.frame.name()
+    }
     #[getter]
     fn trajectory_model(&self) -> &str {
         &self.trajectory_model
@@ -1809,6 +1815,7 @@ impl MgaSolution {
         let d = PyDict::new(py);
         d.set_item("central_body", self.central_body())?;
         d.set_item("mu_central", self.mu_central)?;
+        d.set_item("frame", self.frame())?;
         d.set_item("trajectory_model", &self.trajectory_model)?;
         d.set_item("mission_mode", &self.mission_mode)?;
         d.set_item("feasible", self.feasible)?;

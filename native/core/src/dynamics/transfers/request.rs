@@ -2,7 +2,7 @@ use super::{
     MultiRevBranch, TransferPath,
     manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec},
     mga::{MgaAlgorithmOptions, MgaMissionMode, MgaTrajectoryModel},
-    types::{MgaTransferSolution, TransferSpec, TransferStrategySpec},
+    types::{MgaTransferSolution, TRANSFER_FRAME_NAME, TransferSpec, TransferStrategySpec},
 };
 use crate::{
     dynamics::{dynamics::context::UnitSystem, trajectory::Trajectory},
@@ -199,14 +199,15 @@ fn build_transfer_scenario<'a>(
         scenario_body_ids.push(central_body_id.clone());
     }
 
-    // Frame-audit note: transfer scenarios deliberately ride ECLIPJ2000 (the
-    // heliocentric transfer-design convention). Environment providers are
-    // sampled in the scenario frame, and every state the transfer surface
-    // emits is explicitly tagged ECLIPJ2000, so the pipeline stays
-    // frame-consistent end to end.
+    // Frame-audit note: transfer scenarios deliberately ride the transfer
+    // convention frame (TRANSFER_FRAME_NAME, the heliocentric ecliptic
+    // transfer-design convention). Environment providers are sampled in the
+    // scenario frame, and every state the transfer surface emits is
+    // explicitly tagged with it, so the pipeline stays frame-consistent end
+    // to end.
     ScenarioSpec::new(
         DynamicsSpec::TwoBody,
-        "ECLIPJ2000",
+        TRANSFER_FRAME_NAME,
         Some(time_origin_epoch),
         Some(central_body_id),
         scenario_body_ids,

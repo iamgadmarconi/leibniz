@@ -16,7 +16,17 @@ use super::{
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
-use crate::{dynamics::trajectory::Trajectory, mission::spacecraft::SpacecraftState};
+use crate::{
+    dynamics::trajectory::Trajectory,
+    mission::spacecraft::{FrameSpec, SpacecraftState},
+};
+
+/// Inertial axes every transfer scenario rides in: the heliocentric
+/// ecliptic transfer-design convention. Environment providers are sampled in
+/// this frame, the MGA/Lambert optimizers run in it, and every state or
+/// vector a transfer result carries is expressed in it. Consumers wanting a
+/// different view (e.g. body-equatorial) convert at their own boundary.
+pub const TRANSFER_FRAME_NAME: &str = "ECLIPJ2000";
 
 /// A requested transfer, described by the strategy to run and its inputs.
 #[derive(Debug, Clone)]
@@ -418,6 +428,8 @@ pub struct MgaTransferLeg {
     pub alpha: Option<f64>,
     pub dsm_state_pre: Option<SpacecraftState>,
     pub dsm_state_post: Option<SpacecraftState>,
+    /// DSM delta-v vector, expressed in the axes named by
+    /// [`MgaTransferSolution::frame`].
     pub dsm_delta_v: Option<[f64; 3]>,
     pub tof_days: f64,
     pub revolutions: usize,
@@ -425,6 +437,8 @@ pub struct MgaTransferLeg {
     pub branch: super::MultiRevBranch,
     pub departure_state: SpacecraftState,
     pub arrival_state: SpacecraftState,
+    /// Hyperbolic excess velocity vectors, expressed in the axes named by
+    /// [`MgaTransferSolution::frame`].
     pub v_inf_dep: [f64; 3],
     pub v_inf_arr: [f64; 3],
     pub dsm_dv: f64,
@@ -438,6 +452,8 @@ pub struct MgaTransferFlyby {
     pub body_index: usize,
     pub epoch: f64,
     pub body_state: SpacecraftState,
+    /// Incoming/outgoing hyperbolic excess velocity vectors, expressed in the
+    /// axes named by [`MgaTransferSolution::frame`].
     pub v_inf_in: [f64; 3],
     pub v_inf_out: [f64; 3],
     pub periapsis_radius_km: f64,
@@ -456,6 +472,10 @@ pub struct MgaTransferFlyby {
 pub struct MgaTransferSolution {
     pub sequence_body_ids: Vec<String>,
     pub central_body: String,
+    /// Inertial axes ([`TRANSFER_FRAME_NAME`]) that every state and vector in
+    /// this solution — including the raw `v_inf_*` and `dsm_delta_v` arrays —
+    /// is expressed in, centered on `central_body`.
+    pub frame: FrameSpec,
     pub mu: f64,
     pub trajectory_model: MgaTrajectoryModel,
     pub mission_mode: MgaMissionMode,

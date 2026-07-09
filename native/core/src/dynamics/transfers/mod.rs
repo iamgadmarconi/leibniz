@@ -34,7 +34,7 @@ pub use types::{
     LambertPorkchopBodyLookupTransferResult, LambertTrajectoryLookupTransferResult,
     MgaNamedSequenceTransferResult, MgaSequenceEnumerationTransferResult,
     MgaSolutionPropagationTransferResult, MgaTransferDecision, MgaTransferFlyby, MgaTransferLeg,
-    MgaTransferSolution, NamedTrajectory, TransferArcSummary, TransferCandidate,
-    TransferDiagnostics, TransferKind, TransferOutcome, TransferResult, TransferSpec,
-    TransferStrategySpec,
+    MgaTransferSolution, NamedTrajectory, TRANSFER_FRAME_NAME, TransferArcSummary,
+    TransferCandidate, TransferDiagnostics, TransferKind, TransferOutcome, TransferResult,
+    TransferSpec, TransferStrategySpec,
 };
