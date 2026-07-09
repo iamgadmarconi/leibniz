@@ -450,6 +450,17 @@ pub fn join_state(r: [f64; 3], v: [f64; 3]) -> [f64; 6] {
     [r[0], r[1], r[2], v[0], v[1], v[2]]
 }
 
+/// Apply a 3×3 rotation to both halves of a 6-component state `[r, v]`.
+///
+/// Rotation-rate / Coriolis terms are neglected (pure attitude change of the
+/// coordinate basis). Suitable for inertial-frame reductions such as
+/// TEME → J2000 or ECLIPJ2000 ↔ J2000.
+#[inline]
+pub fn rotate_state(m: [[f64; 3]; 3], state: &[f64; 6]) -> [f64; 6] {
+    let (r, v) = split_pos_vel(state);
+    join_state(mul_mat3_vec3(m, r), mul_mat3_vec3(m, v))
+}
+
 // ---------------------------------------------------------------------------
 // 6D state-vector helpers (e.g. position + velocity).
 // ---------------------------------------------------------------------------

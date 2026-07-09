@@ -9,9 +9,8 @@
 
 use std::f64::consts::PI;
 
-use super::teme::rotate_state;
 use crate::{
-    math::numerics::math::rot_x,
+    math::numerics::math::{rot_x, rotate_state},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -98,7 +97,7 @@ pub fn rotate_inertial_state(from: &str, to: &str, state: &[f64; 6]) -> LeibnizR
             )));
         }
     };
-    Ok(rotate_state(&r, state))
+    Ok(rotate_state(r, state))
 }
 
 #[cfg(test)]

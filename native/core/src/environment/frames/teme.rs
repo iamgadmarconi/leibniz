@@ -14,20 +14,13 @@
 
 use std::f64::consts::PI;
 
-use crate::math::numerics::math::{mul_mat3, mul_mat3_vec3, rot_x, rot_y, rot_z, transpose3};
+use crate::math::numerics::math::{mul_mat3, rot_x, rot_y, rot_z, rotate_state, transpose3};
 
 const ARCSEC_TO_RAD: f64 = PI / (180.0 * 3600.0);
 const DEG_TO_RAD: f64 = PI / 180.0;
 const JULIAN_CENTURY_S: f64 = 36525.0 * 86400.0;
 
 type Mat3 = [[f64; 3]; 3];
-
-/// Apply a 3×3 rotation to both halves of a 6-component state.
-pub(crate) fn rotate_state(m: &Mat3, state: &[f64; 6]) -> [f64; 6] {
-    let r = mul_mat3_vec3(*m, [state[0], state[1], state[2]]);
-    let v = mul_mat3_vec3(*m, [state[3], state[4], state[5]]);
-    [r[0], r[1], r[2], v[0], v[1], v[2]]
-}
 
 /// IAU-1980 nutation angles (truncated series) and mean obliquity, radians.
 struct Nutation {
@@ -117,7 +110,7 @@ pub fn teme_to_j2000_matrix(et_s: f64) -> Mat3 {
 
 /// Rotate a TEME state `[x, y, z, vx, vy, vz]` (km, km/s) into J2000.
 pub fn teme_state_to_j2000(et_s: f64, state: &[f64; 6]) -> [f64; 6] {
-    rotate_state(&teme_to_j2000_matrix(et_s), state)
+    rotate_state(teme_to_j2000_matrix(et_s), state)
 }
 
 #[cfg(test)]
