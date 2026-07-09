@@ -265,6 +265,27 @@ pub fn transpose3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// Elementary rotation about the X-axis by `angle` radians.
+#[inline]
+pub fn rot_x(angle: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle.sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+/// Elementary rotation about the Y-axis by `angle` radians.
+#[inline]
+pub fn rot_y(angle: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle.sin_cos();
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+/// Elementary rotation about the Z-axis by `angle` radians.
+#[inline]
+pub fn rot_z(angle: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle.sin_cos();
+    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+}
+
 /// Apply `mᵀ · v` (transpose-multiply) without materialising the transpose.
 ///
 /// Used in coverage / access hot paths where the rotation matrix is stored
@@ -427,6 +448,17 @@ pub fn split_pos_vel(state: &[f64]) -> ([f64; 3], [f64; 3]) {
 #[inline]
 pub fn join_state(r: [f64; 3], v: [f64; 3]) -> [f64; 6] {
     [r[0], r[1], r[2], v[0], v[1], v[2]]
+}
+
+/// Apply a 3×3 rotation to both halves of a 6-component state `[r, v]`.
+///
+/// Rotation-rate / Coriolis terms are neglected (pure attitude change of the
+/// coordinate basis). Suitable for inertial-frame reductions such as
+/// TEME → J2000 or ECLIPJ2000 ↔ J2000.
+#[inline]
+pub fn rotate_state(m: [[f64; 3]; 3], state: &[f64; 6]) -> [f64; 6] {
+    let (r, v) = split_pos_vel(state);
+    join_state(mul_mat3_vec3(m, r), mul_mat3_vec3(m, v))
 }
 
 // ---------------------------------------------------------------------------

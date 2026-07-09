@@ -1,5 +1,6 @@
 pub mod accel_reframe;
 pub mod batch;
+pub mod ecliptic;
 mod engines;
 pub mod frame;
 mod math;
