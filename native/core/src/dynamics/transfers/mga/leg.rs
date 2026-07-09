@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     dynamics::transfers::{LambertService, lambert::request::LambertRequest},
-    math::numerics::math::{norm3, sub3},
+    math::numerics::math::{cross3, norm3, sub3},
 };
 
 /// Evaluate a GTOP-style leg:
@@ -59,7 +59,13 @@ pub fn evaluate_mgadsm_leg(
         arrival_body_state[1],
         arrival_body_state[2],
     ];
-    let family = family.unwrap_or_else(|| geometry_derived_family(dsm_position, arrival_position));
+    let family = family.unwrap_or_else(|| {
+        geometry_derived_family(
+            dsm_position,
+            arrival_position,
+            cross3(dsm_position, dsm_velocity_pre),
+        )
+    });
     let request = LambertRequest {
         r1: dsm_position,
         r2: arrival_position,
@@ -136,8 +142,21 @@ pub fn evaluate_mga_leg(
         arrival_body_state[1],
         arrival_body_state[2],
     ];
-    let family =
-        family.unwrap_or_else(|| geometry_derived_family(departure_position, arrival_position));
+    let departure_body_orbit_normal = cross3(
+        departure_position,
+        [
+            departure_body_state[3],
+            departure_body_state[4],
+            departure_body_state[5],
+        ],
+    );
+    let family = family.unwrap_or_else(|| {
+        geometry_derived_family(
+            departure_position,
+            arrival_position,
+            departure_body_orbit_normal,
+        )
+    });
     let request = LambertRequest {
         r1: departure_position,
         r2: arrival_position,

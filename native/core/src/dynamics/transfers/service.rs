@@ -18,7 +18,9 @@ use super::{
         PreparedTransferRequest, TisserandBodyLookupRequest, TransferRequest,
     },
     tisserand::{TisserandBodySpec, compute_multi_body_grids},
-    types::{MgaTransferLeg, MgaTransferSolution, NamedTrajectory, TransferResult},
+    types::{
+        MgaTransferLeg, MgaTransferSolution, NamedTrajectory, TRANSFER_FRAME_NAME, TransferResult,
+    },
 };
 use crate::{
     dynamics::{
@@ -231,11 +233,14 @@ fn make_translational_trajectory(
     central_body: &str,
     epoch_et: f64,
 ) -> LeibnizResult<Trajectory> {
+    // Transfer states are computed in the ecliptic transfer convention frame
+    // (TRANSFER_FRAME_NAME); tagging the trajectory with equatorial J2000 axes
+    // would silently misrotate any downstream frame conversion.
     Trajectory::new(
         times,
         states_flat,
         6,
-        Frame::body_j2000(central_body),
+        Frame::body_eclipj2000(central_body),
         UnitSystem::DimensionalKm,
         TrajectoryMetadata {
             epoch_et: Some(epoch_et),
@@ -740,11 +745,11 @@ fn trajectory_relative_time(
 
 fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
     // Frame-audit note: correct — the state comes from environment providers
-    // sampled in the transfer scenario frame (ECLIPJ2000), and the tag makes
-    // that explicit for downstream consumers.
+    // sampled in the transfer scenario frame (TRANSFER_FRAME_NAME), and the
+    // tag makes that explicit for downstream consumers.
     SpacecraftState::translational(
         TimeTag::EphemerisTime(epoch_et),
-        FrameSpec::physical("ECLIPJ2000"),
+        FrameSpec::physical(TRANSFER_FRAME_NAME),
         [state[0], state[1], state[2]],
         [state[3], state[4], state[5]],
     )

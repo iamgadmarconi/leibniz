@@ -9,18 +9,19 @@ use super::{domain::MgaTrajectoryModel, optimize::MgaOptimizationResult, results
 use crate::{
     dynamics::transfers::types::{
         MgaTransferDecision, MgaTransferFlyby, MgaTransferLeg, MgaTransferSolution,
+        TRANSFER_FRAME_NAME,
     },
     mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
     runtime::errors::LeibnizResult,
 };
 
 fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
-    // Frame-audit note: correct — MGA optimization runs in the heliocentric
-    // ECLIPJ2000 transfer convention and the emitted states are explicitly
-    // tagged with that frame.
+    // Frame-audit note: correct — MGA optimization runs in the transfer
+    // convention frame (TRANSFER_FRAME_NAME) and the emitted states are
+    // explicitly tagged with it.
     SpacecraftState::translational(
         TimeTag::EphemerisTime(epoch_et),
-        FrameSpec::physical("ECLIPJ2000"),
+        FrameSpec::physical(TRANSFER_FRAME_NAME),
         [state[0], state[1], state[2]],
         [state[3], state[4], state[5]],
     )
@@ -155,6 +156,7 @@ fn mga_transfer_solution_from_result(
     Ok(MgaTransferSolution {
         sequence_body_ids: sequence_body_ids.to_vec(),
         central_body: central_body.to_string(),
+        frame: FrameSpec::physical(TRANSFER_FRAME_NAME),
         mu,
         trajectory_model: result.trajectory_model,
         mission_mode: result.mission_mode,

@@ -227,6 +227,14 @@ impl Frame {
         }
     }
 
+    /// Body-centered ecliptic J2000 inertial frame.
+    pub fn body_eclipj2000(body: impl Into<String>) -> Self {
+        Self {
+            origin: FrameOrigin::CentralBody(body.into()),
+            axes: FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        }
+    }
+
     /// CR3BP synodic rotating frame centered on system barycenter.
     pub fn cr3bp_synodic(primary: impl Into<String>, secondary: impl Into<String>) -> Self {
         let p = primary.into();
