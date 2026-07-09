@@ -13,10 +13,14 @@
 
 use std::path::Path;
 
-use leibniz_config::{Backend, CliError};
+use leibniz_config::{
+    Backend, CliError,
+    dto::{CustomBodyEphemerisDto, EnvironmentSetupDto},
+};
 use native_core::{
+    dynamics::transfers::kepler::MeanOrbitalElements,
     environment::{
-        bodies::BodyRegistry,
+        bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource, TleSource},
         spice::{NativeSpiceBackend, SpiceBackend, global_native_spice, init_native_spice},
     },
     runtime::{
@@ -24,6 +28,9 @@ use native_core::{
         errors::{LeibnizError, LeibnizResult},
     },
 };
+
+/// One astronomical unit (km); matches the constant used by the bindings.
+const AU_KM: f64 = 149_597_870.7;
 
 /// A SPICE backend that returns identity transforms and zero-state vectors.
 ///
@@ -110,6 +117,110 @@ impl Runtime {
     /// The capability level of the active backend.
     pub fn backend(&self) -> Backend {
         self.backend
+    }
+
+    /// Apply an envelope's environment setup: load extra kernels, then
+    /// register custom bodies (kernel-, Keplerian-, or TLE-backed).
+    ///
+    /// Must be called before [`Runtime::context`] borrows the registry.
+    pub fn apply_environment(&mut self, setup: &EnvironmentSetupDto) -> Result<(), CliError> {
+        if setup.is_empty() {
+            return Ok(());
+        }
+        let spice = self.spice.as_backend();
+
+        for path in &setup.kernels {
+            spice.furnsh(path).map_err(|err| {
+                CliError::config(format!("failed to load kernel '{path}': {err}"))
+            })?;
+        }
+
+        for body in &setup.custom_bodies {
+            let name = body.name.as_str();
+            match &body.ephemeris {
+                CustomBodyEphemerisDto::Spice => {
+                    let naif_id = body.naif_id.ok_or_else(|| {
+                        CliError::config(format!(
+                            "custom body '{name}': spice-backed bodies require 'naif_id'"
+                        ))
+                    })?;
+                    if !setup.kernels.is_empty() {
+                        // Best-effort coverage check — backends without SPK
+                        // coverage support (analytic) skip it.
+                        if let Ok(coverage) = spice.spk_coverage(&setup.kernels, naif_id) {
+                            if coverage.is_empty() {
+                                return Err(CliError::config(format!(
+                                    "custom body '{name}': no SPK coverage for NAIF ID \
+                                     {naif_id} in the listed kernels"
+                                )));
+                            }
+                        }
+                    }
+                    let key = name.trim().to_ascii_lowercase().replace(' ', "_");
+                    if key.is_empty() {
+                        return Err(CliError::config("custom body name must not be empty"));
+                    }
+                    self.bodies.register(CelestialBody {
+                        key,
+                        name: name.trim().to_string(),
+                        naif_id,
+                        mu_km3_s2: body.mu_km3_s2,
+                        radius_km: body.radius_km,
+                        physical: BodyPhysicalData::default(),
+                        ephemeris: EphemerisSource::Spice,
+                    });
+                }
+                CustomBodyEphemerisDto::Keplerian {
+                    sma_km,
+                    sma_au,
+                    ecc,
+                    inc_deg,
+                    raan_deg,
+                    aop_deg,
+                    mean_anomaly_deg,
+                    epoch_et_s,
+                    center,
+                } => {
+                    let sma_km = match (sma_km, sma_au) {
+                        (Some(km), None) => *km,
+                        (None, Some(au)) => au * AU_KM,
+                        _ => {
+                            return Err(CliError::config(format!(
+                                "custom body '{name}': provide exactly one of 'sma_km' or \
+                                 'sma_au'"
+                            )));
+                        }
+                    };
+                    let elements = MeanOrbitalElements::new(
+                        sma_km,
+                        *ecc,
+                        inc_deg.to_radians(),
+                        raan_deg.to_radians(),
+                        aop_deg.to_radians(),
+                        mean_anomaly_deg.to_radians(),
+                    );
+                    self.bodies
+                        .register_keplerian(
+                            name,
+                            body.naif_id,
+                            body.mu_km3_s2,
+                            body.radius_km,
+                            elements,
+                            *epoch_et_s,
+                            center,
+                        )
+                        .map_err(|err| CliError::config(format!("custom body '{name}': {err}")))?;
+                }
+                CustomBodyEphemerisDto::Tle { line1, line2 } => {
+                    let source = TleSource::from_lines(line1, line2, Some(spice))
+                        .map_err(|err| CliError::config(format!("custom body '{name}': {err}")))?;
+                    self.bodies
+                        .register_tle(name, body.naif_id, body.mu_km3_s2, body.radius_km, source)
+                        .map_err(|err| CliError::config(format!("custom body '{name}': {err}")))?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -209,4 +320,96 @@ fn spice_config_error(err: LeibnizError) -> CliError {
          CSPICE shared library, and that kernels are reachable via --kernels-dir or \
          LEIBNIZ_KERNELS (or LEIBNIZ_DATA/kernels) and gravity coefficients via LEIBNIZ_DATA"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use leibniz_config::dto::{CustomBodyDto, CustomBodyEphemerisDto, EnvironmentSetupDto};
+
+    use super::*;
+
+    fn keplerian_dto(name: &str) -> CustomBodyDto {
+        CustomBodyDto {
+            name: name.to_string(),
+            naif_id: None,
+            mu_km3_s2: 0.0,
+            radius_km: 0.05,
+            ephemeris: CustomBodyEphemerisDto::Keplerian {
+                sma_km: None,
+                sma_au: Some(1.96),
+                ecc: 0.51,
+                inc_deg: 8.3,
+                raan_deg: 94.3,
+                aop_deg: 335.8,
+                mean_anomaly_deg: 197.2,
+                epoch_et_s: 834_235_200.0,
+                center: "sun".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn apply_environment_registers_keplerian_body() {
+        let mut rt = Runtime::null_spice();
+        let setup = EnvironmentSetupDto {
+            kernels: vec![],
+            custom_bodies: vec![keplerian_dto("2024 YF4")],
+        };
+        rt.apply_environment(&setup).expect("apply should succeed");
+        let ctx = rt.context();
+        let body = ctx.bodies().get("2024_yf4").expect("body registered");
+        assert!(!body.ephemeris.is_spice());
+    }
+
+    #[test]
+    fn apply_environment_registers_tle_body() {
+        let mut rt = Runtime::null_spice();
+        let setup = EnvironmentSetupDto {
+            kernels: vec![],
+            custom_bodies: vec![CustomBodyDto {
+                name: "testsat".to_string(),
+                naif_id: None,
+                mu_km3_s2: 0.0,
+                radius_km: 0.0,
+                ephemeris: CustomBodyEphemerisDto::Tle {
+                    line1: "1 25544U 98067A   24061.54890046  .00016717  00000-0  30777-3 0  9998"
+                        .to_string(),
+                    line2: "2 25544  51.6392 199.3855 0005730  92.6265 267.5387 15.49926727441574"
+                        .to_string(),
+                },
+            }],
+        };
+        rt.apply_environment(&setup).expect("apply should succeed");
+        assert!(rt.context().bodies().get("testsat").is_some());
+    }
+
+    #[test]
+    fn apply_environment_rejects_spice_body_without_naif_id() {
+        let mut rt = Runtime::null_spice();
+        let setup = EnvironmentSetupDto {
+            kernels: vec![],
+            custom_bodies: vec![CustomBodyDto {
+                name: "mystery".to_string(),
+                naif_id: None,
+                mu_km3_s2: 0.0,
+                radius_km: 0.0,
+                ephemeris: CustomBodyEphemerisDto::Spice,
+            }],
+        };
+        assert!(rt.apply_environment(&setup).is_err());
+    }
+
+    #[test]
+    fn apply_environment_rejects_ambiguous_sma() {
+        let mut rt = Runtime::null_spice();
+        let mut dto = keplerian_dto("x");
+        if let CustomBodyEphemerisDto::Keplerian { sma_km, .. } = &mut dto.ephemeris {
+            *sma_km = Some(1.0e8);
+        }
+        let setup = EnvironmentSetupDto {
+            kernels: vec![],
+            custom_bodies: vec![dto],
+        };
+        assert!(rt.apply_environment(&setup).is_err());
+    }
 }

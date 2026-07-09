@@ -1,7 +1,7 @@
 use super::{
     MultiRevBranch, TransferPath,
     manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec},
-    mga::{MgaAlgorithmOptions, MgaCustomTargetSpec, MgaMissionMode, MgaTrajectoryModel},
+    mga::{MgaAlgorithmOptions, MgaMissionMode, MgaTrajectoryModel},
     types::{MgaTransferSolution, TransferSpec, TransferStrategySpec},
 };
 use crate::{
@@ -125,7 +125,6 @@ pub(crate) struct MgaNamedSequenceRequest {
     pub total_tof_bounds_days: Option<[f64; 2]>,
     pub trajectory_model: MgaTrajectoryModel,
     pub mission_mode: MgaMissionMode,
-    pub custom_target: Option<MgaCustomTargetSpec>,
     pub departure_altitude_km: f64,
     pub arrival_altitude_km: f64,
     pub arrival_eccentricity: f64,
@@ -734,7 +733,6 @@ impl TransferRequest {
                     total_tof_bounds_days,
                     trajectory_model,
                     mission_mode,
-                    custom_target,
                     departure_altitude_km,
                     arrival_altitude_km,
                     arrival_eccentricity,
@@ -749,12 +747,6 @@ impl TransferRequest {
                             "named-body MGA requests require Context-backed normalization",
                         )
                     })?;
-                    let custom_target = custom_target
-                        .map(|mut target| -> LeibnizResult<MgaCustomTargetSpec> {
-                            target.body_id = normalize_body_id(target.body_id)?;
-                            Ok(target)
-                        })
-                        .transpose()?;
                     let sequence = sequence
                         .into_iter()
                         .map(normalize_body_id)
@@ -775,15 +767,7 @@ impl TransferRequest {
                         last_body.as_str(),
                         ctx,
                     )?;
-                    let scenario_bodies = sequence
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|name| {
-                            custom_target.as_ref().map_or(true, |target| {
-                                *name != target.body_id.as_str() && *name != "custom_target"
-                            })
-                        })
-                        .collect::<Vec<_>>();
+                    let scenario_bodies = sequence.iter().map(String::as_str).collect::<Vec<_>>();
                     let scenario =
                         build_transfer_scenario(&central_body, scenario_bodies, t0_bounds[0])?;
                     PreparedTransferRequest::MgaNamedSequence(MgaNamedSequenceRequest {
@@ -802,7 +786,6 @@ impl TransferRequest {
                         total_tof_bounds_days,
                         trajectory_model,
                         mission_mode,
-                        custom_target,
                         departure_altitude_km,
                         arrival_altitude_km,
                         arrival_eccentricity,
@@ -837,7 +820,6 @@ impl TransferRequest {
                         .sequence_body_ids
                         .iter()
                         .map(String::as_str)
-                        .filter(|body| *body != "custom_target")
                         .collect::<Vec<_>>();
                     let scenario = build_transfer_scenario(
                         &solution.central_body,

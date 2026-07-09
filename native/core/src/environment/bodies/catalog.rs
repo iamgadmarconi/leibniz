@@ -3,7 +3,7 @@
 //! Data is numerically identical to Python's `_RAW_BODIES` in
 //! `python/leibniz/catalog/bodies.py`.
 
-use super::{AtmosphereParams, BodyPhysicalData, CelestialBody};
+use super::{AtmosphereParams, BodyPhysicalData, CelestialBody, EphemerisSource};
 
 /// Return all default solar system bodies.
 pub fn default_bodies() -> Vec<CelestialBody> {
@@ -18,6 +18,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
             mu_km3_s2: 132712440041.94,
             radius_km: 695700.0,
             physical: BodyPhysicalData::default(),
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Inner planets
@@ -34,6 +35,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 200.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "venus".into(),
@@ -47,6 +49,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 300.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "earth".into(),
@@ -70,6 +73,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                     scale_h_km: 8.5,
                 }),
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "moon".into(),
@@ -86,6 +90,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("earth".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Mars system
@@ -112,6 +117,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 }),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "phobos".into(),
@@ -130,6 +136,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("mars".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "deimos".into(),
@@ -148,6 +155,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("mars".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Jupiter system
@@ -164,6 +172,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "io".into(),
@@ -177,6 +186,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "europa".into(),
@@ -195,6 +205,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "ganymede".into(),
@@ -214,6 +225,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "callisto".into(),
@@ -233,6 +245,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "amalthea".into(),
@@ -246,6 +259,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "himalia".into(),
@@ -259,6 +273,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "thebe".into(),
@@ -272,6 +287,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "adrastea".into(),
@@ -285,6 +301,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "metis".into(),
@@ -298,6 +315,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Saturn system
@@ -314,6 +332,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 60000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "mimas".into(),
@@ -327,6 +346,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "enceladus".into(),
@@ -340,6 +360,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "tethys".into(),
@@ -353,6 +374,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "dione".into(),
@@ -366,6 +388,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "rhea".into(),
@@ -379,6 +402,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "titan".into(),
@@ -392,6 +416,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "hyperion".into(),
@@ -405,6 +430,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "iapetus".into(),
@@ -418,6 +444,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "phoebe".into(),
@@ -431,6 +458,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "helene".into(),
@@ -444,6 +472,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Uranus system
@@ -460,6 +489,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "ariel".into(),
@@ -473,6 +503,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "umbriel".into(),
@@ -486,6 +517,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "titania".into(),
@@ -499,6 +531,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "oberon".into(),
@@ -512,6 +545,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "miranda".into(),
@@ -525,6 +559,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "puck".into(),
@@ -536,6 +571,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("uranus".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Neptune system
@@ -550,6 +586,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "triton".into(),
@@ -562,6 +599,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "nereid".into(),
@@ -573,6 +611,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "naiad".into(),
@@ -584,6 +623,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "thalassa".into(),
@@ -595,6 +635,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "despina".into(),
@@ -606,6 +647,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "galatea".into(),
@@ -617,6 +659,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "larissa".into(),
@@ -628,6 +671,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "proteus".into(),
@@ -639,6 +683,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("neptune".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         // ---------------------------------------------------------------
         // Pluto
@@ -653,6 +698,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
     ]
 }
@@ -1032,6 +1078,7 @@ pub fn default_asteroids() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         })
         .collect()
 }
@@ -1055,6 +1102,7 @@ pub fn default_comets() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "encke".into(),
@@ -1066,6 +1114,7 @@ pub fn default_comets() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "67p".into(),
@@ -1077,6 +1126,7 @@ pub fn default_comets() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "tempel1".into(),
@@ -1088,6 +1138,7 @@ pub fn default_comets() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "wild2".into(),
@@ -1099,6 +1150,7 @@ pub fn default_comets() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
             key: "borrelly".into(),
@@ -1110,6 +1162,7 @@ pub fn default_comets() -> Vec<CelestialBody> {
                 orbital_parent_key: Some("sun".into()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         },
     ]
 }

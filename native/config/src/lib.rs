@@ -66,6 +66,10 @@ pub struct OperationEnvelope {
     /// Output shaping options.
     #[serde(default)]
     pub output: OutputOptions,
+    /// Environment setup applied before dispatch: extra SPICE kernels and
+    /// custom bodies (kernel-, Keplerian-, or TLE-backed).
+    #[serde(default)]
+    pub environment: dto::EnvironmentSetupDto,
 }
 
 /// Output shaping options controlling which result fields are emitted and in

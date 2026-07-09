@@ -9,11 +9,17 @@
 //! passed as a `&dyn SpiceBackend` parameter (ANISE pattern) rather than owned.
 
 pub mod catalog;
+pub mod ephemeris_source;
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
+
+pub use ephemeris_source::{EphemerisSource, KeplerianElementsSource, TleSource};
 
 use crate::{
-    dynamics::transfers::mga::BodyEphemerisTable,
+    dynamics::transfers::{kepler::MeanOrbitalElements, mga::BodyEphemerisTable},
     environment::frames::spin_angle_from_pxform,
     runtime::{
         context::Context,
@@ -93,6 +99,9 @@ pub struct CelestialBody {
     pub radius_km: f64,
     /// Additional physical parameters.
     pub physical: BodyPhysicalData,
+    /// How this body's translational state is obtained (SPICE kernels by
+    /// default; custom bodies may use Keplerian elements or a TLE).
+    pub ephemeris: EphemerisSource,
 }
 
 impl CelestialBody {
@@ -106,19 +115,15 @@ impl CelestialBody {
         frame: &str,
         ctx: &Context<'_>,
     ) -> LeibnizResult<[f64; 6]> {
-        if self.naif_id == observer.naif_id {
-            return Ok([0.0; 6]);
-        }
-        ctx.spice().spkezr(
-            &self.naif_id.to_string(),
-            epoch_et,
-            frame,
-            "NONE",
-            &observer.naif_id.to_string(),
-        )
+        Ok(self.states_at(&[epoch_et], observer, frame, ctx)?[0])
     }
 
     /// Batch state query — multiple epochs, single call.
+    ///
+    /// SPICE-backed target/observer pairs go straight to `spkezr`. When
+    /// either side is element-based (Keplerian/TLE), the state is composed
+    /// through the element source's anchor body: element-propagated offset
+    /// (rotated into `frame`) plus the SPICE state between the anchors.
     ///
     /// Returns one `[f64; 6]` per epoch.
     pub fn states_at(
@@ -128,16 +133,49 @@ impl CelestialBody {
         frame: &str,
         ctx: &Context<'_>,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
-        if self.naif_id == observer.naif_id {
-            return Ok(vec![[0.0; 6]; epochs.len()]);
+        if self.ephemeris.is_spice() && observer.ephemeris.is_spice() {
+            if self.naif_id == observer.naif_id {
+                return Ok(vec![[0.0; 6]; epochs.len()]);
+            }
+            return ctx.spice().spkezr_batch(
+                &self.naif_id.to_string(),
+                epochs,
+                frame,
+                "NONE",
+                &observer.naif_id.to_string(),
+            );
         }
-        ctx.spice().spkezr_batch(
-            &self.naif_id.to_string(),
-            epochs,
-            frame,
-            "NONE",
-            &observer.naif_id.to_string(),
-        )
+
+        let (target_anchor, target_offsets) = element_offsets_and_anchor(self, epochs, frame, ctx)?;
+        let (observer_anchor, observer_offsets) =
+            element_offsets_and_anchor(observer, epochs, frame, ctx)?;
+
+        let mut states = if target_anchor == observer_anchor {
+            vec![[0.0; 6]; epochs.len()]
+        } else {
+            ctx.spice().spkezr_batch(
+                &target_anchor.to_string(),
+                epochs,
+                frame,
+                "NONE",
+                &observer_anchor.to_string(),
+            )?
+        };
+        if let Some(offsets) = target_offsets {
+            for (state, offset) in states.iter_mut().zip(&offsets) {
+                for k in 0..6 {
+                    state[k] += offset[k];
+                }
+            }
+        }
+        if let Some(offsets) = observer_offsets {
+            for (state, offset) in states.iter_mut().zip(&offsets) {
+                for k in 0..6 {
+                    state[k] -= offset[k];
+                }
+            }
+        }
+        Ok(states)
     }
 
     /// Sphere of influence radius (Hill sphere approximation).
@@ -171,6 +209,65 @@ impl CelestialBody {
             .ok()?;
         Some(spin_angle_from_pxform(&rot))
     }
+}
+
+/// Resolve an element-based body's anchor NAIF ID and its element-propagated
+/// offsets relative to that anchor, rotated into `frame`.
+///
+/// SPICE-backed bodies are their own anchor with no offset.
+fn element_offsets_and_anchor(
+    body: &CelestialBody,
+    epochs: &[f64],
+    frame: &str,
+    ctx: &Context<'_>,
+) -> LeibnizResult<(i32, Option<Vec<[f64; 6]>>)> {
+    let (center_key, native_frame): (&str, &str) = match &body.ephemeris {
+        EphemerisSource::Spice => return Ok((body.naif_id, None)),
+        EphemerisSource::Keplerian(src) => (&src.center_key, KeplerianElementsSource::NATIVE_FRAME),
+        EphemerisSource::Tle(_) => (TleSource::CENTER_KEY, TleSource::NATIVE_FRAME),
+    };
+
+    let center = ctx.bodies().get(center_key).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "ephemeris center '{center_key}' of body '{}' is not in the body registry",
+            body.key
+        ))
+    })?;
+    if !center.ephemeris.is_spice() {
+        return Err(LeibnizError::validation(format!(
+            "ephemeris center '{center_key}' of body '{}' must be SPICE-backed \
+             (chained element-based centers are not supported)",
+            body.key
+        )));
+    }
+
+    let mut offsets = Vec::with_capacity(epochs.len());
+    match &body.ephemeris {
+        EphemerisSource::Spice => unreachable!("handled above"),
+        EphemerisSource::Keplerian(src) => {
+            for &et in epochs {
+                offsets.push(src.state_at(et, center.mu_km3_s2)?);
+            }
+        }
+        EphemerisSource::Tle(src) => {
+            for &et in epochs {
+                offsets.push(src.state_at(et)?);
+            }
+        }
+    }
+
+    if !native_frame.eq_ignore_ascii_case(frame) {
+        for (offset, &et) in offsets.iter_mut().zip(epochs) {
+            let xform = ctx.spice().sxform(native_frame, frame, et)?;
+            let mut rotated = [0.0; 6];
+            for (i, row) in xform.iter().enumerate() {
+                rotated[i] = row.iter().zip(offset.iter()).map(|(a, b)| a * b).sum();
+            }
+            *offset = rotated;
+        }
+    }
+
+    Ok((center.naif_id, Some(offsets)))
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +337,12 @@ impl MultiBodyStates {
 
 static GLOBAL_BODY_REGISTRY: OnceLock<BodyRegistry> = OnceLock::new();
 
+/// Base of the synthetic NAIF-style ID range handed to custom bodies that
+/// are registered without an explicit ID. Chosen well clear of real NAIF
+/// assignments (asteroids occupy 2_000_000 + number; permanent IDs top out
+/// around 50_000_000 for spacecraft/DSN codes).
+const CUSTOM_NAIF_ID_BASE: i32 = 900_000_000;
+
 /// Access the global body registry (lazily initialized with default solar system).
 pub fn global_body_registry() -> &'static BodyRegistry {
     GLOBAL_BODY_REGISTRY.get_or_init(BodyRegistry::default_solar_system)
@@ -279,6 +382,121 @@ impl BodyRegistry {
         self.bodies.insert(body.key.clone(), body);
     }
 
+    /// Register a custom body whose states come from mean Keplerian elements
+    /// about `center_key` (ECLIPJ2000, SBDB/MPC convention).
+    ///
+    /// `elements` are `(sma_km, ecc, inc, raan, aop, mean_anomaly)` with
+    /// angles in radians. When `naif_id` is `None` a synthetic unused ID is
+    /// allocated. Returns the registered key (lowercased `name`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_keplerian(
+        &mut self,
+        name: &str,
+        naif_id: Option<i32>,
+        mu_km3_s2: f64,
+        radius_km: f64,
+        elements: MeanOrbitalElements,
+        epoch_et_s: f64,
+        center_key: &str,
+    ) -> LeibnizResult<String> {
+        let center_key = center_key.to_ascii_lowercase();
+        let center = self.get(&center_key).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "Keplerian center body '{center_key}' is not in the body registry"
+            ))
+        })?;
+        if !center.ephemeris.is_spice() {
+            return Err(LeibnizError::validation(format!(
+                "Keplerian center body '{center_key}' must be SPICE-backed"
+            )));
+        }
+        if !elements.sma.is_finite() || elements.sma == 0.0 {
+            return Err(LeibnizError::validation(
+                "Keplerian elements require a finite, non-zero semi-major axis",
+            ));
+        }
+        let source = EphemerisSource::Keplerian(Arc::new(KeplerianElementsSource {
+            elements,
+            epoch_et_s,
+            center_key: center_key.clone(),
+        }));
+        let parent_sma = elements.sma.abs();
+        self.register_custom(name, naif_id, mu_km3_s2, radius_km, source, |physical| {
+            physical.semi_major_axis_km = parent_sma;
+            physical.orbital_parent_key = Some(center_key);
+        })
+    }
+
+    /// Register a custom Earth-orbiting body propagated from a TLE via SGP4.
+    ///
+    /// Returns the registered key (lowercased `name`).
+    pub fn register_tle(
+        &mut self,
+        name: &str,
+        naif_id: Option<i32>,
+        mu_km3_s2: f64,
+        radius_km: f64,
+        source: TleSource,
+    ) -> LeibnizResult<String> {
+        if self.get(TleSource::CENTER_KEY).is_none() {
+            return Err(LeibnizError::validation(
+                "TLE bodies require 'earth' in the body registry",
+            ));
+        }
+        self.register_custom(
+            name,
+            naif_id,
+            mu_km3_s2,
+            radius_km,
+            EphemerisSource::Tle(Arc::new(source)),
+            |physical| {
+                physical.orbital_parent_key = Some(TleSource::CENTER_KEY.to_string());
+            },
+        )
+    }
+
+    fn register_custom(
+        &mut self,
+        name: &str,
+        naif_id: Option<i32>,
+        mu_km3_s2: f64,
+        radius_km: f64,
+        ephemeris: EphemerisSource,
+        configure_physical: impl FnOnce(&mut BodyPhysicalData),
+    ) -> LeibnizResult<String> {
+        let key = name
+            .trim()
+            .to_ascii_lowercase()
+            .replace(char::is_whitespace, "_");
+        if key.is_empty() {
+            return Err(LeibnizError::validation("body name must not be empty"));
+        }
+        let naif_id = naif_id.unwrap_or_else(|| self.allocate_custom_naif_id());
+        let mut physical = BodyPhysicalData::default();
+        configure_physical(&mut physical);
+        self.register(CelestialBody {
+            key: key.clone(),
+            name: name.trim().to_string(),
+            naif_id,
+            mu_km3_s2,
+            radius_km,
+            physical,
+            ephemeris,
+        });
+        Ok(key)
+    }
+
+    /// Allocate a NAIF-style ID guaranteed not to collide with any registered
+    /// body. Custom element-based bodies don't need a real NAIF ID; the ID is
+    /// only used as an identity token in state composition.
+    fn allocate_custom_naif_id(&self) -> i32 {
+        let mut candidate = CUSTOM_NAIF_ID_BASE;
+        while self.bodies.values().any(|b| b.naif_id == candidate) {
+            candidate += 1;
+        }
+        candidate
+    }
+
     /// Case-insensitive lookup by catalog key.
     pub fn get(&self, name: &str) -> Option<&CelestialBody> {
         self.bodies.get(&name.to_ascii_lowercase())
@@ -313,7 +531,6 @@ impl BodyRegistry {
         let observer_body = self.get(observer).ok_or_else(|| {
             LeibnizError::validation(format!("Unknown observer body: '{observer}'"))
         })?;
-        let observer_id = observer_body.naif_id.to_string();
         let n_times = epochs.len();
         let n_bodies = names.len();
         let mut states_flat = Vec::with_capacity(n_bodies * n_times * 6);
@@ -325,19 +542,9 @@ impl BodyRegistry {
                 .ok_or_else(|| LeibnizError::validation(format!("Unknown body: '{name}'")))?;
             body_names.push(body.key.clone());
 
-            if body.naif_id == observer_body.naif_id {
-                states_flat.extend(std::iter::repeat_n(0.0, n_times * 6));
-            } else {
-                let batch = ctx.spice().spkezr_batch(
-                    &body.naif_id.to_string(),
-                    epochs,
-                    frame,
-                    "NONE",
-                    &observer_id,
-                )?;
-                for st in &batch {
-                    states_flat.extend_from_slice(st);
-                }
+            let batch = body.states_at(epochs, observer_body, frame, ctx)?;
+            for st in &batch {
+                states_flat.extend_from_slice(st);
             }
         }
 
@@ -444,7 +651,6 @@ impl BodyRegistry {
         let sun = self
             .get("sun")
             .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
-        let sun_id = sun.naif_id.to_string();
 
         let mut bodies = Vec::with_capacity(names.len());
         for &name in names {
@@ -452,18 +658,8 @@ impl BodyRegistry {
                 .get(name)
                 .ok_or_else(|| LeibnizError::validation(format!("Unknown body: '{name}'")))?;
 
-            let (positions, velocities) = if body.naif_id == sun.naif_id {
-                let zeros_pos = vec![[0.0; 3]; epochs.len()];
-                let zeros_vel = vec![[0.0; 3]; epochs.len()];
-                (zeros_pos, zeros_vel)
-            } else {
-                let states = ctx.spice().spkezr_batch(
-                    &body.naif_id.to_string(),
-                    epochs,
-                    "ECLIPJ2000",
-                    "NONE",
-                    &sun_id,
-                )?;
+            let states = body.states_at(epochs, sun, "ECLIPJ2000", ctx)?;
+            let (positions, velocities) = {
                 let mut pos = Vec::with_capacity(states.len());
                 let mut vel = Vec::with_capacity(states.len());
                 for s in &states {
@@ -616,10 +812,145 @@ mod tests {
                 orbital_parent_key: Some("sun".to_string()),
                 ..Default::default()
             },
+            ephemeris: EphemerisSource::Spice,
         };
         reg.register(custom);
         assert!(reg.get("my_asteroid").is_some());
         assert_eq!(reg.get("my_asteroid").unwrap().naif_id, 9999999);
+    }
+
+    /// SPICE mock: `spkezr(target, ...)` returns `target − observer` in every
+    /// component; frames are identity.
+    struct ArithmeticSpice;
+
+    impl crate::environment::spice::SpiceBackend for ArithmeticSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut m = [[0.0; 6]; 6];
+            for (i, row) in m.iter_mut().enumerate() {
+                row[i] = 1.0;
+            }
+            Ok(m)
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            let _ = et;
+            let t = target.parse::<f64>().unwrap_or(0.0);
+            let o = observer.parse::<f64>().unwrap_or(0.0);
+            Ok([t - o; 6])
+        }
+    }
+
+    #[test]
+    fn keplerian_body_states_compose_through_center_anchor() {
+        let mut reg = test_registry();
+        let elements = MeanOrbitalElements::new(2.2e8, 0.1, 0.05, 0.2, 0.3, 0.4);
+        let key = reg
+            .register_keplerian("2024 YF4", None, 0.0, 0.05, elements, 0.0, "sun")
+            .unwrap();
+        assert_eq!(key, "2024_yf4");
+
+        let spice = ArithmeticSpice;
+        let ctx = Context::new(&spice, &reg);
+        let yf4 = reg.get("2024_yf4").unwrap();
+        let sun = reg.get("sun").unwrap();
+        let earth = reg.get("earth").unwrap();
+        let et = 86_400.0;
+
+        // Relative to its own center: pure element propagation (anchors equal).
+        let rel_sun = yf4.state_at(et, sun, "ECLIPJ2000", &ctx).unwrap();
+        let expected_kep = KeplerianElementsSource {
+            elements,
+            epoch_et_s: 0.0,
+            center_key: "sun".to_string(),
+        }
+        .state_at(et, sun.mu_km3_s2)
+        .unwrap();
+        for k in 0..6 {
+            assert!((rel_sun[k] - expected_kep[k]).abs() < 1e-9, "component {k}");
+        }
+
+        // Relative to Earth: element offset + SPICE(sun rel earth).
+        let rel_earth = yf4.state_at(et, earth, "ECLIPJ2000", &ctx).unwrap();
+        let sun_rel_earth = 10.0 - 399.0;
+        for k in 0..6 {
+            assert!(
+                (rel_earth[k] - (expected_kep[k] + sun_rel_earth)).abs() < 1e-9,
+                "component {k}"
+            );
+        }
+
+        // Antisymmetry: observing Earth from the custom body negates the state.
+        let earth_rel_yf4 = earth.state_at(et, yf4, "ECLIPJ2000", &ctx).unwrap();
+        for k in 0..6 {
+            assert!(
+                (earth_rel_yf4[k] + rel_earth[k]).abs() < 1e-9,
+                "component {k}"
+            );
+        }
+
+        // Self-observation of an element-based body is exactly zero.
+        let self_rel = yf4.state_at(et, yf4, "ECLIPJ2000", &ctx).unwrap();
+        assert_eq!(self_rel, [0.0; 6]);
+    }
+
+    #[test]
+    fn register_keplerian_rejects_unknown_or_chained_center() {
+        let mut reg = test_registry();
+        let elements = MeanOrbitalElements::new(2.2e8, 0.1, 0.05, 0.2, 0.3, 0.4);
+        assert!(
+            reg.register_keplerian("x", None, 0.0, 1.0, elements, 0.0, "not_a_body")
+                .is_err()
+        );
+        reg.register_keplerian("parent", None, 1.0, 1.0, elements, 0.0, "sun")
+            .unwrap();
+        assert!(
+            reg.register_keplerian("child", None, 0.0, 1.0, elements, 0.0, "parent")
+                .is_err(),
+            "chained element-based centers must be rejected"
+        );
+    }
+
+    #[test]
+    fn allocated_custom_naif_ids_are_unique() {
+        let mut reg = test_registry();
+        let elements = MeanOrbitalElements::new(2.2e8, 0.1, 0.05, 0.2, 0.3, 0.4);
+        reg.register_keplerian("a", None, 0.0, 1.0, elements, 0.0, "sun")
+            .unwrap();
+        reg.register_keplerian("b", None, 0.0, 1.0, elements, 0.0, "sun")
+            .unwrap();
+        let a = reg.get("a").unwrap().naif_id;
+        let b = reg.get("b").unwrap().naif_id;
+        assert_ne!(a, b);
+        assert!(a >= 900_000_000 && b >= 900_000_000);
     }
 
     #[test]

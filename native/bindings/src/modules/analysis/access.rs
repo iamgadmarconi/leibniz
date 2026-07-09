@@ -50,7 +50,7 @@ fn compute_access_windows(
     let constraint_arcs: Vec<Arc<dyn AccessConstraint>> =
         constraints.iter().map(|c| Arc::clone(&c.inner)).collect();
     let cfg = config.map(|c| c.inner).unwrap_or_default();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let windows = py
         .detach(move || {
@@ -119,7 +119,7 @@ fn compute_scenario_access_windows(
         None => absolute_time_span(&trajectory)?,
     };
     let config = config.map(|value| value.inner).unwrap_or_default();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let window_sets = py
         .detach(move || {
@@ -211,7 +211,7 @@ fn compute_inter_satellite_access(
         .with_source_frame(Frame::body_j2000(&source_body));
 
     let config = config.map(|value| value.inner).unwrap_or_default();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let windows = py
         .detach(move || {
@@ -279,7 +279,7 @@ fn compute_coverage_grid(
 
     let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
     let body_name = body_name.to_owned();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let result = py
         .detach(move || {

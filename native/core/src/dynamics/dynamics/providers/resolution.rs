@@ -1159,16 +1159,12 @@ fn resolve_spice_body_handles(
     let times = Arc::<[f64]>::from(sample_times_rel);
 
     for (body_id, body) in required_bodies {
-        let positions = if body.body.naif_id == central_body.naif_id {
+        let positions = if body.body.key == central_body.key {
             Arc::<[f64]>::from(vec![0.0; times.len() * 3])
         } else {
-            let states = ctx.spice().spkezr_batch(
-                &body.body.naif_id.to_string(),
-                &sample_times_abs,
-                "ECLIPJ2000",
-                "NONE",
-                &central_body.naif_id.to_string(),
-            )?;
+            let states = body
+                .body
+                .states_at(&sample_times_abs, central_body, "ECLIPJ2000", ctx)?;
             let mut positions = Vec::with_capacity(states.len() * 3);
             for state in &states {
                 positions.extend_from_slice(&state[..3]);

@@ -603,7 +603,7 @@ impl Trajectory {
         t_star: Option<f64>,
         reference: Option<PyRef<'_, Trajectory>>,
     ) -> PyResult<Trajectory> {
-        let ctx = &ctx.inner;
+        let ctx = &ctx.get();
         let scaling = match (l_star, t_star) {
             (Some(l), Some(t)) => Some(Cr3bpScaling {
                 l_star: l,

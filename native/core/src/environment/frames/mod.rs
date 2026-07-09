@@ -7,6 +7,7 @@ pub(crate) mod orientation;
 pub mod request;
 pub mod service;
 pub mod spec;
+pub mod teme;
 pub mod topocentric;
 pub mod transform;
 pub(crate) mod tree;

@@ -1,9 +1,6 @@
 use std::sync::Arc;
 
-use super::{
-    custom_target::CustomTargetStateAdapter, ephemeris::BodyEphemerisTable,
-    problem::MgaCustomTargetSpec,
-};
+use super::ephemeris::BodyEphemerisTable;
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 pub trait MgaStateProvider: Send + Sync {
@@ -36,17 +33,9 @@ impl MgaStateProvider for TableStateProvider {
 
 pub type SharedStateProvider = Arc<dyn MgaStateProvider>;
 
-/// Creates the appropriate MgaStateProvider based on whether a custom
-/// target is specified. Called from MgaProblemDefinition::from_explicit_ephemeris.
-///
-/// The ephemeris-only path uses [`TableStateProvider`], which performs plain
-/// body lookups; custom-target logic lives in `CustomTargetStateAdapter`.
-pub(crate) fn create_state_provider(
-    bodies: Vec<BodyEphemerisTable>,
-    custom_target: Option<MgaCustomTargetSpec>,
-) -> SharedStateProvider {
-    match custom_target {
-        Some(spec) => Arc::new(CustomTargetStateAdapter::new(bodies, spec)),
-        None => Arc::new(TableStateProvider::new(bodies)),
-    }
+/// Wrap sampled ephemeris tables in the shared provider used by the MGA
+/// models. Custom bodies (Keplerian/TLE/kernel-backed) are sampled into the
+/// tables like any catalog body, so a plain table provider covers all cases.
+pub(crate) fn create_state_provider(bodies: Vec<BodyEphemerisTable>) -> SharedStateProvider {
+    Arc::new(TableStateProvider::new(bodies))
 }

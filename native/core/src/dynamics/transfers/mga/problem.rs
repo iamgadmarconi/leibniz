@@ -18,16 +18,6 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
-pub struct MgaCustomTargetSpec {
-    pub body_id: String,
-    pub keplerian: [f64; 6],
-    pub epoch: f64,
-    pub mu: f64,
-    pub radius_km: f64,
-    pub min_flyby_altitude_km: f64,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct MgaTimeToAusConfig {
     pub au_distance: f64,
@@ -44,7 +34,6 @@ pub struct MgaKernelProblem {
     pub arrival_altitude_km: AltitudeKm,
     pub arrival_eccentricity: f64,
     pub mu_central: f64,
-    pub custom_target: Option<MgaCustomTargetSpec>,
     pub time_to_aus: Option<MgaTimeToAusConfig>,
     pub lambert_mode: MgaLambertMode,
 }
@@ -100,11 +89,9 @@ impl MgaProblemDefinition {
         variable_bounds: MgaVariableBounds,
         constraints: MgaConstraintDefinition,
         ephemeris: Vec<BodyEphemerisTable>,
-        custom_target: Option<MgaCustomTargetSpec>,
     ) -> LeibnizResult<Self> {
-        let mut kernel: MgaKernelProblem = (sequence, options).into();
-        kernel.custom_target = custom_target.clone();
-        let provider: SharedStateProvider = create_state_provider(ephemeris, custom_target);
+        let kernel: MgaKernelProblem = (sequence, options).into();
+        let provider: SharedStateProvider = create_state_provider(ephemeris);
         Self::new(kernel, variable_bounds, constraints, provider)
     }
 
@@ -208,7 +195,6 @@ impl From<(SequenceSpec, MgaOptimizeOptions)> for MgaKernelProblem {
             arrival_altitude_km: options.arrival_altitude_km,
             arrival_eccentricity: options.arrival_eccentricity,
             mu_central: options.mu_central,
-            custom_target: None,
             time_to_aus: None,
             lambert_mode: MgaLambertMode::GeometryDerived,
         }

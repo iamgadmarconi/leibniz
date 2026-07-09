@@ -59,7 +59,7 @@ fn plan_objective(
         .as_ref()
         .map(|plan| plan.core_plan().clone())
         .unwrap_or_default();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let result = py
         .detach(move || {
             let request =
@@ -98,7 +98,7 @@ fn list_available_recipes(
         .as_ref()
         .map(|plan| plan.core_plan().clone())
         .unwrap_or_default();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let recipes = py
         .detach(move || {
             let request =

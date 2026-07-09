@@ -24,7 +24,7 @@ fn compute_terminator<'py>(
     ctx: &PyContext,
     n_curve_points: usize,
 ) -> PyResult<Option<TerminatorResult>> {
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let reference_body = reference_body.to_owned();
 
@@ -52,7 +52,7 @@ fn compute_scenario_ground_track(
         .map(native_core::mission::scenario::BodyId::new)
         .transpose()
         .map_err(to_py_err)?;
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let ground_track = py
         .detach(move || {

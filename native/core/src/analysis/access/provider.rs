@@ -247,7 +247,7 @@ mod tests {
             trajectory::TrajectoryMetadata,
         },
         environment::{
-            bodies::{BodyPhysicalData, BodyRegistry},
+            bodies::{BodyPhysicalData, BodyRegistry, EphemerisSource},
             frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
             spice::SpiceBackend,
         },
@@ -606,6 +606,7 @@ mod tests {
             mu_km3_s2: 398600.0,
             radius_km: 6378.0,
             physical: BodyPhysicalData::default(),
+            ephemeris: EphemerisSource::Spice,
         };
         let (t0, t1) = StateProvider::time_bounds(&body);
         assert!(t0.is_infinite() && t0 < 0.0);

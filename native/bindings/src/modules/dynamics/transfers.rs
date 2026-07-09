@@ -16,7 +16,7 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
-use super::transfer_mga::{build_mga_solution, parse_custom_target_spec};
+use super::transfer_mga::build_mga_solution;
 use crate::{
     support::{
         py_arrays::{
@@ -134,12 +134,12 @@ fn solve_lambert_transfer(
             path,
             branch,
         ),
-        ctx.inner,
+        ctx.get(),
     )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -219,12 +219,12 @@ fn solve_lambert_propagation_transfer(
             branch,
             samples_per_arc,
         ),
-        ctx.inner,
+        ctx.get(),
     )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -316,7 +316,7 @@ fn solve_lambert_trajectory_transfer(
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -392,12 +392,12 @@ fn solve_porkchop_transfer<'py>(
             path,
             branch,
         ),
-        ctx.inner,
+        ctx.get(),
     )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -443,12 +443,12 @@ fn compute_flyby_transfer<'py>(
     let v_inf = parse_vec3("v_inf_in", v_inf_in)?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::flyby_body_lookup(body.into(), v_inf, periapsis_radius_km, beta),
-        ctx.inner,
+        ctx.get(),
     )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -490,12 +490,12 @@ fn compute_tisserand_grids_transfer<'py>(
 ) -> PyResult<Vec<TisserandBodyGrid>> {
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::tisserand_body_lookup(body_names, v_inf_range, n_vinf, n_points),
-        ctx.inner,
+        ctx.get(),
     )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -629,7 +629,7 @@ fn enumerate_mga_sequences_native(
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -660,7 +660,6 @@ fn enumerate_mga_sequences_native(
     bounds = None,
     mission = None,
     optimizer = None,
-    custom_target = None,
     ctx,
 ))]
 fn solve_mga_transfer<'py>(
@@ -669,7 +668,6 @@ fn solve_mga_transfer<'py>(
     bounds: Option<MgaBoundsConfig>,
     mission: Option<MgaMissionConfig>,
     optimizer: Option<MgaOptimizerOptions>,
-    custom_target: Option<&Bound<'py, PyDict>>,
     ctx: &PyContext,
 ) -> PyResult<MgaOptimizeResult> {
     let bounds = bounds.unwrap_or_default();
@@ -700,7 +698,6 @@ fn solve_mga_transfer<'py>(
                 total_tof_bounds_days: bounds.total_tof_bounds_days,
                 trajectory_model,
                 mission_mode,
-                custom_target: custom_target.map(parse_custom_target_spec).transpose()?,
                 departure_altitude_km: mission.departure_altitude_km,
                 arrival_altitude_km: mission.arrival_altitude_km,
                 arrival_eccentricity: mission.arrival_eccentricity,
@@ -711,12 +708,12 @@ fn solve_mga_transfer<'py>(
                 ephemeris_n_samples: mission.ephemeris_n_samples,
             },
         },
-        ctx.inner,
+        ctx.get(),
     )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
-            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            let prepared = TransferService::prepare_with_context(request, ctx.get())?;
             TransferService::run(prepared)
         })
         .map_err(to_py_err)?;
@@ -761,7 +758,7 @@ fn propagate_mga_transfer_solution<'py>(
     let spec =
         TransferSpec::mga_solution_propagation(solution.runtime.clone(), samples_per_leg.max(20));
     let request = TransferRequest::from_spec(spec).map_err(to_py_err)?;
-    let ctx_handle = ctx.inner;
+    let ctx_handle = ctx.get();
     let transfer_result = py
         .detach(move || {
             let prepared = TransferService::prepare_with_context(request, ctx_handle)?;
@@ -1150,9 +1147,7 @@ mod tests {
         let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
-        PyContext {
-            inner: Context::new(spice, bodies),
-        }
+        PyContext::from_context(Context::new(spice, bodies))
     }
 
     /// Solve a minimal earth->mars MGA problem through the typed config DTOs.
@@ -1185,7 +1180,6 @@ mod tests {
                 seed: 0,
                 ..Default::default()
             }),
-            None,
             ctx,
         )
     }

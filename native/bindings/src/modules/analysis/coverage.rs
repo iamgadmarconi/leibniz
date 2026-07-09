@@ -171,7 +171,7 @@ fn compute_scenario_coverage_grid(
         .transpose()
         .map_err(to_py_err)?;
     let grid = grid.map(|value| value.spec).unwrap_or_default();
-    let ctx = ctx.inner;
+    let ctx = ctx.get();
 
     let result = py
         .detach(move || {

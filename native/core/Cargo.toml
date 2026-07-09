@@ -15,6 +15,8 @@ libloading = "0.8"
 rayon = "1.10"
 thiserror = "2"
 tracing = "0.1"
+sgp4 = "2"
+chrono = "0.4"
 
 [lints]
 workspace = true

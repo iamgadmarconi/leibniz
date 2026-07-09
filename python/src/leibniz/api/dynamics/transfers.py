@@ -474,7 +474,6 @@ class Transfer:
         allow_right_branch: bool = True,
         allow_left_branch: bool = True,
         max_family_combinations: int = 256,
-        custom_target: Optional[dict] = None,
     ):
         """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence."""
         normalized = [s.strip().lower() for s in sequence]
@@ -543,7 +542,6 @@ class Transfer:
             bounds=bounds,
             mission=mission,
             optimizer=optimizer,
-            custom_target=custom_target,
             ctx=ctx.native,
         )
 

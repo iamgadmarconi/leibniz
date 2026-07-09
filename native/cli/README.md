@@ -61,7 +61,8 @@ Every run — whether via `run` or a domain subcommand — is an
   "schema_version": "1",
   "operation": "simulate",
   "spec": { "...operation-specific..." },
-  "output": { "include": null, "trajectory_format": null }
+  "output": { "include": null, "trajectory_format": null },
+  "environment": { "kernels": [], "custom_bodies": [] }
 }
 ```
 
@@ -71,10 +72,56 @@ Every run — whether via `run` or a domain subcommand — is an
   mirror DTO only when the operation runs.
 - `output` — optional output shaping (`include` field allow-list;
   `trajectory_format` hint). Defaults to no shaping.
+- `environment` — optional environment setup applied before dispatch: extra
+  SPICE kernels to load and custom bodies to register (see below). Defaults
+  to empty.
 
 The domain subcommands (`simulate`, `transfer`, `cr3bp`, …) read a bare
 **spec** file and construct the envelope for you with the right `operation`
-name. The `run` subcommand reads a **full envelope**.
+name. The `run` subcommand reads a **full envelope**. A top-level
+`environment` key inside a bare spec file is lifted onto the envelope.
+
+### Custom bodies and extra kernels
+
+`environment` lets any operation reference bodies that are not in the
+built-in catalog. Registered bodies are addressed by their lowercased,
+underscored name (`"2024 YF4"` → `2024_yf4`) in `scenario.body_ids`,
+transfer sequences, perturbation declarations, etc.
+
+```json
+"environment": {
+  "kernels": ["data/kernels/2024_yf4.bsp"],
+  "custom_bodies": [
+    { "name": "2024 YF4 kernel", "naif_id": 54509165, "radius_km": 0.05,
+      "ephemeris": { "type": "spice" } },
+    { "name": "2024 YF4", "radius_km": 0.05,
+      "ephemeris": { "type": "keplerian",
+        "sma_au": 1.9597, "ecc": 0.5098, "inc_deg": 8.323,
+        "raan_deg": 94.265, "aop_deg": 335.814, "mean_anomaly_deg": 197.233,
+        "epoch_et_s": 834235200.0, "center": "sun" } },
+    { "name": "testsat",
+      "ephemeris": { "type": "tle",
+        "line1": "1 25544U 98067A   ...", "line2": "2 25544  51.6392 ..." } }
+  ]
+}
+```
+
+Three ephemeris source types are supported:
+
+- `spice` — states come from SPICE kernels; requires `naif_id`, and the BSP
+  should be listed under `kernels` (coverage of the NAIF ID is validated at
+  load time when possible).
+- `keplerian` — analytic two-body propagation of mean Keplerian elements
+  about `center` (default `"sun"`), in the ecliptic-J2000 convention used by
+  JPL SBDB / MPC small-body element sets. Provide exactly one of `sma_km` /
+  `sma_au`; angles are degrees; `epoch_et_s` is TDB seconds past J2000. No
+  kernel is required — useful for target asteroids that have no published
+  SPK.
+- `tle` — SGP4 propagation of a two-line element set (Earth-orbiting
+  objects); states are rotated TEME → J2000 internally.
+
+`mu_km3_s2` and `radius_km` default to 0 (massless point target); set them
+when the body should gravitate or when flyby radii matter.
 
 ### Success output
 

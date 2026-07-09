@@ -25,7 +25,7 @@ use native_core::{
         },
     },
     environment::{
-        bodies::{BodyPhysicalData, BodyRegistry, CelestialBody},
+        bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource},
         spice::SpiceBackend,
     },
     math::numerics::{
@@ -387,6 +387,7 @@ fn tiny_mu_registry() -> BodyRegistry {
         mu_km3_s2: 1.0e-8,
         radius_km: 1.0,
         physical: BodyPhysicalData::default(),
+        ephemeris: EphemerisSource::Spice,
     });
     registry
 }
