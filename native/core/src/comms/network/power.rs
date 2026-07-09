@@ -7,10 +7,11 @@
 //! SCAFFOLD-FROZEN N4 shapes and semantics (owner:
 //! P2-network-power-gating; implementers MUST NOT diverge):
 //! - REUSE, never reimplement: `transmit_gate_allows` /
-//!   `battery_step_wh` / `battery_delta_wh` come from
-//!   `comms/simulation/power.rs` (C7) and [`BatterySpec`] from
-//!   `mission/power.rs` — this module adds ONLY the per-node/per-edge
-//!   bookkeeping.
+//!   `battery_step_wh` / `battery_delta_wh` come from the single home
+//!   `native/core/src/power/energy.rs` (the C7 math, reachable through
+//!   the legacy `comms/simulation/power.rs` shim until P7) and
+//!   [`BatterySpec`] from `mission/power.rs` — this module adds ONLY
+//!   the per-node/per-edge bookkeeping.
 //! - Ground Tx is UNGATED (the FROZEN plan convention): power models
 //!   attach to `NodeKind::Spacecraft` nodes ONLY —
 //!   [`NetworkPowerInput::validate`] rejects a Ground/Relay node
@@ -19,9 +20,11 @@
 //!   frozen C7 v1 convention.
 //! - The solar series is PRECOMPUTED by the caller (the application
 //!   layer owns `Context`/SPICE — the C6 precedent; the P4 service
-//!   builds it via `comms/simulation/power.rs::solar_input_w` from the
-//!   lowest-index incident edge's node-side trajectory) and is
-//!   parallel to the shared sim grid.
+//!   builds it via the single home
+//!   `native/core/src/power/energy.rs::solar_input_w` (reachable
+//!   through the legacy `comms/simulation/power.rs` shim until P7)
+//!   from the lowest-index incident edge's node-side trajectory) and
+//!   is parallel to the shared sim grid.
 //! - FROZEN march hooks (the exact step numbering lives in the
 //!   `comms/network/netflow.rs` module header): battery recorded
 //!   state-at-sample in step 1; per-node gate computed BEFORE step 5
@@ -81,8 +84,10 @@ pub struct NodePowerModel {
     pub edge_transmit_loads_w: Vec<(usize, f64)>,
     /// Precomputed per-sample solar input, W, parallel to the shared
     /// sim grid (`sample_count` entries) — built by the caller through
-    /// the C7 single home `comms/simulation/power.rs::solar_input_w`
-    /// (the application layer owns `Context`/SPICE).
+    /// the C7 single home
+    /// `native/core/src/power/energy.rs::solar_input_w` (reachable
+    /// through the legacy `comms/simulation/power.rs` shim until P7;
+    /// the application layer owns `Context`/SPICE).
     pub solar_input_w: Vec<f64>,
 }
 

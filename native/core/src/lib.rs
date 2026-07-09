@@ -74,5 +74,6 @@ pub mod math;
     clippy::too_many_arguments
 )]
 pub mod mission;
+pub mod power;
 pub mod runtime;
 pub mod simulation;

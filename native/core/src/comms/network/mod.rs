@@ -65,7 +65,7 @@
 //!   — battery state depends on the actual transfers, so the gate
 //!   lives in the march, NOT in capacity lowering): ground Tx is
 //!   UNGATED by the frozen convention, the battery starts FULL, and
-//!   the C7 homes (`comms/simulation/power.rs` /
+//!   the C7 homes (`power/energy.rs` — the P0 energy-math home — /
 //!   `mission/power.rs`) are reused verbatim — power only zeroes
 //!   whole-step transfers, so conservation stays EXACT. The solar
 //!   series is precomputed by the application service from each

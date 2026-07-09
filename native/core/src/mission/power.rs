@@ -5,8 +5,9 @@
 //! fractions in the half-open interval (0, 1] (1.0 accepted, 0.0
 //! rejected). The depth-of-discharge energy floor is single-homed in
 //! [`BatterySpec::floor_wh`]: `floor_wh = capacity_wh * (1.0 -
-//! depth_of_discharge_limit)` — consumers (`comms/simulation/power.rs`)
-//! call that getter and never re-derive the formula. The
+//! depth_of_discharge_limit)` — consumers (`power/energy.rs`, the P0
+//! energy-math home) call that getter and never re-derive the formula.
+//! The
 //! [`SolarArrayPointing::BodyFixedLvlh`] normal is expressed on LVLH
 //! axes following the frozen M4 RSW triad (x radial, y along-track,
 //! z orbit-normal). Time is TDB `et` seconds past J2000 at the
@@ -37,8 +38,8 @@ fn validate_fraction_in_unit_interval(value: f64, what: &str) -> LeibnizResult<(
 
 /// Solar-array pointing model: how the array normal is oriented.
 ///
-/// The incidence evaluation math lives in `comms/simulation/power.rs`,
-/// NOT here — this enum is pure configuration data.
+/// The incidence evaluation math lives in `power/energy.rs` (the P0
+/// energy-math home), NOT here — this enum is pure configuration data.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SolarArrayPointing {
     /// Ideal sun tracking: incidence factor exactly 1.0 whenever sunlit.
@@ -182,7 +183,7 @@ impl BatterySpec {
     ///
     /// `floor_wh = capacity_wh * (1.0 - depth_of_discharge_limit)` —
     /// the ONLY home of the DoD floor formula
-    /// (`comms/simulation/power.rs` calls this getter and never
+    /// (`power/energy.rs` calls this getter and never
     /// re-derives it). A limit of exactly `1.0` means the whole
     /// capacity is usable (floor exactly `0.0`).
     pub fn floor_wh(&self) -> f64 {

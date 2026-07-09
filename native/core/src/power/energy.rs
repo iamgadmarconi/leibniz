@@ -1,0 +1,704 @@
+//! The single home of the `EnergyBalance` fidelity tier of the power
+//! model, moved here from `comms/simulation/power.rs` in milestone P0.
+//!
+//! Plan freeze: the fidelity selector is the closed enum
+//! `PowerModelFidelity { EnergyBalance, Electrical }` (arriving in P3).
+//! `EnergyBalance` IS this exact math, bit-frozen forever — the
+//! `comms_power_c7`, `comms_network_power_n4`, and `comms_golden_c10`
+//! goldens enforce it and must never change. This module serves the
+//! comms data-flow march (via the legacy `comms/simulation/power.rs`
+//! shim, whose deletion is scheduled for P7) and the future standalone
+//! power service (P6).
+//!
+//! FROZEN conventions: power is W, energy Wh (via the single named
+//! [`SECONDS_PER_HOUR`] conversion), positions central-body-centered
+//! inertial J2000 km, time steps seconds (time is TDB `et` seconds past
+//! J2000 at the simulation boundary). The battery starts FULL (at
+//! `capacity_wh`) at march start — the frozen v1 convention. The eclipse
+//! model is the CYLINDRICAL binary lit/dark shadow from
+//! `environment/eclipse` (frozen v1 choice, matching the
+//! rectangular-eclipse closed-form oracle; the conical model is a
+//! documented future extension — never re-derive shadow math). Transmit
+//! gate rule (evaluated at step start, ZOH): transmitting is allowed iff
+//! the battery is STRICTLY above its depth-of-discharge floor AND the
+//! projected unclamped with-transmit battery state at step end does not
+//! breach the floor. Fail-soft hot-path contract: [`solar_input_w`]
+//! ONLY — it never panics and never returns NaN. The other helpers
+//! ([`solar_irradiance_w_m2`], [`battery_delta_wh`],
+//! [`battery_step_wh`]) are pure math that PROPAGATES non-finite
+//! inputs; their callers guard finiteness first (see each function's
+//! docs — e.g. the comms march validates the solar/load series at its
+//! boundary). Fully deterministic — no RNG anywhere in power
+//! evaluation (bit-identical replay is a frozen test invariant).
+
+use crate::{
+    environment::{AU_KM, eclipse::cylindrical_shadow_fraction, frames::rsw_basis_from_rv},
+    math::numerics::math::{cross3, dot3, is_finite_vec3, norm3, scale3, sub3},
+    mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec},
+};
+
+/// Solar constant at 1 au, W/m^2.
+///
+/// UNITS NOTE: total solar irradiance at 1 au, W per m^2. Every consumer
+/// references this const, never the literal. At any other
+/// spacecraft-to-sun range the irradiance falls off with the inverse
+/// square — the single named home is [`solar_irradiance_w_m2`].
+pub const SOLAR_CONSTANT_W_M2: f64 = 1361.0;
+
+/// Total solar irradiance at the given spacecraft-to-sun range, W/m^2:
+/// the 1-au [`SOLAR_CONSTANT_W_M2`] scaled by the inverse-square falloff
+/// `(AU_KM / range)^2` — the house sun-flux convention shared with the
+/// SRP force (`dynamics/dynamics/perturbations/srp.rs`) and SRP torque
+/// (`dynamics/attitude/torques/srp.rs`) models, referencing the shared
+/// `environment::AU_KM` home (neutral: `power/` never imports
+/// `dynamics/`).
+///
+/// FROZEN op order (tests replay it bit-identically):
+/// `SOLAR_CONSTANT_W_M2 * (AU_KM * AU_KM) / (sun_range_km * sun_range_km)`.
+///
+/// Pure math helper: callers guard the range ([`solar_input_w`] rejects
+/// non-finite/degenerate geometry BEFORE calling it).
+pub fn solar_irradiance_w_m2(sun_range_km: f64) -> f64 {
+    SOLAR_CONSTANT_W_M2 * (AU_KM * AU_KM) / (sun_range_km * sun_range_km)
+}
+
+/// Seconds per hour (the single named s-to-h conversion for Wh math).
+pub const SECONDS_PER_HOUR: f64 = 3600.0;
+
+/// Borrowed power-model input to one data-flow march: the battery spec,
+/// the scalar loads, and the per-sample solar input series (parallel to
+/// the march sample grid).
+#[derive(Debug, Clone, Copy)]
+pub struct PowerFlowInput<'a> {
+    /// Battery spec (capacity Wh, DoD floor, efficiencies).
+    pub battery: &'a BatterySpec,
+    /// Constant base (housekeeping) load, W.
+    pub base_load_w: f64,
+    /// Transmit load while the transmitter is on, W.
+    pub transmit_load_w: f64,
+    /// Per-sample solar input, W (parallel to the march sample grid).
+    pub solar_input_w: &'a [f64],
+}
+
+/// Solar power collected by the array at one sample, W: the
+/// inverse-square solar irradiance at the spacecraft-to-sun range
+/// ([`solar_irradiance_w_m2`]) times area, cell efficiency, incidence
+/// factor (per the array pointing model), and the `environment/eclipse`
+/// CYLINDRICAL shadow fraction (frozen v1 eclipse-model choice; conical
+/// is a documented future extension).
+///
+/// All positions are central-body-centered inertial J2000 km (the SRP
+/// convention). FROZEN factor order (tests replay it bit-identically):
+/// `solar_irradiance_w_m2(d) * area_m2 * cell_efficiency * incidence *
+/// nu`, with `d` the spacecraft-to-sun range km.
+///
+/// Incidence per pointing model:
+/// - `SunTracking`: exactly `1.0` (the array tracks the sun; darkness
+///   enters only through the shadow factor).
+/// - `BodyFixedLvlh`: the LVLH-frame array normal is rotated into the
+///   inertial frame through the frozen M4 RSW triad (rows R radial,
+///   S along-track, W orbit-normal) and dotted with the sun direction,
+///   clamped at `0.0` from below.
+///
+/// Fail-soft hot-path contract (mirrors `environment/eclipse` and
+/// `GainPattern::gain_dbi` — never panics, never returns NaN): returns
+/// `0.0` W when any vector component or the radius is non-finite, when
+/// the spacecraft-to-sun range is degenerate (at most 1e-12 km), or —
+/// for `BodyFixedLvlh` — when the orbit geometry is degenerate (radial
+/// or angular-momentum norm at most 1e-12; `rsw_basis_from_rv` would
+/// silently return identity there, per the `adcs/guidance/modes.rs`
+/// guard-first idiom).
+pub fn solar_input_w(
+    array: &SolarArraySpec,
+    sc_pos_i_km: [f64; 3],
+    sc_vel_i_km_s: [f64; 3],
+    sun_pos_i_km: [f64; 3],
+    occulting_body_pos_i_km: [f64; 3],
+    occulting_body_radius_km: f64,
+) -> f64 {
+    // (a) Fail-soft guards: non-finite input never panics or poisons.
+    if !is_finite_vec3(sc_pos_i_km)
+        || !is_finite_vec3(sc_vel_i_km_s)
+        || !is_finite_vec3(sun_pos_i_km)
+        || !is_finite_vec3(occulting_body_pos_i_km)
+        || !occulting_body_radius_km.is_finite()
+    {
+        return 0.0;
+    }
+
+    // (b) Sun direction and range from the spacecraft; the range feeds
+    // the inverse-square irradiance at step (e).
+    let sun_rel = sub3(sun_pos_i_km, sc_pos_i_km);
+    let d = norm3(sun_rel);
+    if d <= 1e-12 {
+        return 0.0;
+    }
+    let sun_dir = scale3(sun_rel, 1.0 / d);
+
+    // (c) Incidence factor per the pointing model.
+    let incidence = match array.pointing() {
+        SolarArrayPointing::SunTracking => 1.0,
+        SolarArrayPointing::BodyFixedLvlh { normal_lvlh } => {
+            let r_rel = sub3(sc_pos_i_km, occulting_body_pos_i_km);
+            // Guard degenerate geometry FIRST (the adcs/guidance/modes.rs
+            // idiom): `rsw_basis_from_rv` silently returns identity on
+            // degenerate input, which would fabricate an incidence.
+            if norm3(r_rel) <= 1e-12 || norm3(cross3(r_rel, sc_vel_i_km_s)) <= 1e-12 {
+                return 0.0;
+            }
+            // Rows are R (radial), S (along-track), W (orbit-normal) —
+            // the frozen M4 LVLH triad.
+            let [r_hat, s_hat, w_hat] = rsw_basis_from_rv(r_rel, sc_vel_i_km_s);
+            let normal_i = [
+                normal_lvlh[0] * r_hat[0] + normal_lvlh[1] * s_hat[0] + normal_lvlh[2] * w_hat[0],
+                normal_lvlh[0] * r_hat[1] + normal_lvlh[1] * s_hat[1] + normal_lvlh[2] * w_hat[1],
+                normal_lvlh[0] * r_hat[2] + normal_lvlh[1] * s_hat[2] + normal_lvlh[2] * w_hat[2],
+            ];
+            f64::max(0.0, dot3(normal_i, sun_dir))
+        }
+    };
+
+    // (d) Cylindrical shadow fraction (frozen v1 eclipse-model choice;
+    // never re-derive shadow math).
+    let nu = cylindrical_shadow_fraction(
+        sc_pos_i_km,
+        sun_pos_i_km,
+        occulting_body_pos_i_km,
+        occulting_body_radius_km,
+    );
+
+    // (e) FROZEN factor order (bit-identical replay): the inverse-square
+    // irradiance at the spacecraft-to-sun range, then the array factors.
+    solar_irradiance_w_m2(d) * array.area_m2() * array.cell_efficiency() * incidence * nu
+}
+
+/// Battery energy change over one step, Wh, for the given net power
+/// (positive = charging), applying the charge/discharge efficiency.
+///
+/// FROZEN formula and operation order (closed-form tests replay it
+/// bit-identically): `energy_wh = net_power_w * step_s /
+/// SECONDS_PER_HOUR`; charging (`net_power_w >= 0.0`) yields
+/// `energy_wh * charge_efficiency`, discharging yields
+/// `energy_wh / discharge_efficiency` (the battery must deliver MORE
+/// than the load energy). The result is UNclamped —
+/// [`battery_step_wh`] applies the floor/capacity clamp.
+pub fn battery_delta_wh(battery: &BatterySpec, net_power_w: f64, step_s: f64) -> f64 {
+    let energy_wh = net_power_w * step_s / SECONDS_PER_HOUR;
+    if net_power_w >= 0.0 {
+        energy_wh * battery.charge_efficiency()
+    } else {
+        energy_wh / battery.discharge_efficiency()
+    }
+}
+
+/// Battery energy after one step, Wh: the [`battery_delta_wh`] delta
+/// applied to `battery_wh` and clamped to the battery's valid range.
+///
+/// The clamp is the direct min/max ASSIGNMENT form
+/// `min(max(state + delta, floor_wh), capacity_wh)`, so the clamped
+/// state lies within the closed interval `floor_wh()..=capacity_wh()`
+/// EXACTLY by construction for every (including non-dyadic) bound —
+/// never compute a clamp by subtraction, whose rounding can land an ulp
+/// outside a non-dyadic bound (the C6 drop-new-clamp lesson).
+pub fn battery_step_wh(
+    battery: &BatterySpec,
+    battery_wh: f64,
+    net_power_w: f64,
+    step_s: f64,
+) -> f64 {
+    f64::min(
+        f64::max(
+            battery_wh + battery_delta_wh(battery, net_power_w, step_s),
+            battery.floor_wh(),
+        ),
+        battery.capacity_wh(),
+    )
+}
+
+/// Whether the transmit gate allows transmitting over the step starting
+/// at this sample (the battery stays above its depth-of-discharge floor
+/// under the transmit load).
+///
+/// FROZEN gate rule, evaluated at step start (ZOH — the decision is held
+/// across the whole step): transmitting is allowed iff BOTH
+/// 1. `battery_wh` is STRICTLY above `floor_wh()` — the battery is above
+///    the DoD floor (strict: at exactly the floor the gate is OFF; the
+///    battery must recharge above the floor first), AND
+/// 2. `battery_wh + battery_delta_wh(battery, solar_input_w -
+///    (base_load_w + transmit_load_w), step_s)` is at least `floor_wh()`
+///    — the projected UNclamped with-transmit battery state at step end
+///    does not breach the floor.
+///
+/// Condition (2) is algebraically the statement that the solar input
+/// plus the deliverable battery headroom (the headroom energy
+/// `battery_wh - floor_wh()` times the discharge efficiency, per step)
+/// covers the total load `base_load_w + transmit_load_w` over the step.
+pub fn transmit_gate_allows(
+    battery: &BatterySpec,
+    battery_wh: f64,
+    solar_input_w: f64,
+    base_load_w: f64,
+    transmit_load_w: f64,
+    step_s: f64,
+) -> bool {
+    let floor_wh = battery.floor_wh();
+    if battery_wh <= floor_wh {
+        return false;
+    }
+    let net_power_w = solar_input_w - (base_load_w + transmit_load_w);
+    battery_wh + battery_delta_wh(battery, net_power_w, step_s) >= floor_wh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Battery with the given DoD floor fraction and symmetric
+    /// efficiencies (physically valid: capacity > 0, DoD and
+    /// efficiencies in (0, 1]).
+    fn battery(capacity_wh: f64, dod: f64, charge_eff: f64, discharge_eff: f64) -> BatterySpec {
+        BatterySpec::new(capacity_wh, dod, charge_eff, discharge_eff)
+            .expect("battery spec should build")
+    }
+
+    fn sun_tracking_array(area_m2: f64, cell_efficiency: f64) -> SolarArraySpec {
+        SolarArraySpec::new(area_m2, cell_efficiency, SolarArrayPointing::SunTracking)
+            .expect("solar array spec should build")
+    }
+
+    fn lvlh_array(area_m2: f64, cell_efficiency: f64, normal_lvlh: [f64; 3]) -> SolarArraySpec {
+        SolarArraySpec::new(
+            area_m2,
+            cell_efficiency,
+            SolarArrayPointing::BodyFixedLvlh { normal_lvlh },
+        )
+        .expect("solar array spec should build")
+    }
+
+    /// (1) FROZEN closed forms, dyadic so every f64 op is exact:
+    /// charging 100 W for 3600 s at charge_efficiency 0.5 stores exactly
+    /// 50 Wh; discharging 100 W for 3600 s at discharge_efficiency 0.5
+    /// costs exactly 200 Wh.
+    #[test]
+    fn battery_delta_wh_matches_closed_forms_exactly() {
+        let b = battery(1000.0, 0.5, 0.5, 0.5);
+        assert_eq!(battery_delta_wh(&b, 100.0, 3600.0), 50.0);
+        assert_eq!(battery_delta_wh(&b, -100.0, 3600.0), -200.0);
+        // Zero net power is charging by convention (>= 0.0) and exact.
+        assert_eq!(battery_delta_wh(&b, 0.0, 3600.0), 0.0);
+    }
+
+    /// (2) REGRESSION (min/max clamp form, mirroring the C6 drop-new
+    /// lesson): the clamped state equals a FRACTIONAL (non-dyadic)
+    /// capacity and floor bit-exactly after overflowing steps in either
+    /// direction; the subtraction form can land an ulp outside.
+    #[test]
+    fn battery_step_wh_clamps_at_fractional_bounds_exactly() {
+        // capacity 123.456 Wh, DoD 0.7 gives the non-dyadic floor
+        // 123.456 * 0.3 = 37.0368... Wh.
+        let b = battery(123.456, 0.7, 0.9, 0.9);
+        let capacity = b.capacity_wh();
+        let floor = b.floor_wh();
+        assert!(floor > 0.0 && floor < capacity);
+
+        // Overflowing charge step from near the top: bit-exact capacity.
+        let charged = battery_step_wh(&b, capacity - 1.0e-6, 1.0e6, 60.0);
+        assert_eq!(charged.to_bits(), capacity.to_bits());
+
+        // Over-deep discharge step from near the floor: bit-exact floor.
+        let discharged = battery_step_wh(&b, floor + 1.0e-6, -1.0e6, 60.0);
+        assert_eq!(discharged.to_bits(), floor.to_bits());
+
+        // A non-clamping step is the unclamped delta applied verbatim.
+        let mid = 0.5 * (floor + capacity);
+        let expected = mid + battery_delta_wh(&b, -10.0, 60.0);
+        assert_eq!(battery_step_wh(&b, mid, -10.0, 60.0), expected);
+    }
+
+    /// (3) FROZEN gate truth table: strict condition (1) at the floor,
+    /// projected-breach rejection, stay-above acceptance, and the
+    /// at-least boundary of condition (2).
+    #[test]
+    fn transmit_gate_truth_table() {
+        // capacity 100 Wh, DoD 0.5: floor exactly 50 Wh (dyadic);
+        // discharge efficiency exactly 1.0 keeps the projections exact.
+        let b = battery(100.0, 0.5, 1.0, 1.0);
+        assert_eq!(b.floor_wh(), 50.0);
+
+        // At exactly the floor: OFF even with abundant solar (strict).
+        assert!(!transmit_gate_allows(&b, 50.0, 1.0e6, 0.0, 0.0, 60.0));
+
+        // Above the floor but the projected state breaches it: OFF.
+        // delta = -240 W * 60 s / 3600 = -4 Wh; 52 - 4 = 48 < 50.
+        assert!(!transmit_gate_allows(&b, 52.0, 0.0, 0.0, 240.0, 60.0));
+
+        // Above the floor and the projected state stays above: ON.
+        // delta = -60 W * 60 s / 3600 = -1 Wh; 52 - 1 = 51 >= 50.
+        assert!(transmit_gate_allows(&b, 52.0, 0.0, 0.0, 60.0, 60.0));
+
+        // Boundary: the projected battery lands EXACTLY on the floor —
+        // condition (2) is at-least, so the gate is ON.
+        // delta = -120 W * 60 s / 3600 = -2 Wh; 52 - 2 = 50 == floor.
+        assert!(transmit_gate_allows(&b, 52.0, 0.0, 0.0, 120.0, 60.0));
+
+        // Charging net power (solar covers the loads): ON above floor.
+        assert!(transmit_gate_allows(&b, 50.5, 500.0, 100.0, 100.0, 60.0));
+    }
+
+    /// (4) Gate equivalence over a scenario grid: the gate matches the
+    /// projected-form oracle EXACTLY (same code path), and — away from
+    /// float knife edges — the hand-derived power-form inequality
+    /// `solar + (b - floor) * discharge_eff * SECONDS_PER_HOUR / step_s
+    /// >= base + transmit`.
+    #[test]
+    fn transmit_gate_matches_power_form_inequality() {
+        let batteries = [battery(200.0, 0.6, 0.9, 0.8), battery(75.5, 0.4, 0.95, 0.9)];
+        let mut checked_power_form = 0_usize;
+        for b in &batteries {
+            let floor = b.floor_wh();
+            let capacity = b.capacity_wh();
+            for battery_wh in [floor, floor + 0.1, 0.5 * (floor + capacity), capacity] {
+                for solar_w in [0.0, 50.0, 500.0] {
+                    for base_w in [10.0, 100.0] {
+                        for transmit_w in [0.0, 40.0, 400.0] {
+                            for step_s in [1.0, 60.0, 600.0] {
+                                let gate = transmit_gate_allows(
+                                    b, battery_wh, solar_w, base_w, transmit_w, step_s,
+                                );
+                                // Projected-form oracle: bit-exact (the
+                                // same float code path as the gate).
+                                let net_w = solar_w - (base_w + transmit_w);
+                                let projected = battery_wh + battery_delta_wh(b, net_w, step_s);
+                                let oracle = battery_wh > floor && projected >= floor;
+                                assert_eq!(
+                                    gate, oracle,
+                                    "gate vs projected oracle: b={battery_wh} solar={solar_w} \
+                                     base={base_w} tx={transmit_w} step={step_s}"
+                                );
+                                // Hand-derived power form (deliverable
+                                // headroom power plus solar covers the
+                                // loads); assert only when decidedly on
+                                // one side of the float knife edge. The
+                                // power form only applies to the
+                                // discharging branch of the delta.
+                                if net_w < 0.0 {
+                                    let lhs = solar_w
+                                        + (battery_wh - floor)
+                                            * b.discharge_efficiency()
+                                            * SECONDS_PER_HOUR
+                                            / step_s;
+                                    let rhs = base_w + transmit_w;
+                                    let scale = f64::max(1.0, f64::max(lhs.abs(), rhs.abs()));
+                                    if (lhs - rhs).abs() > 1e-9 * scale {
+                                        assert_eq!(
+                                            gate,
+                                            battery_wh > floor && lhs >= rhs,
+                                            "gate vs power form: b={battery_wh} solar={solar_w} \
+                                             base={base_w} tx={transmit_w} step={step_s}"
+                                        );
+                                        checked_power_form += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_power_form > 100,
+            "grid must exercise the power form, checked {checked_power_form}"
+        );
+    }
+
+    /// (5a) SunTracking, fully lit, sun direction exact by construction
+    /// (power-of-two range): exactly the inverse-square irradiance at
+    /// the range times area times efficiency.
+    #[test]
+    fn solar_input_sun_tracking_fully_lit_exact() {
+        let array = sun_tracking_array(2.5, 0.3);
+        let sc_pos = [8192.0, 0.0, 0.0];
+        // Power-of-two range makes sun_dir exactly [1, 0, 0] and the
+        // norm3 range exact.
+        let d = 134_217_728.0;
+        let sun_pos = [8192.0 + d, 0.0, 0.0];
+        let got = solar_input_w(&array, sc_pos, [0.0, 7.5, 0.0], sun_pos, [0.0; 3], 6378.137);
+        let expected = solar_irradiance_w_m2(d) * 2.5 * 0.3;
+        assert_eq!(got.to_bits(), expected.to_bits());
+    }
+
+    /// (5a') REGRESSION (inverse-square falloff — the house sun-flux
+    /// convention shared with the SRP force/torque models): at exactly
+    /// `AU_KM` the irradiance is bit-exactly the 1-au solar constant,
+    /// and doubling a power-of-two sun range quarters the collected
+    /// power bit-exactly (every op is exact scaling by powers of two).
+    /// Omitting the `(AU_KM / d)^2` factor would make near and far
+    /// collections equal.
+    #[test]
+    fn solar_input_scales_inverse_square_with_sun_range() {
+        assert_eq!(
+            solar_irradiance_w_m2(AU_KM).to_bits(),
+            SOLAR_CONSTANT_W_M2.to_bits(),
+            "irradiance at 1 au is exactly the solar constant"
+        );
+
+        let array = sun_tracking_array(2.0, 0.5);
+        let sc_pos = [7000.0, 0.0, 0.0];
+        let sc_vel = [0.0, 7.5, 0.0];
+        let d = 134_217_728.0; // 2^27 km: sun-side, fully lit
+        let near = solar_input_w(
+            &array,
+            sc_pos,
+            sc_vel,
+            [7000.0 + d, 0.0, 0.0],
+            [0.0; 3],
+            6378.137,
+        );
+        let far = solar_input_w(
+            &array,
+            sc_pos,
+            sc_vel,
+            [7000.0 + 2.0 * d, 0.0, 0.0],
+            [0.0; 3],
+            6378.137,
+        );
+        assert!(near > 0.0 && far > 0.0, "both placements must be lit");
+        assert_eq!(
+            (4.0 * far).to_bits(),
+            near.to_bits(),
+            "doubling the sun range must quarter the power exactly"
+        );
+    }
+
+    /// (5b) BodyFixedLvlh incidence oracles: radial normal with a radial
+    /// sun gives incidence exactly 1.0; anti-radial gives exactly 0.0
+    /// (the max clamp); 45-degree geometry gives sqrt(2)/2 within 1e-15.
+    #[test]
+    fn solar_input_lvlh_incidence_oracles() {
+        let area = 2.0;
+        let eff = 0.25;
+        let sc_pos = [8192.0, 0.0, 0.0];
+        let sc_vel = [0.0, 7.5, 0.0];
+        let body = [0.0; 3];
+        let radius = 6378.137;
+        let d = 134_217_728.0;
+        let full = solar_irradiance_w_m2(d) * area * eff;
+
+        // Radial normal [1,0,0], sun exactly radial: incidence 1.0.
+        let radial = lvlh_array(area, eff, [1.0, 0.0, 0.0]);
+        let sun_radial = [8192.0 + d, 0.0, 0.0];
+        let got = solar_input_w(&radial, sc_pos, sc_vel, sun_radial, body, radius);
+        assert_eq!(got.to_bits(), full.to_bits());
+
+        // Anti-radial normal: incidence clamps to exactly 0.0.
+        let anti_radial = lvlh_array(area, eff, [-1.0, 0.0, 0.0]);
+        let got = solar_input_w(&anti_radial, sc_pos, sc_vel, sun_radial, body, radius);
+        assert_eq!(got, 0.0);
+
+        // 45-degree sun in the orbit plane: incidence sqrt(2)/2 within
+        // 1e-15 relative (the range is recomputed through the same
+        // sub3/norm3 ops the implementation runs).
+        let sun_45 = [8192.0 + 67_108_864.0, 67_108_864.0, 0.0];
+        let d_45 = norm3(sub3(sun_45, sc_pos));
+        let got = solar_input_w(&radial, sc_pos, sc_vel, sun_45, body, radius);
+        let expected = solar_irradiance_w_m2(d_45) * area * eff * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (got - expected).abs() <= 1e-15 * expected,
+            "45-degree incidence: got {got}, expected {expected}"
+        );
+    }
+
+    /// (5b') REGRESSION (LVLH frame-rotation DIRECTION — the frozen M4
+    /// RSW convention): a rotated orbit geometry whose RSW triad differs
+    /// from the identity — spacecraft on +y with velocity along -x, so
+    /// r_hat = +y, s_hat = -x, w_hat = +z, all axis-aligned and exact.
+    /// Each LVLH-axis array normal collects full power exactly when the
+    /// sun sits along ITS rotated inertial direction. An inverted
+    /// rotation (the transpose — inertial into LVLH instead of LVLH into
+    /// inertial) or swapped along-track/orbit-normal rows would clamp at
+    /// least one of these oracles to 0.0; the identity-triad fixtures of
+    /// (5b) cannot see either regression.
+    #[test]
+    fn solar_input_lvlh_rotation_direction_non_identity_triad() {
+        let area = 2.0;
+        let eff = 0.25;
+        // r along +y (power-of-two radius), v along -x: h = r x v is +z.
+        let sc_pos = [0.0, 8192.0, 0.0];
+        let sc_vel = [-7.5, 0.0, 0.0];
+        let body = [0.0; 3];
+        let radius = 6378.137;
+        let d = 134_217_728.0; // 2^27 km: sun_dir and range exact
+        let full = solar_irradiance_w_m2(d) * area * eff;
+
+        // Radial normal [1,0,0]_lvlh maps to +y inertial; sun on +y:
+        // incidence exactly 1.0. (The transposed rotation would map it
+        // to -x and clamp to 0.0.)
+        let radial = lvlh_array(area, eff, [1.0, 0.0, 0.0]);
+        let sun_y = [0.0, 8192.0 + d, 0.0];
+        let got = solar_input_w(&radial, sc_pos, sc_vel, sun_y, body, radius);
+        assert_eq!(
+            got.to_bits(),
+            full.to_bits(),
+            "radial normal must collect full power from a +y (radial) sun"
+        );
+
+        // The SAME radial array with the sun along +x — the radial
+        // direction of the identity-triad fixture — collects exactly
+        // 0.0: the triad here is genuinely not the identity.
+        let sun_x = [d, 8192.0, 0.0];
+        let got = solar_input_w(&radial, sc_pos, sc_vel, sun_x, body, radius);
+        assert_eq!(got, 0.0, "radial normal is orthogonal to a +x sun here");
+
+        // Along-track normal [0,1,0]_lvlh maps to -x inertial; sun on
+        // -x: incidence exactly 1.0. (Swapped s/w rows would map it to
+        // +z; the transpose to +x — both clamp to 0.0.)
+        let along_track = lvlh_array(area, eff, [0.0, 1.0, 0.0]);
+        let sun_neg_x = [-d, 8192.0, 0.0];
+        let got = solar_input_w(&along_track, sc_pos, sc_vel, sun_neg_x, body, radius);
+        assert_eq!(
+            got.to_bits(),
+            full.to_bits(),
+            "along-track normal must collect full power from a -x (along-track) sun"
+        );
+
+        // Orbit-normal [0,0,1]_lvlh maps to +z inertial; sun on +z:
+        // incidence exactly 1.0. (Swapped s/w rows would map it to -x
+        // and clamp to 0.0.)
+        let orbit_normal = lvlh_array(area, eff, [0.0, 0.0, 1.0]);
+        let sun_z = [0.0, 8192.0, d];
+        let got = solar_input_w(&orbit_normal, sc_pos, sc_vel, sun_z, body, radius);
+        assert_eq!(
+            got.to_bits(),
+            full.to_bits(),
+            "orbit-normal normal must collect full power from a +z (orbit-normal) sun"
+        );
+    }
+
+    /// (5c) Anti-sun shadow cylinder (perpendicular distance below the
+    /// body radius): exactly 0.0 W even for a sun-tracking array —
+    /// darkness enters only through the shadow factor.
+    #[test]
+    fn solar_input_in_shadow_cylinder_is_zero() {
+        let array = sun_tracking_array(2.5, 0.3);
+        let got = solar_input_w(
+            &array,
+            [-7000.0, 0.0, 0.0],
+            [0.0, 7.5, 0.0],
+            [1.5e8, 0.0, 0.0],
+            [0.0; 3],
+            6378.137,
+        );
+        assert_eq!(got, 0.0);
+    }
+
+    /// (5d) Fail-soft: a NaN in ANY input vector component or the radius
+    /// returns 0.0 W (never panics, never NaN).
+    #[test]
+    fn solar_input_nan_inputs_fail_soft_to_zero() {
+        for pointing in [
+            SolarArrayPointing::SunTracking,
+            SolarArrayPointing::BodyFixedLvlh {
+                normal_lvlh: [1.0, 0.0, 0.0],
+            },
+        ] {
+            let array = SolarArraySpec::new(2.5, 0.3, pointing).expect("array should build");
+            let good_pos = [7000.0, 0.0, 0.0];
+            let good_vel = [0.0, 7.5, 0.0];
+            let good_sun = [1.5e8, 0.0, 0.0];
+            let good_body = [0.0; 3];
+            for axis in 0..3 {
+                let mut pos = good_pos;
+                pos[axis] = f64::NAN;
+                assert_eq!(
+                    solar_input_w(&array, pos, good_vel, good_sun, good_body, 6378.137),
+                    0.0
+                );
+                let mut vel = good_vel;
+                vel[axis] = f64::NAN;
+                assert_eq!(
+                    solar_input_w(&array, good_pos, vel, good_sun, good_body, 6378.137),
+                    0.0
+                );
+                let mut sun = good_sun;
+                sun[axis] = f64::NAN;
+                assert_eq!(
+                    solar_input_w(&array, good_pos, good_vel, sun, good_body, 6378.137),
+                    0.0
+                );
+                let mut body = good_body;
+                body[axis] = f64::NAN;
+                assert_eq!(
+                    solar_input_w(&array, good_pos, good_vel, good_sun, body, 6378.137),
+                    0.0
+                );
+            }
+            assert_eq!(
+                solar_input_w(&array, good_pos, good_vel, good_sun, good_body, f64::NAN),
+                0.0
+            );
+        }
+    }
+
+    /// (5e) Degenerate geometry fails soft to 0.0 W: zero
+    /// spacecraft-to-sun range, zero orbit radius, and zero velocity
+    /// (degenerate angular momentum) for the LVLH pointing.
+    #[test]
+    fn solar_input_degenerate_geometry_is_zero() {
+        let tracking = sun_tracking_array(2.5, 0.3);
+        let lvlh = lvlh_array(2.5, 0.3, [1.0, 0.0, 0.0]);
+        let pos = [7000.0, 0.0, 0.0];
+        let vel = [0.0, 7.5, 0.0];
+        let sun = [1.5e8, 0.0, 0.0];
+
+        // Sun coincident with the spacecraft: degenerate range.
+        assert_eq!(
+            solar_input_w(&tracking, pos, vel, pos, [0.0; 3], 6378.137),
+            0.0
+        );
+        assert_eq!(solar_input_w(&lvlh, pos, vel, pos, [0.0; 3], 6378.137), 0.0);
+
+        // Spacecraft at the occulting body center: degenerate r_rel.
+        assert_eq!(solar_input_w(&lvlh, pos, vel, sun, pos, 6378.137), 0.0);
+
+        // Zero velocity: degenerate angular momentum for the LVLH triad.
+        assert_eq!(
+            solar_input_w(&lvlh, pos, [0.0; 3], sun, [0.0; 3], 6378.137),
+            0.0
+        );
+    }
+
+    /// Determinism: replaying identical inputs is bit-identical (no RNG
+    /// anywhere in power evaluation).
+    #[test]
+    fn power_math_is_bit_deterministic() {
+        let b = battery(123.456, 0.7, 0.9, 0.8);
+        let array = lvlh_array(3.3, 0.29, [0.0, 1.0, 0.0]);
+        let first = (
+            battery_delta_wh(&b, -77.7, 12.5),
+            battery_step_wh(&b, 60.0, -77.7, 12.5),
+            solar_input_w(
+                &array,
+                [7000.0, 100.0, -300.0],
+                [0.1, 7.4, 0.3],
+                [1.4e8, 2.0e7, -5.0e6],
+                [0.0; 3],
+                6378.137,
+            ),
+        );
+        let second = (
+            battery_delta_wh(&b, -77.7, 12.5),
+            battery_step_wh(&b, 60.0, -77.7, 12.5),
+            solar_input_w(
+                &array,
+                [7000.0, 100.0, -300.0],
+                [0.1, 7.4, 0.3],
+                [1.4e8, 2.0e7, -5.0e6],
+                [0.0; 3],
+                6378.137,
+            ),
+        );
+        assert_eq!(first.0.to_bits(), second.0.to_bits());
+        assert_eq!(first.1.to_bits(), second.1.to_bits());
+        assert_eq!(first.2.to_bits(), second.2.to_bits());
+    }
+}

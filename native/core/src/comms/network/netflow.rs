@@ -61,7 +61,8 @@
 //!    gate OFF AND `would_be_tx_load_w > 0` AND the node had
 //!    forwardable bits for some destination
 //!    (`transmit_gate_allows` / `battery_step_wh` come from
-//!    `comms/simulation/power.rs` — NEVER reimplemented).
+//!    `power/energy.rs`, the P0 energy-math home — NEVER
+//!    reimplemented).
 //!
 //! FROZEN N3 conventions restated: INTEGER BITS; `bits_per_step`
 //! (`comms/network/channel.rs`) is the SINGLE rounding point (per-step
@@ -414,7 +415,7 @@ struct NodePowerState<'a> {
 /// these float ops — the bit-identical N3 regression invariant).
 ///
 /// The hooks reuse `transmit_gate_allows` / `battery_step_wh` from the
-/// C7 home `comms/simulation/power.rs` VERBATIM — this layer adds only
+/// C7 math's P0 home `power/energy.rs` VERBATIM — this layer adds only
 /// the per-node/per-edge bookkeeping (the frozen convention).
 struct PowerMarchState<'a> {
     /// One state per powered node, parallel to the power input's

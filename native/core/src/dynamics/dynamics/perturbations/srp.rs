@@ -32,9 +32,13 @@ pub struct SolarRadiationPressure {
 /// In km units: 4.56e-6 * 1e-3 = 4.56e-9 kg/(km*s^2).
 const P_SR_KM: f64 = 4.56e-9;
 
-/// Astronomical unit in km; shared with the SRP torque model
-/// (`dynamics/attitude/torques/srp.rs`).
-pub(crate) const AU_KM: f64 = 1.495978707e8;
+// Astronomical unit in km; shared with the SRP torque model
+// (`dynamics/attitude/torques/srp.rs`) and the power sun-flux math
+// (`power/energy.rs`). Re-exported from the neutral single home
+// `environment::AU_KM` (re-homed in power P0 so `power/` never imports
+// `dynamics/`); every pre-existing
+// `dynamics::dynamics::perturbations::srp::AU_KM` path keeps compiling.
+pub(crate) use crate::environment::AU_KM;
 
 pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
