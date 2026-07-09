@@ -329,20 +329,30 @@ impl SpacecraftComponentBlueprint for AdcsComponentConfig {
         &self,
         shift_s: f64,
     ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
-        // Time-axis normalization: guidance mode activation times ride the
-        // simulation clock axis (`ModeTimeline::active_index_at` is queried
-        // with kernel tick times) and shift with it. Cadence (`control_dt_s`,
-        // `tick_count`) and every other field are axis-free and unchanged.
-        let entries = self
+        // Time-axis normalization: absolute-axis guidance starts
+        // (`epoch + offset`) rebase with an absolute `t_eval`; relative-axis
+        // starts (the common Python/CLI form: `0`, `100`, …) pass through so
+        // they still fire on the rebased clock. Cadence (`control_dt_s`,
+        // `tick_count`) is axis-free and unchanged.
+        use crate::dynamics::propagation::time_axis::rebase_time_if_absolute;
+        let entries: Vec<ModeTimelineEntry> = self
             .config
             .guidance
             .entries()
             .iter()
             .map(|entry| ModeTimelineEntry {
-                start_s: entry.start_s - shift_s,
+                start_s: rebase_time_if_absolute(entry.start_s, shift_s),
                 mode: entry.mode.clone(),
             })
             .collect();
+        // No absolute-axis starts → nothing changed; keep the existing Arc.
+        if entries
+            .iter()
+            .zip(self.config.guidance.entries())
+            .all(|(rebased, original)| rebased.start_s == original.start_s)
+        {
+            return Ok(None);
+        }
         let mut config = self.config.clone();
         config.guidance = ModeTimeline::new(entries)?;
         Ok(Some(
@@ -637,11 +647,11 @@ mod tests {
         }
     }
 
-    /// FROZEN time-axis normalization (propagation/time_axis.rs): guidance
-    /// mode activation times ride the simulation clock axis and rebase with
-    /// it; the cadence (dt, tick count) is a delta and stays unchanged.
+    /// FROZEN time-axis normalization (propagation/time_axis.rs): absolute-
+    /// axis guidance starts (`epoch + offset`) rebase with an absolute
+    /// `t_eval`; relative-axis starts pass through. Cadence is unchanged.
     #[test]
-    fn rebased_adcs_blueprint_shifts_guidance_timeline_starts_only() {
+    fn rebased_adcs_blueprint_shifts_absolute_guidance_starts_only() {
         let epoch = 8.0e8;
         let mut absolute_config = config();
         absolute_config.guidance = ModeTimeline::new(vec![
@@ -664,7 +674,7 @@ mod tests {
         let rebased = component
             .rebased_by_s(epoch)
             .expect("uniform shift preserves timeline validity")
-            .expect("ADCS blueprints carry clock-anchored guidance starts");
+            .expect("absolute-axis ADCS guidance starts must rebase");
         let rebased = rebased
             .downcast_ref::<AdcsComponentConfig>()
             .expect("rebased blueprint keeps its concrete type");
@@ -679,6 +689,39 @@ mod tests {
         assert_eq!(starts, vec![0.0, 5.0]);
         assert_eq!(rebased.config.control_dt_s, 1.0);
         assert_eq!(rebased.config.tick_count, 10);
+    }
+
+    /// Relative-axis guidance starts (the common Python/CLI form) must NOT
+    /// shift when `t_eval` alone was absolute — otherwise a mode switch at
+    /// relative `t=5 s` becomes `5 - epoch` and never activates.
+    #[test]
+    fn rebased_adcs_blueprint_leaves_relative_guidance_starts_unchanged() {
+        let epoch = 8.0e8;
+        let mut relative_config = config();
+        relative_config.guidance = ModeTimeline::new(vec![
+            ModeTimelineEntry {
+                start_s: 0.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            },
+            ModeTimelineEntry {
+                start_s: 5.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            },
+        ])
+        .expect("timeline builds");
+        let component = AdcsComponentConfig::from_spacecraft(relative_config);
+
+        let rebased = component
+            .rebased_by_s(epoch)
+            .expect("relative-axis starts are a no-op rebase");
+        assert!(
+            rebased.is_none(),
+            "relative-axis ADCS guidance must not be rewritten"
+        );
     }
 
     #[test]

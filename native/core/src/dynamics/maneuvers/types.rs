@@ -420,15 +420,16 @@ impl ManeuverPlan {
         Ok(body_ids)
     }
 
-    /// Copy of this plan with every fixed time-axis reference shifted by
-    /// `-shift_s`: burn trigger epochs and event-trigger search windows.
-    /// Durations and post-event offsets are time DELTAS and stay unchanged.
+    /// Copy of this plan with absolute-axis fixed times shifted by `-shift_s`:
+    /// burn trigger epochs and event-trigger search windows that ride the
+    /// absolute `et` axis. Durations and post-event offsets are time DELTAS
+    /// and stay unchanged. Relative-axis times (O(mission span)) pass through
+    /// — see [`crate::dynamics::propagation::time_axis::is_absolute_axis_time`].
     ///
     /// Part of the FROZEN input time-axis normalization
-    /// (`dynamics/propagation/time_axis.rs`): plans attached to an
-    /// absolute-axis request ride the same axis as its `t_eval` and must be
-    /// rebased by the same shift. A uniform shift preserves command ordering,
-    /// so a validated plan stays valid.
+    /// (`dynamics/propagation/time_axis.rs`): when `t_eval` was absolute,
+    /// only co-absolute plan times rebase with it. A selective shift preserves
+    /// command ordering for realistic inputs, so a validated plan stays valid.
     pub(crate) fn rebased_by_s(&self, shift_s: f64) -> Self {
         Self {
             commands: self
@@ -441,15 +442,20 @@ impl ManeuverPlan {
 }
 
 impl BurnTrigger {
-    /// Time-axis rebase: fixed epochs and event search windows shift by
-    /// `-shift_s`; the post-detection `offset` is a delta and is unchanged.
+    /// Time-axis rebase: absolute-axis fixed epochs and event search windows
+    /// shift by `-shift_s`; relative-axis times and the post-detection
+    /// `offset` (a delta) are unchanged.
     fn rebased_by_s(&self, shift_s: f64) -> Self {
+        use crate::dynamics::propagation::time_axis::rebase_time_if_absolute;
         match self {
-            Self::Epoch(epoch) => Self::Epoch(epoch - shift_s),
+            Self::Epoch(epoch) => Self::Epoch(rebase_time_if_absolute(*epoch, shift_s)),
             Self::Event(trigger) => Self::Event(EventTrigger {
-                window: trigger
-                    .window
-                    .map(|[t_min, t_max]| [t_min - shift_s, t_max - shift_s]),
+                window: trigger.window.map(|[t_min, t_max]| {
+                    [
+                        rebase_time_if_absolute(t_min, shift_s),
+                        rebase_time_if_absolute(t_max, shift_s),
+                    ]
+                }),
                 ..trigger.clone()
             }),
         }

@@ -267,20 +267,23 @@ impl ZohCommandSchedule {
         &self.tick_times_s
     }
 
-    /// Copy of this schedule with every tick time shifted by `-shift_s`.
+    /// Copy of this schedule with absolute-axis tick times shifted by
+    /// `-shift_s`. Relative-axis ticks (O(mission span)) pass through — see
+    /// [`crate::dynamics::propagation::time_axis::is_absolute_axis_time`].
     ///
     /// Part of the FROZEN input time-axis normalization
-    /// (`dynamics/propagation/time_axis.rs`): a ZOH schedule attached to an
-    /// absolute-axis request rides the same axis as its `t_eval` and must be
-    /// rebased by the same shift. A uniform shift preserves finiteness and
-    /// strict ordering, so a validated schedule stays valid; like `clone`,
-    /// the transient per-segment hold is deliberately NOT inherited.
+    /// (`dynamics/propagation/time_axis.rs`): when `t_eval` was absolute, only
+    /// co-absolute schedule ticks rebase with it. A selective shift preserves
+    /// finiteness and strict ordering for realistic inputs, so a validated
+    /// schedule stays valid; like `clone`, the transient per-segment hold is
+    /// deliberately NOT inherited.
     pub(crate) fn rebased_by_s(&self, shift_s: f64) -> Self {
+        use crate::dynamics::propagation::time_axis::rebase_time_if_absolute;
         Self {
             tick_times_s: self
                 .tick_times_s
                 .iter()
-                .map(|tick_time_s| tick_time_s - shift_s)
+                .map(|tick_time_s| rebase_time_if_absolute(*tick_time_s, shift_s))
                 .collect(),
             commands: self.commands.clone(),
             segment_hold_start_bits: AtomicU64::new(f64::NAN.to_bits()),

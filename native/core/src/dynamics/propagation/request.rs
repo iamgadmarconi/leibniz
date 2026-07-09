@@ -736,10 +736,10 @@ impl PropagationRequest {
     /// `dynamics/propagation/time_axis.rs`).
     ///
     /// When the requested `t_eval` rides the ABSOLUTE `et` axis (its first
-    /// sample equals the non-zero scenario epoch), rebase every time-carrying
-    /// input onto the epoch-RELATIVE axis by subtracting the epoch: the
-    /// output grid, the maneuver plan's fixed epochs/event windows, and any
-    /// ZOH attitude command schedule. Downstream the engine then runs on ONE
+    /// sample equals the non-zero scenario epoch), rebase the output grid
+    /// onto the epoch-RELATIVE axis and selectively rebase co-absolute
+    /// payload times (maneuver epochs/event windows, ZOH ticks). Relative-
+    /// axis payloads pass through. Downstream the engine then runs on ONE
     /// axis: environment providers anchor absolute lookups as `epoch + t`,
     /// and the emitted trajectory satisfies the frozen convention
     /// (`metadata.epoch_et` set, `times` epoch-relative).
@@ -1720,6 +1720,31 @@ mod tests {
         let epoch = 8.0e8;
         let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
             epoch + 30.0,
+            [1.0e-3, 0.0, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let request = anchored_request(epoch, vec![epoch, epoch + 30.0, epoch + 60.0], plan);
+
+        let validated = Validatable::validate(request).expect("request should validate");
+
+        assert_eq!(validated.t_eval(), &[0.0, 30.0, 60.0]);
+        let burn_epoch = validated
+            .maneuver_plan()
+            .impulsive_burns()
+            .next()
+            .expect("plan should keep its burn")
+            .epoch()
+            .expect("burn should keep a fixed epoch");
+        assert_eq!(burn_epoch, 30.0);
+    }
+
+    /// Relative-axis burn epochs survive an absolute `t_eval` rebase.
+    #[test]
+    fn absolute_t_eval_leaves_relative_maneuver_epochs_unchanged() {
+        let epoch = 8.0e8;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            30.0,
             [1.0e-3, 0.0, 0.0],
         ))])
         .expect("plan should validate")

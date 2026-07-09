@@ -601,8 +601,12 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
             .at(access_path));
         }
         if let Some([start_s, end_s]) = access.time_span_s {
-            let sim_start_s = t_start_s;
-            let sim_end_s = t_start_s + adcs.tick_count as f64 * adcs.control_dt_s;
+            // Access spans ride the RELATIVE simulation axis (telemetry
+            // times are `0 ..= tick_count * dt` after the kernel's epoch-
+            // relative clock). `t_start_s` is only the scenario epoch
+            // anchor, not the access-axis origin.
+            let sim_start_s = 0.0;
+            let sim_end_s = adcs.tick_count as f64 * adcs.control_dt_s;
             if !start_s.is_finite() || !end_s.is_finite() || start_s >= end_s {
                 return Err(CliError::validation(format!(
                     "the access metric time_span_s must be finite and strictly \
@@ -613,9 +617,8 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
             if start_s < sim_start_s || end_s > sim_end_s {
                 return Err(CliError::validation(format!(
                     "the access metric time_span_s [{start_s}, {end_s}] must \
-                     lie within the simulation span [{sim_start_s}, \
-                     {sim_end_s}] (t_start_s to t_start_s + tick_count * \
-                     control_dt_s)",
+                     lie within the relative simulation span [{sim_start_s}, \
+                     {sim_end_s}] (0 to tick_count * control_dt_s)",
                 ))
                 .at(access_path));
             }

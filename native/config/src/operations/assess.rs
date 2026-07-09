@@ -114,6 +114,14 @@ fn build_assessed_object(
 /// truth-segment integrator lowered from `/spec/simulate/integrator` (K5: the
 /// truth integrator is a lane/simulation property, not an FSW run control —
 /// omitted specs get the frozen DOP853 default from `dto/assess.rs`).
+///
+/// The embedded scenario anchors its epoch at `t_start_s`, but the kernel
+/// clock and ADCS guidance timeline both ride the epoch-RELATIVE axis
+/// (guidance starts are authored as `0`, `100`, …). Feed a relative
+/// `t_eval = [0, span]` so the FROZEN input time-axis normalization is a
+/// no-op and relative guidance starts stay on the clock — an absolute
+/// `[t_start, t_end]` grid would still leave relative guidance intact after
+/// the selective rebase, but the relative form is the op's native axis.
 fn run_embedded_adcs_component(
     object: SimulatedSpacecraft,
     t_start_s: f64,
@@ -121,8 +129,9 @@ fn run_embedded_adcs_component(
     integrator: IntegratorConfig,
     ctx: Context<'_>,
 ) -> LeibnizResult<AocsComponentRunResponse> {
+    let span_s = t_end_s - t_start_s;
     let options = PropagationOptions::new(
-        vec![t_start_s, t_end_s],
+        vec![0.0, span_s],
         integrator,
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),

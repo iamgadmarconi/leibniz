@@ -1384,12 +1384,49 @@ mod tests {
     /// FROZEN time-axis normalization at the unified-kernel boundary: a
     /// `t_eval` riding the ABSOLUTE `et` axis (first sample == the non-zero
     /// scenario epoch) is rebased onto the epoch-relative axis, together
-    /// with lane maneuver-plan epochs, BEFORE the clock plan is compiled.
+    /// with ABSOLUTE-axis lane maneuver-plan epochs, BEFORE the clock plan
+    /// is compiled.
     #[test]
     fn absolute_axis_simulation_spec_is_rebased_at_the_boundary() {
         let epoch = 8.0e8;
         let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
             epoch + 30.0,
+            [0.0, 0.001, 0.0],
+        ))])
+        .expect("maneuver plan should validate")
+        .into_inner();
+        let spec = SimulationSpec::new(
+            anchored_two_body_scenario(epoch),
+            vec![anchored_spacecraft("sat-1", epoch, plan)],
+            anchored_options(vec![epoch, epoch + 30.0, epoch + 60.0]),
+        )
+        .expect("simulation spec should validate");
+
+        assert_eq!(spec.options().t_eval, vec![0.0, 30.0, 60.0]);
+        let config = spec.spacecraft()[0].components()[0]
+            .blueprint()
+            .downcast_ref::<TrajectoryComponentConfig>()
+            .expect("trajectory blueprint should downcast");
+        let burn_epoch = config
+            .maneuver_plan()
+            .impulsive_burns()
+            .next()
+            .expect("plan should keep its burn")
+            .epoch()
+            .expect("burn should keep a fixed epoch");
+        assert_eq!(burn_epoch, 30.0);
+    }
+
+    /// Relative-axis maneuver epochs must survive an absolute `t_eval`
+    /// rebase unchanged. The common Python/CLI form schedules burns at
+    /// relative `t=30 s` while requesting `time_span=(epoch, epoch+span)`;
+    /// blindly subtracting the epoch would move the burn to `30 - epoch`
+    /// and it would never fire on the rebased clock.
+    #[test]
+    fn absolute_t_eval_leaves_relative_maneuver_epochs_unchanged() {
+        let epoch = 8.0e8;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            30.0,
             [0.0, 0.001, 0.0],
         ))])
         .expect("maneuver plan should validate")
