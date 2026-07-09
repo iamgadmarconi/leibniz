@@ -199,6 +199,11 @@ fn build_transfer_scenario<'a>(
         scenario_body_ids.push(central_body_id.clone());
     }
 
+    // Frame-audit note: transfer scenarios deliberately ride ECLIPJ2000 (the
+    // heliocentric transfer-design convention). Environment providers are
+    // sampled in the scenario frame, and every state the transfer surface
+    // emits is explicitly tagged ECLIPJ2000, so the pipeline stays
+    // frame-consistent end to end.
     ScenarioSpec::new(
         DynamicsSpec::TwoBody,
         "ECLIPJ2000",

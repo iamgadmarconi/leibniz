@@ -69,6 +69,10 @@ pub struct KeplerianElementsSource {
 
 impl KeplerianElementsSource {
     /// Frame the propagated state is expressed in.
+    ///
+    /// Frame-audit note: ECLIPJ2000 is correct — SBDB/MPC small-body elements
+    /// are published in ecliptic J2000, and `element_offsets_and_anchor`
+    /// rotates the propagated state into whatever frame the caller requests.
     pub const NATIVE_FRAME: &'static str = "ECLIPJ2000";
 
     /// State `[x, y, z, vx, vy, vz]` (km, km/s) relative to the center body

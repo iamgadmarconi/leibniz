@@ -199,6 +199,11 @@ impl CelestialBody {
     /// Computes the ECLIPJ2000 → IAU body-fixed rotation via SPICE and
     /// extracts the principal spin angle.  Returns `None` if this body has
     /// no PCK/frame coverage.
+    ///
+    /// Frame-audit note: ECLIPJ2000 here is a deliberate visualization
+    /// convention (the viz scene is ecliptic-based), not part of the
+    /// propagation path; consumers only need the angle to be self-consistent
+    /// across calls.
     pub fn spin_angle_at(&self, epoch_et: f64, ctx: &Context<'_>) -> Option<f64> {
         let frame = format!("IAU_{}", self.name.to_uppercase());
         let spice = ctx.spice();
@@ -642,6 +647,12 @@ impl BodyRegistry {
     /// Build a [`FrameBundle`] by querying SPICE for body states at the given
     /// epochs.  Each body's state is retrieved relative to the Sun in
     /// ECLIPJ2000, matching the convention used by the frame-transform engine.
+    ///
+    /// Frame-audit note: ECLIPJ2000 is correct here — the batch frame-bundle
+    /// pipeline (display/analysis engines under `environment::frames`)
+    /// defines its inertial convention as sun-relative ECLIPJ2000 and all
+    /// bundle consumers share it. Propagation does not use this path; it
+    /// samples providers in the scenario frame instead.
     pub(crate) fn build_frame_bundle(
         &self,
         names: &[&str],

@@ -167,7 +167,11 @@ pub(crate) fn body_fixed_rotations<'a>(
         return None;
     }
 
-    // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
+    // ECLIPJ2000 → body-fixed rotations via rotation_between_batch.
+    // Frame-audit note: correct — this helper serves the FrameBundle batch
+    // pipeline whose documented contract is ECLIPJ2000 input states (see
+    // `BodyRegistry::build_frame_bundle`); the bundle's sun-relative
+    // ECLIPJ2000 reference positions and these rotations are consistent.
     let source_axes = crate::environment::frames::frame::FrameAxes::Inertial(
         crate::environment::frames::frame::InertialAxes::EclipJ2000,
     );

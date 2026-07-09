@@ -103,6 +103,11 @@ fn compute_sample_times(
 /// gravitational parameters automatically via the body registry.
 ///
 /// The `body_names` are resolved via case-insensitive lookup in the registry.
+///
+/// `frame` is the SPICE name of the inertial frame the positions are sampled
+/// in. It must match the frame the propagated state rides in (the scenario
+/// frame — `J2000` for mission scenarios), otherwise third-body accelerations
+/// are tilted by the inter-frame rotation.
 pub fn build_nbody_ephemeris_from_registry(
     body_names: &[&str],
     central_body: &str,
@@ -112,6 +117,7 @@ pub fn build_nbody_ephemeris_from_registry(
     min_samples: usize,
     max_samples: usize,
     samples_per_day: f64,
+    frame: &str,
     ctx: &Context<'_>,
 ) -> LeibnizResult<NBodyEphemerisData> {
     let registry = ctx.bodies();
@@ -163,7 +169,7 @@ pub fn build_nbody_ephemeris_from_registry(
         if body.key == central_body.key {
             all_positions_flat.extend(std::iter::repeat_n(0.0, n_samples * 3));
         } else {
-            let states = body.states_at(&sample_times_abs, central_body, "ECLIPJ2000", ctx)?;
+            let states = body.states_at(&sample_times_abs, central_body, frame, ctx)?;
             for st in &states {
                 all_positions_flat.push(st[0]);
                 all_positions_flat.push(st[1]);
@@ -400,6 +406,7 @@ mod tests {
             1,
             1,
             1.0,
+            "J2000",
             &ctx,
         )
         .expect("n-body ephemeris should build");

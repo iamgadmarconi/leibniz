@@ -15,6 +15,9 @@ use crate::{
 };
 
 fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
+    // Frame-audit note: correct — MGA optimization runs in the heliocentric
+    // ECLIPJ2000 transfer convention and the emitted states are explicitly
+    // tagged with that frame.
     SpacecraftState::translational(
         TimeTag::EphemerisTime(epoch_et),
         FrameSpec::physical("ECLIPJ2000"),

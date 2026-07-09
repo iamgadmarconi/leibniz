@@ -71,12 +71,27 @@ impl CoverageService {
             .metadata()
             .epoch_et
             .unwrap_or(scenario_epoch);
+        // The grid pipeline (access::compute_coverage_grid) works in J2000,
+        // while environment providers are sampled in the scenario's inertial
+        // frame. When those differ, provider offsets must be rotated into
+        // J2000 before being combined with the J2000-normalized trajectory.
+        let scenario_axes = scenario_inertial_axes(request.scenario.as_ref())?;
+        let provider_to_j2000 = if scenario_axes.spice_name() == "J2000" {
+            None
+        } else {
+            // Both frames are inertial, so the rotation is time-independent.
+            Some(
+                ctx.spice()
+                    .pxform(scenario_axes.spice_name(), "J2000", scenario_epoch)?,
+            )
+        };
         let normalized_trajectory = reference_body_centered_j2000_trajectory(
             &request.trajectory,
             reference_body.as_str(),
             &environment,
             scenario_epoch,
             trajectory_epoch,
+            provider_to_j2000.as_ref(),
             &ctx,
         )?;
         let assets: Vec<(Box<dyn StateProvider>, _)> =
@@ -116,13 +131,15 @@ impl CoverageService {
             .ok_or_else(|| {
                 LeibnizError::validation("coverage ground track requires a reference body")
             })?;
+        // The resolved environment samples body vectors and rotations in the
+        // scenario's inertial frame, so normalize the trajectory to those
+        // same axes before mixing it with provider outputs.
+        let scenario_axes = scenario_inertial_axes(request.scenario.as_ref())?;
         let normalized_trajectory = match &request.trajectory.frame().axes {
-            FrameAxes::Inertial(InertialAxes::EclipJ2000) => None,
-            FrameAxes::Inertial(_) => Some(
-                request
-                    .trajectory
-                    .to_inertial_axes(InertialAxes::EclipJ2000, &ctx)?,
-            ),
+            FrameAxes::Inertial(axes) if axes.spice_name() == scenario_axes.spice_name() => None,
+            FrameAxes::Inertial(_) => {
+                Some(request.trajectory.to_inertial_axes(scenario_axes, &ctx)?)
+            }
             _ => {
                 return Err(LeibnizError::validation(
                     "coverage ground track requires an inertial trajectory frame",
@@ -155,6 +172,7 @@ impl CoverageService {
             &environment,
             scenario_epoch,
             trajectory_epoch,
+            scenario_axes,
         )?;
 
         GroundTrackService::from_body_fixed(Some(&body_fixed_states))
@@ -214,6 +232,7 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
     environment: &E,
     scenario_epoch: f64,
     trajectory_epoch: f64,
+    provider_to_j2000: Option<&[[f64; 3]; 3]>,
     ctx: &Context<'_>,
 ) -> LeibnizResult<Trajectory> {
     let origin = classify_trajectory_origin(trajectory, reference_body)?;
@@ -268,6 +287,7 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
             reference_body,
             subtract_reference,
             sample_time,
+            provider_to_j2000,
             &mut normalized,
         )?;
 
@@ -314,14 +334,23 @@ fn reference_body_is_environment_origin<E: BodyQuery + ?Sized>(
 /// shared by the coverage-grid path (6-component state) and the ground-track
 /// path (3-component position), so the offset numerics cannot diverge
 /// between them.
+///
+/// Provider states are sampled in the scenario's inertial frame. When the
+/// caller's working axes differ (the coverage-grid path works in J2000),
+/// `offset_rotation` rotates the accumulated offset into the working axes
+/// before it is applied; pass `None` when the caller already works in the
+/// scenario frame.
 fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
     environment: &E,
     origin_body: Option<&str>,
     reference_body: &str,
     subtract_reference: bool,
     sample_time: f64,
+    offset_rotation: Option<&[[f64; 3]; 3]>,
     components: &mut [f64; N],
 ) -> LeibnizResult<()> {
+    let mut offset = [0.0_f64; 6];
+
     if let Some(origin_body) = origin_body {
         let origin_provider = environment
             .body_provider_by_name(origin_body)
@@ -331,8 +360,8 @@ fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
                 ))
             })?;
         let origin_state = origin_provider.state_at(sample_time);
-        for (component, origin_value) in components.iter_mut().zip(origin_state) {
-            *component += origin_value;
+        for (slot, origin_value) in offset.iter_mut().zip(origin_state) {
+            *slot += origin_value;
         }
     }
 
@@ -345,12 +374,53 @@ fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
                 ))
             })?;
         let reference_state = reference_provider.state_at(sample_time);
-        for (component, reference_value) in components.iter_mut().zip(reference_state) {
-            *component -= reference_value;
+        for (slot, reference_value) in offset.iter_mut().zip(reference_state) {
+            *slot -= reference_value;
         }
     }
 
+    if let Some(rotation) = offset_rotation {
+        let rotate = |v: [f64; 3]| {
+            [
+                rotation[0][0] * v[0] + rotation[0][1] * v[1] + rotation[0][2] * v[2],
+                rotation[1][0] * v[0] + rotation[1][1] * v[1] + rotation[1][2] * v[2],
+                rotation[2][0] * v[0] + rotation[2][1] * v[1] + rotation[2][2] * v[2],
+            ]
+        };
+        let position = rotate([offset[0], offset[1], offset[2]]);
+        let velocity = rotate([offset[3], offset[4], offset[5]]);
+        offset = [
+            position[0],
+            position[1],
+            position[2],
+            velocity[0],
+            velocity[1],
+            velocity[2],
+        ];
+    }
+
+    for (component, offset_value) in components.iter_mut().zip(offset) {
+        *component += offset_value;
+    }
+
     Ok(())
+}
+
+/// Inertial axes of the scenario frame.
+///
+/// Resolved-environment body vectors and rotations are sampled in the
+/// scenario's inertial frame, so coverage arithmetic that mixes trajectory
+/// states with provider outputs must know those axes.
+fn scenario_inertial_axes(
+    scenario: &crate::mission::scenario::ScenarioSpec,
+) -> LeibnizResult<InertialAxes> {
+    match FrameAxes::from_spice_name(scenario.frame()) {
+        Ok(FrameAxes::Inertial(axes)) => Ok(axes),
+        _ => Err(LeibnizError::validation(format!(
+            "coverage requires an inertial scenario frame (e.g. J2000), got '{}'",
+            scenario.frame()
+        ))),
+    }
 }
 
 fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
@@ -387,13 +457,18 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
     environment: &E,
     scenario_epoch: f64,
     trajectory_epoch: f64,
+    scenario_axes: InertialAxes,
 ) -> LeibnizResult<Vec<Vec<f64>>> {
-    if !matches!(
+    // Provider vectors and rotations are sampled in the scenario frame; the
+    // trajectory must ride the same axes for the offset/rotation arithmetic
+    // below to be frame-consistent.
+    let axes_match = matches!(
         &trajectory.frame().axes,
-        FrameAxes::Inertial(InertialAxes::EclipJ2000)
-    ) {
+        FrameAxes::Inertial(axes) if axes.spice_name() == scenario_axes.spice_name()
+    );
+    if !axes_match {
         return Err(LeibnizError::validation(
-            "coverage ground track requires ECLIPJ2000 inertial trajectory axes after service normalization",
+            "coverage ground track requires scenario-frame inertial trajectory axes after service normalization",
         ));
     }
 
@@ -436,12 +511,15 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
             let (position, _) = state.translational_components()?;
             let mut inertial_position = [position[0], position[1], position[2]];
 
+            // No offset rotation: the trajectory has been normalized to the
+            // scenario frame, matching the provider sampling axes.
             apply_reference_body_offset(
                 environment,
                 reference_origin,
                 reference_body,
                 subtract_reference,
                 sample_time,
+                None,
                 &mut inertial_position,
             )?;
 
@@ -1068,9 +1146,23 @@ mod tests {
 
     #[test]
     fn coverage_service_normalizes_inertial_axes_before_body_fixed_projection() {
+        // The trajectory rides J2000 while the scenario frame is ECLIPJ2000:
+        // the service must normalize the trajectory to the SCENARIO frame
+        // (the axes environment providers are sampled in) before the
+        // body-fixed projection. The mock rotates +90 deg about X, so the
+        // y-axis point lands on the z-axis (latitude 90 deg).
         let ctx = tilted_axes_context();
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "ECLIPJ2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body("earth"), body("moon"), body("sun")],
+            Vec::new(),
+        )
+        .expect("scenario should build");
         let request = GroundTrackRequest {
-            scenario: two_body_scenario(),
+            scenario,
             trajectory: y_axis_trajectory(),
             reference_body: None,
         };
@@ -1082,6 +1174,31 @@ mod tests {
         assert!(
             (track.sc_lat[0] - 90.0).abs() < 1.0e-6,
             "expected rotated ecliptic latitude, got {}",
+            track.sc_lat[0]
+        );
+    }
+
+    #[test]
+    fn coverage_service_does_not_tilt_j2000_trajectories_in_j2000_scenarios() {
+        // Frame-consistency regression: with a J2000 scenario and a J2000
+        // trajectory no inertial normalization may occur — the historical
+        // bug rotated every ground track into ECLIPJ2000 (a 23.44 deg
+        // latitude error for real kernels). The mock body-fixed rotation is
+        // the identity, so the y-axis point must stay on the equator.
+        let ctx = tilted_axes_context();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: y_axis_trajectory(),
+            reference_body: None,
+        };
+
+        let track = CoverageService::ground_track(&request, ctx)
+            .expect("ground track should compute without axis normalization");
+
+        assert_eq!(track.sc_lat.len(), 2);
+        assert!(
+            track.sc_lat[0].abs() < 1.0e-6,
+            "expected untilted equatorial latitude, got {}",
             track.sc_lat[0]
         );
     }
