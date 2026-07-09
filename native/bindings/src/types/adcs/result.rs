@@ -13,7 +13,7 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; rotational SI units (rad, rad/s, N*m, N*m*s).
 
-use native_core::adcs::{AocsComponentRunResponse, SensorTelemetryData};
+use native_core::adcs::{AocsComponentRunResponse, SensorTelemetry, SensorTelemetryData};
 use numpy::{PyArray1, PyArray2};
 use pyo3::{
     exceptions::PyValueError,
@@ -76,6 +76,53 @@ fn wheel_channel<'py>(
     PyArray2::from_vec2(py, &rows)
         .map(Some)
         .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Shape raw per-sensor measurement channels into the frozen Python list
+/// of dicts (one per configured sensor: `id`, `kind`, `times_s`, `valid`
+/// NumPy arrays, plus exactly the kind-specific measurement arrays).
+///
+/// SHARED between `PyAdcsResult::sensors` and `PyRpoResult::sensors` so
+/// the RPO chaser's raw sensor telemetry surfaces with the IDENTICAL
+/// dict/NumPy shape by construction.
+pub(crate) fn sensor_channels_to_pylist<'py>(
+    py: Python<'py>,
+    sensors: &[SensorTelemetry],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for sensor in sensors {
+        let entry = PyDict::new(py);
+        entry.set_item("id", &sensor.id)?;
+        entry.set_item("kind", sensor.kind.as_str())?;
+        entry.set_item("times_s", PyArray1::from_vec(py, sensor.times_s.clone()))?;
+        entry.set_item("valid", PyArray1::from_vec(py, sensor.valid.clone()))?;
+        match &sensor.data {
+            SensorTelemetryData::Gyro { omega_meas_b_rad_s } => {
+                entry.set_item(
+                    "omega_meas_b_rad_s",
+                    rows_to_pyarray2(py, omega_meas_b_rad_s)?,
+                )?;
+            }
+            SensorTelemetryData::StarTracker { q_meas_bi } => {
+                entry.set_item("q_meas_bi", rows_to_pyarray2(py, q_meas_bi)?)?;
+            }
+            SensorTelemetryData::Magnetometer { b_meas_b_t } => {
+                entry.set_item("b_meas_b_t", rows_to_pyarray2(py, b_meas_b_t)?)?;
+            }
+            SensorTelemetryData::SunSensor { sun_meas_b } => {
+                entry.set_item("sun_meas_b", rows_to_pyarray2(py, sun_meas_b)?)?;
+            }
+            SensorTelemetryData::Orbit {
+                r_meas_i_km,
+                v_meas_i_km_s,
+            } => {
+                entry.set_item("r_meas_i_km", rows_to_pyarray2(py, r_meas_i_km)?)?;
+                entry.set_item("v_meas_i_km_s", rows_to_pyarray2(py, v_meas_i_km_s)?)?;
+            }
+        }
+        list.append(entry)?;
+    }
+    Ok(list)
 }
 
 /// Closed-loop AOCS component result carried by unified simulation
@@ -167,40 +214,7 @@ impl PyAdcsResult {
     /// km/s). Empty list = no sensors configured.
     #[getter]
     fn sensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let list = PyList::empty(py);
-        for sensor in &self.inner.sensors {
-            let entry = PyDict::new(py);
-            entry.set_item("id", &sensor.id)?;
-            entry.set_item("kind", sensor.kind.as_str())?;
-            entry.set_item("times_s", PyArray1::from_vec(py, sensor.times_s.clone()))?;
-            entry.set_item("valid", PyArray1::from_vec(py, sensor.valid.clone()))?;
-            match &sensor.data {
-                SensorTelemetryData::Gyro { omega_meas_b_rad_s } => {
-                    entry.set_item(
-                        "omega_meas_b_rad_s",
-                        rows_to_pyarray2(py, omega_meas_b_rad_s)?,
-                    )?;
-                }
-                SensorTelemetryData::StarTracker { q_meas_bi } => {
-                    entry.set_item("q_meas_bi", rows_to_pyarray2(py, q_meas_bi)?)?;
-                }
-                SensorTelemetryData::Magnetometer { b_meas_b_t } => {
-                    entry.set_item("b_meas_b_t", rows_to_pyarray2(py, b_meas_b_t)?)?;
-                }
-                SensorTelemetryData::SunSensor { sun_meas_b } => {
-                    entry.set_item("sun_meas_b", rows_to_pyarray2(py, sun_meas_b)?)?;
-                }
-                SensorTelemetryData::Orbit {
-                    r_meas_i_km,
-                    v_meas_i_km_s,
-                } => {
-                    entry.set_item("r_meas_i_km", rows_to_pyarray2(py, r_meas_i_km)?)?;
-                    entry.set_item("v_meas_i_km_s", rows_to_pyarray2(py, v_meas_i_km_s)?)?;
-                }
-            }
-            list.append(entry)?;
-        }
-        Ok(list)
+        sensor_channels_to_pylist(py, &self.inner.sensors)
     }
 
     /// Per-wheel momentum, `n x wheel_count` N*m*s (reshaped from the

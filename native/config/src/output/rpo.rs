@@ -13,6 +13,7 @@ use native_core::dynamics::rpo::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::adcs::SensorDto;
 use crate::{error::CliError, registry::OperationOutput};
 
 /// Chaser attitude telemetry channels (frozen `AdcsTelemetryView` SoA
@@ -202,6 +203,13 @@ struct RpoResponseDto {
     attitude_telemetry: TelemetryDto,
     /// Navigation summary counts.
     nav: NavSummaryDto,
+    /// Raw per-sensor measurement telemetry of the chaser's configured
+    /// attitude sensors, one entry per sensor (empty = no sensors
+    /// configured). EXACTLY the ADCS component's per-sensor shape
+    /// (`output/adcs.rs` `SensorDto`: same keys, kind strings, and units);
+    /// JSON body ONLY — sensor rows sit on per-sensor due-tick grids, not
+    /// the RPO sample grid, so they never join the ndjson rows.
+    sensors: Vec<SensorDto>,
 }
 
 /// Serialize an [`ExitReason`] as a tagged JSON object.
@@ -220,6 +228,11 @@ fn exit_reason_json(reason: &ExitReason) -> Value {
 
 /// Shape a core RPO component response into a nested output (JSON body plus
 /// per-sample ndjson rows).
+///
+/// The JSON body additionally carries `sensors` — the chaser's raw
+/// per-sensor measurement telemetry in EXACTLY the ADCS component's
+/// per-sensor shape (shared `SensorDto`); body only, never ndjson rows
+/// (sensor rows sit on per-sensor due-tick grids).
 ///
 /// The ndjson rows carry one object per RPO telemetry sample with the
 /// frozen keys (`i`, `t_s`, `position_lvlh_km`, `velocity_lvlh_km_s`,
@@ -432,6 +445,7 @@ pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOu
             update_count: response.nav.update_records.len(),
             dropout_count: response.nav.dropouts.len(),
         },
+        sensors: response.sensors.iter().map(SensorDto::from_core).collect(),
     };
 
     let json = serde_json::to_value(&dto).map_err(CliError::from)?;
@@ -444,11 +458,50 @@ pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOu
 #[cfg(test)]
 mod tests {
     use native_core::{
+        adcs::{SensorKind, SensorTelemetry, SensorTelemetryData},
         analysis::adcs::AdcsTelemetryView,
         dynamics::rpo::{RpoTelemetry, SafetyEventRecord},
     };
 
     use super::*;
+
+    /// Sorted key list of a JSON object.
+    fn sorted_keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Gyro + star-tracker chaser sensor channels (the RPO mirror of the
+    /// ADCS sensors fixture: one valid gyro row, one dropped-out star row
+    /// holding the identity seed).
+    fn chaser_sensors() -> Vec<SensorTelemetry> {
+        vec![
+            SensorTelemetry {
+                id: "imu".to_string(),
+                kind: SensorKind::Gyro,
+                times_s: vec![0.0],
+                valid: vec![true],
+                data: SensorTelemetryData::Gyro {
+                    omega_meas_b_rad_s: vec![[0.011, 0.0, 0.0]],
+                },
+            },
+            SensorTelemetry {
+                id: "st".to_string(),
+                kind: SensorKind::StarTracker,
+                times_s: vec![0.0],
+                valid: vec![false],
+                data: SensorTelemetryData::StarTracker {
+                    q_meas_bi: vec![[1.0, 0.0, 0.0, 0.0]],
+                },
+            },
+        ]
+    }
 
     /// A synthetic Captured response with one RcsFinite burn, one safety
     /// event, and full port channels shapes into the frozen M10 JSON:
@@ -501,6 +554,7 @@ mod tests {
             telemetry,
             adcs: AdcsTelemetryView::default(),
             nav: Default::default(),
+            sensors: chaser_sensors(),
             burns: vec![burn],
             transitions: vec![],
             safety_events: vec![event],
@@ -553,6 +607,36 @@ mod tests {
             body["attitude_telemetry"]["mtq_dipole_cmd_b_a_m2"],
             serde_json::json!([]),
             "attitude_telemetry must carry the mtq_dipole_cmd_b_a_m2 key",
+        );
+
+        // PINNED sensors block on the RPO body: EXACTLY the ADCS
+        // component's per-sensor shape (shared SensorDto) — the common
+        // keys (`id`, `kind`, `times_s`, `valid`) plus exactly the
+        // kind-specific measurement family, with the frozen kind strings.
+        let sensors = body["sensors"].as_array().expect("sensors array");
+        assert_eq!(sensors.len(), 2);
+        let gyro = &sensors[0];
+        assert_eq!(gyro["id"], "imu");
+        assert_eq!(gyro["kind"], "gyro");
+        let mut expected_gyro = vec!["id", "kind", "times_s", "valid", "omega_meas_b_rad_s"];
+        expected_gyro.sort_unstable();
+        assert_eq!(sorted_keys(gyro), expected_gyro);
+        assert_eq!(gyro["valid"], serde_json::json!([true]));
+        assert_eq!(
+            gyro["omega_meas_b_rad_s"],
+            serde_json::json!([[0.011, 0.0, 0.0]]),
+        );
+        let star = &sensors[1];
+        assert_eq!(star["id"], "st");
+        assert_eq!(star["kind"], "star_tracker");
+        let mut expected_star = vec!["id", "kind", "times_s", "valid", "q_meas_bi"];
+        expected_star.sort_unstable();
+        assert_eq!(sorted_keys(star), expected_star);
+        assert_eq!(star["valid"], serde_json::json!([false]));
+        assert_eq!(
+            star["q_meas_bi"],
+            serde_json::json!([[1.0, 0.0, 0.0, 0.0]]),
+            "the dropped-out star row holds the identity seed",
         );
 
         // The declared safety condition ids surface in the JSON body (the
@@ -622,6 +706,7 @@ mod tests {
             telemetry,
             adcs: AdcsTelemetryView::default(),
             nav: Default::default(),
+            sensors: vec![],
             burns: vec![],
             transitions: vec![],
             safety_events: vec![],
@@ -643,6 +728,11 @@ mod tests {
             output.json["safety_events"],
             serde_json::json!([]),
             "safety_events must serialize as an empty array",
+        );
+        assert_eq!(
+            output.json["sensors"],
+            serde_json::json!([]),
+            "no chaser sensors must serialize as an empty sensors array",
         );
         let row = &output.rows.as_ref().expect("rows present")[0];
         let mut keys: Vec<&str> = row

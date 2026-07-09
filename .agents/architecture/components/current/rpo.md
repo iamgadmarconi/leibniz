@@ -190,7 +190,9 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   dynamics component, (f) the guidance-target slot set from the target
   sample then one pipeline tick on the PRE-burn pending truths, (F2)
   active finite-burn throttle overwrite, (g) recorders (adcs row, nav row
-  + events, RPO row). K4 HISTORY: the old step (h) — held-command swap +
+  + events, raw sensor rows via the SAME `SensorTelemetryRecorder` seam as
+  the ADCS component runtime, RPO row). K4 HISTORY: the old step (h) —
+  held-command swap +
   FSW-side truth segment — is GONE; truth stepping belongs to the lane
   dynamics component.
 - **Per-tick target ephemeris (K4)**: the M9 "target-first" prepare-time
@@ -466,7 +468,7 @@ section "M9 — RPO Seams".
 | `RpoComponentCompiler` | `native/core/src/dynamics/rpo/simulation/service.rs:335` | Compile boundary (unit struct): `prepare(Validated<RpoComponentRunRequest>)` in the frozen order — CW mean motion first, then pipeline, sequencer/executor/nav/guidance, M10 seams |
 | `RpoTelemetry` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:52` | RPO SoA telemetry (one row per executed tick plus the terminal sample): times, LVLH relative position/velocity, range, range rate, active phase index, target/chaser inertial series — ALL relative/inertial series are DERIVED NAV TELEMETRY (K6, DECIDED: kept, reconstructed from truth for analysis; never an authoritative state channel) |
 | `RpoRunOutcome` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:366` | How the run ended: `SequenceComplete`, `SpanComplete`, `Aborted { reason }` |
-| `RpoComponentRunResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:408` | Response: RPO derived nav telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + burn ledger + phase transitions + safety events + optional capture summary + outcome + `total_dv_km_s` + `t_final_s` + seed. K6 deleted `final_chaser_state_flat` — the response carries NO authoritative absolute state (frozen convention 7); terminal truth is read from the run's `object_state_samples` trace |
+| `RpoComponentRunResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:408` | Response: RPO derived nav telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + `sensors` (`Vec<SensorTelemetry>` — the RPO mirror of the ADCS component's raw per-sensor measurement export, recorded at the same `SensorTelemetryRecorder` seam with identical due-tick/`valid`/hold semantics; empty = no chaser sensors) + burn ledger + phase transitions + safety events + optional capture summary + outcome + `total_dv_km_s` + `t_final_s` + seed. K6 deleted `final_chaser_state_flat` — the response carries NO authoritative absolute state (frozen convention 7); terminal truth is read from the run's `object_state_samples` trace |
 
 All are re-exported from `native/core/src/dynamics/rpo/mod.rs:35`-`:59`
 (the simulation types via
@@ -1130,7 +1132,12 @@ relative-state scenario as a pending-external-comparison artifact:
   block (`EmbeddedRpoComponentDto`, `native/config/src/dto/rpo.rs:58`)
   under the unified `simulate` operation, the crate-internal fixture
   module (`native/config/src/operations/rpo.rs`), response shaping
-  (`native/config/src/output/rpo.rs`), the `PyRpoResult` binding — the
+  (`native/config/src/output/rpo.rs` — its `sensors` block reuses the
+  ADCS `SensorDto` shape byte-for-byte, JSON body only, keys pinned in
+  its `#[cfg(test)]`; `PyRpoResult.sensors` /
+  `leibniz.api.RpoResult.sensors` reuse the shared
+  `sensor_channels_to_pylist` builder so the Python dict/NumPy shape
+  equals `AdcsResult.sensors`), the `PyRpoResult` binding — the
   ONLY rpo module export (`native/bindings/src/modules/rpo/mod.rs:17`,
   `native/bindings/src/types/rpo/`; its LVLH getters are KEPT as derived
   nav telemetry, DECIDED), the `leibniz.api.mission.rpo` facade

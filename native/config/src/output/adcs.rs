@@ -53,8 +53,13 @@ struct TelemetryDto {
 /// against `nav.dropout_count`, not `valid`. Exactly one kind-specific
 /// measurement array family is serialized per sensor (the others are
 /// skipped).
+///
+/// SHARED shape (`pub(super)`): the RPO component's `sensors` block
+/// (`output/rpo.rs`) serializes the chaser's raw sensor telemetry through
+/// this SAME DTO, so the two payloads carry byte-identical per-sensor
+/// keys, kind strings, and units by construction.
 #[derive(Debug, Serialize)]
-struct SensorDto {
+pub(super) struct SensorDto {
     /// Sensor instance name (suite-unique).
     id: String,
     /// Sensor kind: `gyro`, `star_tracker`, `magnetometer`, `sun_sensor`,
@@ -87,7 +92,7 @@ struct SensorDto {
 
 impl SensorDto {
     /// Shape one core sensor-telemetry channel into its DTO.
-    fn from_core(sensor: &SensorTelemetry) -> Self {
+    pub(super) fn from_core(sensor: &SensorTelemetry) -> Self {
         let mut dto = SensorDto {
             id: sensor.id.clone(),
             kind: sensor.kind.as_str(),

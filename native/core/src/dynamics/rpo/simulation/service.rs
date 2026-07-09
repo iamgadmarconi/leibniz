@@ -183,8 +183,9 @@ use crate::{
         RpoGuidanceTarget, SlewConfig, TargetPortGeometry,
         estimation::AttitudeTruth,
         simulation::{
-            AocsTelemetryRecorder, NavTelemetryRecorder, build_allocator_chain, build_fsw_pipeline,
-            build_segment_t_eval, decode_truth, record_nav_tick, renormalize_quat_block,
+            AocsTelemetryRecorder, NavTelemetryRecorder, SensorTelemetryRecorder,
+            build_allocator_chain, build_fsw_pipeline, build_segment_t_eval, decode_truth,
+            record_nav_tick, renormalize_quat_block,
         },
     },
     dynamics::attitude::ActuatorCommands,
@@ -300,6 +301,7 @@ pub struct RpoFswRuntime {
     seed: u64,
     recorder: AocsTelemetryRecorder,
     nav_recorder: NavTelemetryRecorder,
+    sensor_recorder: SensorTelemetryRecorder,
     rpo_recorder: RpoTelemetryRecorder,
     transitions: Vec<PhaseTransitionRecord>,
     safety_events: Vec<SafetyEventRecord>,
@@ -568,6 +570,11 @@ impl RpoFswRuntime {
             .map(|(index, condition)| condition.condition_id(index))
             .collect();
         pipeline.initialize(t_start_s)?;
+        // Raw-sensor recorder over the assembled pipeline's channels — the
+        // SAME seam as the ADCS component runtime (`AocsFswRuntime::new`),
+        // so due-tick grids, `valid`, and hold semantics are identical.
+        let sensor_recorder =
+            SensorTelemetryRecorder::new(pipeline.sensor_channel_summaries(), tick_count);
         let active_phase_name = sequencer.phases()[0].name.clone();
 
         Ok(Self {
@@ -593,6 +600,7 @@ impl RpoFswRuntime {
             seed,
             recorder: AocsTelemetryRecorder::new(wheel_count, has_mtq, tick_count + 1),
             nav_recorder: NavTelemetryRecorder::new(tick_count),
+            sensor_recorder,
             rpo_recorder: RpoTelemetryRecorder::new(tick_count + 1, safety_condition_ids),
             transitions: Vec::new(),
             safety_events: Vec::new(),
@@ -1069,7 +1077,8 @@ impl RpoFswRuntime {
         self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
 
         // (g) Recorders: adcs row from the boundary truth, nav row plus
-        // events, and the RPO row.
+        // events, raw sensor rows (the same seam as the ADCS component
+        // runtime), and the RPO row.
         self.recorder.record_tick(
             t_k,
             boundary.q_bi,
@@ -1088,6 +1097,8 @@ impl RpoFswRuntime {
             std::mem::take(&mut tick_output.update_records),
             std::mem::take(&mut tick_output.dropouts),
         );
+        self.sensor_recorder
+            .record_tick(t_k, &tick_output.sensor_samples)?;
         self.rpo_recorder.record(
             t_k,
             &rel,
@@ -1291,6 +1302,7 @@ impl RpoFswRuntime {
         let telemetry = self.rpo_recorder.finish()?;
         let adcs = self.recorder.finish()?;
         let nav = self.nav_recorder.finish()?;
+        let sensors = self.sensor_recorder.finish()?;
         let total_dv_km_s = self.executor.total_dv_km_s();
         let burns = self.executor.into_records();
 
@@ -1298,6 +1310,7 @@ impl RpoFswRuntime {
             telemetry,
             adcs,
             nav,
+            sensors,
             burns,
             transitions: self.transitions,
             safety_events: self.safety_events,

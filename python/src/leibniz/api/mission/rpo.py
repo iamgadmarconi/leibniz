@@ -476,6 +476,29 @@ class RpoResult:
         Hamilton."""
         return np.asarray(self._native.q_ref_bi)
 
+    # ── Raw sensor telemetry (rows on each sensor's due control ticks) ────
+
+    @property
+    def sensors(self) -> list:
+        """Raw per-sensor measurement telemetry of the chaser's configured
+        attitude sensors — the SAME dict/NumPy shape as
+        :attr:`leibniz.api.adcs.AdcsResult.sensors` (shared native
+        builder): a list of dicts, one per configured sensor, with keys
+        ``id``, ``kind`` (``gyro`` / ``star_tracker`` / ``magnetometer`` /
+        ``sun_sensor`` / ``orbit``), ``times_s`` (due control-tick times,
+        seconds), ``valid`` (per-row bool array; ``False`` = the due
+        sample dropped out and the measurement row repeats the last valid
+        value — gate on ``valid``; for sensors sampling faster than the
+        control tick each row reflects ONLY the tick-boundary sub-sample),
+        plus the kind-specific measurement arrays in the BODY frame with
+        SI units: gyro ``omega_meas_b_rad_s`` (``n x 3`` rad/s), star
+        tracker ``q_meas_bi`` (``n x 4`` scalar-first Hamilton,
+        body-to-inertial), magnetometer ``b_meas_b_t`` (``n x 3`` tesla),
+        sun sensor ``sun_meas_b`` (``n x 3`` unit body direction), orbit
+        ``r_meas_i_km`` / ``v_meas_i_km_s`` (``n x 3`` inertial km, km/s).
+        Empty list = no sensors configured."""
+        return list(self._native.sensors)
+
     # ── Run summary ───────────────────────────────────────────────────────
 
     @property

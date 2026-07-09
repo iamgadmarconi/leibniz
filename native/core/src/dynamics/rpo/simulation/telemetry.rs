@@ -34,7 +34,7 @@ use super::super::{
     sequencer::PhaseTransitionRecord,
 };
 use crate::{
-    adcs::NavTelemetry,
+    adcs::{NavTelemetry, SensorTelemetry},
     analysis::adcs::AdcsTelemetryView,
     math::numerics::math::is_finite_vec3,
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -412,6 +412,13 @@ pub struct RpoComponentRunResponse {
     pub adcs: AdcsTelemetryView,
     /// Chaser navigation telemetry (one row per control tick).
     pub nav: NavTelemetry,
+    /// Raw per-sensor measurement telemetry of the chaser's configured
+    /// attitude sensors: one channel per sensor
+    /// (`adcs/simulation/sensor_telemetry.rs`), rows on the sensor's due
+    /// control ticks, no terminal row — recorded at the SAME seam as the
+    /// ADCS component (identical due-tick grid, `valid`, and hold
+    /// semantics). Empty = no sensors configured (empty-equals-absent).
+    pub sensors: Vec<SensorTelemetry>,
     /// Executed-burn ledger, chronological.
     pub burns: Vec<BurnRecord>,
     /// Phase transitions, chronological.

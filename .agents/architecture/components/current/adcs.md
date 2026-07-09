@@ -1092,7 +1092,13 @@ The scripted-controller types are re-exported from
   OMITTED from the rows). Per-wheel row values slice `wheel_count` entries
   from the sample-major flat channels. The JSON keys (body, telemetry,
   sensors block, and rows) are PINNED in `output/adcs.rs` `#[cfg(test)]` —
-  additive fields update those pins deliberately.
+  additive fields update those pins deliberately. RPO MIRROR: the RPO
+  component exports the chaser's raw sensor telemetry through this same
+  machinery end to end — `RpoComponentRunResponse.sensors` records at the
+  same `SensorTelemetryRecorder` seam, `output/rpo.rs` serializes through
+  the SHARED `SensorDto` (`pub(super)`), and `PyRpoResult.sensors` reuses
+  the shared `sensor_channels_to_pylist` builder
+  (`native/bindings/src/types/adcs/result.rs`) — see [rpo.md](rpo.md).
 - **CLI (HISTORY)**: the dedicated `leibniz adcs` subcommand went with
   the `simulate-adcs` operation; ADCS runs flow through `leibniz run`
   with a unified `simulate` spec whose spacecraft carries an embedded

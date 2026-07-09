@@ -7,7 +7,11 @@
 //! transitions to Python. Getters return plain Python lists (floats,
 //! nested lists, ints) — the NumPy conversion lives in the Python facade
 //! (`python/src/leibniz/api/mission/rpo.py`), mirroring the house rule
-//! that array policy stays out of the binding for this surface.
+//! that array policy stays out of the binding for this surface. ONE
+//! deliberate exception: `sensors` reuses the shared ADCS builder
+//! (`types/adcs/result.rs::sensor_channels_to_pylist`, dicts of NumPy
+//! arrays) so the RPO chaser's raw sensor telemetry is byte-for-byte the
+//! same shape as `PyAdcsResult.sensors`.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI; target LVLH
@@ -26,6 +30,8 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
+
+use crate::types::adcs::result::sensor_channels_to_pylist;
 
 /// Frozen outcome string for [`RpoRunOutcome`]: one of
 /// `"sequence_complete"`, `"span_complete"`, `"aborted"`.
@@ -170,6 +176,25 @@ impl PyRpoResult {
         self.inner.adcs.q_ref_bi.clone()
     }
 
+    /// Raw per-sensor measurement telemetry of the chaser's configured
+    /// attitude sensors: the IDENTICAL dict/NumPy list shape as
+    /// `PyAdcsResult.sensors` (shared builder — an intentional exception
+    /// to this surface's plain-list rule so the two components' sensor
+    /// payloads never diverge): one dict per sensor with `id`, `kind`
+    /// (`gyro` / `star_tracker` / `magnetometer` / `sun_sensor` /
+    /// `orbit`), `times_s` (due control ticks, seconds), `valid` (per-row
+    /// bool; false = the due sample dropped out and the measurement row
+    /// repeats the last valid value — gate on `valid`), plus the
+    /// kind-specific measurement arrays (gyro `omega_meas_b_rad_s` rad/s,
+    /// star tracker `q_meas_bi` scalar-first Hamilton body-to-inertial,
+    /// magnetometer `b_meas_b_t` tesla, sun sensor `sun_meas_b` unit body
+    /// direction, orbit `r_meas_i_km` / `v_meas_i_km_s` km, km/s).
+    /// Empty list = no sensors configured.
+    #[getter]
+    fn sensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        sensor_channels_to_pylist(py, &self.inner.sensors)
+    }
+
     /// How the run ended: `"sequence_complete"`, `"span_complete"`, or
     /// `"aborted"` (frozen string set).
     #[getter]
@@ -241,6 +266,7 @@ impl PyRpoResult {
         out.set_item("phase_index", self.phase_index())?;
         out.set_item("q_true_bi", self.q_true_bi())?;
         out.set_item("q_ref_bi", self.q_ref_bi())?;
+        out.set_item("sensors", self.sensors(py)?)?;
         out.set_item("outcome", self.outcome())?;
         out.set_item("abort_reason", self.abort_reason())?;
         out.set_item("total_dv_km_s", self.total_dv_km_s())?;

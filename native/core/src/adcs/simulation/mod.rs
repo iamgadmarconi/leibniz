@@ -32,6 +32,7 @@ pub use nav_telemetry::NavTelemetry;
 // segment-grid / telemetry internals instead of re-implementing them.
 pub(crate) use nav_telemetry::NavTelemetryRecorder;
 pub use request::{AocsComponentRunRequest, EstimatorConfig};
+pub(crate) use sensor_telemetry::SensorTelemetryRecorder;
 pub use sensor_telemetry::{SensorTelemetry, SensorTelemetryData};
 pub use service::AocsComponentRunResponse;
 pub(crate) use service::{
