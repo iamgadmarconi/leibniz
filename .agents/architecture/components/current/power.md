@@ -300,6 +300,238 @@ validated-at-construction primitives (`new(...)` returns
 `LeibnizResult` and rejects out-of-domain values naming the field);
 the `Validated(T)` spec surface arrives in P3.
 
+## EPS Topology and Bus Solve (P2)
+
+P2 landed `native/core/src/power/eps/` (`mod.rs` + `taper.rs` +
+`det.rs` + `solve.rs`): the topology dispatch and per-step bus solve of
+the `Electrical` fidelity tier, composing the P1 component models.
+Every public item is re-exported at BOTH the
+`native_core::power::eps` module root and the `native_core::power`
+root (`mod.rs` — locked by `eps_p2_reexports_reachable`). Fully
+deterministic (no RNG — bit-identical replay is a locked invariant of
+all three files), pure math only — no service, no spec plumbing (both
+arrive P3/P6). Guarded by the three separate-crate integration files
+`native/core/tests/power_eps_taper_p2.rs` / `power_eps_det_p2.rs` /
+`power_eps_solve_p2.rs` (matrix section "EPS Topology and Bus Solve
+(P2) Native Cases").
+
+### Topology and model surface (`power/eps/solve.rs`)
+
+- **`EpsTopology`** — the CLOSED plan-frozen enum:
+  `DirectEnergyTransfer` (array, battery, and loads share one
+  unregulated bus node) | `PeakPowerTracking { mppt_efficiency }`
+  (array held at its maximum power point through a converter).
+  Consumers must match exhaustively without wildcard arms.
+- **`EpsModel`** — validating constructor
+  `new(topology, harness_efficiency, soc_taper_start, soc_floor)`
+  returning `LeibnizResult`, every rejection a `Validation` error
+  naming the offending field. `harness_efficiency` — and, on the PPT
+  topology, `mppt_efficiency` (a `pub` enum field, so the model
+  constructor owns its validation, the netflow defensive-validation
+  idiom) — validate through the shared (0, 1] fraction single home
+  `mission/power.rs::validate_fraction_in_unit_interval`;
+  `soc_taper_start` and `soc_floor` must each be finite and in
+  [0, 1) — STRICTLY below 1. `soc_floor` is supplied RAW in P2; P3
+  derives it exactly once from `BatterySpec` as
+  `1 − depth_of_discharge_limit` per frozen convention 2 — the Wh
+  floor formula stays single-homed in `BatterySpec::floor_wh` and is
+  never re-derived inside `power/eps`.
+
+### The FROZEN ten-step solve order
+
+`EpsModel::step(EpsStepInput) → EpsStepResult` executes exactly this
+order (frozen in the `solve.rs` module doc; the P2 tests replay it
+step by step); every decision uses step-START state (frozen
+convention 4). `EpsStepInput` caller contracts: `g_effective_w_m2` is
+the plane-of-array irradiance ALREADY scaled by incidence and shadow
+fraction (the P4 geometry layer provides it — the EPS solve applies no
+further geometric scaling), and `load_w` is the total requested load
+at the distribution OUTPUT, downstream of harness losses.
+
+1. **Start-SoC assignment clamp**:
+   `s0 = input.soc.max(0.0).min(1.0)` — the frozen ASSIGNMENT clamp
+   (never `f64::clamp`): a NaN SoC lands on the `0.0` bound instead
+   of propagating NaN (fail-soft).
+2. **Fail-soft load guard**: `load_req = input.load_w` if finite and
+   strictly positive, else `0.0` (NaN, infinite, zero, and negative
+   demands all count as no load).
+3. **Load shed**: `shed = s0 <= soc_floor` — AT-OR-BELOW the floor
+   sheds, evaluated at step START. This EPS rule is DISTINCT from the
+   frozen C7 transmit gate (STRICTLY-above-floor plus a projected
+   end-of-step check, `power/energy.rs::transmit_gate_allows`), which
+   stays untouched in the `EnergyBalance` tier until P7. The step-6b
+   brownout guard may ALSO raise `shed` when the bus cannot deliver
+   the load.
+4. **Harness loss on the LOAD side**: `load_p_w = 0.0` if shed else
+   `load_req`; `p_load_bus = load_p_w / harness_efficiency`;
+   `loss_p_w = p_load_bus − load_p_w` — exactly `0.0` when shed.
+5. **Source solve** by EXHAUSTIVE match on the topology (no wildcard
+   arm). `PeakPowerTracking`: `array_p_w =
+   array.mpp(g, t).p_w · mppt_efficiency` — one SINGLE multiplication
+   of the MPP power (the plan exactness oracle; the bus voltage is
+   assigned in step 8). `DirectEnergyTransfer`:
+   `det_operating_point(array, battery, s0, g, t, p_load_bus)` — the
+   frozen one-iteration fixed point, see "DET operating point" below.
+6. **Net bus power**: `net_w = array_p_w − p_load_bus`; then (step
+   6b) the **discharge-feasibility BROWNOUT guard**, evaluated on
+   step-START state: when `net_w < 0` and the requested discharge
+   exceeds the pack's maximum deliverable terminal power
+   `voc² / (4r)` — the exact quadratic-saturation condition
+   `voc·voc + 4·r·net_w < 0` at `s0`, never true for `r = 0` — the
+   bus cannot physically serve the load. The step SHEDS the whole
+   load (brownout: `shed = true`, `load_p_w = 0`, `loss_p_w = 0`),
+   re-runs the step-5 source solve with a zero bus load (a DET
+   operating point moves; the PPT MPP does not), and sets
+   `net_w = array_p_w`, so step 7 takes the charge branch. No
+   fictitious load service is ever booked past the deliverable
+   power, and the booked battery power always stays feasible for
+   the step-8 quadratic (locked by
+   `infeasible_discharge_sheds_load_and_keeps_telemetry_consistent`).
+7. **Charge split** on a non-negative net via `apply_charge` (frozen
+   order: `p_taper = net · taper_factor(s0, soc_taper_start)`;
+   `p_cap = charge_headroom_power_w(battery, s0, dt_s)`;
+   `battery_p_w = p_taper.min(p_cap)`; the SHUNT takes the remainder
+   `net − battery_p_w`, which bit-conserves the net and is
+   non-negative). A negative net discharges the battery in full
+   (`battery_p_w = net_w`, `shunt_p_w = 0.0`).
+8. **Exact quadratic battery current**: `battery_i_a =
+   battery.current_for_terminal_power_a(s0, battery_p_w)` — the P1
+   cancellation-stable quadratic (positive = charging); the step-6b
+   guard keeps every booked discharge feasible, so the quadratic
+   never saturates here and the reported current stays consistent
+   with the booked powers. PPT bus
+   voltage = `battery.terminal_voltage_v(s0, battery_i_a)` (the
+   battery-clamped node behind the tracking converter); DET bus
+   voltage stays the step-5 operating-point voltage.
+9. **SoC update with the EPS-level `[soc_floor, 1]` ASSIGNMENT
+   clamp**, mirroring the energy-tier `battery_step_wh` clamp onto
+   `[floor_wh, capacity_wh]`: a non-finite current or a
+   non-finite/negative `dt_s` keeps the start SoC (the P1 `step_soc`
+   guard idiom — never a silent NaN discharge); else `soc_next =
+   (s0 + battery.delta_soc(battery_i_a, dt_s)).max(soc_floor).min(1.0)`.
+   Shared artifact with the energy tier: a start below the floor is
+   lifted to the floor by the clamp on its first update ("battery
+   clamps at floor" per the plan).
+10. **Assemble `EpsStepResult`** — the frozen convention-3 balance
+    identity holds by construction to within one rounding of the
+    additions.
+
+### Charge taper + headroom (`power/eps/taper.rs`)
+
+- **`taper_factor(soc, soc_taper_start)`**: SoC query clamped first
+  with the assignment clamp (a NaN query lands on `0.0`, never
+  propagates); exactly `1.0` at or below `soc_taper_start`, exactly
+  `0.0` at or above `1.0`, and in between the frozen linear form
+  `(1.0 − s) / (1.0 − soc_taper_start)`.
+- **`charge_headroom_current_a`**: the exact inverse of the frozen
+  pack coulomb counting (charge current is taxed by
+  `coulombic_efficiency` in `delta_soc`) — frozen op order
+  `(1.0 − s) · capacity_ah · SECONDS_PER_HOUR /
+  (coulombic_efficiency · dt_s)`, so charging at exactly this current
+  for `dt_s` lands SoC at exactly `1.0`. A non-finite or non-positive
+  `dt_s` returns `f64::INFINITY` (no cap — the `min` in
+  `apply_charge` then picks the taper power).
+- **`charge_headroom_power_w`**: the pack terminal power that
+  consumes exactly the remaining SoC headroom in one step, frozen op
+  order `terminal_voltage_v(s, i) · i`.
+- **`apply_charge` → `ChargeSplit`**: fail-soft entry (`net_w`
+  non-finite or not strictly positive becomes `0.0`); invariants —
+  `battery_p_w` at most the net, `shunt_p_w` non-negative,
+  `battery_p_w + shunt_p_w` bit-equals the net. Excess power goes to
+  the shunt per the plan: a DET topology dissipates it, a PPT
+  topology backs the tracker off the same amount — the bookkeeping is
+  identical.
+
+### DET operating point (`power/eps/det.rs`)
+
+In a DET EPS the array, battery, and loads share ONE unregulated
+voltage node; the exact intersection is a transcendental fixed point.
+The plan freezes a ONE-iteration seed-and-one-re-evaluation scheme
+(steps a–h of the `det.rs` module doc): assignment-clamp the SoC,
+fail-soft the load, seed at `v0 = battery.voc_v_at(s)` (the
+zero-current battery terminal voltage), evaluate the array at the
+seed, form the provisional battery power `p_bat0 = p_arr0 − p_load`,
+run the EXACT battery quadratic solve (saturating deterministically at
+the maximum-power current `−voc/(2r)` on an infeasible discharge),
+take `bus_v = battery.terminal_voltage_v(s, i_bat0)` — the documented
+AND tested closed form `(voc + sqrt(voc·voc + 4·r·p_bat0)) / 2` for a
+feasible solve and `voc / 2` when saturated — resolve an array-Voc
+OVERSHOOT of that candidate (step g2, below), and re-evaluate the
+array exactly ONCE at the final `bus_v`, so the returned
+`DetOperatingPoint` lies ON the IV curve by construction (the plan
+1e-9 oracle, locked by `det_operating_point_lies_on_iv_curve` against
+an INDEPENDENT test-side replay of the seed chain — not against the
+production call itself).
+
+**Step (g2) array-Voc overshoot guard**: when the array was
+conducting at the seed, the pack resistance is positive, and the
+step-(g) candidate exceeds `array.voc_v_at(t)`, the seed charge
+current has lifted the battery terminal voltage past the
+blocking-diode clamp — the candidate is a voltage the array can never
+reach, and carrying it forward would book ZERO array power (a
+spurious full-sun discharge that drains the march to the floor). In
+exactly this regime the true node voltage is bracketed in
+`(v0, array_voc)` with a guaranteed KCL-residual sign change, and the
+bus voltage is resolved by the single-home deterministic
+`math::numerics::rootfinding::amsterdam` solver on
+`f(v) = i_array(v) − (v − v0)/r − p_load/v`
+(`DET_OVERSHOOT_SOLVE_XTOL_V` = 1e-12 V,
+`DET_OVERSHOOT_SOLVE_MAX_ITER` = 200 — bounded, no RNG). Outside the
+overshoot regime the step is a no-op. Locked by
+`det_seed_overshoot_recovers_node_intersection` (independent
+test-side bisection oracle) and, through the step surface, by
+`det_step_seed_overshoot_charges_in_full_sun`.
+
+**Documented approximation bound** (the plan DET risk note): outside
+the overshoot regime, `bus_v` is consistent with the SEED-net battery
+current, not with the final post-taper battery current chosen later
+by `EpsModel::step` — the final current is NOT fed back into the
+array point. The resulting error is second-order (array-current slope
+at the operating point times the pack internal resistance) and is
+bounded by the `det_one_iteration_close_to_converged_fixed_point`
+test against a fully converged (50-iteration) test-side fixed point
+on the P2 reference configuration: within 1e-4 relative in BOTH bus
+voltage and array power, with the measured gap about 9.4e-6 relative
+in both channels (the bound was TIGHTENED from the plan's 2% ceiling
+after measurement).
+
+### `EpsStepResult` and the balance identity
+
+The plan-frozen field set: `array_p_w`, `load_p_w`, `battery_p_w`
+(positive = charging), `shunt_p_w`, `loss_p_w`, `bus_v`,
+`battery_i_a`, `soc_next`, `shed` (true when the load was shed this
+step — decision on step-START state, raised by the step-3 SoC-floor
+rule OR the step-6b brownout guard). FROZEN convention-3 test invariant
+(1e-12 relative, asserted on every step of the P2 sweeps):
+`P_array = P_loads + P_battery_charge + P_shunt + P_losses`, with
+discharge appearing as negative `P_battery_charge`.
+
+### Fail-soft + determinism
+
+- **Fail-soft hot path** (mirroring `power/energy.rs::solar_input_w`
+  and the P1 component contracts): `EpsModel::step` and
+  `det_operating_point` never panic and never leak NaN into any
+  output field for the fail-soft input classes (NaN load / SoC / dt /
+  irradiance / temperature, negative load or dt).
+- **Determinism**: NO RNG anywhere; bit-identical replay is locked by
+  `taper_math_is_bit_deterministic`, `det_is_bit_deterministic`, and
+  `eps_step_is_bit_deterministic` (`to_bits` tolerance 0).
+
+### P2 model limits
+
+- the one-iteration DET approximation (bounded above — never
+  iterated to convergence, by design, outside the step-(g2)
+  overshoot regime, where the bracketed node solve takes over);
+- the charge taper is evaluated at the step-START SoC only (ZOH — it
+  is not re-evaluated within a step);
+- shed is ALL-OR-NOTHING on the whole load for the step — the
+  per-load essential/non-essential split arrives with P5 load
+  composition. This includes the step-6b brownout: a discharge
+  demand past the pack's deliverable power sheds the WHOLE load for
+  the step rather than serving the deliverable fraction (partial
+  service needs the P5 load composition to decide which loads
+  survive).
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -373,8 +605,9 @@ Frozen at P0 for the whole plan; violations are defects.
   equivalent-circuit battery (`voc_v(soc)` table + internal resistance,
   coulomb counting). The P1 component math has LANDED
   (`power/electrical/` — see "Electrical Component Models (P1)"
-  below); the P2 EPS solve is still PENDING; the default tier for new
-  specs from P3.
+  above); the P2 EPS solve has LANDED too (`power/eps/` — see "EPS
+  Topology and Bus Solve (P2)" above); the default tier for new specs
+  from P3.
 
 Tiers are selected per run and share the geometry (panels, incidence,
 eclipse), load composition, and march infrastructure.
@@ -385,7 +618,7 @@ eclipse), load composition, and march infrastructure.
 |---|-----------|-------------------|
 | P0 | Extract power domain + freeze — **COMPLETE** (this extraction) | `power/` domain module; C7 math moved to `power/energy.rs` (signatures unchanged, comms re-imports via the P7-scheduled shim); conventions frozen; NO behavior change (goldens byte-unchanged) |
 | P1 | Electrical component models (pure math) — **COMPLETE** | `power/electrical/`: datasheet 4-point IV array + temp coefficients + deterministic MPP; parametric flat-plate array thermal (radiative equilibrium + first-order lag); equivalent-circuit battery (voc(soc) table, r_int, exact quadratic power-to-current solve, coulomb counting) — see "Electrical Component Models (P1)" |
-| P2 | EPS topology + bus solve | `power/eps/`: closed enum `EpsTopology { DirectEnergyTransfer, PeakPowerTracking }`; per-step bus solve, harness efficiency, linear charge taper, shunt, load-shed at the SoC floor; `EpsStepResult` with the 1e-12 balance identity |
+| P2 | EPS topology + bus solve — **COMPLETE** | `power/eps/`: closed enum `EpsTopology { DirectEnergyTransfer, PeakPowerTracking { mppt_efficiency } }` + validated `EpsModel` with the FROZEN ten-step per-step bus solve (harness efficiency, linear charge taper + coulomb-headroom cap, shunt, AT-OR-BELOW-floor load shed at step start); `EpsStepResult` with the 1e-12 balance identity — see "EPS Topology and Bus Solve (P2)" |
 | P3 | Spec surface + tier plumbing | `mission/power.rs` extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs, `initial_soc` (closes the start-full deferral), `PowerModelFidelity` selector; services consume `Spacecraft.power` with request-field precedence (closes that deferral) |
 | P4 | Geometry: panels, attitude incidence, conical eclipse | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }`; pointing-source enum `TrueAttitude` (`AttitudeSource`) / analytic fallbacks; frozen-convention-9 incidence; eclipse model selector (cylindrical default, conical via `environment/eclipse`) |
 | P5 | Load timeline composition | `power/loads/`: `LoadTimeline` — per-source named channels + exact total; `Base`, `ModeTimeline`, `CommsTransmit`, `AdcsActuators` (wheel + MTQ electrical from ADCS telemetry, new optional electrical spec params), `PayloadDuty` |
@@ -455,10 +688,14 @@ Still-open C7 deferrals and the milestones that close them:
   `native/core/tests/power_electrical_array_p1.rs`,
   `native/core/tests/power_electrical_battery_p1.rs`,
   `native/core/tests/power_electrical_thermal_p1.rs`
+- P2 EPS solve guards: `native/core/tests/power_eps_taper_p2.rs`,
+  `native/core/tests/power_eps_det_p2.rs`,
+  `native/core/tests/power_eps_solve_p2.rs`
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
-  Domain Extraction (P0) Native Cases", and "Electrical Component
-  Models (P1) Native Cases"
+  Domain Extraction (P0) Native Cases", "Electrical Component
+  Models (P1) Native Cases", and "EPS Topology and Bus Solve (P2)
+  Native Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`
