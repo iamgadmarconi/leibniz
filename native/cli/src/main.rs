@@ -153,15 +153,34 @@ impl Cli {
 
 /// Parse a spec file into raw JSON and wrap it in an envelope with a fixed
 /// operation name.
+///
+/// A top-level `environment` key in the spec file (extra kernels / custom
+/// bodies) is lifted onto the envelope, since operation DTOs reject unknown
+/// fields.
 fn envelope_from_spec(operation: String, file: &str) -> Result<OperationEnvelope, CliError> {
     let text = io::read_input(file)?;
-    let spec: Value = serde_json::from_str(&text)?;
+    let mut spec: Value = serde_json::from_str(&text)?;
+    let environment = extract_environment(&mut spec)?;
     Ok(OperationEnvelope {
         schema_version: "1".to_string(),
         operation,
         spec,
         output: Default::default(),
+        environment,
     })
+}
+
+/// Remove and parse a top-level `environment` object from a raw spec.
+fn extract_environment(
+    spec: &mut Value,
+) -> Result<leibniz_config::dto::EnvironmentSetupDto, CliError> {
+    match spec
+        .as_object_mut()
+        .and_then(|obj| obj.remove("environment"))
+    {
+        Some(value) => Ok(serde_json::from_value(value)?),
+        None => Ok(Default::default()),
+    }
 }
 
 /// Map a transfer spec's `type` tag onto its `transfer-*` catalog operation.
@@ -198,7 +217,8 @@ fn transfer_operation_from_spec(spec: &Value) -> Result<String, CliError> {
 
 /// Run an envelope through dispatch and emit its output.
 fn run_envelope(cli: &Cli, envelope: OperationEnvelope, format: Format) -> Result<(), CliError> {
-    let rt = runtime::build_runtime(&cli.spice_options())?;
+    let mut rt = runtime::build_runtime(&cli.spice_options())?;
+    rt.apply_environment(&envelope.environment)?;
     let backend = rt.backend();
     let ctx = rt.context();
     let out = dispatch(
@@ -250,13 +270,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // The concrete transfer strategy is selected by the spec's `type`
             // tag; map it onto the corresponding `transfer-*` catalog operation.
             let text = io::read_input(file)?;
-            let spec: Value = serde_json::from_str(&text)?;
+            let mut spec: Value = serde_json::from_str(&text)?;
+            let environment = extract_environment(&mut spec)?;
             let operation = transfer_operation_from_spec(&spec)?;
             let env = OperationEnvelope {
                 schema_version: "1".to_string(),
                 operation,
                 spec,
                 output: Default::default(),
+                environment,
             };
             run_envelope(cli, env, format)
         }

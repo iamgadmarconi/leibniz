@@ -13,6 +13,7 @@ pub mod assess;
 pub mod comms;
 pub mod cr3bp;
 pub mod dynamics;
+pub mod environment;
 pub mod lane_dynamics;
 pub mod maneuvers;
 pub mod options;
@@ -24,6 +25,7 @@ pub mod spacecraft;
 pub mod state;
 pub mod transfers;
 
+pub use environment::{CustomBodyDto, CustomBodyEphemerisDto, EnvironmentSetupDto};
 pub use maneuvers::{ManeuverCommandDto, ManeuverPlanDto};
 pub use options::PropagationOptionsDto;
 pub use scenario::ScenarioSpecDto;
