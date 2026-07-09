@@ -72,6 +72,10 @@ const MTQ_MAX_DIPOLE_A_M2: f64 = 20.0;
 /// Dipole field model epoch / Greenwich sidereal angle at t = 0.
 const FIELD_EPOCH_DECIMAL_YEAR: f64 = 2025.0;
 const FIELD_GMST0_RAD: f64 = 0.0;
+/// Earth rotation rate used by the dipole field model (rad/s). Duplicated
+/// literal of the crate-private `environment::magnetics::OMEGA_EARTH_RAD_S`
+/// so the per-tick GMST re-anchoring below matches the model bit-for-bit.
+const OMEGA_EARTH_RAD_S: f64 = 7.2921150e-5;
 
 // ---------------------------------------------------------------------------
 // Fixtures (public API only; mock-SPICE pattern copied from
@@ -153,7 +157,14 @@ fn coupled_layout() -> RigidBodyLayout {
 
 /// 3 orthogonal magnetorquers on x/y/z plus the shared dipole field model
 /// (no wheels, no RCS).
-fn mtq_suite() -> ActuatorSuiteSpec {
+///
+/// `gmst0_rad` anchors the internal field at the REQUEST's epoch: the input
+/// time-axis normalization (FROZEN rule, `dynamics/propagation/time_axis.rs`)
+/// rebases an absolute-axis request onto epoch-relative integration time, so
+/// a chain pass that re-anchors the scenario epoch at `t_k` must also
+/// re-anchor the field's Earth orientation to GMST(`t_k`) for its internal
+/// field to keep tracking the global model.
+fn mtq_suite(gmst0_rad: f64) -> ActuatorSuiteSpec {
     ActuatorSuiteSpec {
         reaction_wheels: Vec::new(),
         magnetorquers: vec![
@@ -166,14 +177,14 @@ fn mtq_suite() -> ActuatorSuiteSpec {
         ],
         magnetic_field: Some(MagneticFieldConfig::Dipole {
             epoch_decimal_year: FIELD_EPOCH_DECIMAL_YEAR,
-            gmst0_rad: FIELD_GMST0_RAD,
+            gmst0_rad,
         }),
         rcs: None,
         cmgs: Vec::new(),
     }
 }
 
-fn rigid_body_spec() -> RigidBodySpec {
+fn rigid_body_spec(gmst0_rad: f64) -> RigidBodySpec {
     RigidBodySpec {
         mass_properties: MassProperties::new(
             [
@@ -187,7 +198,7 @@ fn rigid_body_spec() -> RigidBodySpec {
         layout: coupled_layout(),
         torques: Vec::new(),
         reference_orbit: None,
-        actuators: Some(mtq_suite()),
+        actuators: Some(mtq_suite(gmst0_rad)),
     }
 }
 
@@ -270,6 +281,9 @@ fn rigid_body_request(
     t_eval: Vec<f64>,
     schedule: ZohCommandSchedule,
 ) -> PropagationRequest {
+    // The internal dipole field is anchored at the request's epoch (see
+    // `mtq_suite`): GMST(epoch) = gmst0 + omega_earth * epoch.
+    let gmst_at_epoch_rad = FIELD_GMST0_RAD + OMEGA_EARTH_RAD_S * epoch_et;
     PropagationRequest::from_scenario_spec_with_spacecraft_state(
         earth_scenario_at(epoch_et),
         spacecraft(),
@@ -278,7 +292,7 @@ fn rigid_body_request(
         ManeuverPlan::default(),
     )
     .expect("rigid-body construction defers request validation to the service boundary")
-    .with_rigid_body(rigid_body_spec())
+    .with_rigid_body(rigid_body_spec(gmst_at_epoch_rad))
     .with_attitude_commands(schedule)
 }
 
@@ -311,10 +325,19 @@ fn propagate_tick(
     let response = PropagationService::propagate(request, ctx)
         .expect("per-tick rigid-body propagation should succeed");
     let trajectory = &response.trajectory;
+    // FROZEN time-axis convention: the request rides the absolute axis
+    // (t_eval starts at the scenario epoch t_k), so the emitted trajectory
+    // is rebased to epoch-RELATIVE sample times with `metadata.epoch_et`
+    // carrying the anchor (absolute et = epoch_et + times).
     assert_eq!(
         trajectory.times(),
-        &[t_k, t_k + TICK_DT_S],
-        "each tick must land exactly on its two-point grid"
+        &[0.0, TICK_DT_S],
+        "each tick must land exactly on its epoch-relative two-point grid"
+    );
+    assert_eq!(
+        trajectory.metadata().epoch_et,
+        Some(t_k),
+        "the tick's absolute anchor must ride the metadata epoch"
     );
     trajectory.states_flat()[(trajectory.times().len() - 1) * dim..].to_vec()
 }
@@ -326,7 +349,10 @@ fn propagate_tick(
 /// Closed-loop-style open-loop B-dot detumble as a service-level cross-check:
 ///
 /// 1. CHAIN: 600 single-tick `PropagationService` calls, each re-anchoring
-///    the scenario epoch and the rigid-body initial state at `t_k`,
+///    the scenario epoch, the rigid-body initial state, AND the internal
+///    dipole-field GMST at `t_k` (the frozen input time-axis normalization
+///    rebases each absolute-axis tick request onto epoch-relative
+///    integration time, so the field anchor must advance with the epoch),
 ///    computing the B-dot dipole command from the public dipole field model
 ///    (`m_j = -k * ((B_B(t_k) - B_B(t_{k-1})) / dt) . axis_j`, first tick
 ///    zero) and holding it through the tick via a single-tick

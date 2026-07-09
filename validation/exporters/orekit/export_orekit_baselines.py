@@ -18,7 +18,12 @@ EARTH_J2 = 1.08262668e-3
 EARTH_J3 = -2.53265648e-6
 EARTH_J4 = -1.61962159e-6
 EARTH_POLE_RA_DEG = 0.0
-EARTH_POLE_DEC_DEG = 66.56
+# IAU/WGCCRE J2000 EQUATORIAL pole declination. The previous value (66.56,
+# the pole's ECLIPTIC latitude) deliberately rotated genuine Orekit output
+# into the old, wrong leibniz catalog convention so the baselines would
+# "pass" against a J2 axis tilted 23.44 deg off the true pole. With +90 the
+# pole rotation is the identity and baselines are raw EME2000 Orekit truth.
+EARTH_POLE_DEC_DEG = 90.0
 EARTH_ROTATION_RATE_RAD_S = 7.2921159e-5
 MOON_MU_KM3_S2 = 4_902.800_066
 SUN_RADIUS_KM = 695_700.0
@@ -788,7 +793,11 @@ class _SpicePositionProvider:
         import spiceypy as spice
 
         et = self._epoch_et + _duration_from_j2000(date)
-        state, _ = spice.spkezr(self._target, et, "ECLIPJ2000", "NONE", self._observer)
+        # This provider feeds positions (third-body, SRP sun) into Orekit
+        # force models whose frame is EME2000 (equatorial), so the SPICE
+        # query must be J2000 — the old "ECLIPJ2000" tilted third-body and
+        # sun directions by the 23.44 deg obliquity.
+        state, _ = spice.spkezr(self._target, et, "J2000", "NONE", self._observer)
         return state
 
     def getPosition(self, date, _frame):
@@ -815,7 +824,11 @@ def _spice_body_fixed_frame(parent_frame, epoch_et: float, body: str):
 
     provider = jpype.JProxy(
         TransformProvider,
-        inst=_SpiceBodyFixedTransformProvider(epoch_et, "ECLIPJ2000", f"IAU_{body.upper()}"),
+        # The parent Orekit frame is EME2000 (equatorial), so the SPICE
+        # transform must start from J2000, not ECLIPJ2000 — the old value
+        # tilted the body-fixed frame 23.44 deg, matching (and masking) the
+        # old wrong catalog pole on the leibniz side.
+        inst=_SpiceBodyFixedTransformProvider(epoch_et, "J2000", f"IAU_{body.upper()}"),
     )
     return Frame(parent_frame, provider, f"SPICE_IAU_{body.upper()}", False)
 
@@ -1587,6 +1600,15 @@ def export(output_dir: Path) -> None:
         _write_csv(orekit_dir / case.filename, case, rows)
         manifest_cases.append(_drag_manifest_case(case, rows))
     for case in SPHERICAL_HARMONICS_NUMERICAL_CASES:
+        # External data: skip (loudly) instead of aborting the whole export
+        # when the EGM2008 coefficient file is not provisioned, mirroring the
+        # validation suite's "external" marker behavior.
+        if not EGM2008_COEFF_PATH.exists():
+            print(
+                f"WARNING: skipping {case.case_id}: EGM2008 coefficients not found at "
+                f"{EGM2008_COEFF_PATH} (set LEIBNIZ_EGM2008_COEFFS)."
+            )
+            continue
         rows = _propagate_spherical_harmonics_case(case)
         _write_csv(orekit_dir / case.filename, case, rows)
         manifest_cases.append(_spherical_harmonics_manifest_case(case, rows))

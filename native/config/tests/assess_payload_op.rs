@@ -347,14 +347,18 @@ fn coupled_access_spec(t_start_s: f64) -> Value {
     spec
 }
 
-/// The coupled-truth access observer must be anchored at `t_start_s`: the
-/// coupled simulation seeds `r0/v0` AT `t_start`, so at the span start the
-/// observer sits exactly at `r0` (on the +x axis, boresight on target —
-/// access open). An unanchored reconstruction (`kepler(r0, v0, t)`) would
-/// place the observer a quarter orbit ahead at the span start, pushing the
-/// first window over a second later.
+/// The coupled-truth access observer must sample the SAME orbit phase the
+/// truth flies: the coupled simulation seeds `r0/v0` at the run start, and
+/// the kernel's epoch-relative clock (frozen input time-axis normalization,
+/// `native/core/src/dynamics/propagation/time_axis.rs`) puts that start at
+/// telemetry time 0 even for a non-zero `t_start_s`. The observer
+/// reconstruction `kepler(r0, v0, t)` therefore sits exactly at `r0` at the
+/// span start (on the +x axis, boresight on target — access open at 0). A
+/// misanchored reconstruction (e.g. `kepler(r0, v0, t - t_start)` on the
+/// relative axis) would place the observer a quarter orbit off at the span
+/// start, pushing the first window over a second later.
 #[test]
-fn coupled_truth_access_observer_is_anchored_at_t_start() {
+fn coupled_truth_access_observer_tracks_the_flown_phase_on_the_relative_axis() {
     let spice = NullSpice;
     let bodies = BodyRegistry::default_solar_system();
     // Quarter period of the unit orbit (T = 2*pi s).
@@ -372,10 +376,10 @@ fn coupled_truth_access_observer_is_anchored_at_t_start() {
         .as_f64()
         .expect("window start_s number");
     assert!(
-        (first_start_s - t_start_s).abs() <= 0.2,
-        "the first geometric window must start at the span start {t_start_s} \
+        first_start_s.abs() <= 0.2,
+        "the first geometric window must start at the relative span start 0 \
          (the coupled truth sits at r0 there), got {first_start_s} — the \
-         observer reconstruction is not anchored at t_start_s",
+         observer reconstruction does not track the flown phase",
     );
 }
 

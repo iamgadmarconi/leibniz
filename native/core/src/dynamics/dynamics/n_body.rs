@@ -95,7 +95,9 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<NBody> {
 /// `s_j` is the j-th third body relative to the central body, and
 /// `d_j = s_j - r` is the j-th third body relative to the spacecraft.
 ///
-/// State vector: [x, y, z, vx, vy, vz] — central-body-relative ECLIPJ2000, km & km/s.
+/// State vector: [x, y, z, vx, vy, vz] — central-body-relative, km & km/s,
+/// expressed in the scenario's inertial frame (J2000 for mission scenarios).
+/// The pre-sampled third-body `positions` must be supplied in that same frame.
 #[derive(Debug, Clone)]
 pub struct NBody {
     central_mu: f64,

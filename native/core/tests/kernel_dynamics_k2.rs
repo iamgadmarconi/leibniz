@@ -1167,14 +1167,24 @@ fn options_spanning(t_start_s: f64, t_end_s: f64) -> PropagationOptions {
 /// `fl(t_start + (k+1)*dt)` — ~1.5e-11 s at t = 1e5 s, far beyond an absolute
 /// 1e-12 match. A 10 Hz lane therefore died mid-run once absolute time grew
 /// past ~1.5 h (the command-free pending-sample handshake and the live-input
-/// tick handoff both hard-errored). The 1e5 s anchor reproduces that float
-/// regime cheaply: pre-fix this run fails on the FIRST pending emission.
+/// tick handoff both hard-errored). The 1e5 s anchor reproduces that input
+/// form cheaply: pre-fix this run fails on the FIRST pending emission.
+///
+/// FROZEN time-axis note (`dynamics/propagation/time_axis.rs`): the kernel
+/// clock is epoch-RELATIVE, and an absolute span starting at a non-zero
+/// epoch is rebased to `[0, span]` at the input boundary. The rebase is now
+/// the primary defense against the ULP drift (anchored runs never
+/// accumulate `dt` at large clock magnitudes); this test guards the
+/// boundary behavior — the run must survive and land exactly on the rebased
+/// grid, with absolute et recovered as `epoch + time`.
 #[test]
 fn dt_0_1_lanes_survive_large_absolute_time_anchor() {
     let t_start_s = 100_000.0;
     let control_dt_s = 0.1;
     let tick_count = 120_usize;
     let t_end_s = 100_012.0; // t_start + 120 * 0.1, exactly representable
+    // Epoch-relative clock span after the input-boundary rebase.
+    let rebased_t_end_s = t_end_s - t_start_s;
 
     // Live-input lane: closed-loop ADCS at 10 Hz.
     let attitude = AttitudeSubsystem::new(adcs_mass_properties())
@@ -1273,9 +1283,12 @@ fn dt_0_1_lanes_survive_large_absolute_time_anchor() {
             );
         }
         let terminal = samples.last().expect("samples non-empty");
+        // FROZEN convention: object-state times ride the epoch-relative
+        // clock; absolute et is `epoch + time` (here 1e5 + 12 = 100012 s).
         assert!(
-            (terminal.time_s - t_end_s).abs() <= 1.0e-6,
-            "{lane_id}: terminal object-state time {} s must land on t_end {t_end_s} s",
+            (terminal.time_s - rebased_t_end_s).abs() <= 1.0e-6,
+            "{lane_id}: terminal object-state time {} s must land on the rebased t_end \
+             {rebased_t_end_s} s (absolute et {t_end_s} s)",
             terminal.time_s
         );
     }

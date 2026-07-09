@@ -739,6 +739,9 @@ fn trajectory_relative_time(
 }
 
 fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
+    // Frame-audit note: correct — the state comes from environment providers
+    // sampled in the transfer scenario frame (ECLIPJ2000), and the tag makes
+    // that explicit for downstream consumers.
     SpacecraftState::translational(
         TimeTag::EphemerisTime(epoch_et),
         FrameSpec::physical("ECLIPJ2000"),

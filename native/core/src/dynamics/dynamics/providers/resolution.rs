@@ -17,6 +17,7 @@ use crate::{
     environment::{
         atmosphere::AtmosphereConfig,
         bodies::CelestialBody,
+        frames::frame::FrameAxes,
         gravity::{EnvVarGravityCoeffPathResolver, GravityCoeffPathResolver},
     },
     math::numerics::cmp::{
@@ -839,6 +840,7 @@ pub(crate) fn resolve_environment_with_requirements(
             scenario.epoch_et(),
             t_eval,
             central_body_id.as_ref(),
+            scenario_sampling_frame(scenario)?,
             ctx,
         )?,
         _ => HashMap::new(),
@@ -856,6 +858,7 @@ pub(crate) fn resolve_environment_with_requirements(
             scenario.epoch_et(),
             t_eval,
             central_body_id.as_ref(),
+            scenario_sampling_frame(scenario)?,
             ctx,
         )?
     } else {
@@ -940,6 +943,7 @@ fn resolve_dynamics_data(
                 N_BODY_MIN_SAMPLES,
                 N_BODY_MAX_SAMPLES,
                 N_BODY_SAMPLES_PER_DAY,
+                scenario_sampling_frame(scenario)?,
                 ctx,
             )?;
             Ok(ResolvedDynamicsData::NBody(ephemeris))
@@ -1108,6 +1112,26 @@ fn resolve_drag_atmosphere_config(
     }
 }
 
+/// SPICE name of the inertial frame that body-vector and body-rotation
+/// providers must be sampled in: the scenario frame itself.
+///
+/// Propagated states ride in the scenario frame (`J2000` for mission
+/// scenarios per the kernel state contract; `ECLIPJ2000` for heliocentric
+/// transfer scenarios), so third-body ephemerides, SRP sun vectors, and
+/// inertial-to-body-fixed rotations must be expressed in that same frame or
+/// every perturbation is tilted by the inter-frame rotation (23.44 deg
+/// between J2000 and ECLIPJ2000).
+fn scenario_sampling_frame(scenario: &ScenarioSpec) -> LeibnizResult<&'static str> {
+    match FrameAxes::from_spice_name(scenario.frame()) {
+        Ok(FrameAxes::Inertial(axes)) => Ok(axes.spice_name()),
+        _ => Err(LeibnizError::validation(format!(
+            "scenario frame '{}' is not a recognised inertial frame; body ephemeris and \
+             rotation providers require an inertial scenario frame (e.g. J2000)",
+            scenario.frame()
+        ))),
+    }
+}
+
 fn resolve_body(body_id: &str, ctx: &Context<'_>) -> LeibnizResult<CelestialBody> {
     ctx.bodies()
         .get(body_id)
@@ -1141,6 +1165,7 @@ fn resolve_spice_body_handles(
     epoch_et: Option<f64>,
     t_eval: &[f64],
     central_body_id: Option<&BodyId>,
+    frame: &str,
     ctx: &Context<'_>,
 ) -> LeibnizResult<HashMap<BodyId, Arc<EphemerisProvider>>> {
     let mut providers = HashMap::new();
@@ -1162,9 +1187,11 @@ fn resolve_spice_body_handles(
         let positions = if body.body.key == central_body.key {
             Arc::<[f64]>::from(vec![0.0; times.len() * 3])
         } else {
+            // Sample in the scenario frame so provider vectors are
+            // frame-consistent with the propagated state.
             let states = body
                 .body
-                .states_at(&sample_times_abs, central_body, "ECLIPJ2000", ctx)?;
+                .states_at(&sample_times_abs, central_body, frame, ctx)?;
             let mut positions = Vec::with_capacity(states.len() * 3);
             for state in &states {
                 positions.extend_from_slice(&state[..3]);
@@ -1238,6 +1265,7 @@ fn resolve_rotation_handles(
     epoch_et: Option<f64>,
     t_eval: &[f64],
     central_body_id: Option<&BodyId>,
+    frame: &str,
     ctx: &Context<'_>,
 ) -> LeibnizResult<HashMap<BodyId, Arc<RotationProvider>>> {
     let mut providers = HashMap::new();
@@ -1257,9 +1285,12 @@ fn resolve_rotation_handles(
             .spice()
             .validate_body_fixed_frame(&body.body.key)
             .unwrap_or_else(|_| format!("IAU_{}", body.body.key.to_ascii_uppercase()));
+        // Rotations map the scenario's inertial frame to the body-fixed
+        // frame; consumers (spherical harmonics, drag) apply them directly
+        // to state vectors expressed in the scenario frame.
         let matrices = ctx
             .spice()
-            .pxform_batch("ECLIPJ2000", &fixed_frame, &sample_times_abs)?;
+            .pxform_batch(frame, &fixed_frame, &sample_times_abs)?;
         let mut flat = Vec::with_capacity(matrices.len() * 9);
         for matrix in matrices {
             for row in matrix {

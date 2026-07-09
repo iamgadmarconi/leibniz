@@ -274,6 +274,12 @@ struct ComponentBuildRequest<'a> {
     blueprint: &'a dyn SpacecraftComponentBlueprint,
     spacecraft: &'a Spacecraft,
     initial_state: &'a SpacecraftState,
+    /// Scenario epoch anchor, when set. The kernel clock is epoch-RELATIVE
+    /// (FROZEN input time-axis normalization,
+    /// `dynamics/propagation/time_axis.rs`), so factories comparing absolute
+    /// state anchors (`TimeTag::EphemerisTime`) against clock times must
+    /// rebase through this epoch.
+    scenario_epoch_et: Option<f64>,
     catalog: &'a ObjectSourceCatalog,
     clock: &'a ClockPlan,
     /// Lane dynamics spec attached to this object, when present; the ADCS factory
@@ -353,6 +359,7 @@ fn build_adcs_component_runtime(
         config.clone(),
         request.spacecraft,
         request.initial_state,
+        request.scenario_epoch_et,
         request.clock,
         reference_orbit,
     )
@@ -368,6 +375,7 @@ fn build_rpo_component_runtime(
         config.clone(),
         request.spacecraft,
         request.initial_state,
+        request.scenario_epoch_et,
         request.catalog,
         request.clock,
     )
@@ -448,6 +456,7 @@ impl SpacecraftLane {
                 blueprint: blueprint.as_ref(),
                 spacecraft: &spacecraft,
                 initial_state: &initial_state,
+                scenario_epoch_et: scenario.epoch_et(),
                 catalog,
                 clock,
                 dynamics: dynamics.as_ref(),

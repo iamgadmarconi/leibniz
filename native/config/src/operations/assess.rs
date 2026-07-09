@@ -10,11 +10,14 @@
 //!
 //! # FROZEN op convention: the access epoch axis IS simulation time
 //!
-//! The embedded simulation is SPICE-free — telemetry `times_s` are absolute
-//! simulation seconds (`t_start_s + k * control_dt_s`), and the truth orbit
-//! is sampled at absolute simulation time. The assessment request therefore
-//! sets `epoch0_et = 0.0` (the observer offset is zero), and every access
-//! window epoch in the output is a simulation-relative second.
+//! The embedded simulation is SPICE-free — telemetry `times_s` are RELATIVE
+//! simulation seconds (`k * control_dt_s` from the run start: the embedded
+//! scenario anchors its epoch at `t_start_s`, and the kernel's frozen input
+//! time-axis normalization — `dynamics/propagation/time_axis.rs` — rebases
+//! the run onto the epoch-relative axis). The truth orbit is sampled on the
+//! same relative axis. The assessment request therefore sets
+//! `epoch0_et = 0.0` (the observer offset is zero), and every access window
+//! epoch in the output is a simulation-relative second.
 
 use native_core::{
     adcs::AocsComponentRunResponse,
@@ -59,9 +62,10 @@ use crate::{
 ///   construction (the truth samples that same analytic orbit at absolute
 ///   simulation time).
 /// - Two-body model: `ReferenceOrbit::Kepler` from the model `mu` and the
-///   coupled initial `r0/v0`, anchored at `t_start_s` — the coupled simulation
-///   seeds its translational state with `r0/v0` AT `t_start`, so the flown
-///   truth at simulation time `t` is `kepler(r0, v0, t - t_start)`. The Kepler
+///   coupled initial `r0/v0`, anchored at 0 — the coupled simulation seeds
+///   its translational state with `r0/v0` AT the run start, and the kernel's
+///   epoch-relative clock puts that start at telemetry time 0, so the flown
+///   truth at telemetry time `t` is `kepler(r0, v0, t)`. The Kepler
 ///   reconstruction is exact: RCS desaturation under a two-body lane (the one
 ///   configuration that would perturb the orbit away from this arc) is rejected
 ///   with the access metric at the lowering gate (`dto/assess.rs`).
@@ -78,7 +82,7 @@ fn observer_orbit(lowered: &AssessLowered) -> LeibnizResult<Option<(ReferenceOrb
                     r0_km,
                     v0_km_s,
                 },
-                lowered.t_start_s,
+                0.0,
             )))
         }
         LaneDynamicsModel::Scenario => Ok(None),
@@ -189,10 +193,11 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
                 )
                 .at(access_path)
             })?;
-            // FROZEN op convention: the access epoch axis is simulation time
-            // in seconds (see the module docs) — `orbit_epoch0_s` anchors
-            // the reconstructed orbit's internal clock on that axis (0 for
-            // a declared reference orbit, t_start_s for a two-body lane).
+            // FROZEN op convention: the access epoch axis is RELATIVE
+            // simulation time in seconds (see the module docs) —
+            // `orbit_epoch0_s` anchors the reconstructed orbit's internal
+            // clock on that axis (0 for both lane models: the kernel's
+            // epoch-relative clock puts the run start at 0).
             let observer = ReferenceOrbitProvider::new(orbit, orbit_epoch0_s)
                 .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
             let target: Box<dyn StateProvider> = match access.target {
@@ -216,9 +221,11 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
                         .map_err(|e| CliError::from(e).at(access_path))?,
                 ),
             };
+            // Default span: the full run on the RELATIVE simulation axis
+            // (telemetry times run `0 ..= tick_count * dt`).
             let time_span_et = match access.time_span_s {
                 Some([start_s, end_s]) => (start_s, end_s),
-                None => (t_start_s, t_start_s + tick_count as f64 * control_dt_s),
+                None => (0.0, tick_count as f64 * control_dt_s),
             };
             let mut config = AccessConfig::default();
             if let Some(brent_tol_s) = access.brent_tol_s {

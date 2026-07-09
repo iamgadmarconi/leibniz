@@ -419,6 +419,58 @@ impl ManeuverPlan {
         }
         Ok(body_ids)
     }
+
+    /// Copy of this plan with every fixed time-axis reference shifted by
+    /// `-shift_s`: burn trigger epochs and event-trigger search windows.
+    /// Durations and post-event offsets are time DELTAS and stay unchanged.
+    ///
+    /// Part of the FROZEN input time-axis normalization
+    /// (`dynamics/propagation/time_axis.rs`): plans attached to an
+    /// absolute-axis request ride the same axis as its `t_eval` and must be
+    /// rebased by the same shift. A uniform shift preserves command ordering,
+    /// so a validated plan stays valid.
+    pub(crate) fn rebased_by_s(&self, shift_s: f64) -> Self {
+        Self {
+            commands: self
+                .commands
+                .iter()
+                .map(|command| command.rebased_by_s(shift_s))
+                .collect(),
+        }
+    }
+}
+
+impl BurnTrigger {
+    /// Time-axis rebase: fixed epochs and event search windows shift by
+    /// `-shift_s`; the post-detection `offset` is a delta and is unchanged.
+    fn rebased_by_s(&self, shift_s: f64) -> Self {
+        match self {
+            Self::Epoch(epoch) => Self::Epoch(epoch - shift_s),
+            Self::Event(trigger) => Self::Event(EventTrigger {
+                window: trigger
+                    .window
+                    .map(|[t_min, t_max]| [t_min - shift_s, t_max - shift_s]),
+                ..trigger.clone()
+            }),
+        }
+    }
+}
+
+impl ManeuverCommand {
+    /// Time-axis rebase over the command's trigger (see
+    /// [`ManeuverPlan::rebased_by_s`]).
+    fn rebased_by_s(&self, shift_s: f64) -> Self {
+        match self {
+            Self::Impulsive(burn) => Self::Impulsive(ImpulsiveBurnSpec {
+                trigger: burn.trigger.rebased_by_s(shift_s),
+                ..burn.clone()
+            }),
+            Self::Finite(burn) => Self::Finite(FiniteBurnSpec {
+                trigger: burn.trigger.rebased_by_s(shift_s),
+                ..burn.clone()
+            }),
+        }
+    }
 }
 
 impl BurnTrigger {

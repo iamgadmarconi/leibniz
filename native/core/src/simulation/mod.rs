@@ -169,6 +169,23 @@ impl SimulatedSpacecraft {
         &self.components
     }
 
+    /// Rebase every clock-anchored payload time on this lane by `-shift_s`:
+    /// component blueprints (see
+    /// [`SpacecraftComponentBlueprint::rebased_by_s`]) and the lane dynamics
+    /// block's maneuver plan. The initial state's epoch tag is an ANCHOR, not
+    /// an axis time, and stays unchanged.
+    fn rebase_time_axis(&mut self, shift_s: f64) -> LeibnizResult<()> {
+        for component in &mut self.components {
+            component.rebase_time_axis(shift_s)?;
+        }
+        if let Some(dynamics) = &mut self.dynamics
+            && !dynamics.maneuver_plan.is_empty()
+        {
+            dynamics.maneuver_plan = dynamics.maneuver_plan.rebased_by_s(shift_s);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> LeibnizResult<()> {
         self.spacecraft.validate()?;
         self.initial_state.validate()?;
@@ -363,6 +380,27 @@ pub trait SpacecraftComponentBlueprint: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Copy of this blueprint with every simulation-clock-anchored time
+    /// shifted by `-shift_s`, or `None` when the blueprint carries none
+    /// (durations, tick counts, and offsets are deltas and never shift).
+    ///
+    /// Part of the FROZEN input time-axis normalization
+    /// (`dynamics/propagation/time_axis.rs`): when the run's `t_eval` rides
+    /// the absolute `et` axis, every component payload anchored to that same
+    /// axis (maneuver-plan epochs, guidance-timeline starts) is rebased by
+    /// the same shift at the [`SimulationSpec`] boundary.
+    ///
+    /// # Errors
+    /// Returns a validation error when the shifted payload no longer
+    /// upholds its own invariants (degenerate float spacing only; a uniform
+    /// shift preserves ordering for all realistic inputs).
+    fn rebased_by_s(
+        &self,
+        _shift_s: f64,
+    ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
+        Ok(None)
+    }
+
     /// Validate the domain payload represented by this component config.
     fn validate(&self) -> LeibnizResult<()>;
 }
@@ -441,6 +479,16 @@ impl SpacecraftComponentSpec {
         self.blueprint.has_planned_trajectory()
     }
 
+    /// Rebase this component's clock-anchored payload times by `-shift_s`
+    /// (see [`SpacecraftComponentBlueprint::rebased_by_s`]); a no-op for
+    /// blueprints that carry none.
+    fn rebase_time_axis(&mut self, shift_s: f64) -> LeibnizResult<()> {
+        if let Some(blueprint) = self.blueprint.rebased_by_s(shift_s)? {
+            self.blueprint = blueprint;
+        }
+        Ok(())
+    }
+
     fn into_parts(self) -> (String, Arc<dyn SpacecraftComponentBlueprint>) {
         (self.id, self.blueprint)
     }
@@ -509,12 +557,48 @@ impl SimulationSpec {
         spacecraft: Vec<SimulatedSpacecraft>,
         options: PropagationOptions,
     ) -> LeibnizResult<Validated<Self>> {
-        let spec = Self {
+        let mut spec = Self {
             scenario: Arc::new(scenario),
             spacecraft,
             options,
         };
+        spec.normalize_time_axis()?;
         spec.validate()
+    }
+
+    /// FROZEN input time-axis normalization at the unified-kernel boundary
+    /// (single rule: `dynamics/propagation/time_axis.rs`).
+    ///
+    /// When the requested output grid rides the ABSOLUTE `et` axis (its
+    /// first sample equals the non-zero scenario epoch), rebase the run onto
+    /// the epoch-RELATIVE axis by subtracting the epoch from every
+    /// clock-anchored input: the shared `t_eval` (and with it the kernel
+    /// `ClockPlan`, component control grids, and trace times, which all
+    /// anchor to `t_eval[0]`), plus per-lane maneuver-plan epochs and
+    /// guidance-timeline starts. Emitted trajectories then satisfy the
+    /// frozen convention (`metadata.epoch_et` = scenario epoch, `times`
+    /// epoch-relative), and epoch-anchored environment lookups
+    /// (`epoch + t`) stop double-counting the epoch.
+    ///
+    /// The rebase happens BEFORE lane propagation requests are derived, so
+    /// the per-request normalization in
+    /// `PropagationRequest::normalize_time_axis` sees an already-relative
+    /// grid and is a no-op (the rule is idempotent).
+    fn normalize_time_axis(&mut self) -> LeibnizResult<()> {
+        let Some(shift_s) = crate::dynamics::propagation::time_axis::absolute_axis_shift_s(
+            self.scenario.epoch_et(),
+            &self.options.t_eval,
+        ) else {
+            return Ok(());
+        };
+        crate::dynamics::propagation::time_axis::rebase_times_in_place(
+            &mut self.options.t_eval,
+            shift_s,
+        );
+        for object in &mut self.spacecraft {
+            object.rebase_time_axis(shift_s)?;
+        }
+        Ok(())
     }
 
     /// Borrow the validated scenario.
@@ -1239,6 +1323,154 @@ mod tests {
                 .expect("sat-1 should include trajectory output")
                 .n_points(),
             2
+        );
+    }
+
+    // ── Input time-axis normalization (FROZEN rule: propagation/time_axis.rs) ──
+
+    fn anchored_two_body_scenario(epoch_et: f64) -> Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(epoch_et),
+            Some(BodyId::new("earth").expect("earth id should be valid")),
+            vec![BodyId::new("earth").expect("earth id should be valid")],
+            Vec::new(),
+        )
+        .expect("scenario should validate")
+    }
+
+    fn anchored_options(t_eval: Vec<f64>) -> PropagationOptions {
+        PropagationOptions::new(
+            t_eval,
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 8,
+                rtol: 1.0e-9,
+                atol: 1.0e-9,
+                max_step: 60.0,
+                min_step: 1.0e-6,
+                max_steps: 100_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should validate")
+    }
+
+    fn anchored_spacecraft(id: &str, epoch_et: f64, plan: ManeuverPlan) -> SimulatedSpacecraft {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical).expect("spacecraft should validate");
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(epoch_et),
+            FrameSpec::physical("J2000"),
+            [6678.0, 0.0, 0.0],
+            [0.0, 7.72585, 0.0],
+        )
+        .expect("initial state should validate");
+        SimulatedSpacecraft::new(
+            SimulatedObjectId::new(id).expect("id should validate"),
+            spacecraft,
+            state,
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", plan)
+                    .expect("trajectory component should validate"),
+            ],
+        )
+        .expect("simulated spacecraft should validate")
+    }
+
+    /// FROZEN time-axis normalization at the unified-kernel boundary: a
+    /// `t_eval` riding the ABSOLUTE `et` axis (first sample == the non-zero
+    /// scenario epoch) is rebased onto the epoch-relative axis, together
+    /// with lane maneuver-plan epochs, BEFORE the clock plan is compiled.
+    #[test]
+    fn absolute_axis_simulation_spec_is_rebased_at_the_boundary() {
+        let epoch = 8.0e8;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            epoch + 30.0,
+            [0.0, 0.001, 0.0],
+        ))])
+        .expect("maneuver plan should validate")
+        .into_inner();
+        let spec = SimulationSpec::new(
+            anchored_two_body_scenario(epoch),
+            vec![anchored_spacecraft("sat-1", epoch, plan)],
+            anchored_options(vec![epoch, epoch + 30.0, epoch + 60.0]),
+        )
+        .expect("simulation spec should validate");
+
+        assert_eq!(spec.options().t_eval, vec![0.0, 30.0, 60.0]);
+        let config = spec.spacecraft()[0].components()[0]
+            .blueprint()
+            .downcast_ref::<TrajectoryComponentConfig>()
+            .expect("trajectory blueprint should downcast");
+        let burn_epoch = config
+            .maneuver_plan()
+            .impulsive_burns()
+            .next()
+            .expect("plan should keep its burn")
+            .epoch()
+            .expect("burn should keep a fixed epoch");
+        assert_eq!(burn_epoch, 30.0);
+    }
+
+    /// End-to-end: the ABSOLUTE and RELATIVE input forms of the same run
+    /// emit IDENTICAL trajectories that satisfy the frozen convention —
+    /// `metadata.epoch_et` = the scenario epoch and epoch-RELATIVE sample
+    /// times (absolute `et` = `epoch_et + times`).
+    #[test]
+    fn absolute_and_relative_input_forms_emit_the_same_epoch_relative_trajectory() {
+        let epoch = 8.0e8;
+        let run_with_grid = |t_eval: Vec<f64>| {
+            let spec = SimulationSpec::new(
+                anchored_two_body_scenario(epoch),
+                vec![anchored_spacecraft(
+                    "sat-1",
+                    epoch,
+                    ManeuverPlan::default(),
+                )],
+                anchored_options(t_eval),
+            )
+            .expect("simulation spec should validate");
+            let spice = NoOpSpice;
+            let bodies = BodyRegistry::default_solar_system();
+            let ctx = Context::new(&spice, &bodies);
+            SimulationKernel::run(spec, ctx, None).expect("simulation should run")
+        };
+
+        let absolute_run = run_with_grid(vec![epoch, epoch + 30.0, epoch + 60.0]);
+        let relative_run = run_with_grid(vec![0.0, 30.0, 60.0]);
+
+        for run in [&absolute_run, &relative_run] {
+            assert_eq!(run.time_grid_s(), &[0.0, 30.0, 60.0]);
+            let trajectory = run
+                .spacecraft_by_id("sat-1")
+                .expect("sat-1 result should be present")
+                .trajectory()
+                .expect("sat-1 should include trajectory output");
+            assert_eq!(trajectory.times(), &[0.0, 30.0, 60.0]);
+            assert_eq!(trajectory.metadata().epoch_et, Some(epoch));
+        }
+
+        let absolute_states = absolute_run
+            .spacecraft_by_id("sat-1")
+            .expect("sat-1 result should be present")
+            .trajectory()
+            .expect("trajectory output")
+            .states_flat()
+            .to_vec();
+        let relative_states = relative_run
+            .spacecraft_by_id("sat-1")
+            .expect("sat-1 result should be present")
+            .trajectory()
+            .expect("trajectory output")
+            .states_flat()
+            .to_vec();
+        assert_eq!(
+            absolute_states, relative_states,
+            "both input forms must integrate the identical epoch-relative grid"
         );
     }
 

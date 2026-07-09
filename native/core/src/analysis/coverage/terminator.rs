@@ -132,6 +132,11 @@ impl TerminatorService {
             .iter()
             .map(|epoch_et| *epoch_et - time_origin_epoch)
             .collect::<Vec<_>>();
+        // Frame-audit note: "ECLIPJ2000" here is correct. Environment
+        // providers are sampled in the scenario frame, so the sun vector and
+        // the reference body's inertial-to-fixed rotation below are both
+        // expressed against these same axes; the terminator output is
+        // body-fixed and therefore invariant to this intermediate choice.
         let scenario = ScenarioSpec::new(
             DynamicsSpec::TwoBody,
             "ECLIPJ2000",

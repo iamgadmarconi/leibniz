@@ -62,7 +62,12 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 j3: -2.53265648e-6,
                 j4: -1.61962159e-6,
                 pole_ra_deg: 0.0,
-                pole_dec_deg: 66.56,
+                // IAU/WGCCRE J2000 EQUATORIAL pole: (RA 0.0, Dec +90.0). The
+                // previous 66.56 was the pole's ECLIPTIC latitude (90 - 23.44
+                // obliquity), which tilted the zonal-harmonics symmetry axis
+                // 23.44 deg off the true pole and produced spurious secular
+                // inclination drift under J2.
+                pole_dec_deg: 90.0,
                 rotation_rate_rad_s: 7.2921159e-5,
                 semi_major_axis_km: 149597870.7,
                 orbital_parent_key: Some("sun".into()),
