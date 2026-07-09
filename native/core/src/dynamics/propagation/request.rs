@@ -731,8 +731,43 @@ impl PropagationRequest {
     }
 }
 
+impl PropagationRequest {
+    /// FROZEN input time-axis normalization (single rule:
+    /// `dynamics/propagation/time_axis.rs`).
+    ///
+    /// When the requested `t_eval` rides the ABSOLUTE `et` axis (its first
+    /// sample equals the non-zero scenario epoch), rebase every time-carrying
+    /// input onto the epoch-RELATIVE axis by subtracting the epoch: the
+    /// output grid, the maneuver plan's fixed epochs/event windows, and any
+    /// ZOH attitude command schedule. Downstream the engine then runs on ONE
+    /// axis: environment providers anchor absolute lookups as `epoch + t`,
+    /// and the emitted trajectory satisfies the frozen convention
+    /// (`metadata.epoch_et` set, `times` epoch-relative).
+    ///
+    /// Idempotent: a rebased grid starts at 0.0, which never re-matches a
+    /// non-zero epoch; a zero epoch is the identity and is skipped.
+    fn normalize_time_axis(&mut self) {
+        let Some(shift_s) = super::time_axis::absolute_axis_shift_s(
+            self.scenario_epoch_et(),
+            &self.options.t_eval,
+        ) else {
+            return;
+        };
+        super::time_axis::rebase_times_in_place(&mut self.options.t_eval, shift_s);
+        if !self.maneuver_plan.is_empty() {
+            self.maneuver_plan = self.maneuver_plan.rebased_by_s(shift_s);
+        }
+        if let Some(schedule) = self.attitude_commands.take() {
+            self.attitude_commands = Some(Arc::new(schedule.rebased_by_s(shift_s)));
+        }
+    }
+}
+
 impl Validatable for PropagationRequest {
-    fn validate(self) -> LeibnizResult<Validated<Self>> {
+    fn validate(mut self) -> LeibnizResult<Validated<Self>> {
+        // Normalize the request onto the epoch-relative time axis BEFORE
+        // validation so every prepared propagation runs on one frozen axis.
+        self.normalize_time_axis();
         // Delegate to the inherent by-ref validation.
         PropagationRequest::validate(&self)?;
         Ok(Validated::new(self))
@@ -1633,5 +1668,119 @@ mod tests {
         )
         .expect_err("five-element translational state should fail");
         assert!(err.to_string().contains("length 6"));
+    }
+
+    // ── Input time-axis normalization (FROZEN rule: propagation/time_axis.rs) ──
+
+    fn anchored_scenario(epoch_et: f64) -> Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(epoch_et),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build")
+    }
+
+    fn anchored_state(epoch_et: f64) -> SpacecraftState {
+        SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(epoch_et),
+            FrameSpec::physical("J2000"),
+            crate::runtime::state_layout::StateLayout::Translational6,
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("state should build")
+    }
+
+    fn anchored_request(epoch_et: f64, t_eval: Vec<f64>, plan: ManeuverPlan) -> PropagationRequest {
+        PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            anchored_scenario(epoch_et),
+            spacecraft(),
+            anchored_state(epoch_et),
+            options(
+                t_eval,
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            ),
+            plan,
+        )
+        .expect("request should build")
+    }
+
+    /// FROZEN time-axis normalization: a `t_eval` riding the ABSOLUTE `et`
+    /// axis (first sample == the non-zero scenario epoch) is rebased onto
+    /// the epoch-relative axis at the validation boundary, together with
+    /// the maneuver plan's fixed burn epochs. Emitted trajectories then
+    /// satisfy `metadata.epoch_et` = scenario epoch with epoch-RELATIVE
+    /// sample times.
+    #[test]
+    fn absolute_axis_request_is_rebased_onto_the_epoch_relative_axis() {
+        let epoch = 8.0e8;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            epoch + 30.0,
+            [1.0e-3, 0.0, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let request = anchored_request(epoch, vec![epoch, epoch + 30.0, epoch + 60.0], plan);
+
+        let validated = Validatable::validate(request).expect("request should validate");
+
+        assert_eq!(validated.t_eval(), &[0.0, 30.0, 60.0]);
+        let burn_epoch = validated
+            .maneuver_plan()
+            .impulsive_burns()
+            .next()
+            .expect("plan should keep its burn")
+            .epoch()
+            .expect("burn should keep a fixed epoch");
+        assert_eq!(burn_epoch, 30.0);
+    }
+
+    /// A relative-axis request (grid starting at 0 with a non-zero epoch)
+    /// passes through the normalization unchanged.
+    #[test]
+    fn relative_axis_request_passes_through_unchanged() {
+        let epoch = 8.0e8;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            30.0,
+            [1.0e-3, 0.0, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let request = anchored_request(epoch, vec![0.0, 30.0, 60.0], plan);
+
+        let validated = Validatable::validate(request).expect("request should validate");
+
+        assert_eq!(validated.t_eval(), &[0.0, 30.0, 60.0]);
+        let burn_epoch = validated
+            .maneuver_plan()
+            .impulsive_burns()
+            .next()
+            .expect("plan should keep its burn")
+            .epoch()
+            .expect("burn should keep a fixed epoch");
+        assert_eq!(burn_epoch, 30.0);
+    }
+
+    /// Normalization is idempotent through repeated validation: the rebased
+    /// grid starts at 0, which never re-matches a non-zero epoch.
+    #[test]
+    fn time_axis_normalization_is_idempotent_across_revalidation() {
+        let epoch = 8.0e8;
+        let request = anchored_request(
+            epoch,
+            vec![epoch, epoch + 60.0],
+            ManeuverPlan::default(),
+        );
+
+        let once = Validatable::validate(request)
+            .expect("request should validate")
+            .into_inner();
+        let twice = Validatable::validate(once).expect("request should revalidate");
+
+        assert_eq!(twice.t_eval(), &[0.0, 60.0]);
     }
 }

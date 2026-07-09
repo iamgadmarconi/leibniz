@@ -17,7 +17,7 @@
 //! `Attitude` payload, and authoritative absolute state lives only on the run
 //! trace.
 
-use std::{any::Any, num::NonZeroU32};
+use std::{any::Any, num::NonZeroU32, sync::Arc};
 
 use super::{
     ComponentClockRequirement, ComponentCommandOutputs, SpacecraftComponentBlueprint,
@@ -30,8 +30,8 @@ use super::{
 use crate::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig,
-        EstimatorConfig, ModeTimeline, MomentumManagerConfig, SensorSuiteSpec, SlewConfig,
-        WheelAllocatorConfig,
+        EstimatorConfig, ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, SensorSuiteSpec,
+        SlewConfig, WheelAllocatorConfig,
         simulation::{AocsComponentCompiler, AocsFswRuntime},
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -115,11 +115,12 @@ impl AdcsSpacecraftConfig {
         &self,
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
+        scenario_epoch_et: Option<f64>,
         simulation_start_s: f64,
         reference_orbit: Option<&ReferenceOrbit>,
     ) -> LeibnizResult<AocsComponentRunRequest> {
         self.validate()?;
-        validate_adcs_state_time(initial_state.time(), simulation_start_s)?;
+        validate_adcs_state_time(initial_state.time(), scenario_epoch_et, simulation_start_s)?;
         let attitude = spacecraft.attitude().ok_or_else(|| {
             LeibnizError::validation(
                 "spacecraft-derived ADCS components require spacecraft.attitude",
@@ -290,12 +291,14 @@ impl AdcsComponentConfig {
         &self,
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
+        scenario_epoch_et: Option<f64>,
         simulation_start_s: f64,
         reference_orbit: Option<&ReferenceOrbit>,
     ) -> LeibnizResult<AocsComponentRunRequest> {
         self.config.compile_request(
             spacecraft,
             initial_state,
+            scenario_epoch_et,
             simulation_start_s,
             reference_orbit,
         )
@@ -322,6 +325,31 @@ impl SpacecraftComponentBlueprint for AdcsComponentConfig {
         ComponentCommandOutputs::actuator_only()
     }
 
+    fn rebased_by_s(
+        &self,
+        shift_s: f64,
+    ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
+        // Time-axis normalization: guidance mode activation times ride the
+        // simulation clock axis (`ModeTimeline::active_index_at` is queried
+        // with kernel tick times) and shift with it. Cadence (`control_dt_s`,
+        // `tick_count`) and every other field are axis-free and unchanged.
+        let entries = self
+            .config
+            .guidance
+            .entries()
+            .iter()
+            .map(|entry| ModeTimelineEntry {
+                start_s: entry.start_s - shift_s,
+                mode: entry.mode.clone(),
+            })
+            .collect();
+        let mut config = self.config.clone();
+        config.guidance = ModeTimeline::new(entries)?;
+        Ok(Some(
+            Arc::new(Self::from_spacecraft(config)) as Arc<dyn SpacecraftComponentBlueprint>
+        ))
+    }
+
     fn validate(&self) -> LeibnizResult<()> {
         AdcsComponentConfig::validate(self)
     }
@@ -333,11 +361,28 @@ impl From<AdcsSpacecraftConfig> for AdcsComponentConfig {
     }
 }
 
-fn validate_adcs_state_time(time: &TimeTag, simulation_start_s: f64) -> LeibnizResult<()> {
-    let state_time_s = match time {
-        TimeTag::EphemerisTime(value)
-        | TimeTag::RelativeSeconds(value)
-        | TimeTag::Nondimensional(value) => *value,
+/// The lane's initial state must sit AT the simulation start on the kernel's
+/// clock axis. `TimeTag::EphemerisTime` is an ABSOLUTE anchor: with a
+/// scenario epoch it maps to `state_epoch - scenario_epoch` on the clock axis
+/// (the FROZEN input time-axis normalization,
+/// `dynamics/propagation/time_axis.rs`, keeps the clock epoch-relative, so
+/// the clock start no longer coincides with the absolute epoch); without a
+/// scenario epoch the clock rides the request's raw axis and the tag is
+/// compared directly. Relative/nondimensional tags already ride the clock
+/// axis.
+fn validate_adcs_state_time(
+    time: &TimeTag,
+    scenario_epoch_et: Option<f64>,
+    simulation_start_s: f64,
+) -> LeibnizResult<()> {
+    let state_time_s = match (time, scenario_epoch_et) {
+        (TimeTag::EphemerisTime(value), Some(epoch_et)) => value - epoch_et,
+        (
+            TimeTag::EphemerisTime(value)
+            | TimeTag::RelativeSeconds(value)
+            | TimeTag::Nondimensional(value),
+            _,
+        ) => *value,
     };
     if (state_time_s - simulation_start_s).abs() > ClockPlan::ENDPOINT_TOL_S {
         return Err(LeibnizError::validation(format!(
@@ -353,11 +398,13 @@ pub(in crate::simulation) struct AdcsComponent {
 }
 
 impl AdcsComponent {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::simulation) fn prepare(
         component_id: String,
         config: AdcsComponentConfig,
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
+        scenario_epoch_et: Option<f64>,
         clock: &ClockPlan,
         reference_orbit: Option<ReferenceOrbit>,
     ) -> LeibnizResult<Self> {
@@ -365,6 +412,7 @@ impl AdcsComponent {
         let request = config.compile_request(
             spacecraft,
             initial_state,
+            scenario_epoch_et,
             clock.t_start_s(),
             reference_orbit.as_ref(),
         )?;
@@ -589,12 +637,56 @@ mod tests {
         }
     }
 
+    /// FROZEN time-axis normalization (propagation/time_axis.rs): guidance
+    /// mode activation times ride the simulation clock axis and rebase with
+    /// it; the cadence (dt, tick count) is a delta and stays unchanged.
+    #[test]
+    fn rebased_adcs_blueprint_shifts_guidance_timeline_starts_only() {
+        let epoch = 8.0e8;
+        let mut absolute_config = config();
+        absolute_config.guidance = ModeTimeline::new(vec![
+            ModeTimelineEntry {
+                start_s: epoch,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            },
+            ModeTimelineEntry {
+                start_s: epoch + 5.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            },
+        ])
+        .expect("timeline builds");
+        let component = AdcsComponentConfig::from_spacecraft(absolute_config);
+
+        let rebased = component
+            .rebased_by_s(epoch)
+            .expect("uniform shift preserves timeline validity")
+            .expect("ADCS blueprints carry clock-anchored guidance starts");
+        let rebased = rebased
+            .downcast_ref::<AdcsComponentConfig>()
+            .expect("rebased blueprint keeps its concrete type");
+
+        let starts: Vec<f64> = rebased
+            .config
+            .guidance
+            .entries()
+            .iter()
+            .map(|entry| entry.start_s)
+            .collect();
+        assert_eq!(starts, vec![0.0, 5.0]);
+        assert_eq!(rebased.config.control_dt_s, 1.0);
+        assert_eq!(rebased.config.tick_count, 10);
+    }
+
     #[test]
     fn attitude_only_compile_without_reference_orbit_is_rejected() {
         let spacecraft = attitude_only_spacecraft();
         let state = attitude_only_state();
         let err = config()
-            .compile_request(&spacecraft, &state, 0.0, None)
+            .compile_request(&spacecraft, &state, None, 0.0, None)
             .expect_err("attitude-only ADCS lane without a reference orbit must be rejected");
         let msg = err.to_string();
         assert!(
@@ -609,7 +701,7 @@ mod tests {
         let state = attitude_only_state();
         let orbit = reference_orbit();
         let request = config()
-            .compile_request(&spacecraft, &state, 0.0, Some(&orbit))
+            .compile_request(&spacecraft, &state, None, 0.0, Some(&orbit))
             .expect("attitude-only ADCS lane with a reference orbit compiles");
         request
             .validate()
@@ -636,7 +728,7 @@ mod tests {
         .expect("gimbal state builds");
         let orbit = reference_orbit();
         let err = config()
-            .compile_request(&spacecraft, &state, 0.0, Some(&orbit))
+            .compile_request(&spacecraft, &state, None, 0.0, Some(&orbit))
             .expect_err("non-zero initial gimbal angles must be rejected");
         let msg = err.to_string();
         assert!(
@@ -659,7 +751,7 @@ mod tests {
         // The fixture wheels carry max_momentum_nms = 50.
         let over = attitude_only_state_with_momenta(vec![0.0, 60.0, 0.0]);
         let err = config()
-            .compile_request(&spacecraft, &over, 0.0, Some(&orbit))
+            .compile_request(&spacecraft, &over, None, 0.0, Some(&orbit))
             .expect_err("over-limit initial wheel momentum must be rejected");
         let msg = err.to_string();
         assert!(
@@ -672,7 +764,7 @@ mod tests {
         // Saturation is symmetric: a negative over-limit momentum is rejected too.
         let negative_over = attitude_only_state_with_momenta(vec![-50.001, 0.0, 0.0]);
         let err = config()
-            .compile_request(&spacecraft, &negative_over, 0.0, Some(&orbit))
+            .compile_request(&spacecraft, &negative_over, None, 0.0, Some(&orbit))
             .expect_err("negative over-limit initial wheel momentum must be rejected");
         assert!(
             err.to_string().contains("wheel momentum [0]"),
@@ -682,7 +774,7 @@ mod tests {
         // Exactly at the limit is allowed (the gate is strict-greater).
         let at_limit = attitude_only_state_with_momenta(vec![50.0, -50.0, 0.0]);
         config()
-            .compile_request(&spacecraft, &at_limit, 0.0, Some(&orbit))
+            .compile_request(&spacecraft, &at_limit, None, 0.0, Some(&orbit))
             .expect("at-limit initial wheel momenta compile");
     }
 

@@ -94,6 +94,18 @@ impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
         !self.maneuver_plan.is_empty()
     }
 
+    fn rebased_by_s(
+        &self,
+        shift_s: f64,
+    ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
+        // Time-axis normalization: the maneuver plan's fixed epochs and
+        // event windows ride the simulation clock axis and shift with it.
+        Ok((!self.maneuver_plan.is_empty()).then(|| {
+            Arc::new(Self::new(self.maneuver_plan.rebased_by_s(shift_s)))
+                as Arc<dyn SpacecraftComponentBlueprint>
+        }))
+    }
+
     fn validate(&self) -> LeibnizResult<()> {
         self.maneuver_plan.clone().validate().map(|_| ())
     }

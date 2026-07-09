@@ -267,6 +267,26 @@ impl ZohCommandSchedule {
         &self.tick_times_s
     }
 
+    /// Copy of this schedule with every tick time shifted by `-shift_s`.
+    ///
+    /// Part of the FROZEN input time-axis normalization
+    /// (`dynamics/propagation/time_axis.rs`): a ZOH schedule attached to an
+    /// absolute-axis request rides the same axis as its `t_eval` and must be
+    /// rebased by the same shift. A uniform shift preserves finiteness and
+    /// strict ordering, so a validated schedule stays valid; like `clone`,
+    /// the transient per-segment hold is deliberately NOT inherited.
+    pub(crate) fn rebased_by_s(&self, shift_s: f64) -> Self {
+        Self {
+            tick_times_s: self
+                .tick_times_s
+                .iter()
+                .map(|tick_time_s| tick_time_s - shift_s)
+                .collect(),
+            commands: self.commands.clone(),
+            segment_hold_start_bits: AtomicU64::new(f64::NAN.to_bits()),
+        }
+    }
+
     /// Commands, one per tick time (same order).
     pub fn commands(&self) -> &[ActuatorCommands] {
         &self.commands

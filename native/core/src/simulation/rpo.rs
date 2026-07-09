@@ -195,17 +195,28 @@ impl RpoSpacecraftConfig {
         chaser_spacecraft: &Spacecraft,
         chaser_initial_state: &SpacecraftState,
         target: Option<(&Spacecraft, &SpacecraftState)>,
+        scenario_epoch_et: Option<f64>,
         simulation_start_s: f64,
     ) -> LeibnizResult<RpoComponentRunRequest> {
         self.validate()?;
-        validate_rpo_state_time("chaser", chaser_initial_state.time(), simulation_start_s)?;
+        validate_rpo_state_time(
+            "chaser",
+            chaser_initial_state.time(),
+            scenario_epoch_et,
+            simulation_start_s,
+        )?;
         let (target_spacecraft, target_initial_state) = target.ok_or_else(|| {
             LeibnizError::validation(format!(
                 "spacecraft-derived RPO component target object '{}' was not found in the simulation spec",
                 self.target.object_id().as_str()
             ))
         })?;
-        validate_rpo_state_time("target", target_initial_state.time(), simulation_start_s)?;
+        validate_rpo_state_time(
+            "target",
+            target_initial_state.time(),
+            scenario_epoch_et,
+            simulation_start_s,
+        )?;
         let target_config = self.compile_target(target_spacecraft, target_initial_state)?;
         let chaser_config =
             self.compile_chaser(chaser_spacecraft, chaser_initial_state, &target_config)?;
@@ -452,12 +463,14 @@ impl RpoComponentConfig {
         chaser_spacecraft: &Spacecraft,
         chaser_initial_state: &SpacecraftState,
         target: Option<(&Spacecraft, &SpacecraftState)>,
+        scenario_epoch_et: Option<f64>,
         simulation_start_s: f64,
     ) -> LeibnizResult<RpoComponentRunRequest> {
         self.config.compile_request(
             chaser_spacecraft,
             chaser_initial_state,
             target,
+            scenario_epoch_et,
             simulation_start_s,
         )
     }
@@ -512,15 +525,29 @@ impl From<RpoSpacecraftConfig> for RpoComponentConfig {
     }
 }
 
+/// The lane's initial state must sit AT the simulation start on the kernel's
+/// clock axis. `TimeTag::EphemerisTime` is an ABSOLUTE anchor: with a
+/// scenario epoch it maps to `state_epoch - scenario_epoch` on the clock axis
+/// (the FROZEN input time-axis normalization,
+/// `dynamics/propagation/time_axis.rs`, keeps the clock epoch-relative, so
+/// the clock start no longer coincides with the absolute epoch); without a
+/// scenario epoch the clock rides the request's raw axis and the tag is
+/// compared directly. Relative/nondimensional tags already ride the clock
+/// axis.
 fn validate_rpo_state_time(
     role: &str,
     time: &TimeTag,
+    scenario_epoch_et: Option<f64>,
     simulation_start_s: f64,
 ) -> LeibnizResult<()> {
-    let state_time_s = match time {
-        TimeTag::EphemerisTime(value)
-        | TimeTag::RelativeSeconds(value)
-        | TimeTag::Nondimensional(value) => *value,
+    let state_time_s = match (time, scenario_epoch_et) {
+        (TimeTag::EphemerisTime(value), Some(epoch_et)) => value - epoch_et,
+        (
+            TimeTag::EphemerisTime(value)
+            | TimeTag::RelativeSeconds(value)
+            | TimeTag::Nondimensional(value),
+            _,
+        ) => *value,
     };
     if (state_time_s - simulation_start_s).abs() > ClockPlan::ENDPOINT_TOL_S {
         return Err(LeibnizError::validation(format!(
@@ -542,11 +569,13 @@ pub(in crate::simulation) struct RpoComponent {
 }
 
 impl RpoComponent {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::simulation) fn prepare(
         component_id: String,
         config: RpoComponentConfig,
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
+        scenario_epoch_et: Option<f64>,
         catalog: &ObjectSourceCatalog,
         clock: &ClockPlan,
     ) -> LeibnizResult<Self> {
@@ -555,8 +584,13 @@ impl RpoComponent {
             .target_object_id()
             .and_then(|id| catalog.get(id.as_str()))
             .map(|target| (&target.spacecraft, &target.initial_state));
-        let request =
-            config.compile_request(spacecraft, initial_state, target, clock.t_start_s())?;
+        let request = config.compile_request(
+            spacecraft,
+            initial_state,
+            target,
+            scenario_epoch_et,
+            clock.t_start_s(),
+        )?;
         let target_object_id = config.target_object_id().map(|id| id.as_str().to_string());
         let (target_attitude, target_port) = if target_object_id.is_some() {
             let RpoTargetAttitudeConfig::Scripted(mode) = &request.target.attitude;
@@ -1014,6 +1048,7 @@ mod tests {
                 &chaser,
                 &chaser_state,
                 Some((&target, &target_state())),
+                None,
                 0.0,
             )
             .expect("spacecraft-derived RPO request compiles");
@@ -1041,6 +1076,7 @@ mod tests {
                 &chaser,
                 &chaser_state,
                 Some((&target, &target_state())),
+                None,
                 0.0,
             )
             .expect_err("chaser without an attitude subsystem must be rejected");
@@ -1075,6 +1111,7 @@ mod tests {
                 &chaser,
                 &chaser_state,
                 Some((&target, &target_state())),
+                None,
                 0.0,
             )
             .expect_err("attitude-only chaser layout must be rejected");
@@ -1098,6 +1135,7 @@ mod tests {
                 &chaser,
                 &chaser_state,
                 Some((&target, &target_state())),
+                None,
                 0.0,
             )
             .expect_err("non-zero initial gimbal angles must be rejected");
@@ -1123,7 +1161,7 @@ mod tests {
         // The fixture wheels carry max_momentum_nms = 50.
         let over = coupled_chaser_state_with_momenta(vec![0.0, 60.0, 0.0], 0, Vec::new());
         let err = config
-            .compile_request(&chaser, &over, Some((&target, &target_state())), 0.0)
+            .compile_request(&chaser, &over, Some((&target, &target_state())), None, 0.0)
             .expect_err("over-limit initial wheel momentum must be rejected");
         let msg = err.to_string();
         assert!(
@@ -1142,6 +1180,7 @@ mod tests {
                 &chaser,
                 &negative_over,
                 Some((&target, &target_state())),
+                None,
                 0.0,
             )
             .expect_err("negative over-limit initial wheel momentum must be rejected");
@@ -1153,7 +1192,7 @@ mod tests {
         // Exactly at the limit is allowed (the gate is strict-greater).
         let at_limit = coupled_chaser_state_with_momenta(vec![50.0, -50.0, 0.0], 0, Vec::new());
         config
-            .compile_request(&chaser, &at_limit, Some((&target, &target_state())), 0.0)
+            .compile_request(&chaser, &at_limit, Some((&target, &target_state())), None, 0.0)
             .expect("at-limit initial wheel momenta compile");
     }
 
