@@ -29,7 +29,7 @@ use crate::{
 /// materialize, to keep caller-controlled `time_span`/`sample_step_s` inputs
 /// from triggering an unbounded allocation. Chosen generously (100 million
 /// samples ≈ 1.6 GiB of `f64` scratch) so only pathological inputs are rejected.
-const MAX_ACCESS_SAMPLES: usize = 100_000_000;
+pub(crate) const MAX_ACCESS_SAMPLES: usize = 100_000_000;
 
 // ---------------------------------------------------------------------------
 // AccessConfig

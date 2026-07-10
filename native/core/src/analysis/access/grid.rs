@@ -43,7 +43,7 @@ use rayon::prelude::*;
 use crate::{
     analysis::{
         access::{
-            computation::{AccessConfig, AccessWindow, refine_crossing},
+            computation::{AccessConfig, AccessWindow, MAX_ACCESS_SAMPLES, refine_crossing},
             constraint::{AccessConstraint, FovConstraint, sensor_observation_constraints},
             provider::StateProvider,
         },
@@ -130,7 +130,14 @@ pub fn compute_coverage_grid(
     }
 
     // --- 2. Sample timeline ---
-    let n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() as usize + 1;
+    let raw_n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() + 1.0;
+    if !raw_n_samples.is_finite() || raw_n_samples > MAX_ACCESS_SAMPLES as f64 {
+        return Err(LeibnizError::validation(format!(
+            "coverage grid sample count exceeds limit: reduce time_span or increase \
+             sample_step_s (max {MAX_ACCESS_SAMPLES})"
+        )));
+    }
+    let n_samples = raw_n_samples as usize;
     let sample_times: Vec<f64> = (0..n_samples)
         .map(|i| (time_span.0 + i as f64 * sample_step_s).min(time_span.1))
         .collect();
@@ -916,6 +923,30 @@ mod tests {
             );
             assert!(result.is_err(), "expected error for sample_step_s={step}");
         }
+    }
+
+    #[test]
+    fn rejects_pathological_sample_count() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
+        let grid_spec = CoverageGridSpec::default();
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 31_536_000.0),
+            0.01,
+            &ctx,
+        );
+        assert!(
+            result.is_err(),
+            "pathological sample counts must fail validation instead of allocating"
+        );
     }
 
     #[test]

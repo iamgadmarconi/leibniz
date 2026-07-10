@@ -775,9 +775,10 @@ fn resolve_transfer_environment(
 
 fn build_ephemeris_tables_from_environment<E>(
     environment: &E,
-    time_origin_epoch: f64,
+    scenario: &Validated<ScenarioSpec>,
     names: &[&str],
     sample_times: &[f64],
+    ctx: Context<'_>,
 ) -> LeibnizResult<Vec<BodyEphemerisTable>>
 where
     E: EnvironmentQuery + ?Sized,
@@ -786,8 +787,10 @@ where
         .iter()
         .map(|&name| {
             let body = resolved_body_from_environment(environment, name)?;
-            let states =
-                states_from_environment(environment, time_origin_epoch, name, sample_times)?;
+            // Environment providers store interpolated positions and finite-
+            // difference velocities for propagation. MGA optimization needs
+            // the ephemeris source's exact velocity at each sample epoch.
+            let states = exact_body_states(environment, scenario, name, sample_times, ctx)?;
             let mut positions = Vec::with_capacity(states.len() * 3);
             let mut velocities = Vec::with_capacity(states.len() * 3);
             for state in &states {
@@ -1229,9 +1232,10 @@ fn prepare_mga_named_sequence(
     let mu_central = request.mu_central.unwrap_or(central.mu_km3_s2);
     let ephemeris_tables = build_ephemeris_tables_from_environment(
         environment.as_ref(),
-        t_start,
+        &request.scenario,
         &unique_bodies,
         &sample_times,
+        ctx,
     )?;
     let (sequence_spec, sequence_body_ids) =
         sequence_from_names(&request.sequence, &ephemeris_tables)?;
@@ -1309,10 +1313,11 @@ mod tests {
                 TrajectoryTimeDirection, TransferPath,
                 registry::TransferStrategyId,
                 request::TransferRequest,
-                types::{TransferKind, TransferOutcome, TransferSpec},
+                types::{TRANSFER_FRAME_NAME, TransferKind, TransferOutcome, TransferSpec},
             },
         },
         environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
+        mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         runtime::{context::Context, errors::LeibnizResult},
     };
 
@@ -1767,6 +1772,78 @@ mod tests {
             (wide_cell.0.to_bits(), wide_cell.1.to_bits()),
             "the same transfer cell must not depend on the surrounding grid span"
         );
+    }
+
+    #[test]
+    fn mga_ephemeris_tables_use_exact_body_velocities() {
+        use crate::mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec};
+
+        const DAY: f64 = 86_400.0;
+        let ctx = batch_only_context();
+        let sample_times = vec![40.0 * DAY, 280.0 * DAY, 500.0 * DAY];
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            TRANSFER_FRAME_NAME,
+            Some(sample_times[0]),
+            Some(BodyId::new("sun".into()).expect("sun body id")),
+            vec![
+                BodyId::new("earth".into()).expect("earth body id"),
+                BodyId::new("mars".into()).expect("mars body id"),
+                BodyId::new("sun".into()).expect("sun body id"),
+            ],
+            Vec::new(),
+        )
+        .expect("transfer scenario should validate");
+        let environment = resolve_transfer_environment(
+            &scenario,
+            sample_times[0],
+            *sample_times.last().unwrap(),
+            ctx,
+        )
+        .expect("transfer environment should resolve");
+        let tables = build_ephemeris_tables_from_environment(
+            environment.as_ref(),
+            &scenario,
+            &["earth", "mars"],
+            &sample_times,
+            ctx,
+        )
+        .expect("MGA ephemeris tables should build");
+
+        for table in &tables {
+            let exact = exact_body_states(
+                environment.as_ref(),
+                &scenario,
+                &table.body_id,
+                &sample_times,
+                ctx,
+            )
+            .expect("exact body states should resolve");
+            assert_eq!(table.times, sample_times);
+            for (index, state) in exact.iter().enumerate() {
+                let base = index * 3;
+                assert_eq!(
+                    (
+                        table.positions[base].to_bits(),
+                        table.positions[base + 1].to_bits(),
+                        table.positions[base + 2].to_bits(),
+                        table.velocities[base].to_bits(),
+                        table.velocities[base + 1].to_bits(),
+                        table.velocities[base + 2].to_bits(),
+                    ),
+                    (
+                        state[0].to_bits(),
+                        state[1].to_bits(),
+                        state[2].to_bits(),
+                        state[3].to_bits(),
+                        state[4].to_bits(),
+                        state[5].to_bits(),
+                    ),
+                    "MGA table for {} at sample {index} must match exact body state",
+                    table.body_id
+                );
+            }
+        }
     }
 
     #[test]
