@@ -42,6 +42,35 @@ pub const MAX_TRAJECTORY_SAMPLE_POINTS: usize = crate::dynamics::propagation::MA
 /// Maximum state scalars produced by one trajectory resampling operation.
 pub const MAX_TRAJECTORY_OUTPUT_SCALARS: usize = 100_000_000;
 
+/// Interpolate raw integration history onto a smaller ordered grid while
+/// preserving derivative rows for subsequent Hermite interpolation.
+///
+/// This is the crate-internal counterpart of
+/// [`Trajectory::sample_at_carrying_derivatives`] for propagation segments
+/// that have not acquired frame metadata yet.
+pub(crate) fn sample_history_carrying_derivatives(
+    source_times: &[f64],
+    source_states_flat: &[f64],
+    source_derivatives_flat: &[f64],
+    state_dim: usize,
+    target_times: &[f64],
+) -> LeibnizResult<(Vec<f64>, Vec<f64>)> {
+    let interpolated = InterpolationPlan::prepare_internal_history(
+        source_times,
+        source_states_flat,
+        source_derivatives_flat,
+        state_dim,
+        target_times,
+    )?
+    .execute()?;
+    let derivatives_flat = interpolated.derivatives_flat.ok_or_else(|| {
+        LeibnizError::runtime(
+            "derivative-carrying integration-history interpolation omitted derivative output",
+        )
+    })?;
+    Ok((interpolated.states_flat, derivatives_flat))
+}
+
 /// Allocation-free validation of a trajectory resampling output shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrajectorySampleBudget {
@@ -1206,6 +1235,29 @@ mod sample_budget_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn internal_event_history_compaction_accepts_more_than_public_sample_cap() {
+        let sample_count = MAX_TRAJECTORY_SAMPLE_POINTS + 1;
+        let source_times = (0..sample_count)
+            .map(|index| index as f64)
+            .collect::<Vec<_>>();
+        let source_states = source_times.clone();
+        let source_derivatives = vec![1.0; sample_count];
+        let target_times = [0.0, (sample_count - 1) as f64];
+
+        let (states, derivatives) = sample_history_carrying_derivatives(
+            &source_times,
+            &source_states,
+            &source_derivatives,
+            1,
+            &target_times,
+        )
+        .expect("transient integrator history is governed by IntegrationWorkBudget");
+
+        assert_eq!(states, target_times);
+        assert_eq!(derivatives, vec![1.0, 1.0]);
     }
 }
 

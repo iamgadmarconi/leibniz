@@ -15,6 +15,7 @@ from leibniz.api import (
     Context,
     Scenario,
     Simulation,
+    SimulationBudget,
     Spacecraft,
     SpacecraftState,
 )
@@ -155,6 +156,7 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         components=None,
         dynamics=None,
         max_threads=None,
+        budget=None,
         **extra,
     ):
         # K8: run_simulation is the only execution surface and dynamics= is the
@@ -162,6 +164,7 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         # reappear as a keyword.
         assert "propa" + "gate" not in extra
         assert not extra
+        assert isinstance(budget, SimulationBudget)
         assert dynamics == {
             "sat-a": {"model": {"type": "scenario"}},
             "sat-b": {"model": {"type": "scenario"}},

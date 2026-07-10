@@ -27,6 +27,7 @@ _REQUIRED_NATIVE_CAPABILITIES = frozenset(
         "simulation_run_v3",
         "spacecraft_transport_v1",
         "rigid_body_torque_diagnostics_v1",
+        "simulation_budget_v1",
     }
 )
 _REQUIRED_NATIVE_SYMBOLS = (
@@ -34,6 +35,7 @@ _REQUIRED_NATIVE_SYMBOLS = (
     "MAX_DIAGNOSTIC_POINTS",
     "MAX_T_EVAL_POINTS",
     "SimulationComponent",
+    "SimulationBudget",
     "SimulationSpacecraft",
     "SimulationRun",
     "SpacecraftSimulationResult",
@@ -78,8 +80,10 @@ def _validate_native_contract(native_module: object) -> None:
 
 _validate_native_contract(_native)
 
+NativeSimulationBudget = _native.SimulationBudget
 _MAX_DIAGNOSTIC_POINTS = _native.MAX_DIAGNOSTIC_POINTS
 _MAX_T_EVAL_POINTS = _native.MAX_T_EVAL_POINTS
+_DEFAULT_NATIVE_SIMULATION_BUDGET = NativeSimulationBudget()
 
 # Sentinel distinguishing "argument not supplied" from explicit ``None``.
 # Omission selects scenario dynamics; explicit ``None`` is invalid because
@@ -129,11 +133,11 @@ def _require_mapping_keys(
 @dataclass
 class IntegratorConfig:
     method: str = "dop853"
-    rtol: float = 1e-9
-    atol: float = 1e-9
+    rtol: float = 1e-12
+    atol: float = 1e-12
     max_step: float = 1e300
-    min_step: float = 1e-12
-    max_steps: int = 100_000
+    min_step: float = 1e-15
+    max_steps: int = 10_000_000
     order: int = 4
 
     def __post_init__(self) -> None:
@@ -149,6 +153,27 @@ class IntegratorConfig:
             min_step=self.min_step,
             max_steps=native_max_steps,
             order=self.order,
+        )
+
+
+@dataclass
+class SimulationBudget:
+    """Finite per-run limits shared by Python preflight and core execution."""
+
+    max_aggregate_work: int = _DEFAULT_NATIVE_SIMULATION_BUDGET.max_aggregate_work
+    max_retained_output_bytes: int = (
+        _DEFAULT_NATIVE_SIMULATION_BUDGET.max_retained_output_bytes
+    )
+    max_maneuver_work: int = _DEFAULT_NATIVE_SIMULATION_BUDGET.max_maneuver_work
+
+    def __post_init__(self) -> None:
+        self.to_native()
+
+    def to_native(self) -> NativeSimulationBudget:
+        return NativeSimulationBudget(
+            max_aggregate_work=self.max_aggregate_work,
+            max_retained_output_bytes=self.max_retained_output_bytes,
+            max_maneuver_work=self.max_maneuver_work,
         )
 
 
@@ -448,6 +473,7 @@ def _invoke_native_simulation(
     options: PyPropagationOptions,
     context: object,
     max_threads: int | None,
+    budget: NativeSimulationBudget,
 ) -> object:
     """The single public-error adapter around the exact native call boundary."""
     try:
@@ -457,6 +483,7 @@ def _invoke_native_simulation(
             options,
             context,
             max_threads,
+            budget,
         )
     except NativeError:
         raise
@@ -553,6 +580,14 @@ def _optional_diagnostics_config(
     return value
 
 
+def _optional_simulation_budget(value: object | None) -> SimulationBudget:
+    if value is None:
+        return SimulationBudget()
+    if not isinstance(value, SimulationBudget):
+        raise TypeError("budget must be a SimulationBudget or None")
+    return value
+
+
 def _simulation_spec_json(
     value: object | None,
     *,
@@ -643,6 +678,49 @@ def _freeze_simulation_component_spec(
     frozen["spec"] = spec_json
     frozen.pop("spec_kwargs", None)
     return frozen
+
+
+def _declared_component_tick_count(component: Mapping[str, object]) -> int | None:
+    """Read the frozen built-in ``run.tick_count`` without materializing native DTOs.
+
+    Malformed or incomplete component JSON remains the native component
+    constructor's validation responsibility. A valid declared clock is used
+    only to make the allocation-free aggregate preflight match the final core
+    simulation shape.
+    """
+    spec_json = component.get("spec")
+    if not isinstance(spec_json, str):
+        return None
+    try:
+        spec = json.loads(spec_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(spec, Mapping):
+        return None
+    run = spec.get("run")
+    if not isinstance(run, Mapping):
+        return None
+    tick_count = run.get("tick_count")
+    if isinstance(tick_count, bool):
+        return None
+    try:
+        count = index(tick_count)
+    except TypeError:
+        return None
+    return count if count > 0 else None
+
+
+def _execution_tick_count(
+    components_by_spacecraft: Mapping[str, Sequence[Mapping[str, object]]],
+    output_tick_count: int,
+) -> int:
+    component_ticks = [
+        tick_count
+        for components in components_by_spacecraft.values()
+        for component in components
+        if (tick_count := _declared_component_tick_count(component)) is not None
+    ]
+    return max(component_ticks) if component_ticks else output_tick_count
 
 
 def _normalize_component_inputs(
@@ -777,6 +855,7 @@ def run_simulation(
     components: Mapping[str, Sequence[object]] | None = None,
     dynamics: Mapping[str, object] | None = None,
     max_threads: int | None = None,
+    budget: SimulationBudget | None = None,
 ) -> SimulationRun:
     """Run the unified spacecraft-centric simulation API.
 
@@ -796,6 +875,7 @@ def run_simulation(
     dynamics = _optional_mapping(dynamics, label="dynamics")
     native_config = _optional_integrator_config(config)
     native_diagnostics = _optional_diagnostics_config(diagnostics)
+    native_budget = _optional_simulation_budget(budget).to_native()
     available_ids = [spacecraft_id for spacecraft_id, _, _ in normalized]
     _validate_spacecraft_map_ids(
         available_ids,
@@ -826,15 +906,20 @@ def run_simulation(
     state_scalars_per_sample = sum(
         len(state.state_vector) for _, _, state in normalized
     )
+    execution_tick_count = _execution_tick_count(
+        normalized_components,
+        validated_num_points - 1,
+    )
     # This native function is allocation-free. Keep it before native object
     # construction and NumPy grid generation so aggregate lane/component/tick
     # and retained-output work cannot be amplified in an adapter first.
     _native.validate_simulation_work(
         len(normalized),
         component_count,
-        validated_num_points - 1,
+        execution_tick_count,
         validated_num_points,
         state_scalars_per_sample,
+        native_budget,
     )
     objects = [
         _native_spacecraft_object(
@@ -861,6 +946,7 @@ def run_simulation(
         options,
         ctx.native,
         max_threads,
+        native_budget,
     )
     return SimulationRun(native_run)
 
@@ -895,11 +981,13 @@ class Simulation:
         ctx: Context,
         config: Optional[IntegratorConfig] = None,
         diagnostics: Optional[PropagationDiagnosticsConfig] = None,
+        budget: Optional[SimulationBudget] = None,
     ) -> None:
         self._scenario = scenario.with_context(ctx)
         self._ctx = ctx
         self._config = _optional_integrator_config(config)
         self._diagnostics = _optional_diagnostics_config(diagnostics)
+        self._budget = _optional_simulation_budget(budget)
         self._spacecraft: dict[str, Spacecraft] = {}
         self._states: dict[str, SpacecraftState] = {}
         self._planners: dict[str, Planner] = {}
@@ -1024,6 +1112,7 @@ class Simulation:
         max_threads: int | None = None,
         diagnostics: PropagationDiagnosticsConfig | None = None,
         event: EventConfig | None = None,
+        budget: SimulationBudget | None = None,
     ) -> SimulationRun:
         """Run all spacecraft and return mixed outputs keyed by spacecraft id."""
         if not self._spacecraft:
@@ -1058,6 +1147,9 @@ class Simulation:
             components=self._components,
             dynamics=dynamics_map,
             max_threads=max_threads,
+            budget=self._budget
+            if budget is None
+            else _optional_simulation_budget(budget),
         )
 
     def __repr__(self) -> str:

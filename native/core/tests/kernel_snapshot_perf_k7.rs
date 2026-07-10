@@ -201,9 +201,7 @@ fn options() -> PropagationOptions {
             atol: 1.0e-9,
             max_step: 60.0,
             min_step: 1.0e-6,
-            // Keep the ten-lane benchmark inside the aggregate force-stage
-            // ceiling while retaining orders of magnitude of step headroom.
-            max_steps: 50_000,
+            max_steps: 1_000_000,
         },
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),

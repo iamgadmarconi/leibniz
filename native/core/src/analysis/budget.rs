@@ -1,14 +1,25 @@
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Maximum samples in one analysis timeline or supplied sample series.
-pub const MAX_ANALYSIS_SAMPLES: usize = 250_000;
+///
+/// One million samples cover a 30-day search at a 10-second cadence
+/// (259,201 samples) with more than 3.8x headroom while retaining a finite
+/// pre-allocation ceiling.
+pub const MAX_ANALYSIS_SAMPLES: usize = 1_000_000;
 /// Maximum cells in one coverage grid.
 pub const MAX_COVERAGE_CELLS: usize = 1_000_000;
-/// Maximum checked sample-by-cell-by-asset work units in one analysis.
-pub const MAX_ANALYSIS_WORK: usize = 1_000_000_000;
-/// Maximum access-constraint leaves executable at every point of a maximum
-/// analysis sample grid.
-pub const MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE: usize = MAX_ANALYSIS_WORK / MAX_ANALYSIS_SAMPLES;
+/// Maximum checked sample-by-cell-by-constraint work units in one analysis.
+///
+/// The default admits the combined reference profile of a 30-day, 10-second
+/// search over a global 0.5-degree grid for three assets. That profile costs
+/// 403,109,395,200 conservative leaf-evaluation units before spatial culling.
+pub const MAX_ANALYSIS_WORK: usize = 1_000_000_000_000;
+/// Maximum access-constraint leaves accepted in one request.
+///
+/// This transport-shape ceiling is intentionally independent of the much
+/// larger aggregate work budget so raising timeline or coverage capacity does
+/// not also permit an unbounded constraint vector.
+pub const MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE: usize = 4_000;
 /// Maximum selected occluders retained by one access/comms request.
 ///
 /// One leaf is reserved for the sibling link-closure constraint so a complete

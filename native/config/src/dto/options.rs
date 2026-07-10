@@ -62,6 +62,44 @@ pub struct IntegratorConfigDto {
     pub max_steps: usize,
 }
 
+fn default_integrator_method() -> String {
+    "dop853".to_string()
+}
+
+fn default_integrator_order() -> u8 {
+    4
+}
+
+fn default_integrator_tolerance() -> f64 {
+    1.0e-12
+}
+
+fn default_integrator_max_step() -> f64 {
+    1.0e300
+}
+
+fn default_integrator_min_step() -> f64 {
+    1.0e-15
+}
+
+fn default_integrator_max_steps() -> usize {
+    10_000_000
+}
+
+impl Default for IntegratorConfigDto {
+    fn default() -> Self {
+        Self {
+            method: default_integrator_method(),
+            order: default_integrator_order(),
+            rtol: default_integrator_tolerance(),
+            atol: default_integrator_tolerance(),
+            max_step: default_integrator_max_step(),
+            min_step: default_integrator_min_step(),
+            max_steps: default_integrator_max_steps(),
+        }
+    }
+}
+
 /// Mirror of [`native_core::dynamics::propagation::NativeEventConfig`] +
 /// [`native_core::dynamics::propagation::EventOptions`].
 #[derive(Debug, Clone, Deserialize)]

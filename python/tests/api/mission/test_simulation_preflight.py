@@ -6,9 +6,15 @@ import pytest
 
 import leibniz._native as _native
 from leibniz.api.mission import simulation as simulation_api
-from leibniz.api.mission.simulation import IntegratorConfig, Simulation, run_simulation
+from leibniz.api.mission.simulation import (
+    IntegratorConfig,
+    Simulation,
+    SimulationBudget,
+    run_simulation,
+)
 
 from tests.api.mission.test_simulation import (
+    _adcs_sim,
     _ctx,
     _leo_scenario,
     _leo_spacecraft,
@@ -40,6 +46,7 @@ def test_native_abi_handshake_is_explicit_and_complete() -> None:
     assert {
         "simulation_run_v3",
         "spacecraft_transport_v1",
+        "simulation_budget_v1",
     }.issubset(_native.LEIBNIZ_NATIVE_CAPABILITIES)
     simulation_api._validate_native_contract(_native)
 
@@ -55,6 +62,14 @@ def test_native_abi_handshake_is_explicit_and_complete() -> None:
         SimpleNamespace(
             LEIBNIZ_NATIVE_ABI_VERSION=2,
             LEIBNIZ_NATIVE_CAPABILITIES=[],
+        ),
+        SimpleNamespace(
+            LEIBNIZ_NATIVE_ABI_VERSION=2,
+            LEIBNIZ_NATIVE_CAPABILITIES=[
+                "simulation_run_v3",
+                "spacecraft_transport_v1",
+                "rigid_body_torque_diagnostics_v1",
+            ],
         ),
     ],
 )
@@ -155,9 +170,9 @@ def test_public_run_rejects_point_count_before_native_spacecraft_or_grid(
 def test_public_run_rejects_aggregate_work_before_native_spacecraft_or_grid(
     monkeypatch,
 ) -> None:
-    observed: dict[str, tuple[int, ...]] = {}
+    observed: dict[str, tuple[object, ...]] = {}
 
-    def reject_work(*shape: int) -> None:
+    def reject_work(*shape: object) -> None:
         observed["shape"] = shape
         raise ValueError("synthetic aggregate simulation work rejection")
 
@@ -179,7 +194,55 @@ def test_public_run_rejects_aggregate_work_before_native_spacecraft_or_grid(
             ctx=_ctx(),
         )
 
-    assert observed["shape"] == (1, 1, 1, 2, 6)
+    assert observed["shape"][:5] == (1, 1, 1, 2, 6)
+    assert observed["shape"][5].max_retained_output_bytes == 1024**3
+
+
+def test_explicit_low_budget_rejects_at_native_early_gate() -> None:
+    with pytest.raises(ValueError, match="aggregate work"):
+        run_simulation(
+            _leo_scenario(),
+            [("sat", _leo_spacecraft("sat"), _leo_state())],
+            (0.0, 60.0),
+            2,
+            ctx=_ctx(),
+            budget=SimulationBudget(max_aggregate_work=1),
+        )
+
+
+def test_explicit_low_retained_output_cap_rejects_at_native_early_gate() -> None:
+    with pytest.raises(ValueError, match="coarse retained-output work"):
+        run_simulation(
+            _leo_scenario(),
+            [("sat", _leo_spacecraft("sat"), _leo_state())],
+            (0.0, 60.0),
+            2,
+            ctx=_ctx(),
+            budget=SimulationBudget(max_retained_output_bytes=8),
+        )
+
+
+def test_sparse_output_uses_dense_component_clock_at_early_budget_gate(
+    monkeypatch,
+) -> None:
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError(
+            "native spacecraft and output grid must follow component-clock preflight"
+        )
+
+    monkeypatch.setattr(simulation_api, "_native_spacecraft_object", fail_if_called)
+    monkeypatch.setattr(simulation_api.np, "linspace", fail_if_called)
+
+    with pytest.raises(ValueError, match="aggregate work"):
+        run_simulation(
+            _leo_scenario(),
+            [("sat", _leo_spacecraft("sat"), _leo_state())],
+            (0.0, 1_000.0),
+            2,
+            ctx=_ctx(),
+            components={"sat": [{"type": "adcs", "spec": _adcs_sim()}]},
+            budget=SimulationBudget(max_aggregate_work=100),
+        )
 
 
 @pytest.mark.parametrize(

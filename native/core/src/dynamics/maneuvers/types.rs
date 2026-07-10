@@ -616,23 +616,44 @@ impl ManeuverPlanWorkBudget {
         estimate: ManeuverExecutionEstimate,
         maximum_integration_steps: usize,
     ) -> LeibnizResult<usize> {
+        self.validate_execution_with_limit(
+            estimate,
+            maximum_integration_steps,
+            MAX_MANEUVER_EXECUTION_WORK,
+        )
+    }
+
+    pub fn validate_execution_with_limit(
+        self,
+        estimate: ManeuverExecutionEstimate,
+        integration_step_work: usize,
+        maximum_work: usize,
+    ) -> LeibnizResult<usize> {
         if estimate.command_count == 0 {
             return Ok(0);
         }
-        if maximum_integration_steps == 0 {
+        if integration_step_work == 0 {
             return Err(LeibnizError::validation(
-                "maneuver execution requires a positive integration-step budget",
+                "maneuver execution requires positive integration-step work",
             ));
         }
-        let work = estimate
-            .integration_repetition_count
-            .checked_mul(maximum_integration_steps)
+        if maximum_work == 0 {
+            return Err(LeibnizError::validation(
+                "maneuver execution-work ceiling must be greater than zero",
+            ));
+        }
+        // The caller canonicalizes adaptive run-wide step pools versus
+        // repeated fixed-step grids. Segment/command handling then contributes
+        // additional linear scheduler work.
+        let work = integration_step_work
+            .checked_add(estimate.integration_repetition_count)
+            .and_then(|value| value.checked_add(estimate.command_count))
             .ok_or_else(|| {
                 LeibnizError::validation("maneuver execution-work arithmetic overflowed")
             })?;
-        if work > MAX_MANEUVER_EXECUTION_WORK {
+        if work > maximum_work {
             return Err(LeibnizError::validation(format!(
-                "maneuver execution work {work} exceeds ceiling {MAX_MANEUVER_EXECUTION_WORK}"
+                "maneuver execution work {work} exceeds configured ceiling {maximum_work}"
             )));
         }
         Ok(work)
@@ -682,8 +703,25 @@ impl ManeuverPlan {
         execution_tick_count: usize,
         maximum_integration_steps: usize,
     ) -> LeibnizResult<usize> {
+        self.validate_incremental_execution_work_with_limit(
+            execution_tick_count,
+            maximum_integration_steps,
+            MAX_MANEUVER_EXECUTION_WORK,
+        )
+    }
+
+    pub fn validate_incremental_execution_work_with_limit(
+        &self,
+        execution_tick_count: usize,
+        maximum_integration_steps: usize,
+        maximum_work: usize,
+    ) -> LeibnizResult<usize> {
         let estimate = self.execution_estimate(execution_tick_count)?;
-        ManeuverPlanWorkBudget.validate_execution(estimate, maximum_integration_steps)
+        ManeuverPlanWorkBudget.validate_execution_with_limit(
+            estimate,
+            maximum_integration_steps,
+            maximum_work,
+        )
     }
 
     pub fn execution_estimate(
@@ -1120,7 +1158,7 @@ mod tests {
     use crate::dynamics::maneuvers::guidance::{FixedGuidance, GuidanceCommand, GuidanceLaw};
 
     #[test]
-    fn maneuver_plan_budget_bounds_command_allocation_and_segmented_execution() {
+    fn maneuver_plan_budget_uses_one_run_wide_step_pool_and_rejects_low_override() {
         ManeuverPlanWorkBudget
             .validate_command_count(MAX_MANEUVER_COMMANDS)
             .expect("documented command maximum should validate");
@@ -1136,25 +1174,24 @@ mod tests {
                 FiniteBurnDuration::FixedSeconds(10_000.0),
             ))],
         };
-        let maximum_steps = 1_000_000;
+        let maximum_steps = 10_000_000;
         let exact = plan
-            .execution_estimate(98)
-            .expect("98 ticks plus two command transitions should fit");
-        assert_eq!(exact.integration_repetition_count(), 100);
-        assert_eq!(exact.retained_segment_count(), 100);
-        assert_eq!(exact.finite_burn_segment_count(), 99);
-        ManeuverPlanWorkBudget
+            .execution_estimate(1_000)
+            .expect("one thousand ticks should fit structural arithmetic");
+        assert_eq!(exact.integration_repetition_count(), 1_002);
+        assert_eq!(exact.retained_segment_count(), 1_002);
+        assert_eq!(exact.finite_burn_segment_count(), 1_001);
+        let work = ManeuverPlanWorkBudget
             .validate_execution(exact, maximum_steps)
-            .expect("exact execution-work ceiling should validate");
-        let above = plan
-            .execution_estimate(99)
-            .expect("99 ticks should fit structural arithmetic");
-        assert_eq!(above.integration_repetition_count(), 101);
-        assert!(
-            ManeuverPlanWorkBudget
-                .validate_execution(above, maximum_steps)
-                .is_err()
-        );
+            .expect("default run-wide step pool must admit a 1,000-tick maneuver run");
+        assert_eq!(work, 10_001_003);
+        let error = ManeuverPlanWorkBudget
+            .validate_execution_with_limit(exact, maximum_steps, work - 1)
+            .expect_err("an explicit maneuver-work cap below the estimate must reject");
+        assert!(error.to_string().contains("configured ceiling"));
+        ManeuverPlanWorkBudget
+            .validate_execution_with_limit(exact, maximum_steps, work)
+            .expect("the exact explicit maneuver-work cap must validate");
         assert!(plan.execution_estimate(usize::MAX).is_err());
     }
 

@@ -191,6 +191,19 @@ struct EventSink<'cb, 'ev> {
 }
 
 impl EventSink<'_, '_> {
+    fn validate_next_row(&self) -> LeibnizResult<()> {
+        let retained = self
+            .states_flat
+            .len()
+            .checked_add(self.derivatives_flat.len())
+            .ok_or_else(|| {
+                LeibnizError::validation("integration event-history scalar count overflowed")
+            })?;
+        super::budget::IntegrationWorkBudget
+            .validate_retained_scalar_growth(retained, self.dim * 2)
+            .map(drop)
+    }
+
     fn take_result(&mut self, accepted: usize, rejected: usize) -> IntegrationResult {
         IntegrationResult {
             dim: self.dim,
@@ -240,6 +253,7 @@ impl<K: AdaptiveKernel> StepSink<K> for EventSink<'_, '_> {
                 self.event = Some(hit);
             }
             if self.opts.terminal {
+                self.validate_next_row()?;
                 self.ts.push(t_hit);
                 self.states_flat.extend_from_slice(&self.y_hit_buf);
                 self.derivatives_flat.extend_from_slice(&self.f_hit_buf);
@@ -249,6 +263,7 @@ impl<K: AdaptiveKernel> StepSink<K> for EventSink<'_, '_> {
             }
         }
 
+        self.validate_next_row()?;
         self.ts.push(step.t_new);
         self.states_flat.extend_from_slice(kernel.y_trial());
         self.derivatives_flat.extend_from_slice(kernel.f_trial());
@@ -276,11 +291,21 @@ impl<K: AdaptiveKernel> StepSink<K> for StreamSink<'_> {
         rhs: &mut RhsCallback<'_>,
         step: &AcceptedStep<'_>,
     ) -> LeibnizResult<ControlFlow<IntegrationResult>> {
+        if let Some(ys_internal) = self.ys_internal.as_mut() {
+            let retained = self
+                .states_flat
+                .len()
+                .checked_add(self.derivatives_flat.len())
+                .and_then(|value| value.checked_add(ys_internal.len()))
+                .ok_or_else(|| {
+                    LeibnizError::validation("integration internal-history scalar count overflowed")
+                })?;
+            super::budget::IntegrationWorkBudget
+                .validate_retained_scalar_growth(retained, self.dim)?;
+            ys_internal.extend_from_slice(kernel.y_trial());
+        }
         if let Some(ts_internal) = self.ts_internal.as_mut() {
             ts_internal.push(step.t_new);
-        }
-        if let Some(ys_internal) = self.ys_internal.as_mut() {
-            ys_internal.extend_from_slice(kernel.y_trial());
         }
 
         if self.eval_idx < self.t_eval.len() && self.t_eval[self.eval_idx] <= step.t_new {

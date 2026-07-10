@@ -256,7 +256,7 @@ pub fn integrate_fixed(
         t_vals,
         n_pts.saturating_sub(1).max(1),
         max_stages,
-        event_fn.is_some(),
+        false,
         false,
     )?;
 
@@ -454,4 +454,45 @@ pub fn integrate_fixed(
         rejected_steps: 0,
         event: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamics::integrators::budget::{
+        MAX_INTEGRATION_DIMENSION, MAX_INTEGRATION_OUTPUT_SCALARS,
+    };
+
+    #[test]
+    fn direct_fixed_event_rejects_oversized_requested_output_before_rhs() {
+        let dimension = MAX_INTEGRATION_DIMENSION;
+        let point_count = MAX_INTEGRATION_OUTPUT_SCALARS / (2 * dimension) + 1;
+        let initial_state = vec![0.0; dimension];
+        let sample_times = (0..point_count)
+            .map(|value| value as f64)
+            .collect::<Vec<_>>();
+        let mut rhs_calls = 0usize;
+        let mut rhs = |_: f64, _: &[f64], _: &mut [f64]| {
+            rhs_calls += 1;
+            Ok(())
+        };
+        let event_surface = |_: f64, _: &[f64]| 1.0;
+        let mut event = EventFn::Infallible(&event_surface);
+
+        let error = integrate_fixed(
+            &mut rhs,
+            &initial_state,
+            &sample_times,
+            4,
+            Some(&mut event),
+            0,
+            false,
+            1.0e-12,
+            1.0e-12,
+        )
+        .expect_err("fixed event output above the scalar ceiling must reject");
+
+        assert!(error.to_string().contains("retained output"));
+        assert_eq!(rhs_calls, 0, "preflight must reject before RHS work");
+    }
 }

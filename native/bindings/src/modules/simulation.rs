@@ -5,10 +5,56 @@ use native_core::{
     runtime::parallelism::ParallelismLimit,
     simulation::{
         MAX_SIMULATION_ALLOCATION_UNITS, MAX_SIMULATION_COMPONENTS, MAX_SIMULATION_LANES,
-        MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS, MAX_SIMULATION_TRANSPORT_COPY_BYTES,
-        MAX_SIMULATION_WORK, Simulation, SimulationSpec, SimulationWorkBudget,
+        MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS, MAX_SIMULATION_RETAINED_OUTPUT_BYTES,
+        MAX_SIMULATION_TRANSPORT_COPY_BYTES, MAX_SIMULATION_WORK, Simulation,
+        SimulationBudget as CoreSimulationBudget, SimulationSpec, SimulationWorkBudget,
     },
 };
+
+#[pyclass(name = "SimulationBudget", from_py_object)]
+#[derive(Debug, Clone)]
+pub(crate) struct PySimulationBudget {
+    budget: CoreSimulationBudget,
+}
+
+#[pymethods]
+impl PySimulationBudget {
+    #[new]
+    #[pyo3(signature = (
+        max_aggregate_work = None,
+        max_retained_output_bytes = None,
+        max_maneuver_work = None,
+    ))]
+    fn new(
+        max_aggregate_work: Option<usize>,
+        max_retained_output_bytes: Option<usize>,
+        max_maneuver_work: Option<usize>,
+    ) -> PyResult<Self> {
+        let defaults = CoreSimulationBudget::default();
+        let budget = CoreSimulationBudget::new(
+            max_aggregate_work.unwrap_or(defaults.max_aggregate_work()),
+            max_retained_output_bytes.unwrap_or(defaults.max_retained_output_bytes()),
+            max_maneuver_work.unwrap_or(defaults.max_maneuver_work()),
+        )
+        .map_err(to_py_err)?;
+        Ok(Self { budget })
+    }
+
+    #[getter]
+    fn max_aggregate_work(&self) -> usize {
+        self.budget.max_aggregate_work()
+    }
+
+    #[getter]
+    fn max_retained_output_bytes(&self) -> usize {
+        self.budget.max_retained_output_bytes()
+    }
+
+    #[getter]
+    fn max_maneuver_work(&self) -> usize {
+        self.budget.max_maneuver_work()
+    }
+}
 use pyo3::{prelude::*, types::PyModule, wrap_pyfunction};
 
 use crate::{
@@ -24,15 +70,26 @@ use crate::{
 /// Validate a simulation's multiplicative work shape without constructing any
 /// native spacecraft, component, clock, or output buffer.
 #[pyfunction]
+#[pyo3(signature = (
+    lane_count,
+    component_count,
+    execution_tick_count,
+    output_sample_count,
+    state_scalars_per_sample,
+    budget = None,
+))]
 pub(crate) fn validate_simulation_work(
     lane_count: usize,
     component_count: usize,
     execution_tick_count: usize,
     output_sample_count: usize,
     state_scalars_per_sample: usize,
+    budget: Option<PySimulationBudget>,
 ) -> PyResult<()> {
+    let budget = budget.map_or_else(CoreSimulationBudget::default, |value| value.budget);
     SimulationWorkBudget
-        .validate(
+        .validate_with_budget(
+            budget,
             lane_count,
             component_count,
             execution_tick_count,
@@ -45,7 +102,7 @@ pub(crate) fn validate_simulation_work(
 }
 
 #[pyfunction]
-#[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None))]
+#[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None, budget = None))]
 pub(crate) fn run_simulation(
     py: Python<'_>,
     scenario: PyScenarioSpec,
@@ -53,6 +110,7 @@ pub(crate) fn run_simulation(
     options: PyPropagationOptions,
     ctx: &PyContext,
     max_threads: Option<usize>,
+    budget: Option<PySimulationBudget>,
 ) -> PyResult<SimulationRun> {
     let lane_count = spacecraft.len();
     let max_threads = ParallelismLimit::new(max_threads)
@@ -70,7 +128,9 @@ pub(crate) fn run_simulation(
             "unified simulation supports only requested_grid output sampling",
         ));
     }
-    let spec = SimulationSpec::new(scenario, spacecraft, options).map_err(to_py_err)?;
+    let budget = budget.map_or_else(CoreSimulationBudget::default, |value| value.budget);
+    let spec = SimulationSpec::new_with_budget(scenario, spacecraft, options, budget)
+        .map_err(to_py_err)?;
     let ctx = ctx.get();
 
     let run = py
@@ -84,9 +144,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAX_SIMULATION_COMPONENTS", MAX_SIMULATION_COMPONENTS)?;
     m.add("MAX_SIMULATION_WORK", MAX_SIMULATION_WORK)?;
     m.add(
+        "MAX_SIMULATION_RETAINED_OUTPUT_BYTES",
+        MAX_SIMULATION_RETAINED_OUTPUT_BYTES,
+    )?;
+    m.add(
         "MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS",
         MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS,
     )?;
+    m.add_class::<PySimulationBudget>()?;
     m.add(
         "MAX_SIMULATION_ALLOCATION_UNITS",
         MAX_SIMULATION_ALLOCATION_UNITS,
@@ -112,7 +177,7 @@ mod tests {
     };
     use pyo3::{prelude::*, types::PyModule};
 
-    use super::{register, run_simulation};
+    use super::{PySimulationBudget, register, run_simulation, validate_simulation_work};
     use crate::types::{
         dynamics::{integrator::Integrator, propagation_options::PyPropagationOptions},
         mission::{
@@ -304,6 +369,7 @@ mod tests {
                 options(),
                 &test_context(),
                 None,
+                None,
             )
             .expect("unified orbit-only simulation should run");
 
@@ -326,12 +392,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_low_budget_rejects_at_allocation_free_python_preflight() {
+        Python::initialize();
+        let budget = PySimulationBudget::new(Some(1), None, None)
+            .expect("positive low budget should construct");
+        let error = validate_simulation_work(1, 1, 1, 2, 6, Some(budget))
+            .expect_err("aggregate work above the explicit cap must reject");
+        assert!(error.to_string().contains("aggregate work"));
+    }
+
+    #[test]
+    fn explicit_low_retained_output_cap_rejects_at_python_preflight() {
+        Python::initialize();
+        let budget = PySimulationBudget::new(None, Some(8), None)
+            .expect("positive low retained-output cap should construct");
+        let error = validate_simulation_work(1, 1, 1, 2, 6, Some(budget))
+            .expect_err("coarse retained output above the explicit cap must reject");
+        assert!(error.to_string().contains("coarse retained-output work"));
+    }
+
+    #[test]
+    fn run_simulation_forwards_explicit_low_budget_to_core_validation() {
+        Python::initialize();
+        Python::attach(|py| {
+            let budget = PySimulationBudget::new(Some(1), None, None)
+                .expect("positive low budget should construct");
+            let error = run_simulation(
+                py,
+                earth_two_body_scenario(),
+                vec![spacecraft("sat-1")],
+                options(),
+                &test_context(),
+                None,
+                Some(budget),
+            )
+            .expect_err("core SimulationSpec must apply the explicit low cap");
+            assert!(error.to_string().contains("aggregate work"));
+        });
+    }
+
+    #[test]
     fn source_routes_parallelism_cap_to_core_service() {
         let source = include_str!("simulation.rs");
 
         assert!(
             source.contains(
-                "#[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None))]"
+                "#[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None, budget = None))]"
             ),
             "run_simulation must expose max_threads as an optional Python argument",
         );

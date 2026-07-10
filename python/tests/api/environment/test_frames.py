@@ -9,6 +9,7 @@ import numpy as np
 import leibniz._native as _native
 from leibniz.api.runtime.context import Context
 from leibniz.api.environment.frames import Frames, GroundTrack
+from leibniz.api.analysis import AnalysisBudget
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
@@ -300,6 +301,57 @@ class TestGroundTrack:
         assert isinstance(gt, GroundTrack)
         assert gt.latitudes == [1.0]
         assert gt.longitudes == [2.0]
+
+    def test_ground_track_forwards_one_explicit_budget_to_track_and_terminator(
+        self, monkeypatch
+    ):
+        class FakeTrajectory:
+            times = np.asarray([0.0, 1.0, 2.0])
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("native work must not run after budget rejection")
+
+        monkeypatch.setattr(_native, "compute_scenario_ground_track", forbidden)
+        monkeypatch.setattr(_native, "compute_terminator", forbidden)
+        frames = Frames("earth")
+        with pytest.raises(ValueError, match="limit of 2"):
+            frames.ground_track(
+                FakeTrajectory(),
+                scenario=_leo_scenario(),
+                ctx=SimpleNamespace(native=object()),
+                budget=AnalysisBudget(max_samples=2),
+            )
+        with pytest.raises(ValueError, match="analysis total work 6"):
+            frames.ground_track(
+                FakeTrajectory(),
+                scenario=_leo_scenario(),
+                ctx=SimpleNamespace(native=object()),
+                n_curve_points=2,
+                budget=AnalysisBudget(max_samples=3, max_total_work=5),
+            )
+
+        captured = []
+
+        def track(*_args, **kwargs):
+            captured.append(kwargs["budget"])
+            return SimpleNamespace(sc_lat=[1.0], sc_lon=[2.0])
+
+        def terminator(*_args, **kwargs):
+            captured.append(kwargs["budget"])
+            return None
+
+        monkeypatch.setattr(_native, "compute_scenario_ground_track", track)
+        monkeypatch.setattr(_native, "compute_terminator", terminator)
+        result = frames.ground_track(
+            FakeTrajectory(),
+            scenario=_leo_scenario(),
+            ctx=SimpleNamespace(native=object()),
+            budget=AnalysisBudget(max_samples=3),
+        )
+        assert result.latitudes == [1.0]
+        assert len(captured) == 2
+        assert captured[0].max_samples == 3
+        assert captured[1].max_samples == 3
 
     def test_native_module_hides_context_backed_ground_track_batch_helper(self):
         assert not hasattr(_native, "compute_ground_tracks")

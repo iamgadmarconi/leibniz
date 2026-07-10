@@ -188,6 +188,7 @@ pub struct SimulationOptionsDto {
     /// Output evaluation grid (seconds).
     pub t_eval_s: TEvalDto,
     /// Integrator configuration.
+    #[serde(default)]
     pub integrator: IntegratorConfigDto,
     /// Optional terminal/locating event.
     #[serde(default)]
@@ -195,16 +196,57 @@ pub struct SimulationOptionsDto {
     /// Optional acceleration diagnostics.
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsOptionsDto>,
+    /// Per-run resource ceilings.
+    #[serde(default)]
+    pub budget: SimulationBudgetDto,
+}
+
+/// Typed per-run simulation resource ceilings.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SimulationBudgetDto {
+    #[serde(default = "default_max_aggregate_work")]
+    pub max_aggregate_work: usize,
+    #[serde(default = "default_max_retained_output_bytes")]
+    pub max_retained_output_bytes: usize,
+    #[serde(default = "default_max_maneuver_work")]
+    pub max_maneuver_work: usize,
+}
+
+fn default_max_aggregate_work() -> usize {
+    native_core::simulation::MAX_SIMULATION_WORK
+}
+
+fn default_max_retained_output_bytes() -> usize {
+    native_core::simulation::MAX_SIMULATION_RETAINED_OUTPUT_BYTES
+}
+
+fn default_max_maneuver_work() -> usize {
+    native_core::dynamics::maneuvers::types::MAX_MANEUVER_EXECUTION_WORK
+}
+
+impl Default for SimulationBudgetDto {
+    fn default() -> Self {
+        Self {
+            max_aggregate_work: default_max_aggregate_work(),
+            max_retained_output_bytes: default_max_retained_output_bytes(),
+            max_maneuver_work: default_max_maneuver_work(),
+        }
+    }
 }
 
 impl SimulationOptionsDto {
-    pub(crate) fn into_propagation_options(self) -> PropagationOptionsDto {
-        PropagationOptionsDto {
-            t_eval_s: self.t_eval_s,
-            integrator: self.integrator,
-            event: self.event,
-            diagnostics: self.diagnostics,
-            output_sampling: None,
-        }
+    pub(crate) fn into_parts(self) -> (PropagationOptionsDto, SimulationBudgetDto) {
+        (
+            PropagationOptionsDto {
+                t_eval_s: self.t_eval_s,
+                integrator: self.integrator,
+                event: self.event,
+                diagnostics: self.diagnostics,
+                output_sampling: None,
+            },
+            self.budget,
+        )
     }
 }

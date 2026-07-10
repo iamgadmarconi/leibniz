@@ -641,6 +641,38 @@ mod tests {
     }
 
     #[test]
+    fn omitted_simulation_integrator_uses_strict_public_defaults() {
+        use crate::{dto::SimulationDto, translate::simulation_spec_from_dto};
+
+        let mut spec = example()["spec"].clone();
+        spec["options"]
+            .as_object_mut()
+            .expect("options should be an object")
+            .remove("integrator");
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let validated = simulation_spec_from_dto(dto).expect("defaulted spec should validate");
+        let integrator = validated.options().integrator;
+
+        assert_eq!(integrator.rtol, 1.0e-12);
+        assert_eq!(integrator.atol, 1.0e-12);
+        assert_eq!(integrator.min_step, 1.0e-15);
+        assert_eq!(integrator.max_steps, 10_000_000);
+    }
+
+    #[test]
+    fn explicit_low_simulation_budget_rejects_during_config_preflight() {
+        use crate::{dto::SimulationDto, translate::simulation_spec_from_dto};
+
+        let mut spec = example()["spec"].clone();
+        spec["options"]["budget"] = json!({ "max_aggregate_work": 1 });
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let error = simulation_spec_from_dto(dto)
+            .expect_err("work above an explicit low config cap must reject");
+
+        assert!(error.to_string().contains("aggregate work"));
+    }
+
+    #[test]
     fn canonical_projection_preserves_component_identity_as_generic_output_key() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();

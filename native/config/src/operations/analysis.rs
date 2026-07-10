@@ -16,8 +16,9 @@ use native_core::{
     analysis::{
         access::{
             AccessConfig, AccessConstraint, AccessEndpointSpec, AccessPass, AccessService,
-            ElevationConstraint, LineOfSightConstraint, OcclusionConstraint, RangeConstraint,
-            ScenarioAccessRequest, validate_occultation_clearance, validate_skimming_altitude_km,
+            ConstraintWork, ElevationConstraint, LineOfSightConstraint, OcclusionConstraint,
+            RangeConstraint, ScenarioAccessRequest, validate_occultation_clearance,
+            validate_skimming_altitude_km,
         },
         budget::{AnalysisBudget, SampleGrid},
         coverage::{
@@ -39,10 +40,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    dto::analysis::{
-        AccessConfigDto, AccessConstraintDto, AccessDto, AccessEndpointDto, AnalysisPropagationDto,
-        CoverageGridDto, CoverageGridSpecDto, FovGeometryDto, GroundTrackDto, PointingModeDto,
-        SensorDto,
+    dto::{
+        analysis::{
+            AccessConfigDto, AccessConstraintDto, AccessDto, AccessEndpointDto, AnalysisBudgetDto,
+            AnalysisPropagationDto, CoverageGridDto, CoverageGridSpecDto, FovGeometryDto,
+            GroundTrackDto, PointingModeDto, SensorDto,
+        },
+        options::TEvalDto,
     },
     error::{CliError, deserialize_spec},
     registry::{Backend, OperationOutput, OutputProjection},
@@ -132,6 +136,14 @@ pub(crate) fn access_config_into_core(
     dto: Option<AccessConfigDto>,
     path: &str,
 ) -> Result<AccessConfig, CliError> {
+    access_config_into_core_with_budget(dto, AnalysisBudget::default(), path)
+}
+
+pub(crate) fn access_config_into_core_with_budget(
+    dto: Option<AccessConfigDto>,
+    budget: AnalysisBudget,
+    path: &str,
+) -> Result<AccessConfig, CliError> {
     let config = match dto {
         None => AccessConfig::default(),
         Some(c) => AccessConfig {
@@ -142,9 +154,25 @@ pub(crate) fn access_config_into_core(
         },
     };
     config
-        .validate()
+        .validate_with_budget(budget)
         .map_err(|error| CliError::from(error).at(path))?;
     Ok(config)
+}
+
+pub(crate) fn analysis_budget_into_core(
+    dto: Option<AnalysisBudgetDto>,
+    path: &str,
+) -> Result<AnalysisBudget, CliError> {
+    let defaults = AnalysisBudget::default();
+    let dto = dto.unwrap_or_default();
+    AnalysisBudget::new(
+        dto.max_samples.unwrap_or(defaults.max_samples()),
+        dto.max_cells.unwrap_or(defaults.max_cells()),
+        dto.max_total_work.unwrap_or(defaults.max_total_work()),
+        dto.max_refinement_iterations
+            .unwrap_or(defaults.max_refinement_iterations()),
+    )
+    .map_err(|error| CliError::from(error).at(path))
 }
 
 /// Reject a non-finite or non-positive constraint field, naming it and its
@@ -156,6 +184,24 @@ fn require_finite_positive_field(value: f64, field: &str, path: &str) -> Result<
         );
     }
     Ok(())
+}
+
+fn access_constraint_dto_work(constraints: &[AccessConstraintDto]) -> Result<usize, CliError> {
+    let leaf_evaluations = constraints.iter().try_fold(0usize, |total, constraint| {
+        let work = match constraint {
+            AccessConstraintDto::Occlusion { bodies, .. } => bodies.len().max(1),
+            AccessConstraintDto::Range { .. }
+            | AccessConstraintDto::Elevation { .. }
+            | AccessConstraintDto::LineOfSight { .. } => 1,
+        };
+        total.checked_add(work).ok_or_else(|| {
+            CliError::validation("access constraint-work arithmetic overflow")
+                .at("/spec/constraints")
+        })
+    })?;
+    ConstraintWork::from_leaf_evaluations(leaf_evaluations)
+        .map(ConstraintWork::leaf_evaluations)
+        .map_err(|error| CliError::from(error).at("/spec/constraints"))
 }
 
 /// Context-free access constraint after transport lowering.
@@ -567,15 +613,16 @@ fn run_access_with_projection(
         );
     }
     require_finite_positive_field(dto.sample_step_s, "sample_step_s", "/spec/sample_step_s")?;
-    let config = access_config_into_core(dto.config.clone(), "/spec/config")?;
+    let budget = analysis_budget_into_core(dto.budget.clone(), "/spec/budget")?;
+    let config = access_config_into_core_with_budget(dto.config.clone(), budget, "/spec/config")?;
     if let Some([start, end]) = dto.time_span_et_s {
-        let budget = AnalysisBudget::default();
         let sample_grid = SampleGrid::with_budget((start, end), dto.sample_step_s, budget)
             .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
+        let constraint_work = access_constraint_dto_work(&dto.constraints)?;
         budget
             .checked_total_work(&[
                 ("samples", sample_grid.sample_count()),
-                ("constraints", dto.constraints.len()),
+                ("constraint leaf evaluations", constraint_work),
             ])
             .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
     }
@@ -644,8 +691,8 @@ fn run_access_with_projection(
         config,
     };
 
-    let windows =
-        AccessService::compute(&request, &constraint_refs, ctx).map_err(CliError::from)?;
+    let windows = AccessService::compute_with_budget(&request, &constraint_refs, budget, ctx)
+        .map_err(CliError::from)?;
     build_access_output(&windows, projection)
 }
 
@@ -693,8 +740,9 @@ fn sensor_into_core(dto: SensorDto, path: &str) -> Result<ValidatedSensorSpec, C
 // ── Coverage grid ─────────────────────────────────────────────────────────────
 
 /// Lower a [`CoverageGridSpecDto`] into a validated [`CoverageGridSpec`].
-fn coverage_grid_spec_into_core(
+fn coverage_grid_spec_into_core_with_budget(
     dto: CoverageGridSpecDto,
+    budget: AnalysisBudget,
     path: &str,
 ) -> Result<CoverageGridSpec, CliError> {
     let spec = match dto {
@@ -718,7 +766,7 @@ fn coverage_grid_spec_into_core(
         ),
     };
     Ok(spec
-        .validate()
+        .validate_with_budget(budget)
         .map_err(|e| CliError::from(e).at(path))?
         .into_inner())
 }
@@ -822,8 +870,9 @@ fn run_coverage_grid_with_projection(
 ) -> Result<OperationOutput, CliError> {
     let dto: CoverageGridDto = deserialize_spec(spec)?;
 
+    let budget = analysis_budget_into_core(dto.budget.clone(), "/spec/budget")?;
     let sensor = sensor_into_core(dto.sensor, "/spec/sensor")?;
-    let grid = coverage_grid_spec_into_core(dto.grid, "/spec/grid")?;
+    let grid = coverage_grid_spec_into_core_with_budget(dto.grid, budget, "/spec/grid")?;
     require_finite_positive_field(dto.sample_step_s, "sample_step_s", "/spec/sample_step_s")?;
     let reference_body = match dto.reference_body {
         Some(name) => Some(body_id(name, "/spec/reference_body")?),
@@ -831,7 +880,6 @@ fn run_coverage_grid_with_projection(
     };
     let time_span = dto.time_span_et_s.map(|[start, end]| (start, end));
     if let Some(span) = time_span {
-        let budget = AnalysisBudget::default();
         let sample_grid = SampleGrid::with_budget(span, dto.sample_step_s, budget)
             .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
         let dimensions = grid
@@ -841,6 +889,7 @@ fn run_coverage_grid_with_projection(
             .checked_total_work(&[
                 ("samples", sample_grid.sample_count()),
                 ("cells", dimensions.n_cells()),
+                ("FOV and surface-horizon leaves", 2),
             ])
             .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
     }
@@ -858,7 +907,8 @@ fn run_coverage_grid_with_projection(
         sample_step_s: dto.sample_step_s,
     };
 
-    let result = CoverageService::coverage_grid(&request, ctx).map_err(CliError::from)?;
+    let result = CoverageService::coverage_grid_with_budget(&request, budget, ctx)
+        .map_err(CliError::from)?;
     build_coverage_output(&result, projection)
 }
 
@@ -893,6 +943,24 @@ fn build_ground_track_output(track: &GroundTrack, projection: OutputProjection) 
     }
 }
 
+fn validate_ground_track_budget(
+    propagation: &AnalysisPropagationDto,
+    budget: AnalysisBudget,
+) -> Result<(), CliError> {
+    let sample_count = match &propagation.options.t_eval_s {
+        TEvalDto::Explicit(samples) => samples.len(),
+        TEvalDto::Linspace { num, .. } => *num,
+    };
+    budget
+        .validate_sample_count(sample_count)
+        .and_then(|()| {
+            budget
+                .checked_total_work(&[("ground-track samples", sample_count)])
+                .map(|_| ())
+        })
+        .map_err(|error| CliError::from(error).at("/spec/propagation/options/t_eval_s"))
+}
+
 /// Deserialize, lower, run, and shape the `ground-track` operation.
 pub fn run_ground_track(
     spec: Value,
@@ -909,6 +977,8 @@ fn run_ground_track_with_projection(
     projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
     let dto: GroundTrackDto = deserialize_spec(spec)?;
+    let budget = analysis_budget_into_core(dto.budget.clone(), "/spec/budget")?;
+    validate_ground_track_budget(&dto.propagation, budget)?;
 
     let reference_body = match dto.reference_body {
         Some(name) => Some(body_id(name, "/spec/reference_body")?),
@@ -924,7 +994,8 @@ fn run_ground_track_with_projection(
         reference_body,
     };
 
-    let track = CoverageService::ground_track(&request, ctx).map_err(CliError::from)?;
+    let track =
+        CoverageService::ground_track_with_budget(&request, budget, ctx).map_err(CliError::from)?;
     Ok(build_ground_track_output(&track, projection))
 }
 
@@ -989,15 +1060,16 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
                 "sample_step_s",
                 "/spec/sample_step_s",
             )?;
-            access_config_into_core(dto.config.clone(), "/spec/config")?;
+            let budget = analysis_budget_into_core(dto.budget.clone(), "/spec/budget")?;
+            access_config_into_core_with_budget(dto.config.clone(), budget, "/spec/config")?;
             if let Some([start, end]) = dto.time_span_et_s {
-                let budget = AnalysisBudget::default();
                 let sample_grid = SampleGrid::with_budget((start, end), dto.sample_step_s, budget)
                     .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
+                let constraint_work = access_constraint_dto_work(&dto.constraints)?;
                 budget
                     .checked_total_work(&[
                         ("samples", sample_grid.sample_count()),
-                        ("constraints", dto.constraints.len()),
+                        ("constraint leaf evaluations", constraint_work),
                     ])
                     .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
             }
@@ -1015,15 +1087,15 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
         }
         "coverage-grid" => {
             let dto: CoverageGridDto = deserialize_spec(spec)?;
+            let budget = analysis_budget_into_core(dto.budget.clone(), "/spec/budget")?;
             sensor_into_core(dto.sensor, "/spec/sensor")?;
-            let grid = coverage_grid_spec_into_core(dto.grid, "/spec/grid")?;
+            let grid = coverage_grid_spec_into_core_with_budget(dto.grid, budget, "/spec/grid")?;
             require_finite_positive_field(
                 dto.sample_step_s,
                 "sample_step_s",
                 "/spec/sample_step_s",
             )?;
             if let Some([start, end]) = dto.time_span_et_s {
-                let budget = AnalysisBudget::default();
                 let sample_grid = SampleGrid::with_budget((start, end), dto.sample_step_s, budget)
                     .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
                 let dimensions = grid
@@ -1033,6 +1105,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
                     .checked_total_work(&[
                         ("samples", sample_grid.sample_count()),
                         ("cells", dimensions.n_cells()),
+                        ("FOV and surface-horizon leaves", 2),
                     ])
                     .map_err(|error| CliError::from(error).at("/spec/time_span_et_s"))?;
             }
@@ -1044,6 +1117,8 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
         }
         "ground-track" => {
             let dto: GroundTrackDto = deserialize_spec(spec)?;
+            let budget = analysis_budget_into_core(dto.budget.clone(), "/spec/budget")?;
+            validate_ground_track_budget(&dto.propagation, budget)?;
             if let Some(name) = dto.reference_body {
                 body_id(name, "/spec/reference_body")?;
             }
@@ -1299,6 +1374,27 @@ mod tests {
     }
 
     #[test]
+    fn ground_track_budget_rejects_before_simulation_and_accepts_exact_declared_grid() {
+        let mut low = ground_track_spec();
+        low["budget"] = json!({ "max_samples": 180 });
+        let ctx = Context::new(
+            &FAIL_FRAME_SPICE,
+            native_core::environment::bodies::global_body_registry(),
+        );
+        let error = run_ground_track(low, ctx, Backend::Full)
+            .expect_err("the low ground-track budget must reject before propagation");
+        assert_eq!(
+            error.path.as_deref(),
+            Some("/spec/propagation/options/t_eval_s")
+        );
+
+        let mut exact = ground_track_spec();
+        exact["budget"] = json!({ "max_samples": 181 });
+        validate("ground-track", exact)
+            .expect("the exact declared ground-track sample budget must validate");
+    }
+
+    #[test]
     fn coverage_runtime_failure_is_not_serialized_as_zero_coverage() {
         let ctx = Context::new(
             &FAIL_FRAME_SPICE,
@@ -1388,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_rejects_limit_plus_one_total_work() {
+    fn coverage_rejects_explicit_small_total_work_budget() {
         let mut spec = coverage_spec();
         spec["grid"] = json!({
             "type": "region",
@@ -1400,8 +1496,9 @@ mod tests {
         });
         spec["time_span_et_s"] = json!([0.0, 1_000.0]);
         spec["sample_step_s"] = json!(1.0);
+        spec["budget"] = json!({ "max_total_work": 2_000_000_000_u64 });
         let err = validate("coverage-grid", spec)
-            .expect_err("1,001 samples by 1,000,000 cells must be rejected");
+            .expect_err("an explicit work cap below the checked request must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/time_span_et_s"));
     }
@@ -1453,14 +1550,77 @@ mod tests {
     }
 
     #[test]
-    fn access_rejects_unbounded_explicit_sample_grid() {
+    fn access_rejects_explicit_small_sample_budget() {
         let mut spec = access_spec();
         spec["time_span_et_s"] = json!([0.0, 250_000.0]);
         spec["sample_step_s"] = json!(1.0);
+        spec["budget"] = json!({ "max_samples": 250_000 });
         let err = validate("access", spec)
-            .expect_err("250,001 samples must be rejected before execution");
+            .expect_err("an explicit sample cap below the request must reject before execution");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/time_span_et_s"));
+    }
+
+    #[test]
+    fn default_budget_accepts_reference_access_and_coverage_profiles() {
+        let mut access = access_spec();
+        access["time_span_et_s"] = json!([0.0, 30.0 * 86_400.0]);
+        access["sample_step_s"] = json!(10.0);
+        validate("access", access).expect("30-day access at 10 seconds must validate by default");
+
+        let mut coverage = coverage_spec();
+        coverage["grid"] = json!({ "type": "global", "resolution_deg": 0.5 });
+        coverage["time_span_et_s"] = json!([0.0, 30.0 * 86_400.0]);
+        coverage["sample_step_s"] = json!(10.0);
+        validate("coverage-grid", coverage)
+            .expect("30-day global 0.5-degree coverage must validate by default");
+    }
+
+    #[test]
+    fn explicit_budget_can_raise_a_default_grid_limit() {
+        let mut spec = coverage_spec();
+        spec["grid"] = json!({
+            "type": "region",
+            "lat_min_deg": -62.5,
+            "lat_max_deg": 62.5,
+            "lon_min_deg": -62.5,
+            "lon_max_deg": 62.625,
+            "resolution_deg": 0.125
+        });
+        spec["budget"] = json!({ "max_cells": 1_001_000 });
+        validate("coverage-grid", spec)
+            .expect("an explicit larger cell cap must reach the budgeted core validator");
+    }
+
+    #[test]
+    fn zero_budget_override_is_rejected_at_the_budget_path() {
+        let mut spec = access_spec();
+        spec["budget"] = json!({ "max_samples": 0 });
+        let error = validate("access", spec).expect_err("zero resource limits are invalid");
+        assert_eq!(error.path.as_deref(), Some("/spec/budget"));
+    }
+
+    #[test]
+    fn access_constraint_leaf_limit_is_identical_in_config_and_core() {
+        let occluders = vec!["earth"; native_core::analysis::budget::MAX_OCCLUSION_BODIES];
+        let mut exact = access_spec();
+        exact["time_span_et_s"] = json!([0.0, 10.0]);
+        exact["sample_step_s"] = json!(10.0);
+        exact["constraints"] = json!([
+            { "type": "occlusion", "bodies": occluders.clone() },
+            { "type": "range", "max_km": 1_000.0 }
+        ]);
+        validate("access", exact.clone())
+            .expect("3,999 occluders plus one leaf must meet the exact limit");
+
+        exact["constraints"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "range", "max_km": 2_000.0 }));
+        let error = validate("access", exact)
+            .expect_err("3,999 occluders plus two leaves must exceed the limit");
+        assert_eq!(error.path.as_deref(), Some("/spec/constraints"));
+        assert!(error.message.contains("constraint leaf count 4001"));
     }
 
     #[test]
@@ -1958,10 +2118,11 @@ mod tests {
 
     #[test]
     fn coverage_global_grid_spans_full_body() {
-        let grid = coverage_grid_spec_into_core(
+        let grid = coverage_grid_spec_into_core_with_budget(
             CoverageGridSpecDto::Global {
                 resolution_deg: 10.0,
             },
+            AnalysisBudget::default(),
             "/spec/grid",
         )
         .expect("global grid should validate");

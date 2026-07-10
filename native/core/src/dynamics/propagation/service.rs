@@ -35,7 +35,10 @@ use crate::{
             },
             event_search::{EventSearchProgress, find_nth_event_progress},
             guidance::SharedGuidanceLaw,
-            segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
+            segment::{
+                apply_dv, propagate_segment, requested_grid_within_span, resolve_burn_origin,
+                resolve_dv,
+            },
             types::{MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT, ManeuverCommand, ManeuverPlan},
         },
         trajectory::{Trajectory, TrajectoryMetadata},
@@ -509,24 +512,11 @@ fn requested_grid_within_trajectory(
             "propagation response trajectory must contain an end sample",
         )
     })?;
-    let mut output: Vec<f64> = requested
-        .iter()
-        .copied()
-        .filter(|time_s| {
-            *time_s >= start_time_s - LANE_GRID_MATCH_TOL_S
-                && *time_s <= end_time_s + LANE_GRID_MATCH_TOL_S
-        })
-        .collect();
-    if let Some(last) = output.last_mut()
-        && (*last - end_time_s).abs() <= LANE_GRID_MATCH_TOL_S
-    {
-        // Preserve the refined event epoch bit-for-bit rather than retaining
-        // a merely tolerance-equivalent requested-grid value.
-        *last = end_time_s;
-    } else {
-        output.push(end_time_s);
-    }
-    Ok(output)
+    Ok(requested_grid_within_span(
+        requested,
+        start_time_s,
+        end_time_s,
+    ))
 }
 
 /// Tolerance for matching lane-runtime sample/interval times against the
@@ -812,6 +802,7 @@ struct IncrementalPropagationLane<'a> {
     t_end_s: f64,
     requested_t_eval: Arc<[f64]>,
     integrator: IntegratorConfig,
+    remaining_integration_steps: usize,
     dynamics: PreparedDynamics<'a>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     output_sampling: crate::dynamics::propagation::options::OutputSampling,
@@ -858,6 +849,7 @@ impl<'a> IncrementalPropagationLane<'a> {
             t_end_s,
             requested_t_eval: t_eval,
             integrator,
+            remaining_integration_steps: integrator.max_steps,
             dynamics,
             diagnostics,
             output_sampling,
@@ -876,6 +868,48 @@ impl<'a> IncrementalPropagationLane<'a> {
 
     fn t_end_s(&self) -> f64 {
         self.t_end_s
+    }
+
+    fn next_integrator(&self) -> LeibnizResult<IntegratorConfig> {
+        if self.integrator.method.is_fixed_step() {
+            return Ok(self.integrator);
+        }
+        if self.remaining_integration_steps == 0 {
+            return Err(crate::runtime::errors::LeibnizError::integration(
+                "run-wide integration step budget exhausted",
+            ));
+        }
+        Ok(IntegratorConfig {
+            max_steps: self.remaining_integration_steps,
+            ..self.integrator
+        })
+    }
+
+    fn charge_integration_steps(&mut self, accepted: usize, rejected: usize) -> LeibnizResult<()> {
+        if self.integrator.method.is_fixed_step() {
+            return Ok(());
+        }
+        let consumed = accepted.checked_add(rejected).ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "run-wide integration step accounting overflowed",
+            )
+        })?;
+        self.remaining_integration_steps = self
+            .remaining_integration_steps
+            .checked_sub(consumed)
+            .ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "run-wide integration step budget exhausted",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn charge_integration_result(
+        &mut self,
+        result: &crate::dynamics::integrators::IntegrationResult,
+    ) -> LeibnizResult<()> {
+        self.charge_integration_steps(result.accepted_steps, result.rejected_steps)
     }
 
     fn advance_to(&mut self, time_s: f64, interval_index: usize) -> LeibnizResult<PropagationStep> {
@@ -962,8 +996,9 @@ impl<'a> IncrementalPropagationLane<'a> {
     ///   observes it, and integration continues from that state to the same
     ///   tick end — event re-armed while the caller's armed set is nonempty
     ///   (frozen stitching rule), event-free afterwards;
-    /// - sub-segment results are merged into ONE dense interval covering the
-    ///   full coast span with no duplicated seam rows;
+    /// - sub-segment results are merged into ONE interval covering the full
+    ///   coast span with no duplicated seam rows; RequestedGrid retains only
+    ///   local requested rows plus exact refined seams;
     /// - the per-tick rigid-body handoff renormalization is applied ONCE to
     ///   the final handoff state (recorded dense rows stay raw), exactly like
     ///   the unarmed live-input coast.
@@ -998,19 +1033,24 @@ impl<'a> IncrementalPropagationLane<'a> {
                 // Armed set exhausted: finish the tick through the shared
                 // event-free coast (dense output on the segment grid; the
                 // dispatcher has no locators here).
+                let integrator = self.next_integrator()?;
                 let outcome = coast_to(
                     self.dynamics.model.as_ref(),
                     &seg_start_state,
                     seg_start_time,
                     target_time_s,
                     &self.requested_t_eval,
-                    self.integrator,
+                    integrator,
                     self.output_sizing
                         .minimum_rows_for_span(seg_start_time, target_time_s),
+                    self.output_sampling,
                     &self.dispatcher,
                     &mut self.builder,
                     &mut self.next_segment_index,
                 )?;
+                if let Some(result) = outcome.result.as_ref() {
+                    self.charge_integration_result(result)?;
+                }
                 if let Some(result) = outcome.result.clone() {
                     segments.push(IntegrationSegment {
                         result,
@@ -1025,9 +1065,11 @@ impl<'a> IncrementalPropagationLane<'a> {
             }
 
             // Armed sub-segment: the integrator's built-in event detection
-            // refines the first falling crossing to the caller's xtol. With
-            // an event armed the integrator records per-step dense history;
-            // on a terminal hit the last row is exactly (t_e, y_e).
+            // refines the first falling crossing to the caller's xtol. Its
+            // transient per-step history is governed by IntegrationWorkBudget;
+            // RequestedGrid compacts it before retention, while
+            // RuntimeAcceptedSteps preserves it. A terminal hit always keeps
+            // the exact final row (t_e, y_e).
             let segment_t_eval = segment_output_grid(
                 &self.requested_t_eval,
                 seg_start_time,
@@ -1036,15 +1078,17 @@ impl<'a> IncrementalPropagationLane<'a> {
                     .minimum_rows_for_span(seg_start_time, target_time_s),
             );
             let leg = {
+                let integrator = self.next_integrator()?;
                 let mut margin_fn = |t: f64, y: &[f64]| armed.margin(t, y);
                 let mut event = EventFn::Custom(&mut margin_fn);
                 propagate_segment(
                     self.dynamics.model.as_ref(),
                     &seg_start_state,
                     &segment_t_eval,
-                    self.integrator,
+                    integrator,
                     Some(&mut event),
                     &options,
+                    self.output_sampling,
                 )?
             };
             let event = leg.event.clone();
@@ -1062,6 +1106,7 @@ impl<'a> IncrementalPropagationLane<'a> {
                 rejected_steps: leg.rejected_steps,
                 event: None,
             };
+            self.charge_integration_result(&result)?;
             self.builder.push_segment(IntegrationSegment {
                 result: result.clone(),
                 segment_index: self.next_segment_index,
@@ -1231,19 +1276,24 @@ impl<'a> IncrementalPropagationLane<'a> {
         {
             self.coast_rigid_body_incremental_to(target_time_s, layout, &schedule)
         } else {
+            let integrator = self.next_integrator()?;
             let mut outcome = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
                 target_time_s,
                 &self.requested_t_eval,
-                self.integrator,
+                integrator,
                 self.output_sizing
                     .minimum_rows_for_span(self.current_time_s, target_time_s),
+                self.output_sampling,
                 &self.dispatcher,
                 &mut self.builder,
                 &mut self.next_segment_index,
             )?;
+            if let Some(result) = outcome.result.as_ref() {
+                self.charge_integration_result(result)?;
+            }
             if let Some(layout) = self.rigid_body_layout
                 && !outcome.terminal_hit
             {
@@ -1323,20 +1373,25 @@ impl<'a> IncrementalPropagationLane<'a> {
                 .output_sizing
                 .minimum_rows_for_span(self.current_time_s, target);
             schedule.begin_segment_hold(self.current_time_s);
+            let integrator = self.next_integrator()?;
             let coast_result = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
                 target,
                 &self.requested_t_eval,
-                self.integrator,
+                integrator,
                 minimum_output_rows,
+                self.output_sampling,
                 &self.dispatcher,
                 &mut self.builder,
                 &mut self.next_segment_index,
             );
             schedule.end_segment_hold();
             let outcome = coast_result?;
+            if let Some(result) = outcome.result.as_ref() {
+                self.charge_integration_result(result)?;
+            }
             self.current_state = outcome.final_state.clone();
             self.current_time_s = outcome.arrived_time;
             if outcome.terminal_hit {
@@ -1606,6 +1661,7 @@ impl IncrementalManeuverExecution {
                 .minimum_rows_for_span(lane.current_time_s, scan_end_s)
                 .max(MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT),
         );
+        let integrator = lane.next_integrator()?;
         let progress = find_nth_event_progress(
             lane.dynamics.model.as_ref(),
             &lane.current_state,
@@ -1613,14 +1669,16 @@ impl IncrementalManeuverExecution {
             scan_end_s,
             &trigger.condition,
             remaining_occurrences,
-            lane.integrator,
+            integrator,
             &search_grid,
         )?;
         let EventSearchProgress {
             hit,
             observed_occurrences,
             integrated_span,
+            step_work,
         } = progress;
+        lane.charge_integration_steps(step_work, 0)?;
         Self::commit_integrated_span(lane, integrated_span, false)?;
         if let Some(hit) = hit {
             let execution_epoch_s = hit.epoch() + trigger.offset;
@@ -1739,7 +1797,8 @@ impl IncrementalManeuverExecution {
                  burn completion and propagation termination require competing event authorities",
             ));
         }
-        let executor = FiniteBurnExecutor::new(command, &lane.integrator);
+        let integrator = lane.next_integrator()?;
+        let executor = FiniteBurnExecutor::new(command, &integrator, lane.output_sampling);
         let effective_exhaust_velocity_mps = command.effective_exhaust_velocity_mps;
         let chunk = executor.execute_chunk(
             &lane.current_state,
@@ -1748,6 +1807,7 @@ impl IncrementalManeuverExecution {
             target_time_s,
             command.dynamics.model.as_ref(),
         )?;
+        lane.charge_integration_result(&chunk.result)?;
         Self::commit_integrated_span(lane, chunk.result, true)?;
         if (lane.current_time_s - chunk.end_epoch).abs() > 1.0e-12 {
             return Err(crate::runtime::errors::LeibnizError::integration(format!(
@@ -1997,6 +2057,7 @@ fn coast_to(
     requested_t_eval: &[f64],
     integrator: IntegratorConfig,
     minimum_output_rows: usize,
+    output_sampling: crate::dynamics::propagation::options::OutputSampling,
     dispatcher: &EventDispatcher,
     builder: &mut ResponseBuilder,
     next_segment_index: &mut usize,
@@ -2024,6 +2085,7 @@ fn coast_to(
         integrator,
         event_fn.as_mut(),
         options,
+        output_sampling,
     )?;
     let final_state = leg.final_state.clone();
     let (terminal_hit, arrived_time) = match (leg.event.as_ref(), options.terminal) {
@@ -3149,6 +3211,7 @@ mod tests {
             &[0.0, 2.0],
             integrator,
             8,
+            crate::dynamics::propagation::OutputSampling::RequestedGrid,
             &dispatcher,
             &mut builder,
             &mut next_segment_index,
@@ -5619,6 +5682,26 @@ mod event_integration_authority_tests {
             attitude_commands: None,
             rigid_body_layout: None,
         }
+    }
+
+    #[test]
+    fn segmented_adaptive_dispatches_share_one_remaining_step_pool() {
+        let prepared = prepared_no_hit_event_search(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let mut lane = IncrementalPropagationLane::new(prepared);
+        lane.remaining_integration_steps = 5;
+
+        lane.charge_integration_steps(2, 1)
+            .expect("first segment should consume three run-wide steps");
+        assert_eq!(lane.next_integrator().unwrap().max_steps, 2);
+        let error = lane
+            .charge_integration_steps(3, 0)
+            .expect_err("a later segment cannot reset the original step budget");
+        assert!(error.to_string().contains("step budget exhausted"));
     }
 
     #[test]

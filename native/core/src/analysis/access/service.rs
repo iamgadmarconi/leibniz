@@ -2,7 +2,7 @@ use crate::{
     analysis::{
         access::{
             AccessConstraint, AccessEndpointSpec, AccessPass, BodySurfacePoint, ConstraintWork,
-            ScenarioAccessRequest, StateProvider, compute_access,
+            ScenarioAccessRequest, StateProvider, compute_access_with_budget,
         },
         budget::{AnalysisBudget, SampleGrid},
     },
@@ -78,12 +78,22 @@ impl AccessService {
         constraints: &[&dyn AccessConstraint],
         ctx: Context<'_>,
     ) -> LeibnizResult<Vec<AccessPass>> {
+        Self::compute_with_budget(request, constraints, AnalysisBudget::default(), ctx)
+    }
+
+    /// Resolve the scenario and compute access under an explicit checked
+    /// resource budget.
+    pub fn compute_with_budget(
+        request: &ScenarioAccessRequest,
+        constraints: &[&dyn AccessConstraint],
+        budget: AnalysisBudget,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<Vec<AccessPass>> {
         if constraints.is_empty() {
             return Err(LeibnizError::validation(
                 "at least one constraint is required",
             ));
         }
-        let budget = AnalysisBudget::default();
         let sample_grid =
             SampleGrid::with_budget(request.time_span, request.sample_step_s, budget)?;
         let constraint_work = ConstraintWork::sum(constraints.iter().copied())?;
@@ -123,13 +133,14 @@ impl AccessService {
             &environment,
             time_origin_epoch,
         )?;
-        compute_access(
+        compute_access_with_budget(
             observer.as_ref(),
             target.as_ref(),
             constraints,
             request.time_span,
             request.sample_step_s,
             &request.config,
+            budget,
             &ctx,
         )
     }

@@ -369,7 +369,8 @@ impl PyBodyRegistry {
     /// Batch spin angles for named bodies at an epoch.
     ///
     /// Returns a dict-like `SpiceSpinAngles` mapping body name → angle (radians).
-    /// Unknown bodies and missing body-fixed frame coverage are errors.
+    /// Bodies without usable body-fixed frame coverage are omitted. Unknown
+    /// bodies and non-finite epochs remain errors.
     fn spin_angles(
         &self,
         py: Python<'_>,
@@ -381,6 +382,11 @@ impl PyBodyRegistry {
         let registry = Arc::clone(&self.inner);
         let (out_names, out_angles) = py
             .detach(move || -> native_core::runtime::errors::LeibnizResult<_> {
+                if !epoch_et.is_finite() {
+                    return Err(native_core::runtime::errors::LeibnizError::validation(
+                        format!("body spin-angle epoch must be finite, got {epoch_et}"),
+                    ));
+                }
                 let mut out_names = Vec::new();
                 let mut out_angles = Vec::new();
                 for name in &names {
@@ -389,8 +395,10 @@ impl PyBodyRegistry {
                             "unknown body '{name}' in spin-angle request",
                         ))
                     })?;
-                    out_names.push(body.key.to_string());
-                    out_angles.push(body.spin_angle_at(epoch_et, &ctx)?);
+                    if let Ok(angle) = body.spin_angle_at(epoch_et, &ctx) {
+                        out_names.push(body.key.to_string());
+                        out_angles.push(angle);
+                    }
                 }
                 Ok((out_names, out_angles))
             })
@@ -428,12 +436,101 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use native_core::{
+        environment::{
+            bodies::{BodyRegistry, CustomBody, EphemerisSource, RegistrationPolicy},
+            spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+        },
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+        },
+    };
     use pyo3::{
         Python,
         types::{PyAnyMethods, PyModule},
     };
 
-    use super::register;
+    use super::{PyBodyRegistry, register};
+    use crate::types::runtime::context::PyContext;
+
+    struct MissingCustomFrameSpice;
+
+    impl SpiceBackend for MissingCustomFrameSpice {
+        fn capabilities(&self) -> SpiceCapabilities {
+            SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+        }
+
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            if body_name == "earth" {
+                Ok("IAU_EARTH".to_string())
+            } else {
+                Err(LeibnizError::runtime(format!(
+                    "no body-fixed frame for '{body_name}'"
+                )))
+            }
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut identity = [[0.0; 6]; 6];
+            for (index, row) in identity.iter_mut().enumerate() {
+                row[index] = 1.0;
+            }
+            Ok(identity)
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn registry_and_context_without_custom_frame() -> (PyBodyRegistry, PyContext) {
+        let mut registry = BodyRegistry::default_solar_system();
+        let custom = CustomBody::new(
+            "2024 YF4",
+            Some(9_000_001),
+            0.0,
+            0.05,
+            EphemerisSource::Spice,
+        )
+        .expect("custom body should validate");
+        registry
+            .register_custom_body(custom, RegistrationPolicy::RejectExisting)
+            .expect("custom body should register");
+        let registry = Arc::new(registry);
+        let context = Context::from_owned(Arc::new(MissingCustomFrameSpice), Arc::clone(&registry));
+        (
+            PyBodyRegistry { inner: registry },
+            PyContext::from_context(context),
+        )
+    }
 
     #[test]
     fn body_registry_does_not_export_context_backed_ephemeris_table_builder() {
@@ -466,6 +563,39 @@ mod tests {
                 registry_type.getattr("register").is_err(),
                 "context-backed body registry view should not expose detached mutation"
             );
+        });
+    }
+
+    #[test]
+    fn spin_angles_skips_custom_body_without_body_fixed_frame() {
+        Python::initialize();
+        let (registry, context) = registry_and_context_without_custom_frame();
+
+        Python::attach(|py| {
+            let angles = registry
+                .spin_angles(
+                    py,
+                    vec!["earth".to_string(), "2024_yf4".to_string()],
+                    0.0,
+                    &context,
+                )
+                .expect("missing custom-body frame coverage should be skipped");
+
+            assert_eq!(angles.names, ["earth"]);
+        });
+    }
+
+    #[test]
+    fn spin_angles_still_rejects_non_finite_epoch() {
+        Python::initialize();
+        let (registry, context) = registry_and_context_without_custom_frame();
+
+        Python::attach(|py| {
+            let error = registry
+                .spin_angles(py, vec!["earth".to_string()], f64::NAN, &context)
+                .expect_err("non-finite batch epoch must remain an error");
+
+            assert!(error.to_string().contains("epoch must be finite"));
         });
     }
 }

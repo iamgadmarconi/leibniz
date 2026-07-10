@@ -75,7 +75,17 @@ impl FootprintConfig {
         sample_count: usize,
         stride: usize,
     ) -> LeibnizResult<usize> {
-        let budget = AnalysisBudget::default();
+        self.checked_series_vertices_with_budget(sample_count, stride, AnalysisBudget::default())
+    }
+
+    /// Preflight retained footprint vertices under an explicit checked
+    /// resource budget.
+    pub fn checked_series_vertices_with_budget(
+        &self,
+        sample_count: usize,
+        stride: usize,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<usize> {
         budget.validate_sample_count(sample_count)?;
         if stride == 0 {
             return Err(LeibnizError::validation(
@@ -139,8 +149,28 @@ impl<'a> FootprintSeriesRequest<'a> {
         stride: usize,
         config: &'a FootprintConfig,
     ) -> LeibnizResult<Self> {
+        Self::new_with_budget(
+            sensor,
+            samples,
+            body_radius_km,
+            stride,
+            config,
+            AnalysisBudget::default(),
+        )
+    }
+
+    /// Validate all scalar work controls under an explicit checked resource
+    /// budget before footprint allocation begins.
+    pub fn new_with_budget(
+        sensor: &'a ValidatedSensorSpec,
+        samples: &'a CoverageSampleSeries,
+        body_radius_km: f64,
+        stride: usize,
+        config: &'a FootprintConfig,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<Self> {
         require_body_radius(body_radius_km)?;
-        config.checked_series_vertices(samples.len(), stride)?;
+        config.checked_series_vertices_with_budget(samples.len(), stride, budget)?;
         let output_capacity = footprint_output_row_count(samples.len(), stride)?;
         Ok(Self {
             sensor,
@@ -578,9 +608,19 @@ pub fn compute_swath(
     samples: &CoverageSampleSeries,
     body_radius_km: f64,
 ) -> LeibnizResult<SwathStrip> {
+    compute_swath_with_budget(sensor, samples, body_radius_km, AnalysisBudget::default())
+}
+
+/// Compute the sensor swath strip under an explicit checked resource budget.
+pub fn compute_swath_with_budget(
+    sensor: &ValidatedSensorSpec,
+    samples: &CoverageSampleSeries,
+    body_radius_km: f64,
+    budget: AnalysisBudget,
+) -> LeibnizResult<SwathStrip> {
     require_body_radius(body_radius_km)?;
     let n = samples.len();
-    AnalysisBudget::default().validate_sample_count(n)?;
+    budget.validate_sample_count(n)?;
     let mut strip = SwathStrip {
         epochs: Vec::with_capacity(n),
         center_lat: Vec::with_capacity(n),
@@ -675,7 +715,9 @@ pub fn compute_swath(
 mod tests {
     use super::*;
     use crate::{
-        analysis::budget::{MAX_FOOTPRINT_BOUNDARY_POINTS, MAX_FOOTPRINT_VERTICES},
+        analysis::budget::{
+            MAX_ANALYSIS_SAMPLES, MAX_FOOTPRINT_BOUNDARY_POINTS, MAX_FOOTPRINT_VERTICES,
+        },
         runtime::validation::Validatable,
     };
 
@@ -695,6 +737,60 @@ mod tests {
                 "error '{error}' should name the boundary"
             );
         }
+    }
+
+    #[test]
+    fn footprint_series_vertex_preflight_uses_the_explicit_sample_budget() {
+        let config = FootprintConfig::default();
+        let defaults = AnalysisBudget::default();
+        let lower = AnalysisBudget::new(
+            1,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let lower_error = config
+            .checked_series_vertices_with_budget(2, 2, lower)
+            .expect_err("two samples must exceed an explicit one-sample budget");
+        assert!(lower_error.to_string().contains("supported limit of 1"));
+
+        let raised_limit = MAX_ANALYSIS_SAMPLES + 1;
+        let raised = AnalysisBudget::new(
+            raised_limit,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        config
+            .checked_series_vertices_with_budget(raised_limit, raised_limit, raised)
+            .expect("a raised sample budget must survive footprint-series preflight");
+    }
+
+    #[test]
+    fn footprint_request_and_swath_apply_an_explicit_lower_budget() {
+        let sensor = SensorSpec::circular("budgeted", 0.1).validate().unwrap();
+        let positions = vec![[EARTH_R + 500.0, 0.0, 0.0]; 2];
+        let velocities = vec![[0.0, 7.5, 0.0]; 2];
+        let samples =
+            CoverageSampleSeries::without_projection(positions, velocities, vec![0.0, 1.0])
+                .unwrap();
+        let config = FootprintConfig::default();
+        let defaults = AnalysisBudget::default();
+        let lower = AnalysisBudget::new(
+            1,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+
+        assert!(
+            FootprintSeriesRequest::new_with_budget(&sensor, &samples, EARTH_R, 1, &config, lower,)
+                .is_err()
+        );
+        assert!(compute_swath_with_budget(&sensor, &samples, EARTH_R, lower).is_err());
     }
 
     #[test]

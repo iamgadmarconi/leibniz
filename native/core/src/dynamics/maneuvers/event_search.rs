@@ -24,6 +24,9 @@ pub(crate) struct EventSearchProgress {
     /// Maneuver-trigger metadata is deliberately not exposed as a propagation
     /// event on this result.
     pub(crate) integrated_span: IntegrationResult,
+    /// Scan plus optional refinement steps charged to the caller's run-wide
+    /// integration pool.
+    pub(crate) step_work: usize,
 }
 
 pub(crate) fn find_nth_event(
@@ -96,6 +99,10 @@ pub(crate) fn find_nth_event_progress(
         None,
         &no_event_options,
     )?;
+    let scan_step_work = result
+        .accepted_steps
+        .checked_add(result.rejected_steps)
+        .ok_or_else(|| LeibnizError::integration("event search step accounting overflowed"))?;
 
     let step_times = result.internal_times.as_ref().unwrap_or(&result.times);
     let step_states = result
@@ -128,6 +135,7 @@ pub(crate) fn find_nth_event_progress(
     let mut count = 0u32;
 
     let mut hit = None;
+    let mut refinement_step_work = 0usize;
     for step_index in 1..step_times.len() {
         let t_step_end = step_times[step_index];
         let state_step_end = &step_states[step_index * dim..(step_index + 1) * dim];
@@ -144,8 +152,27 @@ pub(crate) fn find_nth_event_progress(
                 let mut event_fn = EventFn::Custom(&mut *refine_built.func);
                 let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
                 let refine_eval = linspace(t_step_start, t_step_end, 5);
+                let refinement_integrator = if integrator.method.is_fixed_step() {
+                    integrator
+                } else {
+                    let remaining_steps = integrator
+                        .max_steps
+                        .checked_sub(scan_step_work)
+                        .ok_or_else(|| {
+                            LeibnizError::integration("run-wide integration step budget exhausted")
+                        })?;
+                    if remaining_steps == 0 {
+                        return Err(LeibnizError::integration(
+                            "run-wide integration step budget exhausted before event refinement",
+                        ));
+                    }
+                    IntegratorConfig {
+                        max_steps: remaining_steps,
+                        ..integrator
+                    }
+                };
                 let refine_result = integrators::dispatch(
-                    integrator,
+                    refinement_integrator,
                     &mut rhs_cb,
                     state_step_start,
                     &refine_eval,
@@ -158,6 +185,12 @@ pub(crate) fn find_nth_event_progress(
                         gtol: 1.0e-12,
                     },
                 )?;
+                refinement_step_work = refine_result
+                    .accepted_steps
+                    .checked_add(refine_result.rejected_steps)
+                    .ok_or_else(|| {
+                        LeibnizError::integration("event refinement step accounting overflowed")
+                    })?;
 
                 let event = refine_result.event().cloned().ok_or_else(|| {
                     LeibnizError::integration(format!(
@@ -177,6 +210,11 @@ pub(crate) fn find_nth_event_progress(
         hit,
         observed_occurrences: count,
         integrated_span,
+        step_work: scan_step_work
+            .checked_add(refinement_step_work)
+            .ok_or_else(|| {
+                LeibnizError::integration("event search total step accounting overflowed")
+            })?,
     })
 }
 
@@ -292,6 +330,36 @@ mod tests {
         }
     }
 
+    struct LinearRigidBodyRadiusModel;
+
+    impl DynamicsModel for LinearRigidBodyRadiusModel {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            "linear_rigid_body_radius"
+        }
+
+        fn dim(&self) -> usize {
+            20
+        }
+
+        fn rhs(&self, _t: f64, _y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            dy.fill(0.0);
+            dy[0] = 1.0;
+            Ok(())
+        }
+
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext::arbitrary()
+        }
+    }
+
     fn test_integrator() -> IntegratorConfig {
         IntegratorConfig {
             method: IntegratorMethod::Dop853,
@@ -308,7 +376,7 @@ mod tests {
     fn find_nth_event_locates_radius_crossing() {
         let model = LinearRadiusModel;
         let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
-            frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.4418),
+            frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.441_8),
             radius_km: 5.0,
             direction: crate::dynamics::events::CrossingDirection::Ascending,
         });
@@ -336,6 +404,63 @@ mod tests {
             event.state(),
             "the committed trajectory must end at the exact refined event state"
         );
+    }
+
+    #[test]
+    fn event_search_commits_requested_rows_without_internal_step_history() {
+        let model = LinearRadiusModel;
+        let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
+            frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.441_8),
+            radius_km: 5.0,
+            direction: crate::dynamics::events::CrossingDirection::Ascending,
+        });
+        let integrator = IntegratorConfig {
+            max_step: 0.01,
+            ..test_integrator()
+        };
+
+        let progress = find_nth_event_progress(
+            &model,
+            &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            0.0,
+            10.0,
+            &condition,
+            1,
+            integrator,
+            &linspace(0.0, 10.0, 10),
+        )
+        .expect("event search should retain only its requested scan rows");
+
+        assert!(progress.integrated_span.internal_times.is_none());
+        assert!(progress.integrated_span.internal_states_flat.is_none());
+        assert!(progress.integrated_span.accepted_steps > progress.integrated_span.times.len());
+    }
+
+    #[test]
+    fn default_integrator_runs_rigid_body_width_event_search() {
+        let model = LinearRigidBodyRadiusModel;
+        let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
+            frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.4418),
+            radius_km: 5.0,
+            direction: crate::dynamics::events::CrossingDirection::Ascending,
+        });
+        let mut state = vec![0.0; 20];
+        state[0] = 1.0;
+        state[3] = 1.0;
+
+        let progress = find_nth_event_progress(
+            &model,
+            &state,
+            0.0,
+            10.0,
+            &condition,
+            1,
+            IntegratorConfig::default(),
+            &linspace(0.0, 10.0, 200),
+        )
+        .expect("default rigid-body-width event search must pass and run");
+
+        assert!((progress.hit.unwrap().epoch() - 4.0).abs() < 1.0e-6);
     }
 
     #[test]

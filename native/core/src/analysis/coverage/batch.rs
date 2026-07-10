@@ -114,9 +114,26 @@ impl CoverageBatchService {
         Self::run_with_parallelism(items, None)
     }
 
+    /// Run a batch under an explicit checked analysis budget.
+    pub fn run_with_budget(
+        items: Vec<CoverageBatchItem>,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<CoverageBatchResponse> {
+        Self::run_with_parallelism_and_budget(items, None, budget)
+    }
+
     pub fn run_with_parallelism(
         items: Vec<CoverageBatchItem>,
         max_threads: Option<usize>,
+    ) -> LeibnizResult<CoverageBatchResponse> {
+        Self::run_with_parallelism_and_budget(items, max_threads, AnalysisBudget::default())
+    }
+
+    /// Run a batch with explicit parallelism and checked resource limits.
+    pub fn run_with_parallelism_and_budget(
+        items: Vec<CoverageBatchItem>,
+        max_threads: Option<usize>,
+        budget: AnalysisBudget,
     ) -> LeibnizResult<CoverageBatchResponse> {
         let parallelism = ParallelismLimit::new(max_threads)?;
         if items.is_empty() {
@@ -131,7 +148,6 @@ impl CoverageBatchService {
                 items.len()
             )));
         }
-        let budget = AnalysisBudget::default();
         let mut total_samples = 0usize;
         let mut total_work = 0usize;
         let mut total_footprint_vertices = 0usize;
@@ -140,9 +156,11 @@ impl CoverageBatchService {
             total_samples = total_samples.checked_add(sample_count).ok_or_else(|| {
                 LeibnizError::validation("batch coverage sample-count arithmetic overflow")
             })?;
-            let footprint_vertices = item
-                .footprint_config
-                .checked_series_vertices(sample_count, item.footprint_stride)?;
+            let footprint_vertices = item.footprint_config.checked_series_vertices_with_budget(
+                sample_count,
+                item.footprint_stride,
+                budget,
+            )?;
             total_footprint_vertices = total_footprint_vertices
                 .checked_add(footprint_vertices)
                 .ok_or_else(|| {
@@ -157,17 +175,20 @@ impl CoverageBatchService {
         budget.validate_footprint_vertices(total_footprint_vertices)?;
 
         let max_threads = parallelism.effective_for_work_items(items.len());
-        run_observed("coverage.batch", || Self::run_inner(items, max_threads))
+        run_observed("coverage.batch", || {
+            Self::run_inner(items, max_threads, budget)
+        })
     }
 
     fn run_inner(
         items: Vec<CoverageBatchItem>,
         max_threads: Option<usize>,
+        budget: AnalysisBudget,
     ) -> LeibnizResult<CoverageBatchResponse> {
         let started = Instant::now();
 
         let run_one = |item: CoverageBatchItem| -> CoverageBatchItemResult {
-            match Self::process_item(item) {
+            match Self::process_item(item, budget) {
                 Ok(resp) => CoverageBatchItemResult::Ok(resp),
                 Err(e) => CoverageBatchItemResult::Err(e),
             }
@@ -195,15 +216,19 @@ impl CoverageBatchService {
         })
     }
 
-    fn process_item(item: CoverageBatchItem) -> LeibnizResult<CoverageItemResponse> {
+    fn process_item(
+        item: CoverageBatchItem,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<CoverageItemResponse> {
         let sensor = item.sensor;
 
-        let footprint_request = FootprintSeriesRequest::new(
+        let footprint_request = FootprintSeriesRequest::new_with_budget(
             &sensor,
             &item.samples,
             item.body_radius_km,
             item.footprint_stride,
             &item.footprint_config,
+            budget,
         )?;
         let footprint_series = compute_footprint_series(&footprint_request)?;
 
@@ -295,6 +320,31 @@ mod tests {
         let resp = CoverageBatchService::run(items).unwrap();
         assert_eq!(resp.results.len(), 3);
         assert_eq!(resp.success_count(), 3);
+    }
+
+    #[test]
+    fn explicit_batch_budget_controls_preflight_and_item_execution() {
+        let defaults = AnalysisBudget::default();
+        let low = AnalysisBudget::new(
+            2,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        CoverageBatchService::run_with_budget(vec![make_item(500.0, 3)], low)
+            .expect_err("a two-sample aggregate ceiling must reject a three-row batch");
+
+        let exact = AnalysisBudget::new(
+            3,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let response = CoverageBatchService::run_with_budget(vec![make_item(500.0, 3)], exact)
+            .expect("the exact custom batch sample ceiling must run");
+        assert_eq!(response.success_count(), 1);
     }
 
     #[test]

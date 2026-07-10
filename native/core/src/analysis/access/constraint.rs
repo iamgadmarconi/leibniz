@@ -14,7 +14,7 @@ use std::f64::consts::PI;
 use crate::{
     analysis::{
         access::StateProvider,
-        budget::validate_occluder_count,
+        budget::{MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE, validate_occluder_count},
         coverage::{
             sensor::{
                 ExactFovEvaluator, FovGeometry, IlluminationRequirement, PointingMode,
@@ -118,18 +118,21 @@ impl ConstraintWork {
         }
     }
 
+    /// Construct a checked work count from a pre-counted transport shape.
+    ///
+    /// Adapters that can count leaves without first materializing domain
+    /// constraints use this constructor to share the canonical limit.
+    pub fn from_leaf_evaluations(leaf_evaluations: usize) -> LeibnizResult<Self> {
+        Self::validate_limit(leaf_evaluations)?;
+        Ok(Self { leaf_evaluations })
+    }
+
     /// Work for one occlusion constraint over the selected bodies.
     ///
     /// An empty selection still invokes the constraint once to produce the
     /// explicit always-satisfied sentinel.
-    pub const fn for_selected_occluders(selected_body_count: usize) -> Self {
-        Self {
-            leaf_evaluations: if selected_body_count == 0 {
-                1
-            } else {
-                selected_body_count
-            },
-        }
+    pub fn for_selected_occluders(selected_body_count: usize) -> LeibnizResult<Self> {
+        Self::from_leaf_evaluations(selected_body_count.max(1))
     }
 
     /// Sum recursively reported work for a supplied constraint chain.
@@ -176,7 +179,17 @@ impl ConstraintWork {
             .ok_or_else(|| {
                 LeibnizError::validation("access constraint-work arithmetic overflow")
             })?;
-        Ok(Self { leaf_evaluations })
+        Self::from_leaf_evaluations(leaf_evaluations)
+    }
+
+    fn validate_limit(leaf_evaluations: usize) -> LeibnizResult<()> {
+        if leaf_evaluations > MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE {
+            return Err(LeibnizError::validation(format!(
+                "access constraint leaf count {leaf_evaluations} exceeds the supported limit of \
+                 {MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -748,7 +761,7 @@ impl AccessConstraint for OcclusionConstraint {
     }
 
     fn constraint_work(&self) -> LeibnizResult<ConstraintWork> {
-        Ok(ConstraintWork::for_selected_occluders(self.occluders.len()))
+        ConstraintWork::for_selected_occluders(self.occluders.len())
     }
 }
 
@@ -2503,5 +2516,36 @@ mod tests {
             13,
             "default asset: FOV + horizon + 3 supplied; filtered asset: those plus 3 observation filters",
         );
+    }
+
+    #[test]
+    fn constraint_work_enforces_the_canonical_leaf_limit() {
+        let leaf = FixedConstraint::new(-1.0, "leaf");
+        let exact = ConstraintWork::sum(std::iter::repeat_n(
+            &leaf as &dyn AccessConstraint,
+            crate::analysis::budget::MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE,
+        ))
+        .expect("the exact constraint leaf limit must be accepted");
+        assert_eq!(
+            exact.leaf_evaluations(),
+            crate::analysis::budget::MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE
+        );
+
+        let error = ConstraintWork::sum(std::iter::repeat_n(
+            &leaf as &dyn AccessConstraint,
+            crate::analysis::budget::MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE + 1,
+        ))
+        .expect_err("limit plus one constraint leaf must be rejected");
+        assert!(error.to_string().contains("constraint leaf count"));
+
+        let sensor = SensorSpec::circular("coverage", 0.3).validate().unwrap();
+        ConstraintWork::for_coverage(std::iter::repeat_n(&sensor, 2_000), ConstraintWork::zero())
+            .expect("2,000 assets with two built-in leaves must be accepted");
+        let error = ConstraintWork::for_coverage(
+            std::iter::repeat_n(&sensor, 2_001),
+            ConstraintWork::zero(),
+        )
+        .expect_err("coverage limit plus one must be rejected");
+        assert!(error.to_string().contains("constraint leaf count"));
     }
 }

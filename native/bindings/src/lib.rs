@@ -17,6 +17,7 @@ const LEIBNIZ_NATIVE_CAPABILITIES: &[&str] = &[
     "simulation_run_v3",
     "spacecraft_transport_v1",
     "rigid_body_torque_diagnostics_v1",
+    "simulation_budget_v1",
 ];
 
 #[pymodule]

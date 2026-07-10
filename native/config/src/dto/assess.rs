@@ -103,7 +103,7 @@ pub(crate) fn default_truth_integrator() -> IntegratorConfig {
         atol: 1.0e-12,
         max_step: 1.0e6,
         min_step: 1.0e-12,
-        max_steps: 100_000,
+        max_steps: 1_000_000,
     }
 }
 
@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(lowered.integrator.atol, 1.0e-12);
         assert_eq!(lowered.integrator.max_step, 1.0e6);
         assert_eq!(lowered.integrator.min_step, 1.0e-12);
-        assert_eq!(lowered.integrator.max_steps, 100_000);
+        assert_eq!(lowered.integrator.max_steps, 1_000_000);
     }
 
     /// An explicit `/spec/simulate/integrator` block lowers verbatim into

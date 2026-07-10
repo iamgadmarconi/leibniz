@@ -24,11 +24,12 @@ pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig};
 pub use budget::{
     AdcsOutputResources, MAX_SIMULATION_ALLOCATION_UNITS, MAX_SIMULATION_COMPONENTS,
     MAX_SIMULATION_ID_BYTES, MAX_SIMULATION_LANES, MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS,
-    MAX_SIMULATION_TRANSPORT_COPY_BYTES, MAX_SIMULATION_WORK, RpoOutputResources,
-    SIMULATION_ALLOCATION_UNIT_BYTES, SIMULATION_TRANSPORT_COPY_COUNT,
-    SIMULATION_TRANSPORT_EXPANSION_FACTOR, SimulationComponentOutputResources,
+    MAX_SIMULATION_RETAINED_OUTPUT_BYTES, MAX_SIMULATION_TRANSPORT_COPY_BYTES, MAX_SIMULATION_WORK,
+    RpoOutputResources, SIMULATION_ALLOCATION_UNIT_BYTES, SIMULATION_TRANSPORT_COPY_COUNT,
+    SIMULATION_TRANSPORT_EXPANSION_FACTOR, SimulationBudget, SimulationComponentOutputResources,
     SimulationComponentOutputWork, SimulationDiagnosticsOutputWork, SimulationLaneOutputResources,
     SimulationLaneOutputWork, SimulationTransportCopyBudget, SimulationWorkBudget,
+    integration_step_work,
 };
 pub use comms::SimulationRunTrajectoryAdapter;
 use kernel::state::{ObjectStateStore, StateKey};
@@ -51,9 +52,7 @@ use crate::{
     adcs::{AocsComponentRunResponse, validated_gyro_interior_multiplicity},
     dynamics::{
         attitude::ReferenceOrbit,
-        maneuvers::types::{
-            MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT, MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT,
-        },
+        maneuvers::types::ManeuverPlanWorkBudget,
         propagation::{OutputSampling, PropagationOptions, service::EventOutcome},
         rpo::RpoComponentRunResponse,
         trajectory::Trajectory,
@@ -263,6 +262,18 @@ impl SimulatedSpacecraft {
                     "simulation lane aggregate force/diagnostic term count overflowed",
                 )
             })
+    }
+
+    fn armed_safety_split_segment_count(&self) -> LeibnizResult<usize> {
+        self.components.iter().try_fold(0usize, |total, component| {
+            total
+                .checked_add(component.config.armed_safety_split_segment_count()?)
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "simulation armed safety split-segment count arithmetic overflowed",
+                    )
+                })
+        })
     }
 
     fn output_work_shape(
@@ -528,6 +539,15 @@ impl SpacecraftComponentConfig {
             Self::Rpo(config) => config.validate(),
         }
     }
+
+    fn armed_safety_split_segment_count(&self) -> LeibnizResult<usize> {
+        match self {
+            Self::Adcs(_) => Ok(0),
+            // Abort hits latch their condition and a Terminate hit ends the
+            // run, so no condition can add more than one split dispatch.
+            Self::Rpo(config) => Ok(config.armable_safety_condition_count()),
+        }
+    }
 }
 
 impl From<AdcsComponentConfig> for SpacecraftComponentConfig {
@@ -683,6 +703,7 @@ pub struct SimulationSpec {
     scenario: Arc<Validated<ScenarioSpec>>,
     spacecraft: Vec<SimulatedSpacecraft>,
     options: PropagationOptions,
+    budget: SimulationBudget,
 }
 
 impl SimulationSpec {
@@ -692,7 +713,17 @@ impl SimulationSpec {
         spacecraft: Vec<SimulatedSpacecraft>,
         options: PropagationOptions,
     ) -> LeibnizResult<Validated<Self>> {
-        Self::new_shared(Arc::new(scenario), spacecraft, options)
+        Self::new_with_budget(scenario, spacecraft, options, SimulationBudget::default())
+    }
+
+    /// Build a unified simulation spec with explicit per-run resource limits.
+    pub fn new_with_budget(
+        scenario: Validated<ScenarioSpec>,
+        spacecraft: Vec<SimulatedSpacecraft>,
+        options: PropagationOptions,
+        budget: SimulationBudget,
+    ) -> LeibnizResult<Validated<Self>> {
+        Self::new_shared_with_budget(Arc::new(scenario), spacecraft, options, budget)
     }
 
     /// Build a unified simulation spec while retaining a shared validated
@@ -705,10 +736,21 @@ impl SimulationSpec {
         spacecraft: Vec<SimulatedSpacecraft>,
         options: PropagationOptions,
     ) -> LeibnizResult<Validated<Self>> {
+        Self::new_shared_with_budget(scenario, spacecraft, options, SimulationBudget::default())
+    }
+
+    /// Build a shared-scenario simulation with explicit per-run limits.
+    pub fn new_shared_with_budget(
+        scenario: Arc<Validated<ScenarioSpec>>,
+        spacecraft: Vec<SimulatedSpacecraft>,
+        options: PropagationOptions,
+        budget: SimulationBudget,
+    ) -> LeibnizResult<Validated<Self>> {
         let mut spec = Self {
             scenario,
             spacecraft,
             options,
+            budget,
         };
         spec.normalize_time_axis()?;
         spec.validate()
@@ -827,21 +869,28 @@ impl SimulationSpec {
             self.spacecraft
                 .iter()
                 .try_fold(0_usize, |aggregate, object| {
-                    let lane_work = object
+                    let estimate = object
                         .dynamics()
                         .maneuver_plan
-                        .validate_incremental_execution_work(
-                            execution_tick_count,
-                            self.options.integrator.max_steps,
-                        )?;
+                        .execution_estimate(execution_tick_count)?;
+                    let integration_work =
+                        integration_step_work(estimate, self.options.integrator, 0)?;
+                    let lane_work = ManeuverPlanWorkBudget.validate_execution_with_limit(
+                        estimate,
+                        integration_work,
+                        self.budget.max_maneuver_work(),
+                    )?;
                     aggregate.checked_add(lane_work).ok_or_else(|| {
                         LeibnizError::validation(
                             "simulation maneuver execution-work arithmetic overflow",
                         )
                     })
                 })?;
+        self.budget
+            .validate_maneuver_work(maneuver_execution_work)?;
 
-        SimulationWorkBudget.validate_lane_outputs(
+        SimulationWorkBudget.validate_lane_outputs_with_budget(
+            self.budget,
             lane_count,
             component_count,
             execution_tick_count,
@@ -878,25 +927,12 @@ impl SimulationSpec {
                 .dynamics()
                 .maneuver_plan
                 .execution_estimate(execution_tick_count)?;
-            let mut maximum_segment_rows = self.options.t_eval.len();
-            if execution.finite_burn_segment_count() > 0 {
-                maximum_segment_rows =
-                    maximum_segment_rows.max(MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT);
-            }
-            if execution.event_search_segment_count() > 0 {
-                maximum_segment_rows =
-                    maximum_segment_rows.max(MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT);
-            }
-            let maximum_steps = self
-                .options
-                .integrator
-                .maximum_steps_for_grid(maximum_segment_rows);
-            force_stage_items.push((
-                force_term_count,
-                maximum_steps,
-                stages_per_step,
-                execution.integration_repetition_count(),
-            ));
+            let maximum_steps = integration_step_work(
+                execution,
+                self.options.integrator,
+                object.armed_safety_split_segment_count()?,
+            )?;
+            force_stage_items.push((force_term_count, maximum_steps, stages_per_step, 1));
         }
 
         ScenarioWorkBudget.validate_force_stage_work(force_stage_items)?;

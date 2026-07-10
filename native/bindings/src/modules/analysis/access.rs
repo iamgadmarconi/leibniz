@@ -6,7 +6,7 @@ use native_core::{
             self, AccessConstraint, AccessEndpointSpec, AccessService, ConstraintWork,
             ElevationConstraint, OcclusionConstraint, ScenarioAccessRequest, StateProvider,
         },
-        budget::{AnalysisBudget, SampleGrid},
+        budget::SampleGrid,
     },
     mission::scenario::BodyRegistryKey,
 };
@@ -20,6 +20,7 @@ use crate::{
                 ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow,
                 PyStateProvider,
             },
+            budget::PyAnalysisBudget,
             coverage::{CoverageGrid, GroundStation, Sensor},
             coverage_result::CoverageGridResult,
         },
@@ -31,7 +32,7 @@ use crate::{
 
 /// Compute access windows between an observer and a target.
 #[pyfunction]
-#[pyo3(signature = (observer, target, constraints, time_span, ctx, *, sample_step_s=30.0, config=None))]
+#[pyo3(signature = (observer, target, constraints, time_span, ctx, *, sample_step_s=30.0, config=None, budget=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
@@ -45,11 +46,12 @@ fn compute_access_windows(
     ctx: &PyContext,
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<Vec<PyAccessWindow>> {
     if constraints.is_empty() {
         return Err(PyValueError::new_err("at least one constraint is required"));
     }
-    let budget = AnalysisBudget::default();
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let sample_grid =
         SampleGrid::with_budget(time_span, sample_step_s, budget).map_err(to_py_err)?;
     let constraint_work = ConstraintWork::sum(
@@ -83,13 +85,14 @@ fn compute_access_windows(
                 .iter()
                 .map(|c| c.as_ref() as &dyn AccessConstraint)
                 .collect();
-            access::compute_access(
+            access::compute_access_with_budget(
                 obs.as_ref(),
                 tgt.as_ref(),
                 &constraint_refs,
                 time_span,
                 sample_step_s,
                 &cfg,
+                budget,
                 &ctx,
             )
         })
@@ -105,7 +108,7 @@ fn compute_access_windows(
 /// stations in a single call must share the same body — otherwise this returns
 /// a `ValueError`.
 #[pyfunction]
-#[pyo3(signature = (scenario, trajectory, stations, ctx, *, time_span=None, sample_step_s=30.0, config=None))]
+#[pyo3(signature = (scenario, trajectory, stations, ctx, *, time_span=None, sample_step_s=30.0, config=None, budget=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
@@ -119,6 +122,7 @@ fn compute_scenario_access_windows(
     time_span: Option<(f64, f64)>,
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<Vec<Vec<PyAccessWindow>>> {
     if stations.is_empty() {
         return Ok(Vec::new());
@@ -128,7 +132,7 @@ fn compute_scenario_access_windows(
         Some(span) => span,
         None => absolute_time_span(&trajectory.inner)?,
     };
-    let budget = AnalysisBudget::default();
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let sample_grid =
         SampleGrid::with_budget(request_time_span, sample_step_s, budget).map_err(to_py_err)?;
     budget
@@ -181,9 +185,10 @@ fn compute_scenario_access_windows(
                 };
                 let elevation =
                     ElevationConstraint::new(&station.spec, StateProvider::frame(&trajectory))?;
-                results.push(AccessService::compute(
+                results.push(AccessService::compute_with_budget(
                     &request,
                     &[&elevation],
+                    budget,
                     ctx.clone(),
                 )?);
             }
@@ -209,7 +214,7 @@ fn compute_scenario_access_windows(
 ///
 /// The observer is ``trajectory_a``; the target is ``trajectory_b``.
 #[pyfunction]
-#[pyo3(signature = (scenario, trajectory_a, trajectory_b, ctx, *, occluder_bodies=None, time_span=None, sample_step_s=30.0, config=None))]
+#[pyo3(signature = (scenario, trajectory_a, trajectory_b, ctx, *, occluder_bodies=None, time_span=None, sample_step_s=30.0, config=None, budget=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
@@ -224,18 +229,20 @@ fn compute_inter_satellite_access(
     time_span: Option<(f64, f64)>,
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<Vec<PyAccessWindow>> {
     let request_time_span = match time_span {
         Some(span) => span,
         None => absolute_time_span(&trajectory_a.inner)?,
     };
-    let budget = AnalysisBudget::default();
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let sample_grid =
         SampleGrid::with_budget(request_time_span, sample_step_s, budget).map_err(to_py_err)?;
     let selected_occluder_count = occluder_bodies
         .as_ref()
         .map_or(scenario.body_names.len(), Vec::len);
-    let constraint_work = ConstraintWork::for_selected_occluders(selected_occluder_count);
+    let constraint_work =
+        ConstraintWork::for_selected_occluders(selected_occluder_count).map_err(to_py_err)?;
     budget
         .checked_total_work(&[
             ("samples", sample_grid.sample_count()),
@@ -289,7 +296,7 @@ fn compute_inter_satellite_access(
             };
             let constraint_refs: Vec<&dyn AccessConstraint> =
                 vec![&occlusion_constraint as &dyn AccessConstraint];
-            AccessService::compute(&request, &constraint_refs, ctx)
+            AccessService::compute_with_budget(&request, &constraint_refs, budget, ctx)
         })
         .map_err(to_py_err)?;
 
@@ -301,7 +308,7 @@ fn compute_inter_satellite_access(
 /// Each asset is a (StateProvider, Sensor) pair. The sensor's FOV constraint
 /// is applied automatically; pass additional constraints via ``constraints``.
 #[pyfunction]
-#[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, ctx, *, grid=None, constraints=None, sample_step_s=30.0))]
+#[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, ctx, *, grid=None, constraints=None, sample_step_s=30.0, budget=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
@@ -317,6 +324,7 @@ fn compute_coverage_grid(
     grid: Option<CoverageGrid>,
     constraints: Option<Vec<PyRef<'_, PyAccessConstraint>>>,
     sample_step_s: f64,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<CoverageGridResult> {
     if providers.len() != sensors.len() {
         return Err(PyValueError::new_err(format!(
@@ -329,7 +337,7 @@ fn compute_coverage_grid(
         return Err(PyValueError::new_err("at least one asset is required"));
     }
     let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
-    let budget = AnalysisBudget::default();
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let dimensions = grid_spec
         .dimensions_with_budget(budget)
         .map_err(to_py_err)?;
@@ -378,7 +386,7 @@ fn compute_coverage_grid(
 
     let result = py
         .detach(move || {
-            access::compute_coverage_grid(
+            access::compute_coverage_grid_with_budget(
                 &assets,
                 &body_name,
                 body_radius_km,
@@ -386,6 +394,7 @@ fn compute_coverage_grid(
                 &constraint_boxes,
                 time_span,
                 sample_step_s,
+                budget,
                 &ctx,
             )
         })
@@ -485,5 +494,42 @@ mod tests {
 
         assert!(supplied_work < coverage_work && coverage_work < budget);
         assert!(budget < provider_work && budget < constraint_clones);
+    }
+
+    #[test]
+    fn every_access_binding_forwards_the_explicit_budget() {
+        let source = include_str!("access.rs");
+        for (start, end, delegate) in [
+            (
+                "fn compute_access_windows(",
+                "fn compute_scenario_access_windows(",
+                "access::compute_access_with_budget(",
+            ),
+            (
+                "fn compute_scenario_access_windows(",
+                "fn compute_inter_satellite_access(",
+                "AccessService::compute_with_budget(",
+            ),
+            (
+                "fn compute_inter_satellite_access(",
+                "fn compute_coverage_grid(",
+                "AccessService::compute_with_budget(",
+            ),
+            (
+                "fn compute_coverage_grid(",
+                "pub fn register(",
+                "access::compute_coverage_grid_with_budget(",
+            ),
+        ] {
+            let body = function_body(source, start, end);
+            assert!(
+                body.contains("budget: Option<PyAnalysisBudget>"),
+                "{start} must expose the typed optional budget"
+            );
+            assert!(
+                body.contains(delegate),
+                "{start} must pass the budget to {delegate}"
+            );
+        }
     }
 }

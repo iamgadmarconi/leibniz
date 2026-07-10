@@ -48,13 +48,14 @@ fn preflight_integration_shape(
     has_event: bool,
 ) -> PyResult<()> {
     let stages = method.stages_per_step(order).map_err(to_py_err)?;
-    let effective_steps = if matches!(
+    let is_fixed_step = matches!(
         method,
         integrators::IntegratorMethod::Fixed
             | integrators::IntegratorMethod::Rk4
             | integrators::IntegratorMethod::Rk6
             | integrators::IntegratorMethod::Rk8
-    ) {
+    );
+    let effective_steps = if is_fixed_step {
         output_points.saturating_sub(1).max(1)
     } else {
         max_steps
@@ -65,7 +66,7 @@ fn preflight_integration_shape(
             output_points,
             effective_steps,
             stages,
-            has_event,
+            has_event && !is_fixed_step,
             false,
         )
         .map_err(to_py_err)

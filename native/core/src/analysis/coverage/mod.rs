@@ -33,7 +33,7 @@ pub use batch::{
 };
 pub use footprint::{
     FootprintConfig, FootprintSeriesRequest, compute_footprint, compute_footprint_series,
-    compute_swath,
+    compute_swath, compute_swath_with_budget,
 };
 pub use grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary};
 pub use groundtrack::GroundTrack;
@@ -46,8 +46,8 @@ pub use sensor::{
 };
 pub use service::CoverageService;
 pub use station::{
-    GroundStationSpec, compute_elevation_series, geodetic_to_ecef_spherical,
-    surface_normal_spherical,
+    GroundStationSpec, compute_elevation_series, compute_elevation_series_with_budget,
+    geodetic_to_ecef_spherical, surface_normal_spherical,
 };
 pub use terminator::{
     MAX_TERMINATOR_CURVE_POINTS, MAX_TERMINATOR_TIMES, Terminator, TerminatorService,

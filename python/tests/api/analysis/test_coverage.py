@@ -1,15 +1,53 @@
 from types import SimpleNamespace
 
 import leibniz._native as _native
+import leibniz.api.analysis.coverage as coverage_api
 import numpy as np
 import pytest
-from leibniz.api.analysis.coverage import CoverageAnalyzer, CoverageGridConfig
+from leibniz.api.analysis.coverage import (
+    AnalysisBudget,
+    CoverageAnalyzer,
+    CoverageGridConfig,
+)
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.runtime.context import Context
 
 
 def _ctx() -> Context:
     return Context()
+
+
+@pytest.mark.parametrize(
+    ("time_span", "sample_step_s", "expected"),
+    [
+        pytest.param((0.0, 0.5), 1.0, 2, id="span-shorter-than-step"),
+        pytest.param((0.0, 63.0 * 0.1), 0.1, 64, id="rounded-above-integer"),
+        pytest.param(
+            (0.0, 99.9999),
+            0.0001,
+            1_000_000,
+            id="million-sample-boundary",
+        ),
+    ],
+)
+def test_explicit_sample_grid_count_matches_rust_normalization(
+    time_span, sample_step_s, expected
+):
+    assert coverage_api._sample_grid_count(time_span, sample_step_s) == expected
+
+
+def test_raw_sample_preflight_accepts_a_budget_raised_above_the_default():
+    raised_limit = int(_native.MAX_ANALYSIS_SAMPLES) + 1
+
+    class RaisedSampleCount:
+        def __len__(self):
+            return raised_limit
+
+    coverage_api._validate_sample_count(
+        "positions_bf",
+        RaisedSampleCount(),
+        AnalysisBudget(max_samples=raised_limit),
+    )
 
 
 class TestCoverageAnalyzerContext:
@@ -75,6 +113,60 @@ class TestCoverageAnalyzerContext:
         assert captured["time_span"] is None
         assert captured["sample_step_s"] == 45.0
 
+    def test_explicit_budget_is_shared_by_python_preflight_and_native_call(
+        self, monkeypatch
+    ):
+        captured: dict[str, object] = {}
+
+        class FakeNativeBudget:
+            def __init__(self, **kwargs):
+                self.values = kwargs
+
+        def fake_compute(*args, **kwargs):
+            captured.update(kwargs)
+            return []
+
+        monkeypatch.setattr(_native, "AnalysisBudget", FakeNativeBudget)
+        monkeypatch.setattr(
+            _native,
+            "compute_scenario_access_windows",
+            fake_compute,
+            raising=False,
+        )
+        budget = AnalysisBudget(max_samples=300_000)
+        analyzer = CoverageAnalyzer(budget=budget)
+        scenario = SimpleNamespace(to_native_spec=lambda: "scenario")
+        station = SimpleNamespace(to_native=lambda: "station")
+        ctx = SimpleNamespace(native="ctx")
+
+        analyzer.access_windows(
+            "trajectory",
+            [station],
+            scenario=scenario,
+            ctx=ctx,
+            time_span=(0.0, 30.0 * 86_400.0),
+            sample_step_s=10.0,
+        )
+
+        native_budget = captured["budget"]
+        assert native_budget.values["max_samples"] == 300_000
+
+    def test_explicit_small_sample_budget_rejects_before_native_inputs(self):
+        class MustNotRun:
+            def __getattr__(self, name):
+                pytest.fail(f"small budget reached downstream input: {name}")
+
+        analyzer = CoverageAnalyzer(budget=AnalysisBudget(max_samples=10))
+        with pytest.raises(ValueError, match="sample count 11"):
+            analyzer.access_windows(
+                "trajectory-must-not-be-read",
+                [],
+                scenario=MustNotRun(),
+                ctx=MustNotRun(),
+                time_span=(0.0, 10.0),
+                sample_step_s=1.0,
+            )
+
     def test_coverage_grid_requires_scenario_and_forwards_explicit_context(
         self, monkeypatch
     ):
@@ -128,8 +220,9 @@ class TestCoverageAnalyzerContext:
             reference_body="earth",
             scenario=scenario,
             ctx=ctx,
-            grid=CoverageGridConfig(resolution_deg=2.5),
-            sample_step_s=15.0,
+            time_span=(0.0, 30.0 * 86_400.0),
+            grid=CoverageGridConfig(resolution_deg=0.5),
+            sample_step_s=10.0,
         )
 
         assert result == "grid-result"
@@ -138,9 +231,9 @@ class TestCoverageAnalyzerContext:
         assert captured["sensor"] == "native-instrument"
         assert captured["ctx"] is ctx.native
         assert captured["reference_body"] == "earth"
-        assert captured["time_span"] is None
-        assert captured["sample_step_s"] == 15.0
-        assert captured["grid_spec"]["resolution_deg"] == 2.5
+        assert captured["time_span"] == (0.0, 30.0 * 86_400.0)
+        assert captured["sample_step_s"] == 10.0
+        assert captured["grid_spec"]["resolution_deg"] == 0.5
 
     def test_unbounded_coverage_dimensions_fail_before_native_work(self):
         class MustNotRun:
@@ -251,6 +344,31 @@ def test_legacy_and_primary_coverage_surfaces_are_exactly_equivalent_or_one_is_r
         _native.compute_sensor_coverage_batch([{"grid": legacy_grid}])
 
 
+def test_native_sensor_batch_honors_explicit_low_and_exact_sample_budgets():
+    positions = np.asarray(
+        [[6878.137, 0.0, 0.0], [6878.137, 1.0, 0.0], [6878.137, 2.0, 0.0]]
+    )
+    item = {
+        "positions": positions,
+        "velocities": np.asarray([[0.0, 7.5, 0.0]] * 3),
+        "times": np.asarray([0.0, 1.0, 2.0]),
+        "sensor": _native.Sensor.circular("camera", 1.0),
+        "body_radius_km": 6378.137,
+        "footprint_stride": 3,
+        "n_boundary": 4,
+    }
+
+    with pytest.raises(ValueError, match="supported limit of 2"):
+        _native.compute_sensor_coverage_batch(
+            [item], budget=_native.AnalysisBudget(max_samples=2)
+        )
+
+    result = _native.compute_sensor_coverage_batch(
+        [item], budget=_native.AnalysisBudget(max_samples=3)
+    )
+    assert result.success_count == 1
+
+
 @pytest.mark.parametrize("half_angle_deg", [0.0, float("nan"), 90.0])
 def test_python_sensor_construction_rejects_invalid_geometry(half_angle_deg):
     with pytest.raises(ValueError, match="half_angle_rad"):
@@ -270,6 +388,116 @@ def test_python_sensor_construction_rejects_invalid_geometry(half_angle_deg):
 def test_python_access_config_rejects_invalid_or_unbounded_controls(kwargs):
     with pytest.raises(ValueError):
         _native.AccessConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    ["elevation_series_raw", "swath_raw", "footprint_series_raw"],
+)
+def test_raw_series_methods_apply_a_lower_budget_before_native_conversion(method_name):
+    class MustNotConvert:
+        def to_native(self):
+            pytest.fail("lower sample budget reached native input conversion")
+
+    analyzer = CoverageAnalyzer(
+        body_radius_km=6378.137,
+        budget=AnalysisBudget(max_samples=2),
+    )
+    samples = np.zeros((3, 3))
+    times = np.arange(3, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="supported limit of 2"):
+        if method_name == "elevation_series_raw":
+            analyzer.elevation_series_raw(samples, MustNotConvert())
+        elif method_name == "swath_raw":
+            analyzer.swath_raw(samples, samples, times, MustNotConvert())
+        else:
+            analyzer.footprint_series_raw(
+                samples,
+                samples,
+                times,
+                MustNotConvert(),
+            )
+
+
+def test_raw_series_methods_forward_the_same_budget_to_native(monkeypatch):
+    class FakeNativeBudget:
+        def __init__(self, **values):
+            self.values = values
+
+    captured: dict[str, FakeNativeBudget] = {}
+
+    def capture(name, result):
+        def fake_compute(**kwargs):
+            captured[name] = kwargs["budget"]
+            return result
+
+        return fake_compute
+
+    monkeypatch.setattr(_native, "AnalysisBudget", FakeNativeBudget)
+    monkeypatch.setattr(
+        _native,
+        "compute_elevation_series",
+        capture("elevation", np.zeros(2)),
+    )
+    monkeypatch.setattr(_native, "compute_swath", capture("swath", "swath"))
+    monkeypatch.setattr(
+        _native,
+        "compute_footprint_series",
+        capture("footprint_series", "footprints"),
+    )
+
+    budget = AnalysisBudget(max_samples=7)
+    analyzer = CoverageAnalyzer(body_radius_km=6378.137, budget=budget)
+    station = SimpleNamespace(to_native=lambda: "station")
+    instrument = SimpleNamespace(to_native=lambda: "instrument")
+    positions = np.asarray([[6878.137, 0.0, 0.0], [6878.137, 1.0, 0.0]])
+    velocities = np.asarray([[0.0, 7.5, 0.0], [0.0, 7.5, 0.0]])
+    times = np.asarray([0.0, 1.0])
+
+    analyzer.elevation_series_raw(positions, station)
+    analyzer.swath_raw(positions, velocities, times, instrument)
+    analyzer.footprint_series_raw(positions, velocities, times, instrument)
+
+    assert set(captured) == {"elevation", "swath", "footprint_series"}
+    assert all(value.values["max_samples"] == 7 for value in captured.values())
+
+
+@pytest.mark.parametrize(
+    "function_name",
+    ["compute_elevation_series", "compute_swath", "compute_footprint_series"],
+)
+def test_native_raw_series_bindings_apply_an_explicit_lower_budget(function_name):
+    budget = _native.AnalysisBudget(max_samples=1)
+    positions = np.asarray([[6878.137, 0.0, 0.0], [6878.137, 1.0, 0.0]])
+    velocities = np.asarray([[0.0, 7.5, 0.0], [0.0, 7.5, 0.0]])
+    times = np.asarray([0.0, 1.0])
+
+    with pytest.raises(ValueError, match="supported limit of 1"):
+        if function_name == "compute_elevation_series":
+            _native.compute_elevation_series(
+                _native.GroundStation(id="station", lat_deg=0.0, lon_deg=0.0),
+                positions,
+                budget=budget,
+            )
+        elif function_name == "compute_swath":
+            _native.compute_swath(
+                _native.Sensor.circular("camera", 1.0),
+                positions,
+                velocities,
+                times,
+                6378.137,
+                budget=budget,
+            )
+        else:
+            _native.compute_footprint_series(
+                _native.Sensor.circular("camera", 1.0),
+                positions,
+                velocities,
+                times,
+                6378.137,
+                budget=budget,
+            )
 
 
 def test_footprint_series_rejects_cardinality_mismatch_before_native_conversion():

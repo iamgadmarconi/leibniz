@@ -319,7 +319,9 @@ class TestSimulationSetup:
                 self.kwargs = kwargs
                 return {"target": {}, "chaser": {}, "phases": [], "run": kwargs}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
@@ -368,7 +370,9 @@ class TestSimulationSetup:
                 self.id = component_id
                 self.spec_json = spec_json
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
         monkeypatch.setattr(_native, "SimulationComponent", FakeSimulationComponent)
@@ -432,7 +436,9 @@ class TestSimulationSetup:
                 self.id = component_id
                 self.spec_json = spec_json
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
         monkeypatch.setattr(_native, "SimulationComponent", FakeSimulationComponent)
@@ -484,7 +490,9 @@ class TestSimulationRun:
         assert run["sat-2"].trajectory.n_points == 80
 
     def test_failures_raise_native_error(self, monkeypatch):
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             raise RuntimeError("simulation failed for 'sat-2'")
 
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
@@ -519,9 +527,12 @@ class TestSimulationRun:
     def test_run_forwards_max_threads_to_unified_native_surface(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["spacecraft_ids"] = [item.id for item in spacecraft]
             calls["max_threads"] = max_threads
+            calls["budget"] = budget
             return _dummy_native_simulation_run(calls["spacecraft_ids"], num_points=2)
 
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
@@ -532,14 +543,18 @@ class TestSimulationRun:
         run = simulation.run(time_span=(0, 3600), num_points=2, max_threads=4)
 
         assert calls["max_threads"] == 4
+        assert calls["budget"].max_retained_output_bytes == 1024**3
         assert run["sat"].trajectory.n_points == 2
 
     def test_run_simulation_function_uses_unified_native_surface(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["spacecraft_ids"] = [item.id for item in spacecraft]
             calls["max_threads"] = max_threads
+            calls["budget"] = budget
             return _dummy_native_simulation_run(calls["spacecraft_ids"], num_points=3)
 
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
@@ -555,6 +570,7 @@ class TestSimulationRun:
 
         assert calls["spacecraft_ids"] == ["sat-direct"]
         assert calls["max_threads"] == 3
+        assert calls["budget"].max_retained_output_bytes == 1024**3
         assert run["sat-direct"].trajectory.n_points == 3
 
     def test_mixed_orbit_and_adcs_outputs_share_one_run(self):

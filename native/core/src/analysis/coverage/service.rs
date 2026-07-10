@@ -1,6 +1,6 @@
 use crate::{
     analysis::{
-        access::{self, StateProvider},
+        access::{self, AccessConstraint, ConstraintWork, StateProvider},
         budget::{AnalysisBudget, SampleGrid},
         coverage::{
             CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest,
@@ -39,6 +39,16 @@ impl CoverageService {
         request: &CoverageGridRequest,
         ctx: Context<'_>,
     ) -> LeibnizResult<CoverageResult> {
+        Self::coverage_grid_with_budget(request, AnalysisBudget::default(), ctx)
+    }
+
+    /// Compute a scenario-backed coverage grid under an explicit checked
+    /// resource budget.
+    pub fn coverage_grid_with_budget(
+        request: &CoverageGridRequest,
+        budget: AnalysisBudget,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<CoverageResult> {
         let reference_body = request
             .reference_body
             .as_ref()
@@ -54,13 +64,18 @@ impl CoverageService {
             Some(time_span) => time_span,
             None => request.trajectory.absolute_time_span()?,
         };
-        let budget = AnalysisBudget::default();
         let dimensions = request.grid.dimensions_with_budget(budget)?;
         let sample_grid = SampleGrid::with_budget(time_span, request.sample_step_s, budget)?;
+        let supplied_work = ConstraintWork::sum(std::iter::empty::<&dyn AccessConstraint>())?;
+        let constraint_work =
+            ConstraintWork::for_coverage(std::iter::once(&request.sensor), supplied_work)?;
         budget.checked_total_work(&[
             ("samples", sample_grid.sample_count()),
             ("cells", dimensions.n_cells()),
-            ("assets", 1),
+            (
+                "constraint leaf evaluations per cell",
+                constraint_work.leaf_evaluations(),
+            ),
         ])?;
         let resolve_times = [time_span.0 - scenario_epoch, time_span.1 - scenario_epoch];
         let requirements =
@@ -107,7 +122,7 @@ impl CoverageService {
         let assets: Vec<(Box<dyn StateProvider>, _)> =
             vec![(Box::new(normalized_trajectory), request.sensor.clone())];
 
-        access::compute_coverage_grid(
+        access::compute_coverage_grid_with_budget(
             &assets,
             reference_body,
             resolved_body.radius_km,
@@ -115,6 +130,7 @@ impl CoverageService {
             &[],
             time_span,
             request.sample_step_s,
+            budget,
             &ctx,
         )
     }
@@ -134,7 +150,18 @@ impl CoverageService {
         request: &GroundTrackRequest,
         ctx: Context<'_>,
     ) -> LeibnizResult<GroundTrack> {
-        AnalysisBudget::default().validate_sample_count(request.trajectory.n_points())?;
+        Self::ground_track_with_budget(request, AnalysisBudget::default(), ctx)
+    }
+
+    /// Compute a scenario-backed ground track under an explicit checked
+    /// resource budget.
+    pub fn ground_track_with_budget(
+        request: &GroundTrackRequest,
+        budget: AnalysisBudget,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<GroundTrack> {
+        budget.validate_sample_count(request.trajectory.n_points())?;
+        budget.checked_total_work(&[("ground-track samples", request.trajectory.n_points())])?;
         let reference_body = request
             .reference_body
             .as_ref()
@@ -554,8 +581,12 @@ fn require_body_in_scenario(
 #[cfg(test)]
 mod tests {
     use crate::{
-        analysis::coverage::{
-            CoverageGridRequest, CoverageGridSpec, CoverageService, GroundTrackRequest, SensorSpec,
+        analysis::{
+            budget::AnalysisBudget,
+            coverage::{
+                CoverageGridRequest, CoverageGridSpec, CoverageService, GroundTrackRequest,
+                SensorSpec,
+            },
         },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
@@ -569,6 +600,82 @@ mod tests {
             validation::Validatable,
         },
     };
+
+    struct ForbiddenBudgetProbeSpice;
+
+    impl SpiceBackend for ForbiddenBudgetProbeSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn validate_body_fixed_frame(&self, _body_name: &str) -> LeibnizResult<String> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+    }
+
+    #[test]
+    fn coverage_service_charges_both_builtin_leaves_before_environment_work() {
+        let request = CoverageGridRequest {
+            scenario: two_body_scenario(),
+            trajectory: y_axis_trajectory(),
+            sensor: SensorSpec::circular("cam", 10.0_f64.to_radians())
+                .validate()
+                .unwrap(),
+            reference_body: Some(body("earth")),
+            grid: CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0),
+            time_span: Some((0.0, 60.0)),
+            sample_step_s: 60.0,
+        };
+        let defaults = AnalysisBudget::default();
+        let budget = AnalysisBudget::new(
+            defaults.max_samples(),
+            defaults.max_cells(),
+            3,
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let ctx = Context::new(
+            &ForbiddenBudgetProbeSpice,
+            crate::environment::bodies::global_body_registry(),
+        );
+
+        let error = CoverageService::coverage_grid_with_budget(&request, budget, ctx)
+            .expect_err("two samples x one cell x two built-in leaves must exceed cap three");
+        assert!(error.to_string().contains("analysis total work 4"));
+    }
 
     #[test]
     fn all_public_coverage_entrypoints_delegate_to_one_kernel_and_metric_reducer() {
@@ -592,16 +699,18 @@ mod tests {
         ));
 
         assert_eq!(
-            service.matches("access::compute_coverage_grid(").count(),
+            service
+                .matches("access::compute_coverage_grid_with_budget(")
+                .count(),
             1,
             "CoverageService must delegate exactly once to the access kernel"
         );
         assert_eq!(
             access_kernel
-                .matches("pub fn compute_coverage_grid(")
+                .matches("pub fn compute_coverage_grid_with_budget(")
                 .count(),
             1,
-            "there must be one public native coverage kernel"
+            "there must be one configurable public native coverage kernel"
         );
         assert_eq!(
             access_kernel.matches("find_switching_windows(").count(),
@@ -644,14 +753,14 @@ mod tests {
 
         assert_eq!(
             scenario_binding
-                .matches("CoverageService::coverage_grid(&request, ctx)")
+                .matches("CoverageService::coverage_grid_with_budget(")
                 .count(),
             1,
             "the scenario binding must enter through CoverageService"
         );
         assert_eq!(
             provider_binding
-                .matches("access::compute_coverage_grid(")
+                .matches("access::compute_coverage_grid_with_budget(")
                 .count(),
             1,
             "the provider binding must enter the same access kernel"
@@ -1202,6 +1311,40 @@ mod tests {
         assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
         assert_eq!(track.sc_lon.len(), request.trajectory.n_points());
         assert_eq!(track.sc_r.len(), request.trajectory.n_points());
+    }
+
+    #[test]
+    fn explicit_ground_track_budget_rejects_before_environment_and_accepts_exact_limit() {
+        let defaults = AnalysisBudget::default();
+        let low = AnalysisBudget::new(
+            2,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: sample_trajectory(),
+            reference_body: None,
+        };
+        let forbidden = Context::new(
+            &ForbiddenBudgetProbeSpice,
+            crate::environment::bodies::global_body_registry(),
+        );
+        CoverageService::ground_track_with_budget(&request, low, forbidden)
+            .expect_err("a two-sample ceiling must reject three trajectory rows");
+
+        let exact = AnalysisBudget::new(
+            3,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let track = CoverageService::ground_track_with_budget(&request, exact, test_context())
+            .expect("the exact custom ground-track sample ceiling must run");
+        assert_eq!(track.sc_lat.len(), 3);
     }
 
     #[test]

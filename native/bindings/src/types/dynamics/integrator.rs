@@ -10,7 +10,7 @@ pub struct Integrator {
 #[pymethods]
 impl Integrator {
     #[new]
-    #[pyo3(signature = (method="dop853", rtol=1e-9, atol=1e-9, max_step=1e300, min_step=1e-12, max_steps=100_000, order=4))]
+    #[pyo3(signature = (method="dop853", rtol=1e-12, atol=1e-12, max_step=1e300, min_step=1e-15, max_steps=10_000_000, order=4))]
     fn new(
         method: &str,
         rtol: f64,

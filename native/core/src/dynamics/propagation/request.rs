@@ -328,11 +328,16 @@ impl PropagationRequest {
                 })?,
             None => self.maneuver_plan.maximum_integration_segments()?,
         };
+        let force_stage_repetitions = if self.options.integrator.method.is_fixed_step() {
+            segment_repetitions
+        } else {
+            1
+        };
         ScenarioWorkBudget.validate_force_stage_work([(
             force_term_count,
             maximum_steps,
             stages_per_step,
-            segment_repetitions,
+            force_stage_repetitions,
         )])?;
         Ok(())
     }

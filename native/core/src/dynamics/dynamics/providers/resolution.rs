@@ -1817,9 +1817,12 @@ mod tests {
                 perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
                 providers::{BodyQuery, ProviderQuery, ProviderRequirements, ProviderWorldSpec},
             },
+            transfers::kepler::MeanOrbitalElements,
         },
         environment::{
-            atmosphere::AtmosphereConfig, bodies::BodyRegistry, gravity::GravityCoeffPathResolver,
+            atmosphere::AtmosphereConfig,
+            bodies::{BodyRegistry, RegistrationPolicy},
+            gravity::GravityCoeffPathResolver,
             spice::SpiceBackend,
         },
         mission::scenario::{
@@ -2109,6 +2112,41 @@ mod tests {
             }
             other => panic!("expected resolved two-body dynamics, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_environment_accepts_massless_keplerian_body_with_zero_soi() {
+        let spice = MockSpice;
+        let mut bodies = BodyRegistry::default_solar_system();
+        let elements = MeanOrbitalElements::new(2.2e8, 0.1, 0.05, 0.2, 0.3, 0.4)
+            .expect("YF4 elements should validate");
+        let yf4 = bodies
+            .register_keplerian(
+                "2024 YF4",
+                None,
+                0.0,
+                0.05,
+                elements,
+                0.0,
+                "sun",
+                RegistrationPolicy::RejectExisting,
+            )
+            .expect("massless YF4 body should register");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyRegistryKey::from_static("sun")),
+            vec![BodyRegistryKey::from_static("sun"), yf4.clone()],
+            Vec::new(),
+        )
+        .expect("YF4 scenario should build");
+        let ctx = Context::new(&spice, &bodies);
+
+        let environment = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("massless custom body should resolve on the production path");
+
+        assert_eq!(environment.soi_radius_km(&yf4), Some(0.0));
     }
 
     #[test]

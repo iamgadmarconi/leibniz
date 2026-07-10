@@ -61,7 +61,12 @@ impl CoverageGridSpec {
         )
     }
 
-    fn validate_geometry(&self) -> LeibnizResult<()> {
+    /// Validate only the continuous grid geometry.
+    ///
+    /// Resource cardinality is deliberately checked separately by
+    /// [`Self::dimensions_with_budget`] so transport adapters can defer the
+    /// ceiling to the explicit budget supplied for the operation.
+    pub fn validate_geometry(&self) -> LeibnizResult<()> {
         if !self.resolution_deg.is_finite() || self.resolution_deg <= 0.0 {
             return Err(LeibnizError::validation(
                 "resolution_deg must be finite and > 0",
@@ -91,13 +96,18 @@ impl CoverageGridSpec {
         }
         Ok(())
     }
+
+    /// Validate grid geometry and cardinality under an explicit budget.
+    pub fn validate_with_budget(self, budget: AnalysisBudget) -> LeibnizResult<Validated<Self>> {
+        self.validate_geometry()?;
+        self.dimensions_with_budget(budget)?;
+        Ok(Validated::new(self))
+    }
 }
 
 impl Validatable for CoverageGridSpec {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
-        self.validate_geometry()?;
-        self.dimensions()?;
-        Ok(Validated::new(self))
+        self.validate_with_budget(AnalysisBudget::default())
     }
 }
 

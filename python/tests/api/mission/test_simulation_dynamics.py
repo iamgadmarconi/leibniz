@@ -167,7 +167,9 @@ class TestDynamicsBlockLowering:
                 self.id = spacecraft_id
                 captured[spacecraft_id] = dynamics
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
         monkeypatch.setattr(_native, "SimulationSpacecraft", FakeSimulationSpacecraft)
@@ -208,7 +210,9 @@ class TestDynamicsBlockLowering:
                 self.id = spacecraft_id
                 captured[spacecraft_id] = dynamics
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
         monkeypatch.setattr(_native, "SimulationSpacecraft", FakeSimulationSpacecraft)
@@ -233,7 +237,9 @@ class TestDynamicsBlockLowering:
             def __init__(self, *args, **kwargs) -> None:
                 raise AssertionError("native spacecraft must not be built on rejection")
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
         monkeypatch.setattr(_native, "SimulationSpacecraft", FakeSimulationSpacecraft)

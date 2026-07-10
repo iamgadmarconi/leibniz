@@ -1,13 +1,55 @@
 //! Aggregate work limits for the unified simulation kernel.
 
 use crate::{
-    dynamics::maneuvers::types::{
-        MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT, MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT,
-        ManeuverExecutionEstimate,
+    dynamics::{
+        integrators::IntegratorConfig,
+        maneuvers::types::{
+            MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT, MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT,
+            ManeuverExecutionEstimate,
+        },
     },
     runtime::errors::{LeibnizError, LeibnizResult},
     simulation::SimulatedObjectId,
 };
+
+/// Return the maximum integration-step work represented by one lane's
+/// scheduler shape.
+///
+/// Adaptive dispatches share the configured run-wide step pool. Fixed-step
+/// dispatches execute their requested grid once per scheduler segment, so
+/// their per-segment grid work must be multiplied by the bounded number of
+/// integration repetitions.
+pub fn integration_step_work(
+    estimate: ManeuverExecutionEstimate,
+    integrator: IntegratorConfig,
+    additional_integration_repetitions: usize,
+) -> LeibnizResult<usize> {
+    if !integrator.method.is_fixed_step() {
+        return Ok(integrator.max_steps);
+    }
+
+    let mut maximum_segment_rows = 2usize;
+    if estimate.finite_burn_segment_count() > 0 {
+        maximum_segment_rows = maximum_segment_rows.max(MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT);
+    }
+    if estimate.event_search_segment_count() > 0 {
+        maximum_segment_rows = maximum_segment_rows.max(MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT);
+    }
+    let integration_repetition_count = estimate
+        .integration_repetition_count()
+        .checked_add(additional_integration_repetitions)
+        .ok_or_else(|| {
+            LeibnizError::validation(
+                "simulation integration-repetition count arithmetic overflowed",
+            )
+        })?;
+    integrator
+        .maximum_steps_for_grid(maximum_segment_rows)
+        .checked_mul(integration_repetition_count)
+        .ok_or_else(|| {
+            LeibnizError::validation("simulation fixed-step integration-work arithmetic overflowed")
+        })
+}
 
 /// Maximum independently modeled spacecraft lanes in one simulation.
 pub const MAX_SIMULATION_LANES: usize = 1_000;
@@ -31,21 +73,99 @@ pub const SIMULATION_TRANSPORT_EXPANSION_FACTOR: usize = 4;
 /// Maximum simultaneous source/projection/serialized copies sanctioned by the
 /// canonical transport budget.
 pub const SIMULATION_TRANSPORT_COPY_COUNT: usize = 3;
-/// Maximum estimated bytes held while an adapter materializes a simulation
-/// transport copy (JSON/NDJSON/Python containers).
+/// Default raw retained-output ceiling for one complete simulation run.
 ///
-/// 512 MiB is the complete projection peak, including the conservative 4x
-/// container/text expansion and three simultaneously live representations.
-pub const MAX_SIMULATION_TRANSPORT_COPY_BYTES: usize = 512 * 1024 * 1024;
+/// 1 GiB is calibrated against the production two-hour, 1 Hz sensor-bearing
+/// ADCS profile and a six-hour, 1 Hz two-lane RPO profile. The conservative
+/// RPO shape retains 97,852,264 units (746.55 MiB), leaving 277.45 MiB (37.2%
+/// of the profile) as headroom. Transport expansion is accounted separately
+/// so this raw ceiling is not silently divided by adapter copies.
+pub const MAX_SIMULATION_RETAINED_OUTPUT_BYTES: usize = 1024 * 1024 * 1024;
+/// Default estimated peak bytes for expanded transport materialization.
+pub const MAX_SIMULATION_TRANSPORT_COPY_BYTES: usize = MAX_SIMULATION_RETAINED_OUTPUT_BYTES
+    * SIMULATION_TRANSPORT_EXPANSION_FACTOR
+    * SIMULATION_TRANSPORT_COPY_COUNT;
 /// Maximum heterogeneous eight-byte allocation units retained or materialized
 /// at peak by one simulation.
 ///
-/// This is derived from the transport ceiling so any admitted retained shape
-/// also fits the canonical worst-case projection budget.
-pub const MAX_SIMULATION_ALLOCATION_UNITS: usize = MAX_SIMULATION_TRANSPORT_COPY_BYTES
-    / (SIMULATION_ALLOCATION_UNIT_BYTES
-        * SIMULATION_TRANSPORT_EXPANSION_FACTOR
-        * SIMULATION_TRANSPORT_COPY_COUNT);
+/// This is derived directly from the raw retained-output ceiling. Expanded
+/// transport copies are accounted independently by
+/// [`MAX_SIMULATION_TRANSPORT_COPY_BYTES`].
+pub const MAX_SIMULATION_ALLOCATION_UNITS: usize =
+    MAX_SIMULATION_RETAINED_OUTPUT_BYTES / SIMULATION_ALLOCATION_UNIT_BYTES;
+
+/// Per-run limits applied by every simulation preflight boundary.
+///
+/// Overrides are carried with the simulation request so adapter-side early
+/// validation and final core validation cannot disagree about admitted work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimulationBudget {
+    max_aggregate_work: usize,
+    max_retained_output_bytes: usize,
+    max_maneuver_work: usize,
+}
+
+impl SimulationBudget {
+    /// Construct explicit finite per-run ceilings.
+    pub fn new(
+        max_aggregate_work: usize,
+        max_retained_output_bytes: usize,
+        max_maneuver_work: usize,
+    ) -> LeibnizResult<Self> {
+        validate_nonzero("simulation aggregate-work ceiling", max_aggregate_work)?;
+        validate_nonzero(
+            "simulation retained-output byte ceiling",
+            max_retained_output_bytes,
+        )?;
+        validate_nonzero("simulation maneuver-work ceiling", max_maneuver_work)?;
+        Ok(Self {
+            max_aggregate_work,
+            max_retained_output_bytes,
+            max_maneuver_work,
+        })
+    }
+
+    /// Return the aggregate lane/component/tick work ceiling.
+    pub const fn max_aggregate_work(self) -> usize {
+        self.max_aggregate_work
+    }
+
+    /// Return the raw retained-output byte ceiling.
+    pub const fn max_retained_output_bytes(self) -> usize {
+        self.max_retained_output_bytes
+    }
+
+    /// Return the aggregate maneuver execution-work ceiling.
+    pub const fn max_maneuver_work(self) -> usize {
+        self.max_maneuver_work
+    }
+
+    /// Validate aggregate maneuver execution work for the complete run.
+    pub fn validate_maneuver_work(self, work: usize) -> LeibnizResult<()> {
+        if work > self.max_maneuver_work {
+            return Err(LeibnizError::validation(format!(
+                "simulation aggregate maneuver execution work {work} exceeds configured ceiling {}",
+                self.max_maneuver_work
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return the raw retained-output ceiling in canonical eight-byte units.
+    pub const fn max_retained_output_units(self) -> usize {
+        self.max_retained_output_bytes / SIMULATION_ALLOCATION_UNIT_BYTES
+    }
+}
+
+impl Default for SimulationBudget {
+    fn default() -> Self {
+        Self {
+            max_aggregate_work: MAX_SIMULATION_WORK,
+            max_retained_output_bytes: MAX_SIMULATION_RETAINED_OUTPUT_BYTES,
+            max_maneuver_work: crate::dynamics::maneuvers::types::MAX_MANEUVER_EXECUTION_WORK,
+        }
+    }
+}
 
 // Derivative-bearing trajectory enrichment materializes one state row and
 // one derivative row for every interior sub-cadence sample. Rigid-body lanes
@@ -263,10 +383,29 @@ impl SimulationLaneOutputWork {
         .ok_or_else(|| {
             LeibnizError::validation("simulation trajectory row width arithmetic overflow")
         })?;
+        // Every Abort condition is latched after its first located hit, and a
+        // Terminate hit ends the lane. A declared safety condition can
+        // therefore add at most one retained split segment over the complete
+        // run. The public resource descriptor does not expose policies, so
+        // conservatively count every declared condition as armable.
+        let armed_safety_split_segment_count =
+            components
+                .iter()
+                .try_fold(0usize, |total, component| -> LeibnizResult<usize> {
+                    let SimulationComponentOutputWork::Rpo(resources) = component else {
+                        return Ok(total);
+                    };
+                    checked_sum(
+                        "armed safety split-segment count",
+                        total,
+                        resources.safety_condition_count,
+                    )
+                })?;
         let trajectory_allocation_work = trajectory_peak_allocation_work(
             output_sample_count,
             derivative_bearing_width,
             maneuver,
+            armed_safety_split_segment_count,
         )?;
         let retained_state_scalar_work = checked_product(
             "retained control-grid state scalar work",
@@ -818,8 +957,16 @@ fn trajectory_peak_allocation_work(
     output_sample_count: usize,
     derivative_bearing_width: usize,
     maneuver: ManeuverExecutionEstimate,
+    armed_safety_split_segment_count: usize,
 ) -> LeibnizResult<usize> {
-    let segment_count = maneuver.retained_segment_count();
+    let segment_count = maneuver
+        .retained_segment_count()
+        .checked_add(armed_safety_split_segment_count)
+        .ok_or_else(|| {
+            LeibnizError::validation(
+                "simulation trajectory armed split-segment count arithmetic overflow",
+            )
+        })?;
     if segment_count == 0 {
         return Err(LeibnizError::validation(
             "simulation trajectory requires at least one retained integration segment",
@@ -831,6 +978,11 @@ fn trajectory_peak_allocation_work(
     // grid, its union contributes at most one further requested-grid budget
     // across the monotonic run. This bounds all coast/transition source rows
     // without multiplying the whole requested grid by every scheduler tick.
+    // Abort/Terminate safety hits can split a coast once per declared
+    // condition over the complete run: Abort hits latch, and Terminate ends
+    // the lane. Their checked condition-count bound is included in
+    // `segment_count`. Transient accepted-step event history is compacted
+    // before segment retention and remains governed by IntegrationWorkBudget.
     let base_source_rows = checked_product(
         "trajectory requested-grid source rows",
         output_sample_count,
@@ -1032,10 +1184,23 @@ impl SimulationTransportCopyBudget {
         simultaneous_copies: usize,
         expansion_factor: usize,
     ) -> LeibnizResult<()> {
+        self.validate_with_limit(
+            simultaneous_copies,
+            expansion_factor,
+            MAX_SIMULATION_TRANSPORT_COPY_BYTES,
+        )
+    }
+
+    pub fn validate_with_limit(
+        self,
+        simultaneous_copies: usize,
+        expansion_factor: usize,
+        maximum_bytes: usize,
+    ) -> LeibnizResult<()> {
         let estimated = self.estimated_peak_bytes(simultaneous_copies, expansion_factor)?;
-        if estimated > MAX_SIMULATION_TRANSPORT_COPY_BYTES {
+        if estimated > maximum_bytes {
             return Err(LeibnizError::validation(format!(
-                "simulation transport-copy peak {estimated} bytes exceeds the supported limit of {MAX_SIMULATION_TRANSPORT_COPY_BYTES} bytes"
+                "simulation transport-copy peak {estimated} bytes exceeds the configured limit of {maximum_bytes} bytes"
             )));
         }
         Ok(())
@@ -1060,6 +1225,33 @@ impl SimulationWorkBudget {
     /// lane. `state_scalars_per_sample` is the sum of lane state dimensions.
     pub fn validate(
         self,
+        lane_count: usize,
+        component_count: usize,
+        execution_tick_count: usize,
+        output_sample_count: usize,
+        state_scalars_per_sample: usize,
+        sub_cadence_scalar_work: usize,
+        maneuver_execution_work: usize,
+    ) -> LeibnizResult<()> {
+        self.validate_with_budget(
+            SimulationBudget::default(),
+            lane_count,
+            component_count,
+            execution_tick_count,
+            output_sample_count,
+            state_scalars_per_sample,
+            sub_cadence_scalar_work,
+            maneuver_execution_work,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the budget boundary keeps each independently checked work factor explicit"
+    )]
+    pub fn validate_with_budget(
+        self,
+        budget: SimulationBudget,
         lane_count: usize,
         component_count: usize,
         execution_tick_count: usize,
@@ -1108,6 +1300,12 @@ impl SimulationWorkBudget {
                 "simulation output scalar work {output_scalars} exceeds the supported limit of {MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS}"
             )));
         }
+        if output_scalars > budget.max_retained_output_units() {
+            return Err(LeibnizError::validation(format!(
+                "simulation coarse retained-output work {output_scalars} exceeds the configured limit of {} allocation units",
+                budget.max_retained_output_units()
+            )));
+        }
 
         let total_work = lane_ticks
             .checked_add(component_ticks)
@@ -1117,9 +1315,10 @@ impl SimulationWorkBudget {
             .ok_or_else(|| {
                 LeibnizError::validation("simulation aggregate work arithmetic overflow")
             })?;
-        if total_work > MAX_SIMULATION_WORK {
+        if total_work > budget.max_aggregate_work() {
             return Err(LeibnizError::validation(format!(
-                "simulation aggregate work {total_work} exceeds the supported limit of {MAX_SIMULATION_WORK}"
+                "simulation aggregate work {total_work} exceeds the configured limit of {}",
+                budget.max_aggregate_work()
             )));
         }
         Ok(())
@@ -1128,6 +1327,31 @@ impl SimulationWorkBudget {
     /// Validate aggregate execution and canonical per-lane retained outputs.
     pub fn validate_lane_outputs(
         self,
+        lane_count: usize,
+        component_count: usize,
+        execution_tick_count: usize,
+        lane_outputs: impl IntoIterator<Item = LeibnizResult<SimulationLaneOutputWork>>,
+        sub_cadence_scalar_work: usize,
+        maneuver_execution_work: usize,
+    ) -> LeibnizResult<()> {
+        self.validate_lane_outputs_with_budget(
+            SimulationBudget::default(),
+            lane_count,
+            component_count,
+            execution_tick_count,
+            lane_outputs,
+            sub_cadence_scalar_work,
+            maneuver_execution_work,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the budget boundary keeps each independently checked work factor explicit"
+    )]
+    pub fn validate_lane_outputs_with_budget(
+        self,
+        budget: SimulationBudget,
         lane_count: usize,
         component_count: usize,
         execution_tick_count: usize,
@@ -1176,12 +1400,16 @@ impl SimulationWorkBudget {
                 "simulation lane-output shape count {output_lane_count} must equal lane count {lane_count}"
             )));
         }
-        if retained_output_scalars > MAX_SIMULATION_ALLOCATION_UNITS {
+        let max_retained_output_units = budget.max_retained_output_units();
+        if retained_output_scalars > max_retained_output_units {
             return Err(LeibnizError::validation(format!(
-                "simulation retained-output allocation work {retained_output_scalars} exceeds the supported limit of {MAX_SIMULATION_ALLOCATION_UNITS}"
+                "simulation retained-output allocation work {retained_output_scalars} exceeds the configured limit of {max_retained_output_units}"
             )));
         }
-        SimulationTransportCopyBudget::new(retained_output_scalars).validate_default()?;
+        // Raw and transport ceilings use the same fixed expansion/copy
+        // factors. The raw-unit comparison above is therefore equivalent and
+        // avoids overflowing while multiplying a deliberately generous
+        // per-run override merely to compare both sides by the same factor.
 
         let total_work = lane_ticks
             .checked_add(component_ticks)
@@ -1191,9 +1419,10 @@ impl SimulationWorkBudget {
             .ok_or_else(|| {
                 LeibnizError::validation("simulation aggregate work arithmetic overflow")
             })?;
-        if total_work > MAX_SIMULATION_WORK {
+        if total_work > budget.max_aggregate_work() {
             return Err(LeibnizError::validation(format!(
-                "simulation aggregate work {total_work} exceeds the supported limit of {MAX_SIMULATION_WORK}"
+                "simulation aggregate work {total_work} exceeds the configured limit of {}",
+                budget.max_aggregate_work()
             )));
         }
         Ok(())
@@ -1319,12 +1548,22 @@ fn validate_nonzero_bounded(label: &str, value: usize, maximum: usize) -> Leibni
     Ok(())
 }
 
+fn validate_nonzero(label: &str, value: usize) -> LeibnizResult<()> {
+    if value == 0 {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be greater than zero"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::dynamics::{
+        integrators::IntegratorMethod,
         maneuvers::{
             guidance::FixedGuidance,
             types::{
@@ -1344,6 +1583,21 @@ mod tests {
             gyro_count: 0,
             gyro_interior_multiplicity: 1,
         }
+    }
+
+    fn rpo_output_component(
+        tick_count: usize,
+        safety_condition_count: usize,
+    ) -> SimulationComponentOutputWork {
+        SimulationComponentOutputWork::rpo(RpoOutputResources {
+            component: component_resources(tick_count),
+            phase_count: 0,
+            exit_rule_count: 0,
+            profile_point_count: 0,
+            safety_condition_count,
+            docking: false,
+            passive_abort: false,
+        })
     }
 
     fn lane_resources(
@@ -1444,6 +1698,71 @@ mod tests {
     }
 
     #[test]
+    fn multi_lane_maneuver_work_is_bounded_by_one_run_cap() {
+        let budget = SimulationBudget::new(MAX_SIMULATION_WORK, 1024, 20_000_000)
+            .expect("positive explicit budget should construct");
+        let per_lane_work = 10_000_001;
+
+        budget
+            .validate_maneuver_work(per_lane_work)
+            .expect("each individual lane fits the configured run cap");
+        let aggregate = per_lane_work.checked_mul(2).unwrap();
+        let error = budget
+            .validate_maneuver_work(aggregate)
+            .expect_err("two individually valid lanes must still share one run cap");
+        assert!(
+            error
+                .to_string()
+                .contains("aggregate maneuver execution work")
+        );
+    }
+
+    #[test]
+    fn fixed_step_maneuver_work_counts_every_segment_grid_against_override() {
+        let estimate = finite_burn_execution(1_000);
+        let integrator = IntegratorConfig {
+            method: IntegratorMethod::Rk4,
+            max_steps: 1,
+            ..IntegratorConfig::default()
+        };
+        let integration_work = integration_step_work(estimate, integrator, 0)
+            .expect("fixed-step integration work should fit arithmetic");
+        assert_eq!(
+            integration_work,
+            (MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT - 1) * estimate.integration_repetition_count()
+        );
+
+        let exact_work =
+            integration_work + estimate.integration_repetition_count() + estimate.command_count();
+        let error = ManeuverPlanWorkBudget
+            .validate_execution_with_limit(estimate, integration_work, exact_work - 1)
+            .expect_err("a fixed-step run must not reset its low cap for every segment");
+        assert!(error.to_string().contains("configured ceiling"));
+        ManeuverPlanWorkBudget
+            .validate_execution_with_limit(estimate, integration_work, exact_work)
+            .expect("the exact fixed-step maneuver-work cap must validate");
+    }
+
+    #[test]
+    fn fixed_step_integration_work_counts_armed_safety_split_dispatches() {
+        let estimate = ManeuverPlanWorkBudget
+            .estimate_execution(&[], 10)
+            .expect("empty maneuver shape should validate");
+        let integrator = IntegratorConfig {
+            method: IntegratorMethod::Rk4,
+            max_steps: 1,
+            ..IntegratorConfig::default()
+        };
+
+        // Two armable conditions can each split at most once over the run;
+        // Abort latches and Terminate ends the lane.
+        let work = integration_step_work(estimate, integrator, 2)
+            .expect("armed split integration work should fit arithmetic");
+
+        assert_eq!(work, 12);
+    }
+
+    #[test]
     fn segment_metadata_units_cover_vector_capacity_growth() {
         assert!(
             2 * std::mem::size_of::<IntegrationSegment>()
@@ -1510,13 +1829,201 @@ mod tests {
             })],
         ))
         .expect("bounded RPO lane shape should validate");
-        assert_eq!(rpo.trajectory_allocation_work(), 1_417);
+        assert_eq!(rpo.trajectory_allocation_work(), 1_665);
         assert_eq!(rpo.retained_state_scalar_work(), 77);
         assert_eq!(rpo.telemetry_scalar_work(), 837);
         assert_eq!(rpo.command_history_scalar_work(), 374);
         assert_eq!(rpo.variable_record_work(), 2_744);
         assert_eq!(rpo.state_record_metadata_work(), 7_644);
-        assert_eq!(rpo.total_scalar_work().expect("sum should fit"), 13_547);
+        assert_eq!(rpo.total_scalar_work().expect("sum should fit"), 13_795);
+    }
+
+    #[test]
+    fn safety_split_segments_are_charged_to_trajectory_peak_and_raw_cap() {
+        let tick_count = 10;
+        let unarmed = SimulationLaneOutputWork::from_resources(lane_resources(
+            7,
+            tick_count,
+            tick_count + 1,
+            0,
+            0,
+            vec![rpo_output_component(tick_count, 0)],
+        ))
+        .expect("unarmed RPO output shape should validate");
+        let armed = SimulationLaneOutputWork::from_resources(lane_resources(
+            7,
+            tick_count,
+            tick_count + 1,
+            0,
+            0,
+            vec![rpo_output_component(tick_count, 2)],
+        ))
+        .expect("armed RPO output shape should validate");
+        assert!(armed.trajectory_allocation_work() > unarmed.trajectory_allocation_work());
+
+        let unarmed_units = tick_count + 1 + unarmed.total_scalar_work().unwrap();
+        let defaults = SimulationBudget::default();
+        let unarmed_cap = SimulationBudget::new(
+            defaults.max_aggregate_work(),
+            unarmed_units * SIMULATION_ALLOCATION_UNIT_BYTES,
+            defaults.max_maneuver_work(),
+        )
+        .expect("exact unarmed raw cap should construct");
+        SimulationWorkBudget
+            .validate_lane_outputs_with_budget(unarmed_cap, 1, 2, tick_count, [Ok(unarmed)], 0, 0)
+            .expect("unarmed output should fit its exact raw cap");
+        let error = SimulationWorkBudget
+            .validate_lane_outputs_with_budget(unarmed_cap, 1, 2, tick_count, [Ok(armed)], 0, 0)
+            .expect_err("armed split segments must exceed an unarmed-only raw cap");
+        assert!(
+            error
+                .to_string()
+                .contains("retained-output allocation work")
+        );
+    }
+
+    #[test]
+    fn maximum_configured_raw_cap_accepts_a_tiny_run_without_ceiling_overflow() {
+        let lane =
+            SimulationLaneOutputWork::from_resources(lane_resources(6, 1, 2, 0, 0, Vec::new()))
+                .expect("tiny lane output shape should validate");
+        let generous = SimulationBudget::new(usize::MAX, usize::MAX, usize::MAX)
+            .expect("maximum explicit ceilings should construct");
+
+        SimulationWorkBudget
+            .validate_lane_outputs_with_budget(generous, 1, 1, 1, [Ok(lane)], 0, 0)
+            .expect("a generous raw cap must not overflow its derived transport comparison");
+    }
+
+    #[test]
+    fn two_hour_one_hz_sensor_adcs_profile_fits_default_and_rejects_low_raw_cap() {
+        let execution_ticks = 7_200;
+        let component = SimulationComponentOutputWork::adcs(AdcsOutputResources {
+            component: SimulationComponentOutputResources {
+                tick_count: execution_ticks,
+                component_id_bytes: 4,
+                sensor_count: 6,
+                gyro_count: 2,
+                gyro_interior_multiplicity: 10,
+            },
+            guidance_entry_count: 3,
+            guidance_profile_point_count: 4,
+        });
+        let lane = SimulationLaneOutputWork::from_resources(SimulationLaneOutputResources {
+            object_id_bytes: 8,
+            ..lane_resources(
+                17,
+                execution_ticks,
+                execution_ticks + 1,
+                4,
+                7,
+                vec![component],
+            )
+        })
+        .expect("production ADCS profile shape should fit arithmetic");
+        let retained_units = execution_ticks + 1 + lane.total_scalar_work().unwrap();
+        assert_eq!(retained_units, 19_858_945);
+        SimulationWorkBudget
+            .validate_lane_outputs_with_budget(
+                SimulationBudget::default(),
+                1,
+                2,
+                execution_ticks,
+                [Ok(lane)],
+                0,
+                0,
+            )
+            .expect("two-hour 1 Hz sensor ADCS must fit the default run budget");
+
+        let defaults = SimulationBudget::default();
+        let low = SimulationBudget::new(
+            defaults.max_aggregate_work(),
+            retained_units * SIMULATION_ALLOCATION_UNIT_BYTES - 1,
+            defaults.max_maneuver_work(),
+        )
+        .unwrap();
+        let error = SimulationWorkBudget
+            .validate_lane_outputs_with_budget(low, 1, 2, execution_ticks, [Ok(lane)], 0, 0)
+            .expect_err("an explicit raw retained-output cap below the profile must reject");
+        assert!(
+            error
+                .to_string()
+                .contains("retained-output allocation work")
+        );
+    }
+
+    #[test]
+    fn six_hour_one_hz_rpo_profile_fits_default_and_rejects_low_raw_cap() {
+        let execution_ticks = 21_600;
+        let target = SimulationLaneOutputWork::from_resources(lane_resources(
+            6,
+            execution_ticks,
+            execution_ticks + 1,
+            0,
+            0,
+            Vec::new(),
+        ))
+        .expect("RPO target profile shape should fit arithmetic");
+        let rpo = SimulationComponentOutputWork::rpo(RpoOutputResources {
+            component: SimulationComponentOutputResources {
+                tick_count: execution_ticks,
+                component_id_bytes: 3,
+                sensor_count: 7,
+                gyro_count: 2,
+                gyro_interior_multiplicity: 10,
+            },
+            phase_count: 6,
+            exit_rule_count: 12,
+            profile_point_count: 24,
+            safety_condition_count: 6,
+            docking: true,
+            passive_abort: true,
+        });
+        let chaser = SimulationLaneOutputWork::from_resources(SimulationLaneOutputResources {
+            object_id_bytes: 10,
+            ..lane_resources(20, execution_ticks, execution_ticks + 1, 4, 12, vec![rpo])
+        })
+        .expect("RPO chaser profile shape should fit arithmetic");
+        let retained_units = execution_ticks
+            + 1
+            + target.total_scalar_work().unwrap()
+            + chaser.total_scalar_work().unwrap();
+        assert_eq!(retained_units, 97_852_264);
+        SimulationWorkBudget
+            .validate_lane_outputs_with_budget(
+                SimulationBudget::default(),
+                2,
+                3,
+                execution_ticks,
+                [Ok(target), Ok(chaser)],
+                0,
+                0,
+            )
+            .expect("six-hour 1 Hz RPO must fit the default run budget");
+
+        let defaults = SimulationBudget::default();
+        let low = SimulationBudget::new(
+            defaults.max_aggregate_work(),
+            retained_units * SIMULATION_ALLOCATION_UNIT_BYTES - 1,
+            defaults.max_maneuver_work(),
+        )
+        .unwrap();
+        let error = SimulationWorkBudget
+            .validate_lane_outputs_with_budget(
+                low,
+                2,
+                3,
+                execution_ticks,
+                [Ok(target), Ok(chaser)],
+                0,
+                0,
+            )
+            .expect_err("an explicit raw retained-output cap below the RPO profile must reject");
+        assert!(
+            error
+                .to_string()
+                .contains("retained-output allocation work")
+        );
     }
 
     #[test]

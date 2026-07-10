@@ -3,7 +3,7 @@
 //! `FiniteBurnExecutor` encapsulates thrust guidance, fuel tracking, burn
 //! duration management, and depletion detection for finite-burn maneuvers.
 
-use super::{event_dispatch::segment_output_grid, events::EventOptions};
+use super::{event_dispatch::segment_output_grid, events::EventOptions, options::OutputSampling};
 use crate::{
     dynamics::{
         dynamics::PreparedDynamics,
@@ -197,16 +197,19 @@ impl PartialEq for FiniteBurnSegment {
 pub(crate) struct FiniteBurnExecutor<'a> {
     command: &'a PreparedFiniteRuntime,
     integrator: &'a IntegratorConfig,
+    output_sampling: OutputSampling,
 }
 
 impl<'a> FiniteBurnExecutor<'a> {
     pub(crate) fn new(
         command: &'a PreparedFiniteRuntime,
         integrator: &'a IntegratorConfig,
+        output_sampling: OutputSampling,
     ) -> Self {
         Self {
             command,
             integrator,
+            output_sampling,
         }
     }
 
@@ -451,6 +454,7 @@ impl<'a> FiniteBurnExecutor<'a> {
             *self.integrator,
             event,
             event_options,
+            self.output_sampling,
         )
     }
 
@@ -700,7 +704,8 @@ mod tests {
     fn execute_fixed_duration_tracks_fuel_and_delta_v() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
 
         let executed = executor
             .execute(
@@ -721,7 +726,8 @@ mod tests {
     fn execute_until_depletion_resolves_against_dry_mass() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
 
         let segment = executor
             .execute(
@@ -738,6 +744,38 @@ mod tests {
     }
 
     #[test]
+    fn finite_burn_event_history_honors_output_sampling() {
+        let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
+        let integrator = IntegratorConfig {
+            max_step: 0.01,
+            ..test_integrator()
+        };
+        let requested_executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
+        let runtime_executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RuntimeAcceptedSteps);
+        let initial_state = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0];
+
+        let requested = requested_executor
+            .execute(&initial_state, 0.0, 10.0, runtime.dynamics.model.as_ref())
+            .expect("requested-grid depletion burn should execute");
+        let accepted = runtime_executor
+            .execute(&initial_state, 0.0, 10.0, runtime.dynamics.model.as_ref())
+            .expect("accepted-step depletion burn should execute");
+
+        assert!(requested.result.times.len() <= MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT);
+        assert!(accepted.result.times.len() > requested.result.times.len());
+        assert_eq!(
+            accepted.result.accepted_steps,
+            requested.result.accepted_steps
+        );
+        assert_eq!(
+            accepted.result.rejected_steps,
+            requested.result.rejected_steps
+        );
+    }
+
+    #[test]
     fn until_event_burn_integrates_each_span_once() {
         let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
             frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.4418),
@@ -746,7 +784,8 @@ mod tests {
         });
         let runtime = runtime(PreparedFiniteBurnDuration::UntilEvent(condition));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
         let progressed = Arc::new(AtomicBool::new(false));
         let rhs_calls = Arc::new(AtomicUsize::new(0));
         let initial_epoch_calls = Arc::new(AtomicUsize::new(0));
@@ -770,7 +809,8 @@ mod tests {
     fn until_depletion_burn_integrates_each_span_once() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
         let progressed = Arc::new(AtomicBool::new(false));
         let rhs_calls = Arc::new(AtomicUsize::new(0));
         let initial_epoch_calls = Arc::new(AtomicUsize::new(0));
@@ -797,7 +837,8 @@ mod tests {
         let initial_state = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0];
 
         let fixed_runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(100.0));
-        let fixed_executor = FiniteBurnExecutor::new(&fixed_runtime, &integrator);
+        let fixed_executor =
+            FiniteBurnExecutor::new(&fixed_runtime, &integrator, OutputSampling::RequestedGrid);
         let fixed = fixed_executor
             .execute(
                 &initial_state,
@@ -813,7 +854,8 @@ mod tests {
             direction: crate::dynamics::events::CrossingDirection::Ascending,
         });
         let event_runtime = runtime(PreparedFiniteBurnDuration::UntilEvent(condition));
-        let event_executor = FiniteBurnExecutor::new(&event_runtime, &integrator);
+        let event_executor =
+            FiniteBurnExecutor::new(&event_runtime, &integrator, OutputSampling::RequestedGrid);
         let absent_event = event_executor
             .execute(
                 &initial_state,
@@ -824,7 +866,11 @@ mod tests {
             .expect("absent event should produce a deadline-bounded partial burn");
 
         let depletion_runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
-        let depletion_executor = FiniteBurnExecutor::new(&depletion_runtime, &integrator);
+        let depletion_executor = FiniteBurnExecutor::new(
+            &depletion_runtime,
+            &integrator,
+            OutputSampling::RequestedGrid,
+        );
         let late_depletion = depletion_executor
             .execute(
                 &initial_state,
@@ -856,7 +902,8 @@ mod tests {
     fn until_depletion_without_crossing_is_not_a_successful_one_year_burn() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
         let deadline = 12.0;
 
         let partial = executor
@@ -902,7 +949,8 @@ mod tests {
     fn execute_rejects_propulsion_that_increases_mass() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
 
         let error = executor
             .execute(
@@ -920,7 +968,8 @@ mod tests {
     fn depletion_search_rejects_malformed_short_state() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
 
         let error = executor
             .execute(&[0.0; 5], 0.0, 10.0, runtime.dynamics.model.as_ref())
@@ -940,7 +989,8 @@ mod tests {
     fn every_finite_burn_rejects_a_missing_mass_state_before_integration() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
 
         let error = executor
             .execute(&[0.0; 6], 0.0, 10.0, runtime.dynamics.model.as_ref())
@@ -960,7 +1010,8 @@ mod tests {
     fn chunked_finite_burn_delta_v_matches_direct_mass_ratio_accounting() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(4.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
         let initial_state = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0];
         let direct = executor
             .execute(&initial_state, 0.0, 10.0, runtime.dynamics.model.as_ref())
@@ -997,7 +1048,8 @@ mod tests {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
 
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
 
         let executed = executor
             .execute(
@@ -1024,7 +1076,8 @@ mod tests {
 
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(100.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &integrator);
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
         let segment = executor
             .execute(
                 &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],

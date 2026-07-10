@@ -30,7 +30,7 @@ use native_core::{
         attitude::AttitudeSubsystem,
         scenario::{
             AtmosphereModelId, BodyRegistryKey, DragPerturbationDecl, DynamicsSpec,
-            GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
+            GravityPerturbationDecl, PerturbationSpec, ScenarioSpec, ScenarioWorkBudget,
             SphericalHarmonicsPerturbationDecl, SrpPerturbationDecl,
         },
         spacecraft::{
@@ -43,10 +43,10 @@ use native_core::{
     },
     simulation::{
         AdcsOutputResources, ComponentClockRequirement, ComponentKind, LaneDynamicsSpec,
-        RpoOutputResources, SimulatedObjectId, SimulatedSpacecraft,
+        RpoOutputResources, SimulatedObjectId, SimulatedSpacecraft, SimulationBudget,
         SimulationComponentOutputResources, SimulationComponentOutputWork,
         SimulationDiagnosticsOutputWork, SimulationLaneOutputResources, SimulationLaneOutputWork,
-        SimulationSpec, SimulationWorkBudget, SpacecraftComponentSpec,
+        SimulationSpec, SimulationWorkBudget, SpacecraftComponentSpec, integration_step_work,
     },
 };
 
@@ -65,10 +65,14 @@ use crate::{
             DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
             PropagationOptionsDto, TEvalDto,
         },
-        rpo::{SafetyConditionDto, TranslationalGuidanceDto, rpo_component_config_from_dto},
+        rpo::{
+            SafetyConditionDto, TranslationalGuidanceDto, ViolationPolicyDto,
+            rpo_component_config_from_dto,
+        },
         scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
         simulation::{
-            SimulatedSpacecraftDto, SimulationComponentDto, SimulationDto, SimulationOptionsDto,
+            SimulatedSpacecraftDto, SimulationBudgetDto, SimulationComponentDto, SimulationDto,
+            SimulationOptionsDto,
         },
         spacecraft::{PropulsionSystemDto, SpacecraftDto},
         state::{
@@ -780,7 +784,20 @@ fn simulation_options_into_core(
     dto: SimulationOptionsDto,
     path: &str,
 ) -> Result<PropagationOptions, CliError> {
-    options_into_core(dto.into_propagation_options(), path)
+    let (options, _) = dto.into_parts();
+    options_into_core(options, path)
+}
+
+fn simulation_budget_into_core(
+    dto: SimulationBudgetDto,
+    path: &str,
+) -> Result<SimulationBudget, CliError> {
+    SimulationBudget::new(
+        dto.max_aggregate_work,
+        dto.max_retained_output_bytes,
+        dto.max_maneuver_work,
+    )
+    .map_err(|error| CliError::from(error).at(path))
 }
 
 fn simulated_spacecraft_into_core(
@@ -895,7 +912,8 @@ fn rebase_component_error(mut err: CliError, component_path: &str) -> CliError {
 
 /// Build a validated [`SimulationSpec`] from the unified [`SimulationDto`].
 pub fn simulation_spec_from_dto(dto: SimulationDto) -> Result<Validated<SimulationSpec>, CliError> {
-    preflight_simulation_work(&dto)?;
+    let budget = simulation_budget_into_core(dto.options.budget, "/spec/options/budget")?;
+    preflight_simulation_work(&dto, budget)?;
     let scenario = scenario_into_core(dto.scenario, "/spec/scenario")?;
     let options = simulation_options_into_core(dto.options, "/spec/options")?;
     let clock_span_s = (options.t_eval[0], options.t_eval[options.t_eval.len() - 1]);
@@ -909,10 +927,14 @@ pub fn simulation_spec_from_dto(dto: SimulationDto) -> Result<Validated<Simulati
         )?);
     }
 
-    SimulationSpec::new(scenario, spacecraft, options).map_err(|e| CliError::from(e).at("/spec"))
+    SimulationSpec::new_with_budget(scenario, spacecraft, options, budget)
+        .map_err(|e| CliError::from(e).at("/spec"))
 }
 
-fn preflight_simulation_work(dto: &SimulationDto) -> Result<(), CliError> {
+fn preflight_simulation_work(
+    dto: &SimulationDto,
+    budget: SimulationBudget,
+) -> Result<(), CliError> {
     let lane_count = dto.spacecraft.len();
     let component_count = dto
         .spacecraft
@@ -948,7 +970,8 @@ fn preflight_simulation_work(dto: &SimulationDto) -> Result<(), CliError> {
     let output_sample_count = requested_output_sample_count;
 
     SimulationWorkBudget
-        .validate(
+        .validate_with_budget(
+            budget,
             lane_count,
             component_count,
             execution_tick_count,
@@ -960,6 +983,8 @@ fn preflight_simulation_work(dto: &SimulationDto) -> Result<(), CliError> {
         .map_err(|error| CliError::from(error).at("/spec"))?;
 
     let scenario_acceleration_terms = scenario_dto_force_term_count(&dto.scenario)?;
+    let integrator =
+        integrator_into_core(dto.options.integrator.clone(), "/spec/options/integrator")?;
     let diagnostics = dto.options.diagnostics.as_ref();
     let diagnostics_max_points = diagnostics
         .and_then(|options| options.max_points)
@@ -980,11 +1005,76 @@ fn preflight_simulation_work(dto: &SimulationDto) -> Result<(), CliError> {
             Ok(estimate)
         })
         .collect::<Result<Vec<_>, CliError>>()?;
+    let armed_safety_split_segment_counts = dto
+        .spacecraft
+        .iter()
+        .enumerate()
+        .map(|(index, object)| {
+            dto_armed_safety_split_segment_count(
+                &object.components,
+                &format!("/spec/spacecraft/{index}/components"),
+            )
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    let stages_per_step = integrator
+        .method
+        .stages_per_step(integrator.order)
+        .map_err(|error| CliError::from(error).at("/spec/options/integrator"))?;
+    let force_stage_items = dto
+        .spacecraft
+        .iter()
+        .enumerate()
+        .map(|(index, object)| {
+            let acceleration_term_count = match &object.dynamics.model {
+                LaneDynamicsModelDto::Scenario {} => scenario_acceleration_terms,
+                LaneDynamicsModelDto::TwoBody { .. } => 1,
+                LaneDynamicsModelDto::ReferenceOrbit { .. } => 0,
+            };
+            let force_term_count = acceleration_term_count
+                .checked_add(object.dynamics.torques.len())
+                .ok_or_else(|| {
+                    CliError::validation(
+                        "simulation lane aggregate force-term count arithmetic overflow",
+                    )
+                    .at(&format!("/spec/spacecraft/{index}/dynamics"))
+                })?;
+            ScenarioWorkBudget
+                .validate_declaration(
+                    dto.scenario.body_ids.len(),
+                    dto.scenario.perturbations.len(),
+                    force_term_count,
+                )
+                .map_err(|error| {
+                    CliError::from(error).at(&format!("/spec/spacecraft/{index}/dynamics"))
+                })?;
+            let maximum_steps = integration_step_work(
+                maneuver_estimates[index],
+                integrator,
+                armed_safety_split_segment_counts[index],
+            )
+            .map_err(|error| {
+                CliError::from(error).at(&format!("/spec/spacecraft/{index}/dynamics"))
+            })?;
+            Ok((force_term_count, maximum_steps, stages_per_step, 1))
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    ScenarioWorkBudget
+        .validate_force_stage_work(force_stage_items)
+        .map_err(|error| CliError::from(error).at("/spec"))?;
     let maneuver_execution_work = maneuver_estimates.iter().enumerate().try_fold(
         0usize,
         |aggregate, (index, estimate)| {
+            let integration_work =
+                integration_step_work(*estimate, integrator, 0).map_err(|error| {
+                    CliError::from(error)
+                        .at(&format!("/spec/spacecraft/{index}/dynamics/maneuvers"))
+                })?;
             let work = ManeuverPlanWorkBudget
-                .validate_execution(*estimate, dto.options.integrator.max_steps)
+                .validate_execution_with_limit(
+                    *estimate,
+                    integration_work,
+                    budget.max_maneuver_work(),
+                )
                 .map_err(|error| {
                     CliError::from(error)
                         .at(&format!("/spec/spacecraft/{index}/dynamics/maneuvers"))
@@ -995,6 +1085,9 @@ fn preflight_simulation_work(dto: &SimulationDto) -> Result<(), CliError> {
             })
         },
     )?;
+    budget
+        .validate_maneuver_work(maneuver_execution_work)
+        .map_err(|error| CliError::from(error).at("/spec"))?;
     let lane_outputs = dto
         .spacecraft
         .iter()
@@ -1142,7 +1235,8 @@ fn preflight_simulation_work(dto: &SimulationDto) -> Result<(), CliError> {
         .collect::<Result<Vec<_>, CliError>>()?;
 
     SimulationWorkBudget
-        .validate_lane_outputs(
+        .validate_lane_outputs_with_budget(
+            budget,
             lane_count,
             component_count,
             execution_tick_count,
@@ -1203,6 +1297,44 @@ fn dto_safety_profile_point_count(condition: &SafetyConditionDto) -> usize {
         SafetyConditionDto::ClosingRateEnvelope { knots, .. } => knots.len(),
         _ => 0,
     }
+}
+
+fn dto_safety_condition_is_armable(condition: &SafetyConditionDto) -> bool {
+    let policy = match condition {
+        SafetyConditionDto::KeepOutZone { policy, .. }
+        | SafetyConditionDto::ApproachCorridor { policy, .. }
+        | SafetyConditionDto::ClosingRateEnvelope { policy, .. }
+        | SafetyConditionDto::RangeCrossing { policy, .. } => policy,
+    };
+    matches!(
+        policy,
+        ViolationPolicyDto::Abort | ViolationPolicyDto::Terminate
+    )
+}
+
+fn dto_armed_safety_split_segment_count(
+    components: &[SimulationComponentDto],
+    path: &str,
+) -> Result<usize, CliError> {
+    components.iter().try_fold(0usize, |total, component| {
+        let SimulationComponentDto::Rpo { spec, .. } = component else {
+            return Ok(total);
+        };
+        let armable_count = spec.safety.as_ref().map_or(0, |safety| {
+            safety
+                .conditions
+                .iter()
+                .filter(|condition| dto_safety_condition_is_armable(condition))
+                .count()
+        });
+        // Runtime latches every Abort condition after its first located hit;
+        // a Terminate hit ends the lane. Each armable condition can therefore
+        // add at most one split dispatch over the complete run.
+        total.checked_add(armable_count).ok_or_else(|| {
+            CliError::validation("simulation armed safety split-segment count arithmetic overflow")
+                .at(path)
+        })
+    })
 }
 
 fn budgeted_state_layout_dto_dimension(layout: &StateLayoutDto) -> usize {
@@ -1310,9 +1442,34 @@ pub fn analysis_simulation_into_core(
 mod tests {
     use super::*;
     use crate::dto::{
+        rpo::KozShapeDto,
         scenario::PerturbationSpecDto,
         state::{FrameSpecDto, RigidBodyTranslationalDto},
     };
+
+    fn dto_koz_condition(policy: ViolationPolicyDto) -> SafetyConditionDto {
+        SafetyConditionDto::KeepOutZone {
+            shape: KozShapeDto::Sphere { radius_km: 1.0 },
+            policy,
+        }
+    }
+
+    #[test]
+    fn config_armable_safety_count_excludes_log_policy() {
+        let conditions = [
+            dto_koz_condition(ViolationPolicyDto::Log),
+            dto_koz_condition(ViolationPolicyDto::Abort),
+            dto_koz_condition(ViolationPolicyDto::Terminate),
+        ];
+
+        assert_eq!(
+            conditions
+                .iter()
+                .filter(|condition| dto_safety_condition_is_armable(condition))
+                .count(),
+            2
+        );
+    }
 
     fn lower_maneuver_plan(value: serde_json::Value) -> Result<ManeuverPlan, CliError> {
         let dto = serde_json::from_value(value).expect("maneuver fixture should deserialize");

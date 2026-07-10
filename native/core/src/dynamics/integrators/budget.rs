@@ -48,10 +48,12 @@ impl IntegrationWorkBudget {
             MAX_INTEGRATION_STAGES,
         )?;
 
+        // Event and internal-history paths grow with accepted runtime steps.
+        // `maximum_steps` is an execution ceiling, not a preallocation. Charge
+        // only rows guaranteed at request time here; the adaptive sinks guard
+        // every actual retained-row append below the same scalar ceiling.
         let retained_rows = if stores_each_step {
-            maximum_steps.checked_add(1).ok_or_else(|| {
-                LeibnizError::validation("integration retained-row count overflowed")
-            })?
+            1
         } else {
             requested_points
         };
@@ -62,9 +64,7 @@ impl IntegrationWorkBudget {
                 LeibnizError::validation("integration output-scalar arithmetic overflowed")
             })?;
         let internal_history_scalars = if retain_internal_history {
-            maximum_steps.checked_mul(dimension).ok_or_else(|| {
-                LeibnizError::validation("integration history-scalar arithmetic overflowed")
-            })?
+            dimension
         } else {
             0
         };
@@ -91,6 +91,24 @@ impl IntegrationWorkBudget {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_retained_scalar_growth(
+        self,
+        retained_scalars: usize,
+        additional_scalars: usize,
+    ) -> LeibnizResult<usize> {
+        let total = retained_scalars
+            .checked_add(additional_scalars)
+            .ok_or_else(|| {
+                LeibnizError::validation("integration retained-output scalar count overflowed")
+            })?;
+        if total > MAX_INTEGRATION_OUTPUT_SCALARS {
+            return Err(LeibnizError::validation(format!(
+                "integration retained output has {total} scalars, exceeding ceiling {MAX_INTEGRATION_OUTPUT_SCALARS}"
+            )));
+        }
+        Ok(total)
     }
 
     /// Validate numeric state/grid invariants plus the aggregate work shape.
@@ -174,5 +192,41 @@ mod tests {
             .validate_shape(1, 2, 1, MAX_INTEGRATION_STAGES + 1, false, false)
             .expect_err("per-step stage expansion must obey the shared ceiling");
         assert!(excessive_stages.to_string().contains("stages per step"));
+    }
+
+    #[test]
+    fn default_event_and_rigid_body_history_shapes_defer_actual_growth_to_runtime() {
+        IntegrationWorkBudget
+            .validate_shape(6, 2, MAX_INTEGRATION_STEPS, 16, true, false)
+            .expect("default six-state terminal event must pass preflight");
+        IntegrationWorkBudget
+            .validate_shape(20, 10, MAX_INTEGRATION_STEPS, 16, false, true)
+            .expect("default rigid-body event-search history must pass preflight");
+    }
+
+    #[test]
+    fn retained_scalar_growth_accepts_exact_ceiling_and_rejects_next_row() {
+        IntegrationWorkBudget
+            .validate_retained_scalar_growth(MAX_INTEGRATION_OUTPUT_SCALARS - 20, 20)
+            .expect("exact runtime retained-scalar ceiling must validate");
+        let error = IntegrationWorkBudget
+            .validate_retained_scalar_growth(MAX_INTEGRATION_OUTPUT_SCALARS - 20, 21)
+            .expect_err("runtime growth above the retained-scalar ceiling must reject");
+        assert!(error.to_string().contains("retained output"));
+    }
+
+    #[test]
+    fn fixed_event_requested_grid_remains_preflight_bounded() {
+        let error = IntegrationWorkBudget
+            .validate_shape(
+                MAX_INTEGRATION_DIMENSION,
+                MAX_INTEGRATION_OUTPUT_POINTS,
+                1,
+                4,
+                false,
+                false,
+            )
+            .expect_err("fixed-event output retains the requested grid and must stay bounded");
+        assert!(error.to_string().contains("retained output"));
     }
 }

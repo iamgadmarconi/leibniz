@@ -76,6 +76,24 @@ pub struct AnalysisPropagationDto {
     pub options: PropagationOptionsDto,
 }
 
+/// Optional overrides for the shared checked access/coverage resource budget.
+///
+/// Omitted fields retain the core defaults, so adding this block is fully
+/// backwards compatible with existing operation envelopes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisBudgetDto {
+    #[serde(default)]
+    pub max_samples: Option<usize>,
+    #[serde(default)]
+    pub max_cells: Option<usize>,
+    #[serde(default)]
+    pub max_total_work: Option<usize>,
+    #[serde(default)]
+    pub max_refinement_iterations: Option<usize>,
+}
+
 // ── Access ──────────────────────────────────────────────────────────────────
 
 /// Top-level mirror DTO for the `access` operation.
@@ -106,6 +124,9 @@ pub struct AccessDto {
     /// Optional root-finder / TCA tuning.
     #[serde(default)]
     pub config: Option<AccessConfigDto>,
+    /// Optional checked resource-budget overrides.
+    #[serde(default)]
+    pub budget: Option<AnalysisBudgetDto>,
 }
 
 /// Mirror of [`native_core::analysis::access::AccessEndpointSpec`].
@@ -314,6 +335,9 @@ pub struct CoverageGridDto {
     pub time_span_et_s: Option<[f64; 2]>,
     /// Coverage sampling step (seconds).
     pub sample_step_s: f64,
+    /// Optional checked resource-budget overrides.
+    #[serde(default)]
+    pub budget: Option<AnalysisBudgetDto>,
 }
 
 /// Mirror of [`native_core::analysis::coverage::CoverageGridSpec`].
@@ -348,4 +372,7 @@ pub struct GroundTrackDto {
     /// Optional reference body (defaults to the scenario central body).
     #[serde(default)]
     pub reference_body: Option<String>,
+    /// Optional checked resource-budget overrides.
+    #[serde(default)]
+    pub budget: Option<AnalysisBudgetDto>,
 }

@@ -61,13 +61,29 @@ impl TerminatorService {
         sample_times: &[f64],
         n_curve_points: usize,
     ) -> LeibnizResult<Option<Terminator>> {
+        Self::compute_from_context_with_budget(
+            ctx,
+            reference_body,
+            sample_times,
+            n_curve_points,
+            AnalysisBudget::default(),
+        )
+    }
+
+    /// Compute the terminator under an explicit checked analysis budget.
+    pub fn compute_from_context_with_budget(
+        ctx: &Context<'_>,
+        reference_body: &str,
+        sample_times: &[f64],
+        n_curve_points: usize,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<Option<Terminator>> {
         let reference_body_id = BodyRegistryKey::new(reference_body)?;
         validate_reference_body(&reference_body_id)?;
         if sample_times.is_empty() {
             return Ok(None);
         }
-        AnalysisBudget::default().validate_sample_count(sample_times.len())?;
-        validate_curve_points(n_curve_points)?;
+        validate_terminator_budget(sample_times.len(), n_curve_points, budget)?;
 
         let sun = BodyRegistryKey::from_static("sun");
         let time_origin_epoch = sample_times[0];
@@ -116,6 +132,20 @@ impl TerminatorService {
             n_curve_points,
         )?))
     }
+}
+
+fn validate_terminator_budget(
+    sample_count: usize,
+    n_curve_points: usize,
+    budget: AnalysisBudget,
+) -> LeibnizResult<()> {
+    budget.validate_sample_count(sample_count)?;
+    validate_curve_points(n_curve_points)?;
+    budget.checked_total_work(&[
+        ("terminator samples", sample_count),
+        ("terminator curve points", n_curve_points),
+    ])?;
+    Ok(())
 }
 
 /// Validate `n_curve_points` is within allowed bounds.
@@ -261,6 +291,30 @@ mod tests {
         assert!(validate_curve_points(2).is_ok());
         assert!(validate_curve_points(721).is_ok());
         assert!(validate_curve_points(181).is_ok());
+    }
+
+    #[test]
+    fn explicit_terminator_budget_controls_samples_and_curve_work() {
+        let defaults = AnalysisBudget::default();
+        let low_samples = AnalysisBudget::new(
+            2,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        assert!(validate_terminator_budget(3, 2, low_samples).is_err());
+
+        let exact = AnalysisBudget::new(
+            3,
+            defaults.max_cells(),
+            6,
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        validate_terminator_budget(3, 2, exact)
+            .expect("the exact sample-by-curve-point budget must validate");
+        assert!(validate_terminator_budget(3, 3, exact).is_err());
     }
 
     #[test]

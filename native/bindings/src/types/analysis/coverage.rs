@@ -313,10 +313,9 @@ impl CoverageGrid {
             lat_bounds_deg: lat_bounds.unwrap_or([-90.0, 90.0]),
             lon_bounds_deg: lon_bounds.unwrap_or([-180.0, 180.0]),
             resolution_deg,
-        }
-        .validate()
-        .map_err(|error| PyValueError::new_err(error.to_string()))?
-        .into_inner();
+        };
+        spec.validate_geometry()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(Self { spec })
     }
 

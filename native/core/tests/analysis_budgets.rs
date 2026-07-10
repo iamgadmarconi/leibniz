@@ -49,13 +49,67 @@ fn sample_and_total_work_exact_limits_are_inclusive() {
     let budget = AnalysisBudget::default();
     assert_eq!(
         budget
-            .checked_total_work(&[("samples", 1_000), ("cells", 1_000), ("assets", 1_000)])
+            .checked_total_work(&[
+                ("samples", MAX_ANALYSIS_SAMPLES),
+                ("cells", MAX_COVERAGE_CELLS),
+            ])
             .unwrap(),
         MAX_ANALYSIS_WORK
     );
     assert!(
         budget
-            .checked_total_work(&[("samples", 1_001), ("cells", 1_000), ("assets", 1_000)])
+            .checked_total_work(&[
+                ("samples", MAX_ANALYSIS_SAMPLES),
+                ("cells", MAX_COVERAGE_CELLS),
+                ("assets", 2),
+            ])
+            .is_err()
+    );
+}
+
+#[test]
+fn default_budget_accepts_reference_access_and_coverage_profiles() {
+    const THIRTY_DAYS_S: f64 = 30.0 * 86_400.0;
+    let samples = SampleGrid::new((0.0, THIRTY_DAYS_S), 10.0)
+        .expect("the 30-day access reference profile must fit the default budget");
+    assert_eq!(samples.sample_count(), 259_201);
+
+    let cells = CoverageGridSpec::region(-90.0, 90.0, -180.0, 180.0, 0.5)
+        .dimensions()
+        .expect("the global 0.5-degree grid must fit the default budget");
+    assert_eq!(cells.n_cells(), 259_200);
+
+    let work = AnalysisBudget::default()
+        .checked_total_work(&[
+            ("samples", samples.sample_count()),
+            ("cells", cells.n_cells()),
+            ("three assets with FOV and horizon leaves", 6),
+        ])
+        .expect("the three-asset reference coverage profile must fit the default work budget");
+    assert_eq!(work, 403_109_395_200);
+}
+
+#[test]
+fn explicit_small_budgets_still_reject_before_work() {
+    let sample_limited = AnalysisBudget::new(
+        250_000,
+        MAX_COVERAGE_CELLS,
+        MAX_ANALYSIS_WORK,
+        MAX_ACCESS_REFINEMENT_ITERATIONS,
+    )
+    .unwrap();
+    assert!(SampleGrid::with_budget((0.0, 30.0 * 86_400.0), 10.0, sample_limited).is_err());
+
+    let work_limited = AnalysisBudget::new(
+        MAX_ANALYSIS_SAMPLES,
+        MAX_COVERAGE_CELLS,
+        1_000_000_000,
+        MAX_ACCESS_REFINEMENT_ITERATIONS,
+    )
+    .unwrap();
+    assert!(
+        work_limited
+            .checked_total_work(&[("samples", 259_201), ("cells", 259_200), ("assets", 6)])
             .is_err()
     );
 }

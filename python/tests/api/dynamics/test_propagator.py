@@ -220,9 +220,10 @@ class TestIntegratorConfig:
     def test_defaults(self):
         cfg = IntegratorConfig()
         assert cfg.method == "dop853"
-        assert cfg.rtol == 1e-9
-        assert cfg.atol == 1e-9
-        assert cfg.max_steps == 100_000
+        assert cfg.rtol == 1e-12
+        assert cfg.atol == 1e-12
+        assert cfg.min_step == 1e-15
+        assert cfg.max_steps == 10_000_000
         assert cfg.order == 4
 
     def test_negative_rtol_raises(self):
@@ -384,7 +385,9 @@ class TestSimulationPropagation:
     def test_uses_single_native_run_simulation_surface(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["scenario"] = scenario
             calls["spacecraft"] = spacecraft
             calls["options"] = options
@@ -496,7 +499,9 @@ class TestSimulationPropagation:
     def test_maneuver_plan_flows_through_spacecraft_lane(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["spacecraft"] = spacecraft
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
@@ -539,7 +544,9 @@ class TestSimulationPropagation:
         calls: dict[str, object] = {}
         recorded: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["options"] = options
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 

@@ -129,10 +129,7 @@ impl PyPropagationOptions {
         Ok(Self {
             t_eval,
             integrator: integrator.unwrap_or_else(|| Integrator {
-                config: native_core::dynamics::integrators::IntegratorConfig::from_method_str(
-                    "dop853", 4, 1e-9, 1e-9, 1e300, 1e-12, 1_000_000,
-                )
-                .expect("default integrator config should always be valid"),
+                config: native_core::dynamics::integrators::IntegratorConfig::default(),
             }),
             diagnostics: diagnostics.unwrap_or_else(|| DiagnosticsConfig::new(false, 4000, false)),
             event_type,
@@ -221,5 +218,28 @@ mod tests {
         assert!(!options.return_accel_diagnostics);
         assert!(options.return_torque_diagnostics);
         assert_eq!(options.max_points, 17);
+    }
+
+    #[test]
+    fn omitted_integrator_uses_strict_public_defaults() {
+        let options = PyPropagationOptions::new(
+            vec![0.0, 1.0],
+            None,
+            None,
+            None,
+            0,
+            0.0,
+            0,
+            true,
+            1.0e-12,
+            1.0e-12,
+            "requested_grid",
+        )
+        .expect("default propagation options should construct");
+
+        assert_eq!(options.integrator.config.rtol, 1.0e-12);
+        assert_eq!(options.integrator.config.atol, 1.0e-12);
+        assert_eq!(options.integrator.config.min_step, 1.0e-15);
+        assert_eq!(options.integrator.config.max_steps, 10_000_000);
     }
 }

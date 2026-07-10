@@ -591,7 +591,7 @@ fn dop853() -> IntegratorConfig {
         atol: 1.0e-12,
         max_step: 1.0e6,
         min_step: 1.0e-12,
-        max_steps: 100_000,
+        max_steps: 1_000_000,
     }
 }
 

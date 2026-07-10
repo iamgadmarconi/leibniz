@@ -310,9 +310,7 @@ pub fn default_truth_integrator() -> IntegratorConfig {
         atol: 1.0e-12,
         max_step: 1.0e6,
         min_step: 1.0e-12,
-        // The longest two-lane RPO fixture remains below the aggregate
-        // force-stage ceiling while retaining ample adaptive-step headroom.
-        max_steps: 90_000,
+        max_steps: 1_000_000,
     }
 }
 

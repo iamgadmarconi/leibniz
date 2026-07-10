@@ -265,7 +265,16 @@ pub fn compute_elevation_series(
     station: &GroundStationSpec,
     positions_body_fixed: &[[f64; 3]],
 ) -> LeibnizResult<Vec<f64>> {
-    AnalysisBudget::default().validate_sample_count(positions_body_fixed.len())?;
+    compute_elevation_series_with_budget(station, positions_body_fixed, AnalysisBudget::default())
+}
+
+/// Compute elevation angles under an explicit checked resource budget.
+pub fn compute_elevation_series_with_budget(
+    station: &GroundStationSpec,
+    positions_body_fixed: &[[f64; 3]],
+    budget: AnalysisBudget,
+) -> LeibnizResult<Vec<f64>> {
+    budget.validate_sample_count(positions_body_fixed.len())?;
     let sg = StationGeometry::from_spec(station);
     Ok(positions_body_fixed
         .iter()
@@ -464,5 +473,27 @@ mod tests {
             "overhead should be ~90 deg"
         );
         assert!(elevations[1] < 0.2, "90 deg away should have low elevation");
+    }
+
+    #[test]
+    fn compute_elevation_series_applies_an_explicit_lower_budget() {
+        let station = GroundStationSpec::new("eq", 0.0, 0.0, 0.0, 0.0, "earth", EARTH_R).unwrap();
+        let defaults = AnalysisBudget::default();
+        let lower = AnalysisBudget::new(
+            1,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+
+        let error = compute_elevation_series_with_budget(
+            &station,
+            &[[EARTH_R + 500.0, 0.0, 0.0]; 2],
+            lower,
+        )
+        .expect_err("two samples must exceed an explicit one-sample budget");
+
+        assert!(error.to_string().contains("supported limit of 1"));
     }
 }

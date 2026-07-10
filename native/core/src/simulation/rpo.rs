@@ -395,6 +395,20 @@ impl RpoComponentConfig {
         self.config.validate()
     }
 
+    pub(crate) fn armable_safety_condition_count(&self) -> usize {
+        self.config
+            .safety
+            .conditions
+            .iter()
+            .filter(|condition| {
+                matches!(
+                    condition.policy(),
+                    ViolationPolicy::Abort | ViolationPolicy::Terminate
+                )
+            })
+            .count()
+    }
+
     pub(crate) fn output_work(
         &self,
         spacecraft: &Spacecraft,
@@ -1026,6 +1040,19 @@ mod tests {
             .expect("Abort/Terminate conditions must produce an arming contract");
         assert_eq!(arming.target_object_id, "rpo-target");
         assert_eq!(arming.safety, safety);
+    }
+
+    #[test]
+    fn armable_safety_count_includes_only_abort_and_terminate_conditions() {
+        let config = rpo_component_config(SafetyConfig {
+            conditions: vec![
+                koz_condition(ViolationPolicy::Log),
+                koz_condition(ViolationPolicy::Abort),
+                koz_condition(ViolationPolicy::Terminate),
+            ],
+            passive_abort: None,
+        });
+        assert_eq!(config.armable_safety_condition_count(), 2);
     }
 
     const MU_EARTH_KM3_S2: f64 = 398_600.441_8;

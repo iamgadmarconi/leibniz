@@ -177,13 +177,43 @@ pub fn compute_access(
     config: &AccessConfig,
     ctx: &Context<'_>,
 ) -> LeibnizResult<Vec<AccessPass>> {
+    compute_access_with_budget(
+        observer,
+        target,
+        constraints,
+        time_span,
+        sample_step_s,
+        config,
+        AnalysisBudget::default(),
+        ctx,
+    )
+}
+
+/// Compute access passes under an explicit checked resource budget.
+///
+/// This is the configurable counterpart to [`compute_access`]. The default
+/// entry point delegates here with [`AnalysisBudget::default`] so existing
+/// callers retain identical source and behavior contracts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The explicit budget is part of the public request contract; grouping the domain inputs would obscure their meaning."
+)]
+pub fn compute_access_with_budget(
+    observer: &dyn StateProvider,
+    target: &dyn StateProvider,
+    constraints: &[&dyn AccessConstraint],
+    time_span: (f64, f64),
+    sample_step_s: f64,
+    config: &AccessConfig,
+    budget: AnalysisBudget,
+    ctx: &Context<'_>,
+) -> LeibnizResult<Vec<AccessPass>> {
     if constraints.is_empty() {
         return Err(LeibnizError::validation(
             "at least one constraint is required",
         ));
     }
 
-    let budget = AnalysisBudget::default();
     let sample_grid = SampleGrid::with_budget(time_span, sample_step_s, budget)?;
     let constraint_work = ConstraintWork::sum(constraints.iter().copied())?;
     budget.checked_total_work(&[
@@ -1405,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn recursive_constraint_work_is_rejected_before_provider_evaluation() {
+    fn recursive_constraint_leaf_count_is_rejected_before_provider_evaluation() {
         let calls = AtomicUsize::new(0);
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
@@ -1435,9 +1465,12 @@ mod tests {
             &AccessConfig::default(),
             &ctx,
         )
-        .expect_err("recursive leaf work must exceed the aggregate budget");
+        .expect_err("recursive leaf count must exceed the request-shape cap");
 
-        assert!(error.to_string().contains("analysis total work"), "{error}");
+        assert!(
+            error.to_string().contains("constraint leaf count"),
+            "{error}"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

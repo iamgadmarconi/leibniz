@@ -479,16 +479,9 @@ impl CelestialBody {
     ///
     /// `R_soi = a * (mu_body / (3 * mu_parent))^(1/3)`
     pub fn soi_km(&self, parent: &CelestialBody) -> LeibnizResult<f64> {
-        let a = self.physical.semi_major_axis_km;
-        if !a.is_finite() || a <= 0.0 {
+        if !self.mu_km3_s2.is_finite() || self.mu_km3_s2 < 0.0 {
             return Err(LeibnizError::validation(format!(
-                "body '{}' requires a finite positive semi-major axis to define an SOI radius",
-                self.key,
-            )));
-        }
-        if !self.mu_km3_s2.is_finite() || self.mu_km3_s2 <= 0.0 {
-            return Err(LeibnizError::validation(format!(
-                "body '{}' requires a finite positive gravitational parameter to define an SOI radius",
+                "body '{}' requires a finite nonnegative gravitational parameter to define an SOI radius",
                 self.key,
             )));
         }
@@ -496,6 +489,19 @@ impl CelestialBody {
             return Err(LeibnizError::validation(format!(
                 "parent body '{}' requires a finite positive gravitational parameter to define the SOI radius of '{}'",
                 parent.key, self.key,
+            )));
+        }
+        // A massless body has an exact zero-radius SOI. This is domain data,
+        // not a missing-value fallback, and does not require orbital-size
+        // metadata (notably TLE registrations do not store a semi-major axis).
+        if self.mu_km3_s2 == 0.0 {
+            return Ok(0.0);
+        }
+        let a = self.physical.semi_major_axis_km;
+        if !a.is_finite() || a <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "body '{}' requires a finite positive semi-major axis to define an SOI radius",
+                self.key,
             )));
         }
         let radius = a * (self.mu_km3_s2 / (3.0 * parent.mu_km3_s2)).cbrt();
@@ -1447,6 +1453,60 @@ mod tests {
         // Hill sphere: a*(mu/(3*mu_parent))^(1/3) ≈ 1,496,000 km
         // Matches Python's LeibnizBody.soi_km exactly.
         assert!(soi > 1_400_000.0 && soi < 1_600_000.0, "Earth SOI = {soi}");
+    }
+
+    #[test]
+    fn soi_massless_keplerian_body_is_exactly_zero() {
+        let mut registry = test_registry();
+        let elements = MeanOrbitalElements::new(2.2e8, 0.1, 0.05, 0.2, 0.3, 0.4)
+            .expect("YF4 elements should validate");
+        let key = registry
+            .register_keplerian(
+                "2024 YF4",
+                None,
+                0.0,
+                0.05,
+                elements,
+                0.0,
+                "sun",
+                RegistrationPolicy::RejectExisting,
+            )
+            .expect("massless Keplerian body should register");
+
+        let soi = registry
+            .soi_km(key)
+            .expect("massless body's SOI metadata should resolve")
+            .expect("massless body has an orbital parent");
+
+        assert_eq!(soi, 0.0);
+    }
+
+    #[test]
+    fn soi_massless_tle_body_is_zero_without_semi_major_axis_metadata() {
+        let mut registry = test_registry();
+        let source = TleSource::from_lines(
+            "1 25544U 98067A   24061.54890046  .00016717  00000-0  30777-3 0  9998",
+            "2 25544  51.6392 199.3855 0005730  92.6265 267.5387 15.49926727441574",
+            None,
+        )
+        .expect("TLE should parse");
+        let key = registry
+            .register_tle(
+                "iss",
+                None,
+                0.0,
+                0.0,
+                source,
+                RegistrationPolicy::RejectExisting,
+            )
+            .expect("massless TLE body should register");
+
+        let soi = registry
+            .soi_km(key)
+            .expect("massless TLE body's SOI metadata should resolve")
+            .expect("TLE body has an orbital parent");
+
+        assert_eq!(soi, 0.0);
     }
 
     #[test]

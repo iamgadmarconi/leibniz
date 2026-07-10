@@ -19,7 +19,9 @@ pub mod service;
 pub(crate) mod switching;
 pub mod types;
 
-pub use computation::{AccessConfig, ValidatedAccessConfig, compute_access};
+pub use computation::{
+    AccessConfig, ValidatedAccessConfig, compute_access, compute_access_with_budget,
+};
 pub use constraint::{
     AccessConstraint, AngularSeparationConstraint, CompositeConstraint, CompositeMode,
     ConstraintWork, ElevationConstraint, FovConstraint, IlluminationConstraint,
@@ -27,7 +29,7 @@ pub use constraint::{
     sensor_observation_constraints, validate_occultation_clearance,
     validate_occulting_body_radius_km, validate_skimming_altitude_km,
 };
-pub use grid::compute_coverage_grid;
+pub use grid::{compute_coverage_grid, compute_coverage_grid_with_budget};
 pub use provider::{BodySurfacePoint, StateProvider};
 pub use request::{AccessEndpointSpec, ScenarioAccessRequest};
 pub use service::AccessService;

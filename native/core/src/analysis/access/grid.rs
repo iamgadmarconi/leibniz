@@ -112,6 +112,35 @@ pub fn compute_coverage_grid(
     sample_step_s: f64,
     ctx: &Context<'_>,
 ) -> LeibnizResult<CoverageResult> {
+    compute_coverage_grid_with_budget(
+        assets,
+        body_name,
+        body_radius_km,
+        grid_spec,
+        constraints,
+        time_span,
+        sample_step_s,
+        AnalysisBudget::default(),
+        ctx,
+    )
+}
+
+/// Compute a coverage grid under an explicit checked resource budget.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The explicit budget is part of the public request contract; grouping the domain inputs would obscure their meaning."
+)]
+pub fn compute_coverage_grid_with_budget(
+    assets: &[(Box<dyn StateProvider>, ValidatedSensorSpec)],
+    body_name: impl IntoBodyRegistryKey,
+    body_radius_km: f64,
+    grid_spec: &CoverageGridSpec,
+    constraints: &[Box<dyn AccessConstraint>],
+    time_span: (f64, f64),
+    sample_step_s: f64,
+    budget: AnalysisBudget,
+    ctx: &Context<'_>,
+) -> LeibnizResult<CoverageResult> {
     let body_name = body_name.into_body_registry_key();
     // --- 1. Validate all work-shaping inputs before allocation/provider use ---
     if assets.is_empty() {
@@ -122,7 +151,6 @@ pub fn compute_coverage_grid(
             "body_radius_km must be positive and finite",
         ));
     }
-    let budget = AnalysisBudget::default();
     let dimensions = grid_spec.dimensions_with_budget(budget)?;
     let sample_grid = SampleGrid::with_budget(time_span, sample_step_s, budget)?;
     let supplied_work =
@@ -1254,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_recursive_constraint_work_is_rejected_before_provider_evaluation() {
+    fn coverage_recursive_constraint_leaf_count_is_rejected_before_provider_evaluation() {
         let (spice, bodies) = identity_ctx();
         let ctx = Context::new(&spice, &bodies);
         let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
@@ -1280,9 +1308,12 @@ mod tests {
             1.0,
             &ctx,
         )
-        .expect_err("all built-in and supplied leaves must exceed the aggregate budget");
+        .expect_err("all built-in and supplied leaves must exceed the request-shape cap");
 
-        assert!(error.to_string().contains("analysis total work"), "{error}");
+        assert!(
+            error.to_string().contains("constraint leaf count"),
+            "{error}"
+        );
     }
 
     #[test]

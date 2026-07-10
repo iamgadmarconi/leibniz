@@ -1,11 +1,7 @@
-use native_core::analysis::{
-    budget::AnalysisBudget,
-    coverage::{
-        CoverageService, GroundTrackRequest,
-        terminator::{
-            MAX_TERMINATOR_CURVE_POINTS, MAX_TERMINATOR_TIMES, TerminatorService,
-            validate_curve_points,
-        },
+use native_core::analysis::coverage::{
+    CoverageService, GroundTrackRequest,
+    terminator::{
+        MAX_TERMINATOR_CURVE_POINTS, MAX_TERMINATOR_TIMES, TerminatorService, validate_curve_points,
     },
 };
 use numpy::PyReadonlyArray1;
@@ -15,6 +11,7 @@ use crate::{
     modules::environment::frame_output::{ground_track_to_result, terminator_to_result},
     support::py_errors::to_py_err,
     types::{
+        analysis::budget::PyAnalysisBudget,
         dynamics::trajectory::Trajectory,
         environment::frame_result::{GroundTrackResult, TerminatorResult},
         mission::scenario_spec::PyScenarioSpec,
@@ -23,17 +20,25 @@ use crate::{
 };
 
 #[pyfunction]
-#[pyo3(signature = (reference_body, sample_times, ctx, n_curve_points = 181))]
+#[pyo3(signature = (reference_body, sample_times, ctx, n_curve_points = 181, *, budget=None))]
 fn compute_terminator<'py>(
     py: Python<'py>,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
     ctx: &PyContext,
     n_curve_points: usize,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<Option<TerminatorResult>> {
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     if !sample_times.as_array().is_empty() {
-        AnalysisBudget::default()
+        budget
             .validate_sample_count(sample_times.as_array().len())
+            .map_err(to_py_err)?;
+        budget
+            .checked_total_work(&[
+                ("terminator samples", sample_times.as_array().len()),
+                ("terminator curve points", n_curve_points),
+            ])
             .map_err(to_py_err)?;
     }
     validate_curve_points(n_curve_points).map_err(to_py_err)?;
@@ -43,7 +48,13 @@ fn compute_terminator<'py>(
 
     let result = py
         .detach(move || {
-            TerminatorService::compute_from_context(&ctx, &reference_body, &times, n_curve_points)
+            TerminatorService::compute_from_context_with_budget(
+                &ctx,
+                &reference_body,
+                &times,
+                n_curve_points,
+                budget,
+            )
         })
         .map_err(to_py_err)?;
 
@@ -51,16 +62,21 @@ fn compute_terminator<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (scenario, trajectory, ctx, *, reference_body=None))]
+#[pyo3(signature = (scenario, trajectory, ctx, *, reference_body=None, budget=None))]
 fn compute_scenario_ground_track(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,
     trajectory: &Trajectory,
     ctx: &PyContext,
     reference_body: Option<&str>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<GroundTrackResult> {
-    AnalysisBudget::default()
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
+    budget
         .validate_sample_count(trajectory.inner.n_points())
+        .map_err(to_py_err)?;
+    budget
+        .checked_total_work(&[("ground-track samples", trajectory.inner.n_points())])
         .map_err(to_py_err)?;
     let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
@@ -77,7 +93,7 @@ fn compute_scenario_ground_track(
                 trajectory,
                 reference_body,
             };
-            CoverageService::ground_track(&request, ctx)
+            CoverageService::ground_track_with_budget(&request, budget, ctx)
         })
         .map_err(to_py_err)?;
 

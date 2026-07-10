@@ -87,13 +87,33 @@ impl CoverageSampleSeries {
         frame_basis: Option<Vec<[[f64; 3]; 3]>>,
         body_center_ecl: Option<Vec<[f64; 3]>>,
     ) -> LeibnizResult<Self> {
+        Self::new_with_budget(
+            positions_bf,
+            velocities_bf,
+            times,
+            frame_basis,
+            body_center_ecl,
+            AnalysisBudget::default(),
+        )
+    }
+
+    /// Validate and own one exactly aligned sample series under an explicit
+    /// checked resource budget.
+    pub fn new_with_budget(
+        positions_bf: Vec<[f64; 3]>,
+        velocities_bf: Vec<[f64; 3]>,
+        times: Vec<f64>,
+        frame_basis: Option<Vec<[[f64; 3]; 3]>>,
+        body_center_ecl: Option<Vec<[f64; 3]>>,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<Self> {
         CoverageSampleShape::validate(
             positions_bf.len(),
             velocities_bf.len(),
             times.len(),
             frame_basis.as_ref().map(Vec::len),
             body_center_ecl.as_ref().map(Vec::len),
-            AnalysisBudget::default(),
+            budget,
         )?;
 
         require_finite_vec3_series("positions_bf", &positions_bf)?;
@@ -130,7 +150,23 @@ impl CoverageSampleSeries {
         velocities_bf: Vec<[f64; 3]>,
         times: Vec<f64>,
     ) -> LeibnizResult<Self> {
-        Self::new(positions_bf, velocities_bf, times, None, None)
+        Self::without_projection_with_budget(
+            positions_bf,
+            velocities_bf,
+            times,
+            AnalysisBudget::default(),
+        )
+    }
+
+    /// Validate an aligned series without optional projection inputs under an
+    /// explicit checked resource budget.
+    pub fn without_projection_with_budget(
+        positions_bf: Vec<[f64; 3]>,
+        velocities_bf: Vec<[f64; 3]>,
+        times: Vec<f64>,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<Self> {
+        Self::new_with_budget(positions_bf, velocities_bf, times, None, None, budget)
     }
 
     pub fn len(&self) -> usize {
@@ -243,6 +279,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shape.sample_count(), MAX_ANALYSIS_SAMPLES);
+    }
+
+    #[test]
+    fn coverage_sample_shape_accepts_a_budget_raised_above_the_default() {
+        let defaults = AnalysisBudget::default();
+        let raised_limit = MAX_ANALYSIS_SAMPLES + 1;
+        let raised = AnalysisBudget::new(
+            raised_limit,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+
+        let shape = CoverageSampleShape::validate(
+            raised_limit,
+            raised_limit,
+            raised_limit,
+            None,
+            None,
+            raised,
+        )
+        .expect("an explicit raised sample budget must replace the default ceiling");
+
+        assert_eq!(shape.sample_count(), raised_limit);
+    }
+
+    #[test]
+    fn coverage_sample_series_applies_an_explicit_lower_budget() {
+        let defaults = AnalysisBudget::default();
+        let lower = AnalysisBudget::new(
+            1,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+
+        let error = CoverageSampleSeries::without_projection_with_budget(
+            positions(2),
+            velocities(2),
+            times(2),
+            lower,
+        )
+        .expect_err("two samples must exceed an explicit one-sample budget");
+
+        assert!(error.to_string().contains("supported limit of 1"));
     }
 
     #[test]

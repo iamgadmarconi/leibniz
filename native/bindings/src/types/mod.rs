@@ -141,6 +141,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<analysis::access::PyAccessConstraint>()?;
     m.add_class::<analysis::access::PyAccessWindow>()?;
     m.add_class::<analysis::access::PyAccessConfig>()?;
+    m.add_class::<analysis::budget::PyAnalysisBudget>()?;
     m.add_class::<mission::constellation_result::WalkerCandidate>()?;
     m.add_class::<mission::constellation_result::WalkerSizingResult>()?;
     m.add_class::<mission::constellation_result::J2SecularRates>()?;

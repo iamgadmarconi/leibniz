@@ -263,7 +263,7 @@ impl IntegratorMethod {
         }
     }
 
-    const fn is_fixed_step(self) -> bool {
+    pub(crate) const fn is_fixed_step(self) -> bool {
         matches!(self, Self::Fixed | Self::Rk4 | Self::Rk6 | Self::Rk8)
     }
 }
@@ -339,16 +339,11 @@ impl Default for IntegratorConfig {
         Self {
             method: IntegratorMethod::Dop853,
             order: 4,
-            rtol: 1.0e-9,
-            atol: 1.0e-9,
+            rtol: 1.0e-12,
+            atol: 1.0e-12,
             max_step: 1.0e300,
-            min_step: 1.0e-12,
-            // Unified simulation may execute one bounded integration per
-            // requested-grid interval. Keep the default compatible with the
-            // aggregate force-stage and maneuver budgets for ordinary
-            // multi-sample runs; callers can still opt into the larger hard
-            // ceiling explicitly for direct integrations.
-            max_steps: 100_000,
+            min_step: 1.0e-15,
+            max_steps: budget::MAX_INTEGRATION_STEPS,
         }
     }
 }
@@ -420,7 +415,7 @@ pub fn dispatch(
         t_vec,
         maximum_steps,
         stages_per_step,
-        event_fn.is_some(),
+        event_fn.is_some() && !config.method.is_fixed_step(),
         retain_internal_history,
     )?;
     let input = IntegratorInput {
@@ -469,6 +464,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn public_integrator_defaults_remain_strict_and_long_running() {
+        let config = IntegratorConfig::default();
+
+        assert_eq!(config.rtol, 1.0e-12);
+        assert_eq!(config.atol, 1.0e-12);
+        assert_eq!(config.min_step, 1.0e-15);
+        assert_eq!(config.max_steps, 10_000_000);
+    }
+
+    #[test]
+    fn default_integrator_accepts_six_state_terminal_event() {
+        let mut rhs = |_: f64, _: &[f64], out: &mut [f64]| {
+            out.fill(0.0);
+            out[0] = 1.0;
+            Ok(())
+        };
+        let event_surface = |t: f64, _: &[f64]| t - 0.5;
+        let mut event = EventFn::Infallible(&event_surface);
+        let result = dispatch(
+            IntegratorConfig::default(),
+            &mut rhs,
+            &[0.0; 6],
+            &[0.0, 1.0],
+            false,
+            Some(&mut event),
+            &EventOptions {
+                terminal: true,
+                ..EventOptions::default()
+            },
+        )
+        .expect("default terminal event should integrate without preflight rejection");
+
+        assert!(result.event_hit());
     }
 
     #[test]

@@ -12,6 +12,7 @@ import leibniz._native as _native
 
 from ..runtime.context import Context
 from ..mission.scenario import Scenario
+from ..analysis.coverage import AnalysisBudget
 
 
 @dataclass
@@ -196,6 +197,7 @@ class Frames:
         ctx: Context,
         epoch_et: Optional[float] = None,
         n_curve_points: int = 181,
+        budget: AnalysisBudget | None = None,
     ) -> GroundTrack:
         """Project a trajectory onto the reference body's surface.
 
@@ -205,17 +207,31 @@ class Frames:
         Returns geodetic latitudes, longitudes, and the terminator line
         (day/night boundary) if sun ephemeris is available.
         """
+        if budget is not None and not isinstance(budget, AnalysisBudget):
+            raise TypeError("budget must be an AnalysisBudget or None")
         sample_count = len(trajectory.times)
         if sample_count == 0:
             raise ValueError("ground-track times must contain at least one sample")
-        if sample_count > int(_native.MAX_TERMINATOR_TIMES):
+        sample_limit = (
+            int(_native.MAX_TERMINATOR_TIMES) if budget is None else budget.max_samples
+        )
+        if sample_count > sample_limit:
             raise ValueError(
                 f"ground-track sample count {sample_count} exceeds the supported "
-                f"limit of {_native.MAX_TERMINATOR_TIMES}"
+                f"limit of {sample_limit}"
             )
         if not 2 <= n_curve_points <= int(_native.MAX_TERMINATOR_CURVE_POINTS):
             raise ValueError(
                 f"n_curve_points must be in 2..={_native.MAX_TERMINATOR_CURVE_POINTS}"
+            )
+        total_work = sample_count * n_curve_points
+        work_limit = (
+            int(_native.MAX_ANALYSIS_WORK) if budget is None else budget.max_total_work
+        )
+        if total_work > work_limit:
+            raise ValueError(
+                f"analysis total work {total_work} exceeds the supported limit of "
+                f"{work_limit}"
             )
         resolved_epoch = (
             epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
@@ -223,18 +239,21 @@ class Frames:
         times = self._times_to_et(trajectory.times, resolved_epoch)
 
         sample_times = np.asarray(times, dtype=np.float64)
+        native_budget = None if budget is None else budget.to_native()
 
         track = _native.compute_scenario_ground_track(
             scenario.to_native_spec(),
             trajectory,
             ctx.native,
             reference_body=self._reference_body,
+            budget=native_budget,
         )
         terminator = _native.compute_terminator(
             reference_body=self._reference_body,
             sample_times=sample_times,
             ctx=ctx.native,
             n_curve_points=n_curve_points,
+            budget=native_budget,
         )
 
         latitudes = track.sc_lat

@@ -1,8 +1,9 @@
 use native_core::{
     analysis::{
         budget::{
-            AnalysisBudget, MAX_ANALYSIS_SAMPLES, MAX_ANALYSIS_WORK, MAX_COVERAGE_CELLS,
-            MAX_FOOTPRINT_BOUNDARY_POINTS, MAX_FOOTPRINT_VERTICES,
+            AnalysisBudget, MAX_ACCESS_REFINEMENT_ITERATIONS, MAX_ANALYSIS_SAMPLES,
+            MAX_ANALYSIS_WORK, MAX_COVERAGE_CELLS, MAX_FOOTPRINT_BOUNDARY_POINTS,
+            MAX_FOOTPRINT_VERTICES,
         },
         coverage::{
             CoverageGridRequest, CoverageSampleSeries, CoverageSampleShape, FootprintSeriesRequest,
@@ -30,6 +31,7 @@ use crate::{
     },
     types::{
         analysis::{
+            budget::PyAnalysisBudget,
             coverage::{CoverageGrid, GroundStation, Sensor},
             coverage_result::{
                 CoverageBatchResult, FootprintResult, FootprintSeriesResult, SwathResult,
@@ -40,15 +42,20 @@ use crate::{
     },
 };
 
-fn validate_analysis_sample_count(label: &str, count: usize) -> PyResult<()> {
+fn validate_analysis_sample_count(
+    label: &str,
+    count: usize,
+    budget: AnalysisBudget,
+) -> PyResult<()> {
     if count == 0 {
         return Err(PyValueError::new_err(format!(
             "{label} must contain at least one sample"
         )));
     }
-    if count > MAX_ANALYSIS_SAMPLES {
+    if count > budget.max_samples() {
         return Err(PyValueError::new_err(format!(
-            "{label} sample count {count} exceeds the supported limit of {MAX_ANALYSIS_SAMPLES}"
+            "{label} sample count {count} exceeds the supported limit of {}",
+            budget.max_samples()
         )));
     }
     Ok(())
@@ -73,6 +80,7 @@ fn preflight_sample_cardinality(
     times: &PyReadonlyArray1<'_, f64>,
     frame_basis: Option<&PyReadonlyArray3<'_, f64>>,
     body_center_ecl: Option<&PyReadonlyArray2<'_, f64>>,
+    budget: AnalysisBudget,
 ) -> PyResult<CoverageSampleShape> {
     let positions_view = positions.as_array();
     let velocities_view = velocities.as_array();
@@ -82,7 +90,7 @@ fn preflight_sample_cardinality(
         times.as_array().len(),
         frame_basis.map(|array| array.as_array().shape()[0]),
         body_center_ecl.map(|array| array.as_array().nrows()),
-        AnalysisBudget::default(),
+        budget,
     )
     .map_err(to_py_err)
 }
@@ -93,9 +101,16 @@ fn preflight_sample_shape(
     times: &PyReadonlyArray1<'_, f64>,
     frame_basis: Option<&PyReadonlyArray3<'_, f64>>,
     body_center_ecl: Option<&PyReadonlyArray2<'_, f64>>,
+    budget: AnalysisBudget,
 ) -> PyResult<CoverageSampleShape> {
-    let shape =
-        preflight_sample_cardinality(positions, velocities, times, frame_basis, body_center_ecl)?;
+    let shape = preflight_sample_cardinality(
+        positions,
+        velocities,
+        times,
+        frame_basis,
+        body_center_ecl,
+        budget,
+    )?;
     let positions_view = positions.as_array();
     let velocities_view = velocities.as_array();
     if positions_view.ncols() < 3 {
@@ -189,25 +204,36 @@ fn preflight_sample_arrays(
     times: &PyReadonlyArray1<'_, f64>,
     frame_basis: Option<&PyReadonlyArray3<'_, f64>>,
     body_center_ecl: Option<&PyReadonlyArray2<'_, f64>>,
+    budget: AnalysisBudget,
 ) -> PyResult<CoverageSampleShape> {
-    let shape = preflight_sample_shape(positions, velocities, times, frame_basis, body_center_ecl)?;
+    let shape = preflight_sample_shape(
+        positions,
+        velocities,
+        times,
+        frame_basis,
+        body_center_ecl,
+        budget,
+    )?;
     validate_sample_values(positions, velocities, times, frame_basis, body_center_ecl)?;
     Ok(shape)
 }
 
 #[pyfunction]
+#[pyo3(signature = (station, positions, *, budget=None))]
 fn compute_elevation_series<'py>(
     py: Python<'py>,
     station: GroundStation,
     positions: PyReadonlyArray2<'py, f64>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    validate_analysis_sample_count("positions", positions.as_array().nrows())?;
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
+    validate_analysis_sample_count("positions", positions.as_array().nrows(), budget)?;
     use native_core::analysis::coverage::station;
     let pos = parse_positions_2d("positions", &positions)?;
     let spec = station.spec;
     let degrees = py
         .detach(move || {
-            let elevations = station::compute_elevation_series(&spec, &pos)?;
+            let elevations = station::compute_elevation_series_with_budget(&spec, &pos, budget)?;
             Ok::<_, native_core::runtime::errors::LeibnizError>(
                 elevations
                     .iter()
@@ -259,7 +285,7 @@ fn compute_footprint(
 }
 
 #[pyfunction]
-#[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, stride = 10, n_boundary = 32, frame_basis = None, body_center_ecl = None))]
+#[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, stride = 10, n_boundary = 32, frame_basis = None, body_center_ecl = None, *, budget=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
@@ -275,17 +301,20 @@ fn compute_footprint_series<'py>(
     n_boundary: usize,
     frame_basis: Option<PyReadonlyArray3<'py, f64>>,
     body_center_ecl: Option<PyReadonlyArray2<'py, f64>>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<FootprintSeriesResult> {
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let shape = preflight_sample_shape(
         &positions,
         &velocities,
         &times,
         frame_basis.as_ref(),
         body_center_ecl.as_ref(),
+        budget,
     )?;
     let config = footprint_config(n_boundary)?;
     config
-        .checked_series_vertices(shape.sample_count(), stride)
+        .checked_series_vertices_with_budget(shape.sample_count(), stride, budget)
         .map_err(to_py_err)?;
     validate_body_radius(body_radius_km)?;
     validate_sample_values(
@@ -306,17 +335,18 @@ fn compute_footprint_series<'py>(
         .as_ref()
         .map(|arr| parse_vec3_prefix_2d("body_center_ecl", arr))
         .transpose()?;
-    let samples =
-        CoverageSampleSeries::new(pos, vel, t, basis_vec, center_vec).map_err(to_py_err)?;
+    let samples = CoverageSampleSeries::new_with_budget(pos, vel, t, basis_vec, center_vec, budget)
+        .map_err(to_py_err)?;
     let sensor_spec = sensor.spec;
     let series = py
         .detach(move || {
-            let request = FootprintSeriesRequest::new(
+            let request = FootprintSeriesRequest::new_with_budget(
                 &sensor_spec,
                 &samples,
                 body_radius_km,
                 stride,
                 &config,
+                budget,
             )?;
             core_footprint::compute_footprint_series(&request)
         })
@@ -325,6 +355,7 @@ fn compute_footprint_series<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, *, budget=None))]
 fn compute_swath<'py>(
     py: Python<'py>,
     sensor: Sensor,
@@ -332,23 +363,28 @@ fn compute_swath<'py>(
     velocities: PyReadonlyArray2<'py, f64>,
     times: PyReadonlyArray1<'py, f64>,
     body_radius_km: f64,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<SwathResult> {
-    preflight_sample_shape(&positions, &velocities, &times, None, None)?;
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
+    preflight_sample_shape(&positions, &velocities, &times, None, None, budget)?;
     validate_body_radius(body_radius_km)?;
     validate_sample_values(&positions, &velocities, &times, None, None)?;
     let pos = parse_positions_2d("positions", &positions)?;
     let vel = parse_positions_2d("velocities", &velocities)?;
     let t = validate_finite_array("times", times)?;
-    let samples = CoverageSampleSeries::without_projection(pos, vel, t).map_err(to_py_err)?;
+    let samples = CoverageSampleSeries::without_projection_with_budget(pos, vel, t, budget)
+        .map_err(to_py_err)?;
     let spec = sensor.spec;
     let strip = py
-        .detach(move || core_footprint::compute_swath(&spec, &samples, body_radius_km))
+        .detach(move || {
+            core_footprint::compute_swath_with_budget(&spec, &samples, body_radius_km, budget)
+        })
         .map_err(to_py_err)?;
     Ok(SwathResult::from_core(strip))
 }
 
 #[pyfunction]
-#[pyo3(signature = (scenario, trajectory, sensor, ctx, *, reference_body=None, time_span=None, grid=None, sample_step_s=30.0))]
+#[pyo3(signature = (scenario, trajectory, sensor, ctx, *, reference_body=None, time_span=None, grid=None, sample_step_s=30.0, budget=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
@@ -363,24 +399,26 @@ fn compute_scenario_coverage_grid(
     time_span: Option<(f64, f64)>,
     grid: Option<CoverageGrid>,
     sample_step_s: f64,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<crate::types::analysis::coverage_result::CoverageGridResult> {
     let grid = grid.map(|value| value.spec).unwrap_or_default();
     let request_time_span = match time_span {
         Some(span) => span,
         None => absolute_time_span(&trajectory.inner)?,
     };
-    let budget = AnalysisBudget::default();
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let sample_grid = native_core::analysis::budget::SampleGrid::with_budget(
         request_time_span,
         sample_step_s,
         budget,
     )
     .map_err(to_py_err)?;
-    let dimensions = grid.dimensions().map_err(to_py_err)?;
+    let dimensions = grid.dimensions_with_budget(budget).map_err(to_py_err)?;
     budget
         .checked_total_work(&[
             ("samples", sample_grid.sample_count()),
             ("cells", dimensions.n_cells()),
+            ("FOV and surface-horizon leaves", 2),
         ])
         .map_err(to_py_err)?;
 
@@ -404,7 +442,9 @@ fn compute_scenario_coverage_grid(
                 time_span: Some(request_time_span),
                 sample_step_s,
             };
-            native_core::analysis::coverage::CoverageService::coverage_grid(&request, ctx)
+            native_core::analysis::coverage::CoverageService::coverage_grid_with_budget(
+                &request, budget, ctx,
+            )
         })
         .map_err(to_py_err)?;
 
@@ -435,7 +475,11 @@ fn reject_legacy_batch_grid(dict: &Bound<'_, PyDict>) -> PyResult<()> {
     Ok(())
 }
 
-fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
+fn parse_batch_item(
+    _py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    budget: AnalysisBudget,
+) -> PyResult<CoverageBatchItem> {
     reject_legacy_batch_grid(dict)?;
     let positions: PyReadonlyArray2<'_, f64> = dict
         .get_item("positions")?
@@ -474,6 +518,7 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
         &times,
         frame_basis_array.as_ref(),
         body_center_array.as_ref(),
+        budget,
     )?;
     let frame_basis = frame_basis_array
         .as_ref()
@@ -483,12 +528,13 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
         .as_ref()
         .map(|arr| parse_vec3_prefix_2d("body_center_ecl", &arr))
         .transpose()?;
-    let samples = CoverageSampleSeries::new(
+    let samples = CoverageSampleSeries::new_with_budget(
         parse_positions_2d("positions", &positions)?,
         parse_positions_2d("velocities", &velocities)?,
         validate_finite_array("times", times)?,
         frame_basis,
         body_center_ecl,
+        budget,
     )
     .map_err(to_py_err)?;
     Ok(CoverageBatchItem {
@@ -502,7 +548,10 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
 
 /// Validate one batch item without copying any NumPy payload into Rust-owned
 /// vectors. Returns its checked sample, total-work, and footprint-vertex counts.
-fn preflight_batch_item(dict: &Bound<'_, PyDict>) -> PyResult<(usize, usize, usize)> {
+fn preflight_batch_item(
+    dict: &Bound<'_, PyDict>,
+    budget: AnalysisBudget,
+) -> PyResult<(usize, usize, usize)> {
     reject_legacy_batch_grid(dict)?;
     let positions: PyReadonlyArray2<'_, f64> = dict
         .get_item("positions")?
@@ -532,13 +581,14 @@ fn preflight_batch_item(dict: &Bound<'_, PyDict>) -> PyResult<(usize, usize, usi
         &times,
         frame_basis.as_ref(),
         body_center_ecl.as_ref(),
+        budget,
     )?;
     let sample_count = shape.sample_count();
     let footprint_stride = optional_batch_usize(dict, "footprint_stride", 10)?;
     let n_boundary = optional_batch_usize(dict, "n_boundary", 32)?;
     let footprint_config = footprint_config(n_boundary)?;
     let footprint_vertices = footprint_config
-        .checked_series_vertices(sample_count, footprint_stride)
+        .checked_series_vertices_with_budget(sample_count, footprint_stride, budget)
         .map_err(to_py_err)?;
     preflight_sample_shape(
         &positions,
@@ -546,12 +596,13 @@ fn preflight_batch_item(dict: &Bound<'_, PyDict>) -> PyResult<(usize, usize, usi
         &times,
         frame_basis.as_ref(),
         body_center_ecl.as_ref(),
+        budget,
     )?;
     Ok((sample_count, footprint_vertices, footprint_vertices))
 }
 
 #[pyfunction]
-#[pyo3(signature = (items, max_threads = None))]
+#[pyo3(signature = (items, max_threads = None, *, budget=None))]
 /// Compute raw footprint series in a bounded parallel batch.
 ///
 /// A non-null `grid` field is rejected because coverage grids require a
@@ -560,6 +611,7 @@ fn compute_sensor_coverage_batch<'py>(
     py: Python<'py>,
     items: &Bound<'py, PyList>,
     max_threads: Option<usize>,
+    budget: Option<PyAnalysisBudget>,
 ) -> PyResult<CoverageBatchResult> {
     let max_threads = ParallelismLimit::new(max_threads)
         .map_err(to_py_err)?
@@ -570,13 +622,13 @@ fn compute_sensor_coverage_batch<'py>(
             items.len()
         )));
     }
-    let budget = AnalysisBudget::default();
+    let budget = budget.map(|value| value.inner).unwrap_or_default();
     let mut total_samples = 0usize;
     let mut total_work = 0usize;
     let mut total_footprint_vertices = 0usize;
     for item in items.iter() {
         let dict = item.cast::<PyDict>()?;
-        let (sample_count, work, footprint_vertices) = preflight_batch_item(dict)?;
+        let (sample_count, work, footprint_vertices) = preflight_batch_item(dict, budget)?;
         total_samples = total_samples.checked_add(sample_count).ok_or_else(|| {
             PyValueError::new_err("batch coverage sample-count arithmetic overflow")
         })?;
@@ -604,10 +656,12 @@ fn compute_sensor_coverage_batch<'py>(
     let mut batch_items: Vec<CoverageBatchItem> = Vec::with_capacity(items.len());
     for item in items.iter() {
         let dict = item.cast::<PyDict>()?;
-        batch_items.push(parse_batch_item(py, dict)?);
+        batch_items.push(parse_batch_item(py, dict, budget)?);
     }
     let response = py
-        .detach(move || CoverageBatchService::run_with_parallelism(batch_items, max_threads))
+        .detach(move || {
+            CoverageBatchService::run_with_parallelism_and_budget(batch_items, max_threads, budget)
+        })
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     CoverageBatchResult::from_batch(&response.results, response.wall_time_ms as f64)
         .map_err(to_py_err)
@@ -617,6 +671,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAX_ANALYSIS_SAMPLES", MAX_ANALYSIS_SAMPLES)?;
     m.add("MAX_COVERAGE_CELLS", MAX_COVERAGE_CELLS)?;
     m.add("MAX_ANALYSIS_WORK", MAX_ANALYSIS_WORK)?;
+    m.add(
+        "MAX_ACCESS_REFINEMENT_ITERATIONS",
+        MAX_ACCESS_REFINEMENT_ITERATIONS,
+    )?;
     m.add(
         "MAX_FOOTPRINT_BOUNDARY_POINTS",
         MAX_FOOTPRINT_BOUNDARY_POINTS,
@@ -637,6 +695,38 @@ mod tests {
     use numpy::{IntoPyArray, PyArray2, ndarray::Array2};
 
     use super::*;
+
+    #[test]
+    fn scenario_coverage_binding_forwards_the_explicit_budget() {
+        let source = include_str!("coverage.rs");
+        let start = source
+            .find("fn compute_scenario_coverage_grid(")
+            .expect("scenario coverage function must exist");
+        let end = source[start..]
+            .find("fn optional_batch_usize(")
+            .map(|offset| start + offset)
+            .expect("scenario coverage function delimiter must exist");
+        let body = &source[start..end];
+        assert!(body.contains("budget: Option<PyAnalysisBudget>"));
+        assert!(body.contains("CoverageService::coverage_grid_with_budget("));
+    }
+
+    #[test]
+    fn raw_series_bindings_forward_the_explicit_budget_to_core_validation() {
+        let source = include_str!("coverage.rs");
+        for required in [
+            "station::compute_elevation_series_with_budget(&spec, &pos, budget)",
+            "CoverageSampleSeries::new_with_budget(",
+            "FootprintSeriesRequest::new_with_budget(",
+            "CoverageSampleSeries::without_projection_with_budget(pos, vel, t, budget)",
+            "core_footprint::compute_swath_with_budget(&spec, &samples, body_radius_km, budget)",
+        ] {
+            assert!(
+                source.contains(required),
+                "raw coverage binding must contain `{required}`"
+            );
+        }
+    }
 
     #[test]
     fn batch_binding_rejects_legacy_grid_before_numpy_payload_copy() {
@@ -684,7 +774,7 @@ mod tests {
             let items = PyList::empty(py);
             items.append(item).unwrap();
 
-            let error = compute_sensor_coverage_batch(py, &items, None)
+            let error = compute_sensor_coverage_batch(py, &items, None, None)
                 .expect_err("legacy batch grid must fail before parsing item payloads");
             let message = error.to_string();
             assert!(
@@ -735,7 +825,7 @@ mod tests {
             let items = PyList::empty(py);
             items.append(item).unwrap();
 
-            let error = compute_sensor_coverage_batch(py, &items, None)
+            let error = compute_sensor_coverage_batch(py, &items, None, None)
                 .expect_err("unbounded boundary must fail before parsing NumPy payloads");
             let message = error.to_string();
             assert!(message.contains("boundary"), "unexpected error: {message}");
@@ -763,7 +853,7 @@ mod tests {
             let items = PyList::empty(py);
             items.append(item).unwrap();
 
-            let error = compute_sensor_coverage_batch(py, &items, None)
+            let error = compute_sensor_coverage_batch(py, &items, None, None)
                 .expect_err("parallel arrays with unequal cardinality must fail pre-copy");
             let message = error.to_string();
             assert!(message.contains("times"), "unexpected error: {message}");
@@ -790,10 +880,13 @@ mod tests {
                 item.set_item("positions", &positions).unwrap();
                 item.set_item("velocities", &velocities).unwrap();
                 item.set_item("times", &times).unwrap();
+                // Keep derived footprint vertices below their independent
+                // ceiling so this probe isolates aggregate sample accounting.
+                item.set_item("footprint_stride", per_item).unwrap();
                 items.append(item).unwrap();
             }
 
-            let error = compute_sensor_coverage_batch(py, &items, None)
+            let error = compute_sensor_coverage_batch(py, &items, None, None)
                 .expect_err("aggregate sample limit must fail before payload scan or copy");
             let message = error.to_string();
             assert!(
@@ -828,7 +921,7 @@ mod tests {
                 item.set_item("times", &times).unwrap();
                 item.set_item(key, value).unwrap();
 
-                let error = preflight_batch_item(&item)
+                let error = preflight_batch_item(&item, AnalysisBudget::default())
                     .expect_err("a supplied malformed option must fail loudly");
                 assert!(
                     error.to_string().contains(key),
@@ -843,8 +936,8 @@ mod tests {
                 item.set_item("times", &times).unwrap();
                 item.set_item(key, true).unwrap();
 
-                let error =
-                    preflight_batch_item(&item).expect_err("bool is not an integer policy value");
+                let error = preflight_batch_item(&item, AnalysisBudget::default())
+                    .expect_err("bool is not an integer policy value");
                 assert!(error.to_string().contains("not bool"), "{error}");
             }
         });

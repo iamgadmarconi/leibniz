@@ -490,7 +490,9 @@ class TestPlannerToSimulation:
     ):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["spacecraft"] = spacecraft
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
@@ -547,7 +549,7 @@ class TestPlannerToSimulation:
         monkeypatch.setattr(
             _native,
             "run_simulation",
-            lambda scenario, spacecraft, options, ctx, max_threads=None: (
+            lambda scenario, spacecraft, options, ctx, max_threads=None, budget=None: (
                 _dummy_native_simulation_run([item.id for item in spacecraft])
             ),
         )

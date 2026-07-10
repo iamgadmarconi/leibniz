@@ -16,7 +16,10 @@ use native_core::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::types::{
-    analysis::coverage::{GroundStation, Sensor},
+    analysis::{
+        budget::PyAnalysisBudget,
+        coverage::{GroundStation, Sensor},
+    },
     runtime::context::PyContext,
 };
 
@@ -378,12 +381,13 @@ pub struct PyAccessConfig {
 #[pymethods]
 impl PyAccessConfig {
     #[new]
-    #[pyo3(signature = (*, brent_tol_s=1e-3, brent_max_iter=50, tca_tol_s=1.0, tca_max_iter=50))]
+    #[pyo3(signature = (*, brent_tol_s=1e-3, brent_max_iter=50, tca_tol_s=1.0, tca_max_iter=50, budget=None))]
     fn new(
         brent_tol_s: f64,
         brent_max_iter: usize,
         tca_tol_s: f64,
         tca_max_iter: usize,
+        budget: Option<PyAnalysisBudget>,
     ) -> PyResult<Self> {
         let inner = AccessConfig {
             brent_tol_s,
@@ -392,7 +396,7 @@ impl PyAccessConfig {
             tca_max_iter,
         };
         let inner = inner
-            .validate()
+            .validate_with_budget(budget.map(|value| value.inner).unwrap_or_default())
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(Self { inner })
     }

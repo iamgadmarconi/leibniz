@@ -7,6 +7,9 @@
 
 use super::{MAX_TRAJECTORY_OUTPUT_SCALARS, TrajectorySampleBudget};
 use crate::{
+    dynamics::integrators::budget::{
+        IntegrationWorkBudget, MAX_INTEGRATION_OUTPUT_SCALARS, MAX_INTEGRATION_STEPS,
+    },
     math::numerics::interpolation::{hermite_basis, hermite_basis_derivative},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -52,7 +55,58 @@ impl<'a> InterpolationPlan<'a> {
         target_times: &'a [f64],
         output_kind: InterpolationOutputKind,
     ) -> LeibnizResult<Self> {
-        let source_shape = TrajectorySampleBudget::for_history(source_times.len(), state_dim)?;
+        Self::prepare_with_source_policy(
+            source_times,
+            source_states_flat,
+            source_derivatives_flat,
+            state_dim,
+            target_times,
+            output_kind,
+            SourceHistoryPolicy::PublicTrajectory,
+        )
+    }
+
+    /// Prepare interpolation over transient adaptive-integrator history.
+    ///
+    /// The source was already bounded while it grew by
+    /// [`IntegrationWorkBudget`], so its accepted-step cardinality is not a
+    /// public trajectory sample count. The target keeps every ordinary
+    /// trajectory sampling limit.
+    pub(super) fn prepare_internal_history(
+        source_times: &'a [f64],
+        source_states_flat: &'a [f64],
+        source_derivatives_flat: &'a [f64],
+        state_dim: usize,
+        target_times: &'a [f64],
+    ) -> LeibnizResult<Self> {
+        Self::prepare_with_source_policy(
+            source_times,
+            source_states_flat,
+            Some(source_derivatives_flat),
+            state_dim,
+            target_times,
+            InterpolationOutputKind::StatesAndDerivatives,
+            SourceHistoryPolicy::IntegrationWorkBudget,
+        )
+    }
+
+    fn prepare_with_source_policy(
+        source_times: &'a [f64],
+        source_states_flat: &'a [f64],
+        source_derivatives_flat: Option<&'a [f64]>,
+        state_dim: usize,
+        target_times: &'a [f64],
+        output_kind: InterpolationOutputKind,
+        source_policy: SourceHistoryPolicy,
+    ) -> LeibnizResult<Self> {
+        let source_output_scalars = match source_policy {
+            SourceHistoryPolicy::PublicTrajectory => {
+                TrajectorySampleBudget::for_history(source_times.len(), state_dim)?.output_scalars()
+            }
+            SourceHistoryPolicy::IntegrationWorkBudget => {
+                validate_internal_history_shape(source_times.len(), state_dim)?
+            }
+        };
         let target_shape = TrajectorySampleBudget::new(target_times.len(), state_dim)?;
 
         validate_ordered_grid("trajectory source times", source_times)?;
@@ -60,13 +114,13 @@ impl<'a> InterpolationPlan<'a> {
         validate_exact_finite_buffer(
             "trajectory source states",
             source_states_flat,
-            source_shape.output_scalars(),
+            source_output_scalars,
         )?;
         if let Some(derivatives) = source_derivatives_flat {
             validate_exact_finite_buffer(
                 "trajectory source derivatives",
                 derivatives,
-                source_shape.output_scalars(),
+                source_output_scalars,
             )?;
         }
         if output_kind == InterpolationOutputKind::StatesAndDerivatives
@@ -86,13 +140,22 @@ impl<'a> InterpolationPlan<'a> {
             } else {
                 0
             };
-        let source_derivative_values =
-            source_derivatives_flat.map_or(0, |_| source_shape.output_scalars());
+        let source_derivative_values = source_derivatives_flat.map_or(0, |_| source_output_scalars);
+        let source_values = match source_policy {
+            SourceHistoryPolicy::PublicTrajectory => source_times
+                .len()
+                .checked_add(source_output_scalars)
+                .and_then(|value| value.checked_add(source_derivative_values))
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "trajectory interpolation source aggregate-count overflow",
+                    )
+                })?,
+            SourceHistoryPolicy::IntegrationWorkBudget => 0,
+        };
         let total_values = [
-            source_times.len(),
+            source_values,
             target_times.len(),
-            source_shape.output_scalars(),
-            source_derivative_values,
             bracket_values,
             target_shape.output_scalars(),
             output_derivative_values,
@@ -237,6 +300,35 @@ impl<'a> InterpolationPlan<'a> {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum SourceHistoryPolicy {
+    PublicTrajectory,
+    IntegrationWorkBudget,
+}
+
+fn validate_internal_history_shape(sample_count: usize, state_dim: usize) -> LeibnizResult<usize> {
+    if sample_count == 0 || sample_count > MAX_INTEGRATION_STEPS.saturating_add(1) {
+        return Err(LeibnizError::validation(format!(
+            "integration event history sample count must be in 1..={}, got {sample_count}",
+            MAX_INTEGRATION_STEPS.saturating_add(1)
+        )));
+    }
+    if state_dim == 0 {
+        return Err(LeibnizError::validation(
+            "integration event history state dimension must be greater than zero",
+        ));
+    }
+    let state_scalars = sample_count.checked_mul(state_dim).ok_or_else(|| {
+        LeibnizError::validation("integration event-history scalar arithmetic overflowed")
+    })?;
+    let retained_scalars = state_scalars.checked_mul(2).ok_or_else(|| {
+        LeibnizError::validation("integration event-history retained-scalar arithmetic overflowed")
+    })?;
+    IntegrationWorkBudget.validate_retained_scalar_growth(0, retained_scalars)?;
+    debug_assert!(retained_scalars <= MAX_INTEGRATION_OUTPUT_SCALARS);
+    Ok(state_scalars)
 }
 
 fn validate_ordered_grid(label: &str, values: &[f64]) -> LeibnizResult<()> {
