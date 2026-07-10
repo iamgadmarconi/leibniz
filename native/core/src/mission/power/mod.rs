@@ -69,8 +69,10 @@ pub(crate) fn validate_fraction_in_unit_interval(value: f64, what: &str) -> Leib
 
 /// Solar-array pointing model: how the array normal is oriented.
 ///
-/// The incidence evaluation math lives in `power/energy.rs` (the P0
-/// energy-math home), NOT here — this enum is pure configuration data.
+/// Since P4 the SunTracking / BodyFixedLvlh incidence single home is
+/// `power/geometry/incidence.rs` (`power/energy.rs` `solar_input_w`
+/// delegates its BodyFixedLvlh branch to `lvlh_incidence` there), NOT
+/// here — this enum remains pure configuration data.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SolarArrayPointing {
     /// Ideal sun tracking: incidence factor exactly 1.0 whenever sunlit.

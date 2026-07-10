@@ -358,8 +358,11 @@ order (frozen in the `solve.rs` module doc; the P2 tests replay it
 step by step); every decision uses step-START state (frozen
 convention 4). `EpsStepInput` caller contracts: `g_effective_w_m2` is
 the plane-of-array irradiance ALREADY scaled by incidence and shadow
-fraction (the P4 geometry layer provides it — the EPS solve applies no
-further geometric scaling), and `load_w` is the total requested load
+fraction — the P4 geometry layer (LANDED: `power/geometry/`, see
+"Geometry: Panels, Attitude Incidence, Conical Eclipse (P4)") computes
+exactly those per-sample factors via `evaluate_array_illumination`, and
+the P6 march wires them into this input; the EPS solve applies no
+further geometric scaling — and `load_w` is the total requested load
 at the distribution OUTPUT, downstream of harness losses.
 
 1. **Start-SoC assignment clamp**:
@@ -582,7 +585,7 @@ voltage V, current A, temperature K, areas m², resistance Ω.
 | `BatteryCellSpec` (`mission/power/battery.rs`) | `voc_points` (soc, V) pairs, `r_int_ohm` Ω, `capacity_ah` Ah, `coulombic_efficiency` fraction (constructor takes `Option<f64>`; `None` resolves to exactly `1.0`) | voc curve: at least 2 points, soc finite and STRICTLY increasing with full [0, 1] coverage (first exactly 0.0, last exactly 1.0), voc finite strictly positive and monotone NON-decreasing (ties legal — the constant-voltage idealization); `r_int_ohm` finite NON-negative (0.0 legal — the lossless round-trip oracle needs it); `capacity_ah` finite strictly positive; coulombic efficiency a fraction in (0, 1] |
 | `BatteryPackSpec` (`mission/power/battery.rs`) | `series`, `parallel` (u32 counts) | both counts strictly positive |
 | `EpsSpec` (`mission/power/eps.rs`) | `topology` (`EpsTopology`), `harness_efficiency` fraction, `soc_taper_start` SoC | harness efficiency a fraction in (0, 1]; the topology through `validate_eps_topology` (exhaustive match; a `PeakPowerTracking` `mppt_efficiency` is a fraction in (0, 1]); `soc_taper_start` through `validate_soc_window` — finite, at least 0.0, STRICTLY below 1.0. NO `soc_floor` field: it is derived at lowering from `BatterySpec::soc_floor`, never carried twice |
-| `ElectricalPowerSpec` (`mission/power/mod.rs`) | `solar_cell`, `array_circuit`, `array_thermal: Option<ArrayThermalSpec>`, `battery_cell`, `battery_pack`, `eps` | a pure cascade of the component validates — every rule stays single-homed in its component spec. An ABSENT `array_thermal` is legal: the P6 march holds the array at the cell reference temperature `t_ref_k`. Array GEOMETRY (area, pointing) still comes from the legacy `SolarArraySpec` until the P4 panels land |
+| `ElectricalPowerSpec` (`mission/power/mod.rs`) | `solar_cell`, `array_circuit`, `array_thermal: Option<ArrayThermalSpec>`, `battery_cell`, `battery_pack`, `eps` | a pure cascade of the component validates — every rule stays single-homed in its component spec. An ABSENT `array_thermal` is legal: the P6 march holds the array at the cell reference temperature `t_ref_k`. Array GEOMETRY still comes from the legacy `SolarArraySpec` area/pointing path: the P4 geometry layer (`PanelArraySpec` / `PointingSource`, `power/geometry/`) has LANDED as pure geometry, but no service consumes it until the P6 march |
 | `PowerModelFidelity` (`mission/power/mod.rs`) | CLOSED enum `EnergyBalance` \| `Electrical` (derives `Copy`/`Eq`) | closed by convention 5 — consumers match exhaustively, never with a wildcard arm |
 
 **Extended `PowerSubsystem`** (`mission/power/mod.rs`): three new
@@ -720,10 +723,206 @@ strictly-above-floor gate rule, no special case).
   the fit machinery into the spec layer; pinned by
   `near_degenerate_fill_factor_validates_but_fails_lowering`
   (`power_specs_solar_p3.rs`).
-- Panel geometry (multi-panel `PanelSpec`, attitude-driven incidence,
-  conical eclipse selector): P4 — `ElectricalPowerSpec` deliberately
-  carries no geometry; area/pointing stay on the legacy
-  `SolarArraySpec`.
+- ~~Panel geometry (multi-panel `PanelSpec`, attitude-driven
+  incidence, conical eclipse selector)~~ — CLOSED in P4 at the
+  geometry level (see "Geometry: Panels, Attitude Incidence, Conical
+  Eclipse (P4)"). `ElectricalPowerSpec` still deliberately carries no
+  geometry, and the comms march still consumes the legacy
+  `SolarArraySpec` area/pointing path — SERVICE consumption of
+  `PanelArraySpec` / `PointingSource` arrives with the P6 march.
+
+## Geometry: Panels, Attitude Incidence, Conical Eclipse (P4)
+
+P4 landed `native/core/src/power/geometry/` (`mod.rs` + `panel.rs` +
+`pointing.rs` + `incidence.rs` + `illumination.rs`): the pure per-sample
+geometry layer shared by both fidelity tiers — multi-panel arrays,
+attitude-first incidence, and the eclipse-model selector. Every public
+item is re-exported at BOTH the `native_core::power::geometry` module
+root and the `native_core::power` root (`mod.rs` — locked by
+`p4_panel_reexports_reachable`). Fully deterministic (no RNG —
+bit-identical replay is locked by
+`p4_evaluator_determinism_bit_identical`), pure geometry only — see the
+P4 scope boundary at the end of this section. Guarded by the three
+separate-crate integration files
+`native/core/tests/power_geometry_panels_p4.rs` /
+`power_geometry_incidence_p4.rs` / `power_geometry_eclipse_p4.rs`
+(matrix section "Power Geometry: Panels, Attitude Incidence, Conical
+Eclipse (P4) Native Cases").
+
+### `power/geometry/panel.rs` — panel specs
+
+- **`PanelSpec { name, normal_b, area_m2 }`** — the frozen spec idiom
+  (private fields, `new(...) -> LeibnizResult<Self>` calling
+  `validate()`, one getter per field, no serde/PyO3). `normal_b` is the
+  per-panel BODY-frame UNIT normal of frozen convention 9, validated
+  through the shared `mission::attitude` single homes
+  (`validate_unit_vector`, built-in 1e-9 unit tolerance;
+  `validate_name`; `validate_finite_positive` for the strictly positive
+  `area_m2` in m²). Every rejection names the offending field and
+  bound.
+- **`PanelArraySpec`** — an ordered multi-panel array: at least one
+  panel, a per-member validation cascade (the member's own field
+  message surfaces), and DUPLICATE PANEL NAMES REJECTED (mirroring the
+  `LoadSpec` duplicate-transmitter rule). `panels()` preserves
+  declaration order; `total_area_m2()` is the plain left-to-right area
+  sum (deterministic, exact on dyadic areas).
+
+### `power/geometry/pointing.rs` — the CLOSED `PointingSource` enum
+
+Where panel incidence geometry comes from — a CLOSED convention-5 enum;
+consumers match exhaustively with no wildcard arm:
+
+- **`TrueAttitude(Arc<dyn AttitudeSource>)`** — true attitude through
+  the shared `analysis/adcs` `AttitudeSource` seam (the ONLY attitude
+  home; the C9 `AttitudePointing` idiom — code against the trait).
+- **`AnalyticSunTracking`** — the exact legacy C7 `SunTracking`
+  semantics: incidence exactly `1.0` (darkness enters only through the
+  shadow factor).
+- **`AnalyticBodyFixedLvlh { normal_lvlh }`** — the legacy LVLH-fixed
+  array normal (frozen M4 RSW triad), delegating to the
+  `lvlh_incidence` single home below.
+
+**FROZEN attitude-first selection rule** (the
+`PointingSource::attitude_first(attitude, analytic)` constructor):
+telemetry wins whenever provided — `Some(source)` yields
+`TrueAttitude`; only a run that carries NO attitude source at all
+lowers the config-level `SolarArrayPointing` through `from_analytic`
+(an EXHAUSTIVE match — a new `SolarArrayPointing` variant fails to
+compile until deliberately mapped).
+
+**FROZEN error semantics**: an explicitly provided attitude source that
+errors INSIDE its time bounds PROPAGATES the error — never a silent
+analytic fallback. Epochs OUTSIDE `time_bounds()` are ALSO a propagated
+validation error: `TelemetryAttitudeSource` clamps to the edge node
+only within its 1e-6 s containment tolerance
+(`ATTITUDE_CONTAINMENT_TOL_S`) and errors farther out. Callers must
+sample within bounds; the analytic fallback exists only for runs with
+no attitude source at all.
+
+**Documented analytic-variant semantics**: BOTH analytic variants
+deliberately IGNORE the per-panel `normal_b` — they reproduce the
+legacy C7 single-effective-normal array semantics, which is only
+physically meaningful for a SINGLE-panel array (a rigid body cannot
+present every face to the sun at once; summing one shared incidence
+over multiple panels would over-collect power by up to the panel
+count). `evaluate_array_illumination` therefore REJECTS a multi-panel
+array combined with an analytic pointing source as a loud validation
+`Err` (locked by `p4_multi_panel_analytic_pointing_rejected`); the
+single-panel legacy semantics is locked by the translational-only key
+test asserting bit-identical incidence under a different panel normal.
+
+**Per-epoch resolve** (`PointingSource::resolve_at(epoch_et_s) ->
+LeibnizResult<ResolvedPointing>`): the fallible/interpolating attitude
+query happens ONCE per sample epoch; `ResolvedPointing::incidence`
+(pure, infallible) then evaluates each panel — so an N-panel evaluator
+performs ONE attitude interpolation per sample, not N (bit-identical to
+per-panel queries since the source is deterministic; locked by
+`p4_attitude_resolved_once_per_sample`). `PointingSource::incidence` is
+the one-shot composition of the two.
+
+### `power/geometry/incidence.rs` — the incidence single home
+
+- **`attitude_incidence(q_bi, normal_b, sun_dir_i)`** IS frozen
+  convention 9: `incidence = max(0, dot(R(q_bi) · normal_b,
+  sun_dir_inertial))`, with `q_bi` the scalar-first Hamilton
+  BODY-TO-INERTIAL quaternion rotated through `quat_rotate` (the
+  `math/numerics/quaternion.rs` single home — never a second
+  implementation). Fail-soft hot path (the `solar_input_w` mirror):
+  any non-finite quaternion or vector component returns exactly `0.0`
+  — never a panic, never NaN.
+- **`lvlh_incidence(normal_lvlh, sc_pos_rel_body_km, sc_vel_i_km_s,
+  sun_dir_i)`** is the VERBATIM, BIT-IDENTICAL relocation of the
+  `SolarArrayPointing::BodyFixedLvlh` branch previously inlined in
+  `power/energy.rs::solar_input_w` — identical float operation order
+  (the frozen M4 RSW triad from `rsw_basis_from_rv`, the exact
+  nine-term normal rotation, the clamped dot). `solar_input_w` now
+  DELEGATES its LVLH incidence sub-step here (the function itself
+  still lives in `power/energy.rs` — the single-home doc pointers are
+  unchanged); the three bit-frozen goldens (`comms_power_c7`,
+  `comms_network_power_n4`, `comms_golden_c10`) plus
+  `p4_analytic_fallback_bit_identical_to_c7` prove the delegation is
+  bit-identical. Degenerate orbit geometry (radial or angular-momentum
+  norm ≤ 1e-12) is guarded FIRST (the `adcs/guidance/modes.rs` idiom —
+  `rsw_basis_from_rv` silently returns identity on degenerate input)
+  and fails soft to `0.0`. Because the delegation lets that `0.0`
+  incidence FLOW through the frozen factor product (the pre-P4 code
+  early-returned the literal `0.0` W), `solar_input_w` pins its step-(e)
+  product with a trailing `f64::max(0.0, …)`: a validated-but-absurd
+  `area_m2` can overflow `irradiance · area` to infinity, and
+  `infinity · 0.0` would be NaN without the clamp (a bit-exact no-op for
+  every finite product — all factors non-negative; locked by
+  `solar_input_zero_incidence_with_overflowing_area_is_zero_not_nan`).
+
+### `power/geometry/illumination.rs` — the per-sample evaluator
+
+**`evaluate_array_illumination(panels, pointing, eclipse_model,
+epoch_et_s, geometry) -> LeibnizResult<ArrayIllumination>`** evaluates
+one epoch (TDB `et` seconds past J2000; all positions inertial J2000
+km) in a frozen order:
+
+0. composition guard: a multi-panel array with an ANALYTIC pointing
+   source is a loud validation `Err` (the shared single-effective-normal
+   incidence would over-collect power — see the pointing section);
+1. fail-soft translational guard (below);
+2. sun direction and range with the EXACT `energy.rs` `solar_input_w`
+   step-(b) operation order (`sub3`, `norm3`, `scale3` with `1.0 / d`),
+   so incidence inputs match the legacy path bit-for-bit;
+3. pointing resolved ONCE at the sample epoch
+   (`PointingSource::resolve_at` — one attitude interpolation per
+   sample, not per panel), then per-panel incidence in `panels()`
+   declaration order — attitude errors PROPAGATE and fail the whole
+   sample loudly (`Err`), per the no-silent-fallback rule;
+4. shadow fraction via `environment/eclipse::shadow_fraction` ONLY —
+   the single shadow-math home; no shadow geometry is ever re-derived
+   in `power/` (locked bit-exactly by
+   `p4_eclipse_selector_reuses_environment_home`);
+5. `effective_area_m2` as the plain left-to-right sum over panels of
+   `area_m2 · incidence` (the shadow fraction is reported separately,
+   NOT folded in).
+
+`ArrayIllumination` carries `sun_range_km` (feeds the P6 inverse-square
+irradiance), `shadow_fraction` (`nu` in [0, 1]), the per-panel
+`incidence` vector, and `effective_area_m2`.
+
+**Eclipse-model selector**: `EclipseModel::Cylindrical` is the FROZEN
+v1 regression default (the P6 march defaults to it — the C7 behavior);
+`EclipseModel::Conical` is opt-in and reaches the
+`environment/eclipse::conical_shadow_fraction` single home (smooth
+umbra/penumbra from finite sun/body apparent radii;
+`SolarSampleGeometry.sun_radius_km` feeds it — the conical model
+ONLY). CENTRAL-BODY occultation only, matching the existing C7
+behavior; multi-body occultation stays explicitly deferred (v2).
+
+**Zeroed-illumination fail-soft contract** (degenerate TRANSLATIONAL
+geometry — the mirror of `solar_input_w`): a non-finite position /
+velocity / radius, or a degenerate spacecraft-to-sun range (≤ 1e-12
+km), returns `Ok` with the ZEROED illumination — `sun_range_km =
+f64::INFINITY` (so a downstream inverse-square
+`solar_irradiance_w_m2` evaluates to exactly `0.0` W/m²: finite over
+infinity is positive zero in IEEE 754), `shadow_fraction = 0.0`, zero
+incidence per panel, `effective_area_m2 = 0.0`. Zero collectable power,
+never a panic, never NaN. ATTITUDE errors are deliberately NOT
+fail-soft — they fail the sample via `Err` (above).
+
+### P4 determinism
+
+No RNG anywhere; two identical evaluator calls are bit-identical on
+every f64 field including each per-panel incidence entry (`to_bits`
+tolerance 0, locked by `p4_evaluator_determinism_bit_identical` on a
+non-trivial true-attitude / slerp-interior / conical-penumbra fixture).
+
+### P4 scope boundary
+
+PURE GEOMETRY ONLY — no service, no march, no telemetry. NO service
+consumes `PanelArraySpec` / `PointingSource` yet: SERVICE consumption
+arrives with the P6 march (`power/simulation/`), and the legacy
+`SolarArraySpec` area/pointing path is still what the comms data-flow
+march consumes today (through the unchanged
+`power/energy.rs::solar_input_w`). `ElectricalPowerSpec` deliberately
+still carries no geometry block. The only landed production-path
+changes are the internal bit-identical `lvlh_incidence` delegation
+inside `solar_input_w` and its step-(e) never-NaN product clamp (a
+bit-exact no-op for every finite product).
 
 ## FROZEN Conventions
 
@@ -808,7 +1007,8 @@ Frozen at P0 for the whole plan; violations are defects.
   `PowerSubsystem::with_electrical` selects the tier for new specs).
 
 Tiers are selected per run and share the geometry (panels, incidence,
-eclipse), load composition, and march infrastructure.
+eclipse — the P4 layer, LANDED as pure geometry; the P6 march consumes
+it), load composition, and march infrastructure.
 
 ## Milestone Map
 
@@ -818,7 +1018,7 @@ eclipse), load composition, and march infrastructure.
 | P1 | Electrical component models (pure math) — **COMPLETE** | `power/electrical/`: datasheet 4-point IV array + temp coefficients + deterministic MPP; parametric flat-plate array thermal (radiative equilibrium + first-order lag); equivalent-circuit battery (voc(soc) table, r_int, exact quadratic power-to-current solve, coulomb counting) — see "Electrical Component Models (P1)" |
 | P2 | EPS topology + bus solve — **COMPLETE** | `power/eps/`: closed enum `EpsTopology { DirectEnergyTransfer, PeakPowerTracking { mppt_efficiency } }` + validated `EpsModel` with the FROZEN ten-step per-step bus solve (harness efficiency, linear charge taper + coulomb-headroom cap, shunt, AT-OR-BELOW-floor load shed at step start); `EpsStepResult` with the 1e-12 balance identity — see "EPS Topology and Bus Solve (P2)" |
 | P3 | Spec surface + tier plumbing — **COMPLETE** | `mission/power/` directory-module extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs + `ElectricalPowerSpec`, `initial_soc` (closed the start-full deferral), `PowerModelFidelity` selector; the comms service consumes `Spacecraft.power` with request-field precedence (closed that deferral) — see "Current State After P3" |
-| P4 | Geometry: panels, attitude incidence, conical eclipse | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }`; pointing-source enum `TrueAttitude` (`AttitudeSource`) / analytic fallbacks; frozen-convention-9 incidence; eclipse model selector (cylindrical default, conical via `environment/eclipse`) |
+| P4 | Geometry: panels, attitude incidence, conical eclipse — **COMPLETE** | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }` + `PanelArraySpec`; the CLOSED `PointingSource` enum — `TrueAttitude` (`AttitudeSource`) / analytic fallbacks — with the frozen attitude-first rule and no-silent-fallback error semantics; the frozen-convention-9 incidence single home (`lvlh_incidence` relocated bit-identically out of `power/energy.rs`); the per-sample `evaluate_array_illumination` evaluator; eclipse model selector (cylindrical frozen default, conical via `environment/eclipse`) — see "Geometry: Panels, Attitude Incidence, Conical Eclipse (P4)" |
 | P5 | Load timeline composition | `power/loads/`: `LoadTimeline` — per-source named channels + exact total; `Base`, `ModeTimeline`, `CommsTransmit`, `AdcsActuators` (wheel + MTQ electrical from ADCS telemetry, new optional electrical spec params), `PayloadDuty` |
 | P6 | Standalone power service + analysis | `power/simulation/`: `PowerSimulationService` over a trajectory / `SimulationRun` adapter; `analysis/power/`: `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, eclipse depth, energy shares, throughput) |
 | P7 | Coupled comms gate upgrade | Trait `TransmitPowerModel` in `power/`; `EnergyBalanceModel` (bit-identical, goldens prove) and `ElectricalModel` impls; comms flow consumes the trait; the P0 re-export shim is DELETED; optional electrical telemetry channels; N4 hook same treatment or documented deferral |
@@ -853,9 +1053,18 @@ Still-open C7 deferrals and the milestones that close them:
   CLOSED in P3: `PowerSubsystem.initial_soc` (default exactly `1.0`,
   bit-identical to start-full) feeds the march through
   `PowerFlowInput.initial_battery_wh`
-- cylindrical-only eclipse — the conical selector arrives P4
-- no attitude-driven incidence (analytic `SunTracking` /
-  `BodyFixedLvlh` only) — closes P4
+- ~~cylindrical-only eclipse~~ — CLOSED in P4: the `EclipseModel`
+  selector on `evaluate_array_illumination` reaches the
+  `environment/eclipse` conical single home; cylindrical stays the
+  frozen regression default, central-body occultation only (multi-body
+  stays a v2 deferral) — see "Geometry: Panels, Attitude Incidence,
+  Conical Eclipse (P4)"
+- ~~no attitude-driven incidence (analytic `SunTracking` /
+  `BodyFixedLvlh` only)~~ — CLOSED in P4 at the geometry level:
+  `PointingSource::TrueAttitude` + the frozen-convention-9
+  `attitude_incidence` single home. SERVICE consumption arrives with
+  the P6 march — the comms march still runs the legacy analytic
+  `SolarArraySpec` path today
 - power gating is ground-downlink-only in the comms v1 march (relay-fed
   and uplink gating rejected)
 
@@ -901,12 +1110,17 @@ Still-open C7 deferrals and the milestones that close them:
   `native/core/tests/power_specs_eps_p3.rs`,
   `native/core/tests/power_subsystem_p3.rs`,
   `native/core/tests/power_precedence_p3.rs`
+- P4 geometry guards:
+  `native/core/tests/power_geometry_panels_p4.rs`,
+  `native/core/tests/power_geometry_incidence_p4.rs`,
+  `native/core/tests/power_geometry_eclipse_p4.rs`
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
   Models (P1) Native Cases", "EPS Topology and Bus Solve (P2)
-  Native Cases", and "Spec Surface and Tier Plumbing (P3) Native
-  Cases"
+  Native Cases", "Spec Surface and Tier Plumbing (P3) Native
+  Cases", and "Power Geometry: Panels, Attitude Incidence, Conical
+  Eclipse (P4) Native Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`

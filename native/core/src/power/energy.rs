@@ -37,9 +37,10 @@
 //! evaluation (bit-identical replay is a frozen test invariant).
 
 use crate::{
-    environment::{AU_KM, eclipse::cylindrical_shadow_fraction, frames::rsw_basis_from_rv},
-    math::numerics::math::{cross3, dot3, is_finite_vec3, norm3, scale3, sub3},
+    environment::{AU_KM, eclipse::cylindrical_shadow_fraction},
+    math::numerics::math::{is_finite_vec3, norm3, scale3, sub3},
     mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec},
+    power::geometry::lvlh_incidence,
 };
 
 /// Solar constant at 1 au, W/m^2.
@@ -109,10 +110,12 @@ pub struct PowerFlowInput<'a> {
 /// Incidence per pointing model:
 /// - `SunTracking`: exactly `1.0` (the array tracks the sun; darkness
 ///   enters only through the shadow factor).
-/// - `BodyFixedLvlh`: the LVLH-frame array normal is rotated into the
-///   inertial frame through the frozen M4 RSW triad (rows R radial,
-///   S along-track, W orbit-normal) and dotted with the sun direction,
-///   clamped at `0.0` from below.
+/// - `BodyFixedLvlh`: delegated to the relocated P4 single home
+///   `power/geometry/incidence.rs::lvlh_incidence` — the LVLH-frame
+///   array normal is rotated into the inertial frame through the frozen
+///   M4 RSW triad (rows R radial, S along-track, W orbit-normal) and
+///   dotted with the sun direction, clamped at `0.0` from below (its
+///   fail-soft contract matches this function's).
 ///
 /// Fail-soft hot-path contract (mirrors `environment/eclipse` and
 /// `GainPattern::gain_dbi` — never panics, never returns NaN): returns
@@ -122,6 +125,27 @@ pub struct PowerFlowInput<'a> {
 /// or angular-momentum norm at most 1e-12; `rsw_basis_from_rv` would
 /// silently return identity there, per the `adcs/guidance/modes.rs`
 /// guard-first idiom).
+///
+/// BIT-IDENTITY of the P4 delegation (the goldens `comms_power_c7`,
+/// `comms_network_power_n4`, `comms_golden_c10` and the P0 guards prove
+/// it): [`lvlh_incidence`] is the verbatim relocation of the previously
+/// inlined `BodyFixedLvlh` branch with identical float operation order.
+/// The only behavioral difference is the degenerate-geometry path — the
+/// old code early-returned the literal `0.0` W before computing the
+/// shadow factor, the new code returns incidence `0.0` and flows through
+/// steps (d)-(e); the final `f64::max(0.0, ...)` at step (e) pins that
+/// product to positive zero, bit-equal to the old literal `0.0`.
+///
+/// The step-(e) clamp exists because a zero incidence (or shadow
+/// fraction) multiplied into an OVERFLOWED leading product would
+/// otherwise yield NaN: `SolarArraySpec` validation only requires
+/// `area_m2` finite and strictly positive, so `irradiance * area_m2`
+/// can overflow to infinity for absurd (but validated) areas, and
+/// `infinity * 0.0` is NaN. `f64::max(0.0, NaN)` is `0.0` (IEEE
+/// maxNum returns the non-NaN operand), enforcing the never-NaN
+/// contract. For every finite product the clamp is a no-op bit-for-bit:
+/// the factors are all non-negative, so a finite product is either
+/// strictly positive (max returns it unchanged) or positive zero.
 pub fn solar_input_w(
     array: &SolarArraySpec,
     sc_pos_i_km: [f64; 3],
@@ -153,22 +177,11 @@ pub fn solar_input_w(
     let incidence = match array.pointing() {
         SolarArrayPointing::SunTracking => 1.0,
         SolarArrayPointing::BodyFixedLvlh { normal_lvlh } => {
+            // Delegated BIT-IDENTICALLY to the P4 incidence single home
+            // (see the doc comment's bit-identity argument; the
+            // degenerate-geometry guards live inside `lvlh_incidence`).
             let r_rel = sub3(sc_pos_i_km, occulting_body_pos_i_km);
-            // Guard degenerate geometry FIRST (the adcs/guidance/modes.rs
-            // idiom): `rsw_basis_from_rv` silently returns identity on
-            // degenerate input, which would fabricate an incidence.
-            if norm3(r_rel) <= 1e-12 || norm3(cross3(r_rel, sc_vel_i_km_s)) <= 1e-12 {
-                return 0.0;
-            }
-            // Rows are R (radial), S (along-track), W (orbit-normal) —
-            // the frozen M4 LVLH triad.
-            let [r_hat, s_hat, w_hat] = rsw_basis_from_rv(r_rel, sc_vel_i_km_s);
-            let normal_i = [
-                normal_lvlh[0] * r_hat[0] + normal_lvlh[1] * s_hat[0] + normal_lvlh[2] * w_hat[0],
-                normal_lvlh[0] * r_hat[1] + normal_lvlh[1] * s_hat[1] + normal_lvlh[2] * w_hat[1],
-                normal_lvlh[0] * r_hat[2] + normal_lvlh[1] * s_hat[2] + normal_lvlh[2] * w_hat[2],
-            ];
-            f64::max(0.0, dot3(normal_i, sun_dir))
+            lvlh_incidence(normal_lvlh, r_rel, sc_vel_i_km_s, sun_dir)
         }
     };
 
@@ -183,7 +196,14 @@ pub fn solar_input_w(
 
     // (e) FROZEN factor order (bit-identical replay): the inverse-square
     // irradiance at the spacecraft-to-sun range, then the array factors.
-    solar_irradiance_w_m2(d) * array.area_m2() * array.cell_efficiency() * incidence * nu
+    // The trailing max is the never-NaN guard (see the doc comment): a
+    // zero incidence/nu against an overflowed leading product would
+    // otherwise yield NaN; for every finite product it is a bit-exact
+    // no-op (all factors are non-negative).
+    f64::max(
+        0.0,
+        solar_irradiance_w_m2(d) * array.area_m2() * array.cell_efficiency() * incidence * nu,
+    )
 }
 
 /// Battery energy change over one step, Wh, for the given net power
@@ -678,6 +698,52 @@ mod tests {
         assert_eq!(
             solar_input_w(&lvlh, pos, [0.0; 3], sun, [0.0; 3], 6378.137),
             0.0
+        );
+    }
+
+    /// (5f) REGRESSION (P4 delegation NaN escape): a VALIDATED spec with
+    /// an absurd-but-finite area (1e306 m^2) makes `irradiance * area`
+    /// overflow to infinity; a zero incidence multiplied into that
+    /// overflowed product is `infinity * 0.0 = NaN` without the step-(e)
+    /// clamp. Both zero-incidence routes must return exactly `0.0` W
+    /// (the never-panics-never-NaN contract):
+    /// - the degenerate-geometry path (spacecraft at the occulting-body
+    ///   center — the pre-P4 code early-returned the literal 0.0 here);
+    /// - the clamped anti-sun path (incidence 0.0 from the max clamp).
+    #[test]
+    fn solar_input_zero_incidence_with_overflowing_area_is_zero_not_nan() {
+        let huge_area_m2 = 1.0e306;
+        let lvlh = lvlh_array(huge_area_m2, 0.5, [1.0, 0.0, 0.0]);
+        let pos = [8192.0, 0.0, 0.0];
+        let vel = [0.0, 7.5, 0.0];
+        let sun = [8192.0 + 134_217_728.0, 0.0, 0.0];
+        let radius = 6378.137;
+
+        // The leading product genuinely overflows for this fixture —
+        // otherwise the regression is vacuous.
+        let d = norm3(sub3(sun, pos));
+        assert!(
+            (solar_irradiance_w_m2(d) * huge_area_m2).is_infinite(),
+            "fixture must overflow irradiance * area to infinity"
+        );
+
+        // Degenerate geometry (spacecraft at the body center): the
+        // relocated path must return exactly 0.0 W, never NaN.
+        let got = solar_input_w(&lvlh, pos, vel, sun, pos, radius);
+        assert_eq!(
+            got.to_bits(),
+            0.0_f64.to_bits(),
+            "degenerate geometry with an overflowing area must be exactly +0.0, got {got}"
+        );
+
+        // Anti-sun clamped incidence (sun radial, normal anti-radial):
+        // exactly 0.0 W, never NaN.
+        let anti = lvlh_array(huge_area_m2, 0.5, [-1.0, 0.0, 0.0]);
+        let got = solar_input_w(&anti, pos, vel, sun, [0.0; 3], radius);
+        assert_eq!(
+            got.to_bits(),
+            0.0_f64.to_bits(),
+            "clamped anti-sun incidence with an overflowing area must be exactly +0.0, got {got}"
         );
     }
 

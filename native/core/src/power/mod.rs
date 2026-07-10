@@ -13,13 +13,14 @@
 //! `native/config` and `native/bindings` only). Fully deterministic —
 //! no RNG anywhere in this domain.
 //!
-//! Submodules per the plan: `electrical/` landed in P1 and `eps/` landed
-//! in P2; still future are `geometry/` (P4), `loads/` (P5),
+//! Submodules per the plan: `electrical/` landed in P1, `eps/` landed
+//! in P2, and `geometry/` landed in P4; still future are `loads/` (P5),
 //! `simulation/` (P6), `degradation/` (P9).
 
 pub mod electrical;
 pub mod energy;
 pub mod eps;
+pub mod geometry;
 
 pub use eps::{
     ChargeSplit, DetOperatingPoint, EpsModel, EpsStepInput, EpsStepResult, EpsTopology,
@@ -29,4 +30,9 @@ pub use eps::{
 pub use energy::{
     PowerFlowInput, SECONDS_PER_HOUR, SOLAR_CONSTANT_W_M2, battery_delta_wh, battery_step_wh,
     solar_input_w, solar_irradiance_w_m2, transmit_gate_allows,
+};
+pub use geometry::{
+    ArrayIllumination, IncidenceGeometry, PanelArraySpec, PanelSpec, PointingSource,
+    ResolvedPointing, SolarSampleGeometry, attitude_incidence, evaluate_array_illumination,
+    lvlh_incidence,
 };
