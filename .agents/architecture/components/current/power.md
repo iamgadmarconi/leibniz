@@ -1194,10 +1194,303 @@ pure configuration.
 - **Per-payload telemetry duty derivation** — payload duty windows are
   explicit `TimeInterval` inputs; no payload activity telemetry channel
   exists to derive them from.
-- **Load channels in the power telemetry SoA** — the P6
-  `analysis/power` `PowerTelemetry` SoA will carry the per-source load
-  channels and the total produced here (forward pointer: P6 march /
-  service consumption; no service consumes `power/loads` yet).
+- ~~**Load channels in the power telemetry SoA**~~ — CLOSED in P6:
+  `PowerTelemetry.load_channels` carries the per-source REQUESTED
+  channels under the frozen P5 names and `load_p_w` the SERVED total;
+  the P6 service composes and consumes `power/loads` — see
+  "Standalone Power Service and Analysis Layer (P6)".
+
+## Standalone Power Service and Analysis Layer (P6)
+
+P6 landed the standalone power simulation — a POST-HOC deterministic
+march over a completed trajectory / `SimulationRun`, per the frozen P0
+architecture decision (never a kernel component): the march + service
+home `native/core/src/power/simulation/` (`mod.rs` + `march.rs` +
+`service.rs`), the analysis layer `native/core/src/analysis/power/`
+(`mod.rs` + `telemetry.rs` + `metrics.rs`), and the run bridge
+`native/core/src/simulation/power.rs`. Every public power item is
+re-exported at both the `native_core::power::simulation` module root
+and the `native_core::power` root; the analysis items at the
+`native_core::analysis::power` root. Fully deterministic (no RNG;
+bit-identical replay locked by `march_determinism_bit_identical` and
+`service_two_identical_runs_bit_identical`). Guarded by the five
+separate-crate integration files
+`native/core/tests/power_analysis_telemetry_p6.rs` /
+`power_analysis_metrics_p6.rs` / `power_simulation_march_p6.rs` /
+`power_simulation_service_p6.rs` / `power_run_adapter_p6.rs` (matrix
+section "Standalone Power Service and Analysis Layer (P6) Native
+Cases").
+
+### `power/simulation/service.rs` — the service boundary
+
+`PowerSimulationService::simulate(request, ctx)` (`ctx` BY VALUE with
+an elided lifetime — the `CommsDataFlowService::simulate` idiom)
+validates, resolves the environment and attitude, composes loads,
+marches the selected fidelity tier, and returns
+`PowerSimulationResponse { telemetry: PowerTelemetry }` — deliberately
+NO summary block: every derived number is an `analysis/power` metric
+BY DESIGN (see the deferred list). `PowerSimulationRequest` fields
+(order scaffold-FROZEN):
+
+- **`state_provider: Arc<dyn StateProvider>`** — the trajectory state
+  source (J2000 km, km/s — the comms solar-precompute seam).
+- **`central_body: String`** — the registry name of the central
+  (occulting) body sitting at the PROVIDER's coordinate origin; the
+  march resolves BOTH it and `"sun"` in `ctx.bodies()`.
+- **`time_span: (f64, f64)`** — ABSOLUTE TDB seconds past J2000 (et).
+  Containment inside the provider's `time_bounds()` is REQUIRED —
+  unlike the comms march — because the `Trajectory` `StateProvider`
+  clamps out-of-span queries SILENTLY (see the deferred list).
+- **`step_s`** — the ZOH grid step in seconds.
+- **`power: Option<PowerSubsystem>` +
+  `spacecraft: Option<Spacecraft>`** — resolved through the SINGLE P3
+  precedence home `mission/power/mod.rs::resolve_power_subsystem`: the
+  EXPLICIT field wins, `Spacecraft::power` is the fallback, and
+  NEITHER present is a loud validation error
+  (`service_precedence_explicit_power_wins_and_spacecraft_fallback`).
+- **`attitude: Option<Arc<dyn AttitudeSource>>`** — attitude ONLY
+  through the shared `analysis/adcs` seam (frozen convention 9;
+  attitude-first, the P4 rule).
+- **`panels: Option<PanelArraySpec>`** — the P4 per-panel body-frame
+  geometry.
+- **`eclipse_model: EclipseModel`** — the P4 selector (cylindrical
+  frozen regression default, conical opt-in; single home
+  `environment/eclipse`).
+- **`loads: Option<Vec<LoadSource>>`** — the P5 sources; `None`
+  defaults to a SINGLE `Base` source at the resolved subsystem's
+  `LoadSpec::base_load_w` (`service_load_channels_and_default_base`).
+
+The request implements `Validatable` with a FROZEN rule order (frozen
+in the `service.rs` module doc; every rejection a `Validation` error
+naming the offending field): span/step numerics and containment, the
+`MAX_POWER_SIM_SAMPLES = 1_000_000` sample cap — a MIRROR of the comms
+data-flow cap, declared as a NEW const because `power/` never imports
+the comms home — subsystem resolution/precedence, and the tier ×
+geometry composition rules (the tier-semantics section below).
+
+### The FROZEN simulate order
+
+`PowerSimulationService::simulate` executes exactly this order:
+
+1. **Grid** — an explicit `MarchGrid` over the span, the sample count
+   through the `math/numerics/grid.rs` `sample_count` single home (the
+   frozen comms ZOH semantics), capped by `MAX_POWER_SIM_SAMPLES`
+   (`service_sample_cap_rejected`).
+2. **Bodies** — ONE registry lookup EACH for the central body and the
+   sun, never per sample; a missing body is a loud error
+   (`service_rejects_missing_bodies`).
+3. **Pointing** — `PointingSource::attitude_first(attitude, analytic)`
+   over the resolved subsystem's `SolarArrayPointing` (the P4 frozen
+   attitude-first rule; no-silent-fallback error semantics).
+4. **Panels** — an explicit `PanelArraySpec` is used as given; `None`
+   synthesizes a DEFAULT SINGLE panel carrying the legacy
+   `SolarArraySpec::area_m2` with a PLACEHOLDER normal, legal ONLY on
+   the analytic paths (which ignore `normal_b`, the P4 rule) and
+   BARRED from the true-attitude path
+   (`service_rejects_true_attitude_without_panels`) — a placeholder
+   normal under a real attitude would be silently wrong geometry.
+5. **Loads** — `LoadTimeline::compose(grid, sources)` (the P5
+   composition; channels + exact total feed the march and telemetry).
+6. **Per-sample geometry** — `evaluate_array_illumination` (the P4
+   single home) plus `solar_irradiance_w_m2` (the P0 inverse-square
+   home) at every grid node.
+7. **Frozen factor orders** — the ENERGY tier recomposes the C7
+   `solar_input_w` factor order `irradiance · area · cell_efficiency ·
+   incidence · nu` strictly left-to-right from the evaluator outputs,
+   BIT-FOR-BIT equal to the legacy C7 path on analytic + cylindrical
+   configs (the P4 recomposition idiom;
+   `service_energy_tier_matches_direct_march_bit_identical`); the
+   ELECTRICAL tier feeds `g_effective = irradiance ·
+   (effective_area_m2 / total_area_m2) · nu` — the AREA-WEIGHTED mean
+   incidence — into `ElectricalMarchInput.g_effective_w_m2` (the
+   per-panel electrical mismatch, see the deferred list).
+8. **Tier march** — `energy_balance_march` / `electrical_march` by
+   EXHAUSTIVE match on `PowerModelFidelity` (no wildcard arm).
+9. **Telemetry assembly** — the SoA channels, the per-source load
+   channels under the frozen P5 names, and the grid-quantized
+   `LoadShedEvent`s.
+10. **Defensive re-validate** — the assembled telemetry passes
+    `PowerTelemetry::validate()` before the response returns
+    (`service_response_telemetry_validates`).
+
+### `power/simulation/march.rs` — the two tier marches
+
+- **`energy_balance_march(EnergyMarchInput) → EnergyMarchOutput`** —
+  the `EnergyBalance` tier: the EXACT bit-frozen C7 `battery_step_wh`
+  recurrence over the grid, locked bit-identically against a manual
+  `battery_step_wh` loop
+  (`energy_march_replay_matches_manual_battery_step_wh_loop_bit_identical`).
+  Input: `battery: &BatterySpec`, `initial_battery_wh`, ZOH
+  `array_p_w` / `load_w` series, `step_s`. Output: the `battery_wh`
+  series plus the derived `soc` (frozen convention 2 —
+  `battery_wh = soc · capacity_wh`). Clamps to
+  `[floor_wh, capacity_wh]` with the frozen assignment form
+  (`energy_march_clamps_at_capacity_and_floor`).
+- **`electrical_march(ElectricalMarchInput) →
+  ElectricalMarchOutput`** — the `Electrical` tier: one
+  `EpsModel::step` (the P2 frozen ten-step solve) per sample on
+  step-START state. Input: the P1/P2 models (`SolarArrayModel`,
+  `BatteryPackModel`, `EpsModel`, `Option<&FlatPlateThermalModel>` +
+  `t_ref_k`), the effective-irradiance and load series,
+  `initial_soc`, `step_s`. Output: the full electrical channel set
+  (`soc`, `battery_v`, `battery_i_a`, `bus_v`, `array_p_w`,
+  `load_p_w`, `shunt_p_w`, `loss_p_w`, `battery_p_w`, `array_temp_k`,
+  `shed`) satisfying the frozen convention-3 balance identity at every
+  step (1e-12 relative,
+  `electrical_march_balance_identity_per_step_and_summed`).
+
+### Tier semantics in the P6 march
+
+- **`EnergyBalance`** — the bit-frozen C7 `battery_step_wh` recurrence
+  and NOTHING else: the tier NEVER sheds (the C7 math has no shed
+  concept — all-false `shed`, empty `shed_events`), the OPTIONAL
+  ELECTRICAL telemetry group stays EMPTY, and a request combining the
+  energy tier with `attitude` or `panels` is REJECTED — the tier IS
+  the frozen analytic C7 path
+  (`service_rejects_energy_tier_with_attitude_or_panels`).
+- **`Electrical`** — the P1/P2 component models built through the P3
+  `from_spec` single homes. The EPS step is evaluated at EVERY sample
+  on step-START state — INCLUDING the final sample, whose reported
+  channels are its step-START solve and whose `soc_next` is DISCARDED
+  (no step follows it; `electrical_march_final_sample_step_evaluated`).
+  The array temperature series uses the FROZEN initial condition —
+  radiative equilibrium at the FIRST sample's absorbed flux — followed
+  by the exact exponential ZOH update per step, or holds a CONSTANT
+  `t_ref_k` when the subsystem carries no `ArrayThermalSpec`
+  (`electrical_march_thermal_series_exact`).
+
+### `analysis/power/telemetry.rs` — the telemetry contract
+
+`PowerTelemetry` is a SoA (field order scaffold-FROZEN): `times_s`,
+`soc`, `battery_v`, `battery_i_a`, `bus_v`, `shunt_p_w`, `array_p_w`,
+`solar_incident_w`, `load_p_w`, `load_channels`, `shadow_fraction`,
+`incidence`, `shed`, `shed_events`. The `shadow_fraction` channel
+carries the P4 evaluator's visible-sun fraction `nu` in [0, 1] (1.0
+fully lit, 0.0 umbra — the convention the metrics eclipse detection is
+written against).
+
+- **The OPTIONAL ELECTRICAL group**: `battery_v` / `battery_i_a` /
+  `bus_v` / `shunt_p_w` follow the empty-Vec-means-absent convention
+  (the `CommsTelemetry` C7 power-group mirror) — present iff ANY of
+  the four is non-empty, and then ALL FOUR must be fully populated; a
+  PARTIAL group rejects naming the short channel
+  (`telemetry_rejects_partial_electrical_group`). The `EnergyBalance`
+  tier leaves all four EMPTY
+  (`telemetry_energy_tier_shape_validates`). `battery_i_a` is the
+  only SIGNED electrical channel (positive = CHARGING, frozen
+  convention 3).
+- **SERVED vs REQUESTED loads**: `load_p_w` is the SERVED total load
+  (0 on shed steps in the Electrical tier) while `load_channels`
+  (`PowerLoadChannel { name, power_w }`) carry the REQUESTED
+  per-source P5 channels under the FROZEN P5 names (`base`, `modes`,
+  `comms:{transmitter}`, `adcs_actuators`, `payload:{name}`) —
+  documented at the contract, never re-derived (analysis never
+  imports the `power/` domain). `validate()` deliberately does NOT
+  cross-check the channel sum against `load_p_w` (they legitimately
+  disagree on shed steps) nor `shed_events` against `shed` — both are
+  producer invariants tested at the march level.
+- **`LoadShedEvent::from_flags(times_s, shed)`** collapses maximal
+  contiguous shed runs into grid-quantized
+  `[start_et_s, end_et_s]` events — the
+  `TransmitGateEvent::from_flags` idiom mirrored VERBATIM (a
+  single-sample run has `start == end`;
+  `load_shed_event_from_flags_oracles`).
+- **`validate()` rules in FROZEN order**: (1) `times_s` non-empty,
+  finite, strictly increasing; (2) required channels (`soc`,
+  `array_p_w`, `solar_incident_w`, `load_p_w`, `shadow_fraction`,
+  `incidence`, `shed`) length-parity plus finiteness, with `soc` /
+  `shadow_fraction` / `incidence` in [0, 1] and the power channels
+  non-negative; (3) the electrical group all-or-nothing; (4) load
+  channels with non-empty UNIQUE names and parallel finite
+  non-negative samples; (5) `shed_events` finite, `start <= end`,
+  inside the sampled span, strictly ordered and disjoint (the
+  mirrored `TransmitGateEvent` rule set of `CommsTelemetry`).
+
+### `analysis/power/metrics.rs` — derived metrics
+
+The FROZEN ZOH energy rule (the module-doc single home): step `i` (for
+`i` in `0..=n-2`) contributes `channel[i] · (times_s[i+1] −
+times_s[i])` watt-seconds; the FINAL sample contributes NOTHING — no
+step follows it (the comms final-sample convention; locked
+bit-identically by `final_sample_contributes_no_energy`); `Wh = Ws /
+3600` through a locally mirrored `SECONDS_PER_HOUR` (never an import
+from `power/`). Metrics deliberately do NOT call
+`PowerTelemetry::validate` — each performs its OWN minimal shape
+guards naming the channel (`metrics_reject_shape_mismatch`).
+
+- **`min_soc`** → `MinSoc { soc, epoch_et_s, sample_index }`; ties
+  resolve to the FIRST occurrence (strict `<` scan in index order).
+- **`dod_margin(telemetry, soc_floor)`** = `min_soc − soc_floor`.
+  `soc_floor` is an EXPLICIT parameter the CALLER derives from
+  `BatterySpec::soc_floor` (the frozen convention-2 single home —
+  never re-derived here); it must be finite, at least 0.0, strictly
+  below 1.0.
+- **`per_orbit_energy_balance(telemetry, orbit_period_s)`** — the
+  orbit period is an EXPLICIT parameter; each step is assigned by its
+  step-START time (`floor((t_i − t_0) / period)`, plain floor, no
+  snapping); `array_wh` / `load_wh` / `net_wh` per orbit window with
+  NOMINAL window bounds `t_0 + k · period`; a trailing PARTIAL orbit
+  is included with its actual step coverage.
+- **`worst_eclipse`** → `Option<EclipseStats>`: an eclipse sample has
+  `shadow_fraction` strictly below 1.0; maximal runs collapse with
+  grid-quantized durations (`times_s[last] − times_s[first]`); the
+  worst run is the LONGEST, ties resolving to the EARLIEST;
+  `worst_depth = 1 − min nu` over the run; `Ok(None)` on an
+  eclipse-free span.
+- **`per_source_energy_shares`** — per-channel Wh in declaration
+  order plus `fraction = energy / total`; a ZERO total gives ZERO
+  fractions (never NaN).
+- **`battery_throughput_fec`** — `FEC = Σ |Δsoc| / 2` summed plain
+  left-to-right (the P9 FEC precursor; exact on the sawtooth oracle).
+
+### The P6 layering freeze
+
+`analysis/power` imports NOTHING from the `power/` domain — the mirror
+of the comms-analysis rule, enforced by the comment/string-stripped
+source scan `analysis_power_layering_source_audit`
+(`power_analysis_telemetry_p6.rs`); the constants and names it needs
+(`SECONDS_PER_HOUR`, the frozen P5 channel names) are mirrored
+locally, never imported. On the domain side, `power/simulation`
+reaches `Context` / `Validatable` / `Validated` ONLY through the
+`crate::analysis` root re-exports (the P1 error-type seam extended in
+the P6 scaffold — same items, a re-export, never a second home;
+`crate::runtime` stays outside the frozen convention-7 allow-list).
+
+### The run bridge (`simulation/power.rs`)
+
+`SimulationRunPowerAdapter<'run>` mirrors `SimulationRunCommsAdapter`
+(`simulation/comms.rs`) and lives OUTSIDE the `power/` layering audit
+tree (it may import `dynamics` / `runtime` / `simulation` freely;
+attitude still flows ONLY through the `analysis/adcs` seam).
+`SimulationRun::power_analysis()` borrows the run through it
+(`power_analysis_method_borrows`).
+
+- **`spacecraft_run` / `trajectory`** — id lookups failing LOUDLY: a
+  missing spacecraft id and a missing trajectory component (the error
+  says to attach one) are validation errors, mirroring the comms
+  adapter.
+- **`state_provider_arc`** — the canonical trajectory cloned ONCE
+  into an owned `Arc<dyn StateProvider>` (the
+  materialize-at-the-request-boundary compromise of the comms
+  adapter's owned trajectory fields).
+- **`central_body`** — `let`-`else` on `FrameOrigin::CentralBody`
+  (the exact comms power-precompute guard, single-homed in
+  `trajectory_central_body`): the occulting body sits at the
+  trajectory frame origin, so any other origin is a loud rejection
+  (`adapter_non_central_body_origin_is_loud`).
+- **`with_run_state(id, request)`** — fills `state_provider` +
+  `central_body` on the request from the run
+  (`with_run_state_fills_request_fields`).
+- **`attitude_source(id, epoch_et_s)` /
+  `attitude_samples_to_source`** — the ALL-OR-NOTHING rule: every
+  sample carrying attitude builds a `TelemetryAttitudeSource`
+  (bit-exact at node epochs), every sample without attitude returns
+  `Ok(None)` (the analytic-pointing fallback applies downstream —
+  translational-only lanes), and MIXED presence or a
+  times/attitudes length mismatch is a loud validation error — an
+  inconsistent run must not silently drop attitude (the
+  no-silent-fallback rule). `epoch_et_s` is an EXPLICIT caller
+  parameter (see the deferred list).
 
 ## FROZEN Conventions
 
@@ -1295,7 +1588,7 @@ it), load composition, and march infrastructure.
 | P3 | Spec surface + tier plumbing — **COMPLETE** | `mission/power/` directory-module extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs + `ElectricalPowerSpec`, `initial_soc` (closed the start-full deferral), `PowerModelFidelity` selector; the comms service consumes `Spacecraft.power` with request-field precedence (closed that deferral) — see "Current State After P3" |
 | P4 | Geometry: panels, attitude incidence, conical eclipse — **COMPLETE** | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }` + `PanelArraySpec`; the CLOSED `PointingSource` enum — `TrueAttitude` (`AttitudeSource`) / analytic fallbacks — with the frozen attitude-first rule and no-silent-fallback error semantics; the frozen-convention-9 incidence single home (`lvlh_incidence` relocated bit-identically out of `power/energy.rs`); the per-sample `evaluate_array_illumination` evaluator; eclipse model selector (cylindrical frozen default, conical via `environment/eclipse`) — see "Geometry: Panels, Attitude Incidence, Conical Eclipse (P4)" |
 | P5 | Load timeline composition — **COMPLETE** | `power/loads/`: `LoadTimeline` — per-source named channels + exact left-to-right total on an explicit `MarchGrid`; `Base`, `ModeScheduleSpec`, `CommsTransmit` (schedule or `CommsTelemetry`-derived energy intervals), `AdcsActuators` (wheel `\|τ·ω\|/η + idle` with momentum-derived ω + MTQ `(m/k)²·R` from the explicit `MtqDipoleSeries`), `PayloadDuty` (`from_payload` params-present rule); new optional electrical params on `ReactionWheelSpec` / `MagnetorquerSpec` / `PayloadSpec` (back-compat); grid trio relocated to `math/numerics/grid.rs` — see "Load Timeline Composition (P5)" |
-| P6 | Standalone power service + analysis | `power/simulation/`: `PowerSimulationService` over a trajectory / `SimulationRun` adapter; `analysis/power/`: `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, eclipse depth, energy shares, throughput) |
+| P6 | Standalone power service + analysis — **COMPLETE** | `power/simulation/` (`march.rs` + `service.rs`): the two-tier ZOH march — `energy_balance_march` (the bit-frozen C7 `battery_step_wh` recurrence) / `electrical_march` (per-sample P2 EPS solve, frozen thermal initial condition) — and `PowerSimulationService` with the FROZEN simulate order over a trajectory `StateProvider` (`resolve_power_subsystem` precedence, attitude-first pointing, P4 geometry, P5 loads, `MAX_POWER_SIM_SAMPLES`); `analysis/power/` (`telemetry.rs` + `metrics.rs`): `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, worst eclipse, energy shares, FEC throughput); the run bridge `SimulationRunPowerAdapter` (`simulation/power.rs`) + `SimulationRun::power_analysis()` — see "Standalone Power Service and Analysis Layer (P6)" |
 | P7 | Coupled comms gate upgrade | Trait `TransmitPowerModel` in `power/`; `EnergyBalanceModel` (bit-identical, goldens prove) and `ElectricalModel` impls; comms flow consumes the trait; the P0 re-export shim is DELETED; optional electrical telemetry channels; N4 hook same treatment or documented deferral |
 | P8 | Transport + python surface | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI subcommand); bindings + `PowerAnalyzer` python facade with numpy channels; python example |
 | P9 | Mission-life degradation | `power/degradation/`: array annual-loss / BOL–EOL factor on the current axis; battery calendar fade + full-equivalent-cycle fade; all parameters optional (absent = zero degradation, bit-identical to P6) |
@@ -1337,11 +1630,37 @@ Still-open C7 deferrals and the milestones that close them:
 - ~~no attitude-driven incidence (analytic `SunTracking` /
   `BodyFixedLvlh` only)~~ — CLOSED in P4 at the geometry level:
   `PointingSource::TrueAttitude` + the frozen-convention-9
-  `attitude_incidence` single home. SERVICE consumption arrives with
-  the P6 march — the comms march still runs the legacy analytic
-  `SolarArraySpec` path today
+  `attitude_incidence` single home. SERVICE consumption LANDED with
+  the P6 march (`PowerSimulationService`, Electrical tier) — the
+  comms march still runs the legacy analytic `SolarArraySpec` path
+  until P7
 - power gating is ground-downlink-only in the comms v1 march (relay-fed
   and uplink gating rejected)
+
+P6 scope boundaries and gotchas (explicit):
+
+- **Per-panel electrical mismatch** — the Electrical tier maps a
+  multi-panel array onto ONE IV circuit through the AREA-WEIGHTED
+  mean incidence (`g_effective = irradiance · effective_area_m2 /
+  total_area_m2 · nu`); per-string IV solves for panels at different
+  incidences are out of scope.
+- **No summary block on `PowerSimulationResponse`** — the response
+  carries telemetry only; every derived number is an
+  `analysis/power` metric BY DESIGN (the analysis layer never
+  imports `power/`, and the service never precomputes analysis).
+- **Span containment is REQUIRED** — unlike the comms march, the P6
+  request rejects a `time_span` not contained in the provider's
+  `time_bounds()`, because the `Trajectory` `StateProvider` clamps
+  out-of-span queries SILENTLY: an uncontained span would march on
+  silently frozen endpoint states instead of failing loudly.
+- **The run-adapter epoch is an explicit caller parameter** — the
+  run time grid is epoch-RELATIVE and the scenario epoch is not
+  stored on `SimulationRun`, so `attitude_source` /
+  `attitude_samples_to_source` take `epoch_et_s` explicitly; callers
+  anchor the absolute TDB axis themselves.
+- **Transport / python surface is P8** — no config operation, CLI
+  subcommand, or python facade exists for the standalone power
+  simulation yet.
 
 ## Cross-References
 
@@ -1396,14 +1715,21 @@ Still-open C7 deferrals and the milestones that close them:
   `native/core/tests/power_loads_comms_payload_p5.rs`,
   `native/core/tests/power_loads_adcs_p5.rs`,
   `native/core/tests/power_loads_integration_p5.rs`
+- P6 service + analysis guards:
+  `native/core/tests/power_analysis_telemetry_p6.rs`,
+  `native/core/tests/power_analysis_metrics_p6.rs`,
+  `native/core/tests/power_simulation_march_p6.rs`,
+  `native/core/tests/power_simulation_service_p6.rs`,
+  `native/core/tests/power_run_adapter_p6.rs`
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
   Models (P1) Native Cases", "EPS Topology and Bus Solve (P2)
   Native Cases", "Spec Surface and Tier Plumbing (P3) Native
   Cases", "Power Geometry: Panels, Attitude Incidence, Conical
-  Eclipse (P4) Native Cases", and "Power Load Timeline Composition
-  (P5) Native Cases"
+  Eclipse (P4) Native Cases", "Power Load Timeline Composition
+  (P5) Native Cases", and "Standalone Power Service and Analysis
+  Layer (P6) Native Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`

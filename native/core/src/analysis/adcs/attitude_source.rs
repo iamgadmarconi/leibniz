@@ -40,8 +40,11 @@ const UNIT_QUAT_TOL: f64 = 1.0e-9;
 /// Same value and rationale as the `pub(crate)`
 /// `TRAJECTORY_CONTAINMENT_TOL_S` in `comms/link/service.rs`; re-declared
 /// here because `analysis` must never import `comms` (layering:
-/// comms depends on analysis, never the reverse).
-const ATTITUDE_CONTAINMENT_TOL_S: f64 = 1.0e-6;
+/// comms depends on analysis, never the reverse). Public so validation
+/// boundaries that pre-check a march grid against an [`AttitudeSource`]
+/// (e.g. the P6 power simulation service) share the single tolerance
+/// home instead of re-declaring it.
+pub const ATTITUDE_CONTAINMENT_TOL_S: f64 = 1.0e-6;
 
 /// Post-hoc attitude sampling seam: the body-to-inertial attitude of the
 /// spacecraft as a function of absolute epoch.

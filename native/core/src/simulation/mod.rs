@@ -16,10 +16,12 @@ pub mod adcs;
 pub mod comms;
 pub mod kernel;
 pub mod lane_dynamics;
+pub mod power;
 pub mod rpo;
 pub mod trajectory;
 pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig};
 pub use comms::SimulationRunCommsAdapter;
+pub use power::SimulationRunPowerAdapter;
 pub use kernel::{
     ActuatorCommandSample, ClockPlan, ComponentCadence, ComponentContract, ComponentKind,
     ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,

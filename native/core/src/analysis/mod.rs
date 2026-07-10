@@ -2,6 +2,7 @@ pub mod access;
 pub mod adcs;
 pub mod comms;
 pub mod coverage;
+pub mod power;
 
 /// Same rationale as the error re-export above: the frozen P0 layering
 /// audit (`power_domain_p0::p0_power_layering_source_audit`) forbids the
@@ -18,6 +19,20 @@ pub use comms::CommsTelemetry;
 /// ONE crate-wide error type. It is a re-export of the same items, never a
 /// second home.
 pub use crate::runtime::errors::{LeibnizError, LeibnizResult};
+/// Same rationale as the error re-export above: the frozen P0 layering
+/// audit (`power_domain_p0::p0_power_layering_source_audit`) restricts
+/// `power/` code to the crate roots `power`, `mission`, `environment`,
+/// `math`, `analysis`, `self` — excluding `crate::runtime`. This
+/// re-export gives `power/simulation` (P6) a legal path to the ONE
+/// crate-wide execution context. It is a re-export of the same item,
+/// never a second home.
+pub use crate::runtime::context::Context;
+/// Same rationale as the error re-export above: the frozen P0 layering
+/// audit forbids `crate::runtime` inside `power/`, so the crate-wide
+/// validation contract is re-exported at the `analysis` root to give
+/// `power/simulation` (P6) a legal import path. It is a re-export of
+/// the same items, never a second home.
+pub use crate::runtime::validation::{Validatable, Validated};
 /// Deprecated location: the crate-wide telemetry facility lives in
 /// [`crate::runtime::observability`]. This re-export keeps the historical
 /// `analysis::observability` path compiling for external consumers
