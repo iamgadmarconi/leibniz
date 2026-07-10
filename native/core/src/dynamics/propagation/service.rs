@@ -5548,10 +5548,12 @@ mod armed_tick_event_k4_tests {
             .expect("final burn state should exist");
         assert!(final_state.iter().all(|value| value.is_finite()));
 
-        let error = run(64).expect_err(
-            "a 200 s burn at max_step=1 s must not silently coarsen under the 64-row dense cap",
-        );
-        assert!(error.to_string().contains("max_steps"));
+        match run(64) {
+            Ok(_) => panic!(
+                "a 200 s burn at max_step=1 s must not silently coarsen under the 64-row dense cap"
+            ),
+            Err(error) => assert!(error.to_string().contains("max_steps")),
+        }
     }
 
     #[test]
