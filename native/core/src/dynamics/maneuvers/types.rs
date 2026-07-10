@@ -890,11 +890,12 @@ impl ManeuverPlan {
     /// — see [`crate::dynamics::propagation::time_axis::is_absolute_axis_time`].
     ///
     /// Part of the FROZEN input time-axis normalization
-    /// (`dynamics/propagation/time_axis.rs`): when `t_eval` was absolute,
-    /// only co-absolute plan times rebase with it. `span_s` is the
-    /// epoch-relative grid span, used to detect and REJECT payload times
-    /// that are ambiguous under the magnitude heuristic (a time within one
-    /// span of both axis origins — see
+    /// (`dynamics/propagation/time_axis.rs`): every request with a non-zero
+    /// epoch anchor selectively rebases absolute plan times, independently
+    /// of whether `t_eval` arrived on the absolute or relative axis. `span_s`
+    /// is the epoch-relative grid span, used to detect and REJECT payload
+    /// times that are ambiguous under the magnitude heuristic (a time within
+    /// one span of both axis origins — see
     /// [`crate::dynamics::propagation::time_axis::is_ambiguous_axis_time`])
     /// instead of silently misclassifying them. A selective shift preserves
     /// command ordering for realistic inputs, so a validated plan stays

@@ -651,7 +651,12 @@ class PlanningResult:
 
 
 class Planner:
-    """Maneuver planner for a spacecraft using explicit context and typed state."""
+    """Maneuver planner for a spacecraft using explicit context and typed state.
+
+    Commands added before objectives are treated as executable prior commands.
+    :meth:`solve` returns one complete plan from the supplied state: prior
+    commands first, followed by commands generated for the objectives.
+    """
 
     def __init__(self) -> None:
         self._commands: list[_native.PyManeuverCommand] = []
@@ -816,6 +821,16 @@ class Planner:
         ctx: Context,
         strategy: str = "auto",
     ) -> PlanningResult:
+        """Solve the objectives and return a complete executable plan.
+
+        Any commands already on this planner are replayed before objective
+        design and remain at the front of both the returned plan and report
+        steps. Executing ``result.plan`` therefore starts from ``state``; callers
+        must not execute the prior commands separately. Burn-count and total
+        delta-v caps apply to the complete plan. Objective timing constraints
+        and primer refinement apply only to the generated suffix; supplied
+        commands keep their explicit triggers and remain fixed.
+        """
         if not self._objectives:
             raise ValidationError("No objectives to solve. Call add_objective() first.")
         if scenario.dynamics is None:

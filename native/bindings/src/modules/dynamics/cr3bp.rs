@@ -1013,7 +1013,7 @@ mod tests {
                 dt: 1.0e-2,
                 method: "adaptive".to_string(),
                 order: 8,
-                propagation_steps: 200,
+                propagation_steps: 1_000,
             };
 
             let binding_result = generate_cr3bp_manifold(
@@ -1154,7 +1154,7 @@ mod tests {
                 dt: 1.0e-2,
                 method: "adaptive".to_string(),
                 order: 8,
-                propagation_steps: 200,
+                propagation_steps: 1_000,
             };
 
             let binding_result = generate_cr3bp_manifold(

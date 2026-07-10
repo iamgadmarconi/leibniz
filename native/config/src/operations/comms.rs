@@ -72,7 +72,7 @@ use crate::{
     error::{CliError, deserialize_spec},
     operations::analysis::{
         GroundedEndpoint, LoweredAccessConstraint, absolute_trajectory_span,
-        access_config_into_core, check_grounded_endpoint_grazing, lower_access_constraint,
+        access_config_into_core, check_grounded_endpoint_blocker, lower_access_constraint,
         resolve_lowered_constraint_into_core, run_lowered_simulation_trajectory,
     },
     registry::{Backend, OperationOutput, OutputProjection},
@@ -690,18 +690,14 @@ mod tests {
         validate("comms-contacts", spec).expect("distinct station ids must validate");
     }
 
-    /// GRAZING GUARD (comms surface): a zero-altitude station paired with
-    /// an occlusion of its own parent body sits exactly ON the blocking
-    /// sphere; the search would silently return empty or noise-fragmented
-    /// contact windows, so the context-bearing runtime guard rejects the
-    /// pairing. The canonical example only clears the knife edge because
-    /// dss-14 sits at 1.002 km.
+    /// A zero-altitude station may touch its own body's blocking sphere, while
+    /// a positive skimming altitude may not strictly contain the station.
     #[test]
-    fn validate_rejects_grazing_station_occluder() {
+    fn validate_allows_surface_station_occluder_but_rejects_inside_skimming_sphere() {
         let mut spec = contacts_example_spec();
         spec["ground_terminals"][0]["station"]["alt_km"] = json!(0.0);
         validate("comms-contacts", spec.clone())
-            .expect("static validation has no catalog context for the grazing guard");
+            .expect("static validation has no catalog context for blocker validation");
         let dto: CommsContactsDto =
             serde_json::from_value(spec).expect("contact spec should deserialize");
         let terminals: Vec<GroundTerminalSpec> = dto
@@ -725,18 +721,31 @@ mod tests {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let err = check_terminal_grazing(&terminals, &constraints, &ctx)
-            .expect_err("zero-altitude station + same-body occluder must be rejected");
+        check_terminal_blockers(&terminals, &constraints, &ctx)
+            .expect("zero-altitude station may touch its same-body occluder");
+
+        let inside_constraint = lower_access_constraint(
+            serde_json::from_value(json!({
+                "type": "occlusion",
+                "bodies": ["earth"],
+                "skimming_altitude_km": 0.5
+            }))
+            .expect("inside-sphere fixture should deserialize"),
+            "/spec/extra_constraints/0",
+        )
+        .expect("inside-sphere fixture should lower");
+        let err = check_terminal_blockers(&terminals, &[inside_constraint], &ctx)
+            .expect_err("station inside a skimming sphere must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/extra_constraints/0"));
         assert!(
             err.message.contains("blocking"),
-            "message must explain the blocking-sphere degeneracy, got: {}",
+            "message must explain the blocking sphere, got: {}",
             err.message
         );
         assert!(
             err.message.contains("dss-14"),
-            "message must name the grazing station, got: {}",
+            "message must name the contained station, got: {}",
             err.message
         );
 

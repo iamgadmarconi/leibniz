@@ -5,11 +5,16 @@
 //!
 //! Callers may request the output grid (`t_eval`) on either axis:
 //!
-//! * epoch-RELATIVE seconds (`[0, .., span]`) — passed through unchanged;
+//! * epoch-RELATIVE seconds (`[0, .., span]`) — the grid passes through;
 //! * ABSOLUTE `et` seconds (`[epoch, .., epoch + span]`) — rebased onto the
-//!   relative axis by subtracting the epoch at the request boundary, together
-//!   with every other time-carrying input riding the same axis (maneuver-plan
-//!   burn epochs and event windows, ZOH attitude command tick times).
+//!   relative axis by subtracting the epoch at the request boundary.
+//!
+//! On either grid axis, a propagation request with a non-zero scenario epoch
+//! also normalizes its time-carrying payloads onto the relative runtime axis:
+//! maneuver-plan burn epochs and event windows, plus ZOH attitude-command
+//! tick times. This is required because objective planning returns
+//! absolute-ET burn triggers, while propagation intentionally accepts an
+//! epoch-relative output grid.
 //!
 //! Detection is EXACT, not a heuristic: request validation pins the initial
 //! state AT the scenario epoch (`scenario epoch_et must match spacecraft
@@ -20,12 +25,13 @@
 //! state-at-epoch invariant). When the epoch is 0.0 the two axes coincide and
 //! the shift is the identity, so `None` is returned to skip the no-op.
 //!
-//! Payload times (maneuver epochs, ADCS guidance starts, ZOH ticks) are
-//! rebased SELECTIVELY: only values that themselves ride the absolute axis
-//! (`|t - epoch| < |t|`) shift. Relative-axis payloads (the common
-//! Python/CLI form: burns at `t=30 s`, modes at `t=0/100 s`) pass through so
-//! they still fire on the rebased clock when callers mix an absolute
-//! `time_span` with relative component schedules.
+//! Propagation-request payload times (maneuver epochs/event windows and ZOH
+//! ticks) are rebased SELECTIVELY: only values that themselves ride the
+//! absolute axis (`|t - epoch| < |t|`) shift. Relative-axis payloads (the
+//! common Python/CLI form: burns at `t=30 s`, ticks at `t=0/100 s`) pass
+//! through. The payload rule is independent of the grid rule, so both useful
+//! mixed forms work: an absolute `time_span` with relative schedules and a
+//! relative `time_span` with an absolute-ET planner result.
 //!
 //! The magnitude heuristic is GUARDED, not blindly trusted: it cannot
 //! distinguish the two axes when a payload time lies within one grid span of
@@ -74,14 +80,14 @@ pub(crate) fn rebase_times_in_place(times: &mut [f64], shift_s: f64) {
 }
 
 /// Whether a single clock-carrying payload time rides the ABSOLUTE `et` axis
-/// for a pending rebase of `shift_s` (the non-zero scenario epoch).
+/// anchored by `shift_s` (the non-zero scenario epoch).
 ///
 /// Absolute-axis times are dominated by the epoch (`epoch + offset`);
 /// subtracting `shift_s` therefore shrinks their magnitude. Relative-axis
-/// times are O(mission span) and fail that test, so they must NOT be shifted
-/// when `t_eval` alone was absolute — otherwise a burn at relative `t=30 s`
-/// becomes `30 - epoch` and never fires on the rebased clock, and an ADCS
-/// mode switch at relative `t=100 s` collapses onto the always-active branch.
+/// times are O(mission span) and fail that test, so they must NOT be shifted:
+/// otherwise a burn at relative `t=30 s` becomes `30 - epoch` and never fires
+/// on the runtime clock, and an ADCS mode switch at relative `t=100 s`
+/// collapses onto the always-active branch.
 ///
 /// Requires `shift_s != 0.0` (the absolute/relative axes coincide at zero and
 /// [`absolute_axis_shift_s`] already skips that case).
@@ -111,7 +117,10 @@ pub(crate) fn rebase_time_if_absolute(time: f64, shift_s: f64) -> f64 {
 /// `t = 50000` closer to the epoch than to zero, so the heuristic would
 /// rebase it to `50000 - 86400 = -36400` and it would never fire.
 pub(crate) fn is_ambiguous_axis_time(time: f64, shift_s: f64, span_s: f64) -> bool {
-    time.abs() <= span_s && (time - shift_s).abs() <= span_s
+    // Zero carries its own provenance as the relative origin. The absolute
+    // origin `shift_s` can still be a legitimate relative time when the span
+    // reaches it, so that value remains ambiguous.
+    time != 0.0 && time.abs() <= span_s && (time - shift_s).abs() <= span_s
 }
 
 /// Rebase `time` onto the relative axis if it rides the absolute axis;
@@ -128,11 +137,11 @@ pub(crate) fn rebase_time_checked(
     if is_ambiguous_axis_time(time, shift_s, span_s) {
         return Err(crate::runtime::errors::LeibnizError::validation(format!(
             "time-axis normalization: {what} {time} s is ambiguous — the \
-             absolute t_eval grid is rebased by the scenario epoch {shift_s} \
-             s, but this time lies within one grid span ({span_s} s) of both \
-             the relative origin 0 and the epoch; author payload times on \
-             ONE axis (epoch-relative seconds recommended) or separate the \
-             epoch from the mission span"
+             request is anchored at scenario epoch {shift_s} s, but this time \
+             lies within one grid span ({span_s} s) of both the relative \
+             origin 0 and the epoch; author payload times on ONE axis \
+             (epoch-relative seconds recommended) or separate the epoch from \
+             the mission span"
         )));
     }
     Ok(rebase_time_if_absolute(time, shift_s))
@@ -215,6 +224,19 @@ mod tests {
         assert_eq!(rebase_time_if_absolute(60.0, neg), 60.0);
     }
 
+    #[test]
+    fn exact_relative_origin_is_unambiguous_when_the_span_reaches_both() {
+        let epoch = 10.0;
+        let span = 10.0;
+
+        assert!(!is_ambiguous_axis_time(0.0, epoch, span));
+        assert!(is_ambiguous_axis_time(epoch, epoch, span));
+        assert_eq!(
+            rebase_time_checked(0.0, epoch, span, "zoh schedule tick").unwrap(),
+            0.0
+        );
+    }
+
     /// AMBIGUOUS: the epoch magnitude is comparable to the mission span, so
     /// a payload time can sit within one span of both axis origins at once.
     /// A scenario anchored one day after J2000 with a day-long span is the
@@ -226,7 +248,7 @@ mod tests {
         let epoch = 86_400.0;
         let span = 86_400.0;
         assert!(is_ambiguous_axis_time(50_000.0, epoch, span));
-        assert!(is_ambiguous_axis_time(0.0, epoch, span));
+        assert!(!is_ambiguous_axis_time(0.0, epoch, span));
         assert!(is_ambiguous_axis_time(epoch, epoch, span));
     }
 

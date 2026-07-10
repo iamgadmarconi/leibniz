@@ -1,11 +1,14 @@
 use super::types::{
     ManeuverObjective, ObjectiveConstraints, ObjectiveTreeBudget, PreparedPlanningContext,
-    SolverStrategy,
+    SolverStrategy, StepResult,
 };
 use crate::{
     dynamics::maneuvers::types::ManeuverPlan,
     mission::{
-        objectives::{PlanningService, service::ObjectivePlanner, types::PlanningResult},
+        objectives::{
+            PlanningService, planner::validate_complete_plan_limits, service::ObjectivePlanner,
+            types::PlanningResult,
+        },
         recipes::types::RecipeInfo,
         scenario::ScenarioSpec,
         spacecraft::{Spacecraft, SpacecraftState},
@@ -93,7 +96,15 @@ impl PlanningRequest {
 
     pub(crate) fn plan(&self) -> LeibnizResult<PlanningResult> {
         let context = self.execution_context()?;
-        ObjectivePlanner::new().plan(&self.objective, &self.constraints, self.strategy, &context)
+        let result = ObjectivePlanner::new().plan(
+            &self.objective,
+            &self.constraints,
+            self.strategy,
+            &context,
+        )?;
+        let result = prepend_prior_plan(result, &self.prior_plan, &context)?;
+        validate_complete_plan_limits(&result.plan, &self.constraints)?;
+        Ok(result)
     }
 
     pub(crate) fn list_available_recipes(&self) -> LeibnizResult<Vec<RecipeInfo>> {
@@ -110,6 +121,35 @@ impl PlanningRequest {
             &self.prior_plan,
         )
     }
+}
+
+fn prepend_prior_plan(
+    mut result: PlanningResult,
+    prior_plan: &ManeuverPlan,
+    post_prior_context: &PreparedPlanningContext,
+) -> LeibnizResult<PlanningResult> {
+    if prior_plan.is_empty() {
+        return Ok(result);
+    }
+
+    let commands = prior_plan
+        .commands()
+        .iter()
+        .cloned()
+        .chain(result.plan.commands().iter().cloned())
+        .collect();
+    result.plan = ManeuverPlan::new(commands)?.into_inner();
+    result.report.steps_completed.insert(
+        0,
+        StepResult::from_plan(
+            "Supplied maneuver commands",
+            prior_plan.clone(),
+            post_prior_context.state,
+            post_prior_context.epoch,
+            None,
+        ),
+    );
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -394,8 +434,12 @@ mod tests {
     }
 
     fn state() -> SpacecraftState {
+        state_at_epoch(0.0)
+    }
+
+    fn state_at_epoch(epoch_et: f64) -> SpacecraftState {
         SpacecraftState::from_state_vector(
-            TimeTag::EphemerisTime(0.0),
+            TimeTag::EphemerisTime(epoch_et),
             FrameSpec::physical("J2000"),
             crate::runtime::state_layout::StateLayout::Translational6,
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
@@ -416,10 +460,14 @@ mod tests {
     }
 
     fn two_body_scenario() -> crate::runtime::validation::Validated<ScenarioSpec> {
+        two_body_scenario_at(0.0)
+    }
+
+    fn two_body_scenario_at(epoch_et: f64) -> crate::runtime::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody,
             "J2000",
-            Some(0.0),
+            Some(epoch_et),
             Some(BodyRegistryKey::new("earth").expect("body id should build")),
             vec![BodyRegistryKey::new("earth").expect("body id should build")],
             vec![],
@@ -617,6 +665,144 @@ mod tests {
         assert_eq!(request.context.state, [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]);
         assert_epoch_close(execution_context.epoch, expected_epoch);
         assert_state_close(execution_context.state, expected_state);
+    }
+
+    #[test]
+    fn planning_request_execution_context_keeps_nonzero_epoch_absolute() {
+        let scenario_epoch = 8.0e8;
+        let burn_epoch = scenario_epoch + 10.0;
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(burn_epoch, [0.0, 0.1, 0.0]),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            two_body_scenario_at(scenario_epoch),
+            spacecraft(),
+            state_at_epoch(scenario_epoch),
+            prior_plan,
+            context(),
+        )
+        .expect("anchored planning request should build");
+
+        let execution_context = request
+            .execution_context()
+            .expect("anchored prior-plan execution should materialize");
+
+        assert_epoch_close(execution_context.epoch, burn_epoch);
+    }
+
+    #[test]
+    fn planning_request_returns_prior_commands_before_generated_commands() {
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan.clone(),
+            context(),
+        )
+        .expect("prior-plan-aware request should build");
+
+        let result = request
+            .plan()
+            .expect("objective planning should return a complete plan");
+        let reported_commands = result
+            .report
+            .steps_completed
+            .iter()
+            .flat_map(|step| step.plan.commands().iter())
+            .collect::<Vec<_>>();
+
+        assert_eq!(result.report.steps_completed[0].plan, prior_plan);
+        assert_eq!(
+            result.plan.commands().first(),
+            prior_plan.commands().first()
+        );
+        assert_eq!(
+            result.plan.commands(),
+            reported_commands.into_iter().cloned().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn planning_request_applies_max_burns_to_complete_plan() {
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(10.0, [0.0, 0.01, 0.0]),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints {
+                max_burns: Some(1),
+                ..ObjectiveConstraints::default()
+            },
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            context(),
+        )
+        .expect("prior-plan-aware request should build");
+
+        let error = request
+            .plan()
+            .expect_err("the complete two-command plan must exceed max_burns=1");
+
+        assert!(error.to_string().contains("exceeding max_burns 1"));
+    }
+
+    #[test]
+    fn planning_request_applies_max_delta_v_to_complete_plan() {
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(10.0, [0.01, 0.0, 0.0]),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints {
+                max_total_dv_km_s: Some(0.012),
+                ..ObjectiveConstraints::default()
+            },
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            context(),
+        )
+        .expect("prior-plan-aware request should build");
+
+        let error = request
+            .plan()
+            .expect_err("the complete plan must exceed the total delta-v constraint");
+
+        assert!(
+            error
+                .to_string()
+                .contains("exceeds max_total_dv_km_s 0.012")
+        );
     }
 
     #[test]

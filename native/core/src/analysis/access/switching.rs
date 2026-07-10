@@ -7,7 +7,11 @@
 //! fallible caller-supplied characterization step.
 
 use crate::{
-    analysis::{access::ValidatedAccessConfig, budget::SampleGrid, interval::EphemerisInterval},
+    analysis::{
+        access::ValidatedAccessConfig,
+        budget::SampleGrid,
+        interval::{EphemerisInterval, coalesce_connected_intervals},
+    },
     math::numerics::rootfinding,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -181,8 +185,10 @@ pub(crate) fn find_switching_windows<T>(
         intervals.push(EphemerisInterval::new(start, grid.end_s())?);
     }
 
-    intervals.sort_by(|left, right| left.start_epoch_et().total_cmp(&right.start_epoch_et()));
-    intervals.into_iter().map(&mut characterize).collect()
+    coalesce_connected_intervals(&intervals)
+        .into_iter()
+        .map(&mut characterize)
+        .collect()
 }
 
 fn checked_eval(
@@ -259,6 +265,28 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert!((windows[0].start_epoch_et() - 38.9).abs() < 0.01);
         assert!((windows[0].end_epoch_et() - 39.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn coalesces_touching_switching_intervals_before_characterization() {
+        let grid = SampleGrid::new((0.0, 20.0), 10.0).unwrap();
+        let config = AccessConfig::default().validate().unwrap();
+        let mut characterization_count = 0;
+
+        let windows = find_switching_windows(
+            grid,
+            &config,
+            |point| Ok(-(point.epoch_et() - 10.0).powi(2)),
+            |interval| {
+                characterization_count += 1;
+                Ok(interval)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(characterization_count, 1);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0], EphemerisInterval::new(0.0, 20.0).unwrap());
     }
 
     #[test]

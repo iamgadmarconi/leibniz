@@ -114,28 +114,18 @@ pub(crate) fn generate_manifold(
         target_jacobi: request.target_jacobi,
     })?;
     let fractions = sample_fractions(grid_plan, request.step)?;
-    let mut orbit_times = Vec::new();
-    orbit_times
-        .try_reserve_exact(fractions.len())
-        .map_err(|error| {
-            LeibnizError::runtime(format!(
-                "failed to reserve {} validated CR3BP variational samples: {error}",
-                fractions.len()
-            ))
-        })?;
-    orbit_times.extend(
-        fractions
-            .iter()
-            .map(|fraction| fraction * corrected.period_nd),
-    );
-    let variational_samples = propagate_variational_samples(
+    let orbit_times = variational_sample_times(&fractions, corrected.period_nd)?;
+    preflight_integrator_feasibility(&request, grid_plan, &orbit_times)?;
+    let mut variational_samples = propagate_variational_samples(
         request.system.mu.raw(),
         corrected.initial_state,
         &orbit_times,
-        request.stable,
         integrator,
     )?;
-    let monodromy = final_monodromy(&variational_samples)?;
+    let monodromy_sample = variational_samples.pop().ok_or_else(|| {
+        LeibnizError::runtime("variational propagation returned no full-period sample")
+    })?;
+    let monodromy = sample_stm(&monodromy_sample)?;
     let eigenvector =
         select_manifold_eigenvector(monodromy, request.stable, request.eigenvector_index)?;
     let branch_duration = request.integration_fraction * 2.0 * PI;
@@ -216,15 +206,10 @@ pub(crate) fn preflight_manifold_request(
         integrator.method,
         IntegratorMethod::Rk4 | IntegratorMethod::Rk6 | IntegratorMethod::Rk8
     ) {
-        let required_steps = plan
-            .branch_interval_count()
-            .max(plan.fraction_count().saturating_sub(1));
-        if required_steps > request.propagation_steps {
-            return Err(LeibnizError::validation(format!(
-                "fixed CR3BP manifold grid requires {required_steps} integration steps, exceeding propagation_steps={}",
-                request.propagation_steps
-            )));
-        }
+        let required_steps = plan.branch_interval_count().max(plan.fraction_count());
+        validate_fixed_step_budget(request, required_steps)?;
+    } else if integrator.method == IntegratorMethod::Dop853 {
+        validate_adaptive_step_budget(request, plan.branch_interval_count())?;
     }
     Ok(plan)
 }
@@ -257,6 +242,94 @@ fn validate_request(request: &Cr3bpManifoldRequest) -> LeibnizResult<()> {
     Ok(())
 }
 
+fn preflight_integrator_feasibility(
+    request: &Cr3bpManifoldRequest,
+    plan: ManifoldGridPlan,
+    orbit_times: &[f64],
+) -> LeibnizResult<()> {
+    match request.method {
+        Cr3bpManifoldIntegrator::Adaptive => {
+            let orbit_period = *orbit_times.last().ok_or_else(|| {
+                LeibnizError::validation("CR3BP variational grid must contain a full-period time")
+            })?;
+            let orbit_steps = minimum_max_step_intervals(orbit_period, request.dt)?;
+            let required_steps = orbit_steps.max(plan.branch_interval_count());
+            validate_adaptive_step_budget(request, required_steps)
+        }
+        Cr3bpManifoldIntegrator::Fixed => {
+            let orbit_steps = fixed_variational_interval_count(orbit_times, request.dt)?;
+            let required_steps = orbit_steps.max(plan.branch_interval_count());
+            validate_fixed_step_budget(request, required_steps)
+        }
+        Cr3bpManifoldIntegrator::Symplectic => Ok(()),
+    }
+}
+
+fn validate_adaptive_step_budget(
+    request: &Cr3bpManifoldRequest,
+    required_steps: usize,
+) -> LeibnizResult<()> {
+    if required_steps > request.propagation_steps {
+        return Err(LeibnizError::validation(format!(
+            "adaptive CR3BP manifold integration requires at least {required_steps} accepted steps because max_step=dt={}, exceeding propagation_steps={}; increase propagation_steps or dt",
+            request.dt, request.propagation_steps
+        )));
+    }
+    Ok(())
+}
+
+fn validate_fixed_step_budget(
+    request: &Cr3bpManifoldRequest,
+    required_steps: usize,
+) -> LeibnizResult<()> {
+    if required_steps > request.propagation_steps {
+        return Err(LeibnizError::validation(format!(
+            "fixed CR3BP manifold integration requires {required_steps} integration steps to keep every step <= dt={}, exceeding propagation_steps={}; increase propagation_steps or dt",
+            request.dt, request.propagation_steps
+        )));
+    }
+    Ok(())
+}
+
+fn minimum_max_step_intervals(span: f64, max_step: f64) -> LeibnizResult<usize> {
+    if !span.is_finite() || span <= 0.0 {
+        return Err(LeibnizError::validation(
+            "CR3BP manifold integration span must be finite and positive",
+        ));
+    }
+    let raw_count = (span / max_step).ceil();
+    if !raw_count.is_finite() || raw_count < 1.0 || raw_count > usize::MAX as f64 {
+        return Err(LeibnizError::validation(
+            "CR3BP manifold minimum step count is not finite and representable",
+        ));
+    }
+    let mut count = raw_count;
+    if raw_count > 1.0 {
+        let previous = raw_count - 1.0;
+        if previous * max_step >= span {
+            count = previous;
+        }
+    }
+    Ok(count as usize)
+}
+
+fn fixed_variational_interval_count(times: &[f64], max_step: f64) -> LeibnizResult<usize> {
+    if times.is_empty() {
+        return Err(LeibnizError::validation(
+            "CR3BP fixed variational grid must not be empty",
+        ));
+    }
+    let mut count = 0usize;
+    for window in times.windows(2) {
+        let span = window[1] - window[0];
+        let intervals = minimum_max_step_intervals(span, max_step)?;
+        count = count.checked_add(intervals).ok_or_else(|| {
+            LeibnizError::validation("CR3BP fixed variational step-count arithmetic overflow")
+        })?;
+    }
+    Ok(count)
+}
+
 fn sample_fractions(plan: ManifoldGridPlan, step: f64) -> LeibnizResult<Vec<f64>> {
     let count = plan.fraction_count();
     let mut fractions = Vec::new();
@@ -280,6 +353,39 @@ fn sample_fractions(plan: ManifoldGridPlan, step: f64) -> LeibnizResult<Vec<f64>
         fractions.push(value);
     }
     Ok(fractions)
+}
+
+fn variational_sample_times(fractions: &[f64], period: f64) -> LeibnizResult<Vec<f64>> {
+    if !period.is_finite() || period <= 0.0 {
+        return Err(LeibnizError::validation(
+            "corrected CR3BP orbit period must be finite and positive",
+        ));
+    }
+    let count = fractions.len().checked_add(1).ok_or_else(|| {
+        LeibnizError::validation("CR3BP variational sample-count arithmetic overflow")
+    })?;
+    let mut times = Vec::new();
+    times.try_reserve_exact(count).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "failed to reserve {count} validated CR3BP variational samples: {error}"
+        ))
+    })?;
+    for (index, fraction) in fractions.iter().copied().enumerate() {
+        let time = fraction * period;
+        if !time.is_finite() || time < 0.0 || time >= period {
+            return Err(LeibnizError::validation(format!(
+                "CR3BP variational seed time {time} at index {index} must lie in [0, {period})"
+            )));
+        }
+        if times.last().is_some_and(|previous| time <= *previous) {
+            return Err(LeibnizError::validation(format!(
+                "CR3BP variational seed-time grid does not progress at index {index}"
+            )));
+        }
+        times.push(time);
+    }
+    times.push(period);
+    Ok(times)
 }
 
 fn sample_times(plan: ManifoldGridPlan, duration: f64) -> LeibnizResult<Vec<f64>> {
@@ -349,39 +455,109 @@ fn propagate_variational_samples(
     mu: f64,
     initial_state: [f64; 6],
     t_eval: &[f64],
-    reversed_time: bool,
     integrator: IntegratorConfig,
 ) -> LeibnizResult<Vec<[f64; 42]>> {
     let y0 = Cr3bpVariational::initial_state(&initial_state).to_vec();
-    if reversed_time {
-        let model = TimeReversal::new(Cr3bpVariational::new(
-            crate::runtime::units::Cr3bpMassRatio::new(mu)?,
-        ));
-        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
-        let result = crate::dynamics::integrators::dispatch(
-            integrator,
+    let prepared = crate::dynamics::dynamics::cr3bp::prepare_variational_runtime(mu)?;
+    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+    if integrator.method.is_fixed_step() {
+        return propagate_fixed_variational_samples(
             &mut rhs,
             &y0,
             t_eval,
-            false,
-            None,
-            &EventOptions::default(),
-        )?;
-        unpack_states::<42>(&result.states_flat)
-    } else {
-        let prepared = crate::dynamics::dynamics::cr3bp::prepare_variational_runtime(mu)?;
-        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
-        let result = crate::dynamics::integrators::dispatch(
-            integrator,
-            &mut rhs,
-            &y0,
-            t_eval,
-            false,
-            None,
-            &EventOptions::default(),
-        )?;
-        unpack_states::<42>(&result.states_flat)
+            integrator.order,
+            integrator.max_step,
+        );
     }
+    let result = crate::dynamics::integrators::dispatch(
+        integrator,
+        &mut rhs,
+        &y0,
+        t_eval,
+        false,
+        None,
+        &EventOptions::default(),
+    )?;
+    unpack_states::<42>(&result.states_flat)
+}
+
+fn propagate_fixed_variational_samples(
+    rhs: &mut crate::dynamics::integrators::RhsCallback<'_>,
+    y0: &[f64],
+    t_eval: &[f64],
+    order: u8,
+    max_step: f64,
+) -> LeibnizResult<Vec<[f64; 42]>> {
+    if t_eval.is_empty() {
+        return Err(LeibnizError::validation(
+            "CR3BP fixed variational grid must not be empty",
+        ));
+    }
+    if y0.len() != 42 {
+        return Err(LeibnizError::dimension_mismatch(
+            "CR3BP fixed variational state",
+            42,
+            y0.len(),
+        ));
+    }
+    let stage_count = match order {
+        4 => 4,
+        6 => 7,
+        8 => 13,
+        _ => {
+            return Err(LeibnizError::validation(
+                "fixed CR3BP manifold integration supports only orders 4, 6, and 8",
+            ));
+        }
+    };
+    let mut states = Vec::new();
+    states.try_reserve_exact(t_eval.len()).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "failed to reserve {} CR3BP fixed variational samples: {error}",
+            t_eval.len()
+        ))
+    })?;
+    let mut current = y0.to_vec();
+    let mut initial = [0.0; 42];
+    initial.copy_from_slice(&current);
+    states.push(initial);
+
+    let mut k_flat = vec![0.0; stage_count * current.len()];
+    let mut y_stage = vec![0.0; current.len()];
+    let mut y_out = vec![0.0; current.len()];
+    for window in t_eval.windows(2) {
+        let start = window[0];
+        let target = window[1];
+        let intervals = minimum_max_step_intervals(target - start, max_step)?;
+        for index in 0..intervals {
+            let time = start + (target - start) * index as f64 / intervals as f64;
+            let next_time = if index + 1 == intervals {
+                target
+            } else {
+                start + (target - start) * (index + 1) as f64 / intervals as f64
+            };
+            crate::dynamics::integrators::fixed::advance_fixed_step(
+                rhs,
+                time,
+                &current,
+                next_time - time,
+                order,
+                &mut k_flat,
+                &mut y_stage,
+                &mut y_out,
+            )?;
+            if y_out.iter().any(|value| !value.is_finite()) {
+                return Err(LeibnizError::integration(
+                    "fixed CR3BP variational integration produced a non-finite state",
+                ));
+            }
+            std::mem::swap(&mut current, &mut y_out);
+        }
+        let mut sample = [0.0; 42];
+        sample.copy_from_slice(&current);
+        states.push(sample);
+    }
+    Ok(states)
 }
 
 fn propagate_branch(
@@ -454,13 +630,6 @@ fn build_cr3bp_trajectory(
         },
         Some(result.derivatives_flat),
     )
-}
-
-fn final_monodromy(samples: &[[f64; 42]]) -> LeibnizResult<[f64; 36]> {
-    let last = samples.last().ok_or_else(|| {
-        LeibnizError::Runtime("variational propagation returned no samples".into())
-    })?;
-    sample_stm(last)
 }
 
 fn sample_stm(sample: &[f64; 42]) -> LeibnizResult<[f64; 36]> {
@@ -603,8 +772,99 @@ mod tests {
             dt: 1.0e-2,
             method: Cr3bpManifoldIntegrator::Adaptive,
             order: 8,
-            propagation_steps: 200,
+            propagation_steps: 1_000,
         }
+    }
+
+    fn corrected_orbit(request: &Cr3bpManifoldRequest) -> CorrectedInitialCondition {
+        corrected_initial_condition(OrbitFamilySeedRequest {
+            mu: request.system.mu.raw(),
+            family: request.family,
+            libration_point: request.libration_point,
+            amplitude_x: request.amplitude_x,
+            amplitude_y: None,
+            amplitude_z: request.amplitude_z,
+            zenith: request.zenith,
+            target_jacobi: request.target_jacobi,
+        })
+        .expect("test periodic orbit should correct")
+    }
+
+    fn full_period_monodromy(
+        request: &Cr3bpManifoldRequest,
+        corrected: &CorrectedInitialCondition,
+    ) -> [f64; 36] {
+        let plan = preflight_manifold_request(request).expect("test request should preflight");
+        let fractions = sample_fractions(plan, request.step).expect("seed grid should build");
+        let times = variational_sample_times(&fractions, corrected.period_nd)
+            .expect("variational grid should include one full period");
+        preflight_integrator_feasibility(request, plan, &times)
+            .expect("test integrator budget should cover one period");
+        let samples = propagate_variational_samples(
+            request.system.mu.raw(),
+            corrected.initial_state,
+            &times,
+            integrator_config(request).expect("test integrator should configure"),
+        )
+        .expect("variational orbit should propagate");
+        sample_stm(
+            samples
+                .last()
+                .expect("variational orbit should include the full-period sample"),
+        )
+        .expect("full-period STM should decode")
+    }
+
+    fn vector_norm(values: &[f64]) -> f64 {
+        values
+            .iter()
+            .fold(0.0_f64, |magnitude, value| magnitude.hypot(*value))
+    }
+
+    fn state_separation(left: &[f64], right: &[f64]) -> f64 {
+        left.iter()
+            .zip(right)
+            .fold(0.0_f64, |magnitude, (left, right)| {
+                magnitude.hypot(left - right)
+            })
+    }
+
+    fn first_branch_growth(stable: bool) -> f64 {
+        let mut request = sample_request();
+        request.stable = stable;
+        request.integration_fraction = 0.5;
+        let result = generate_manifold(request.clone()).expect("test manifold should generate");
+        let branch = result
+            .trajectories
+            .first()
+            .expect("test manifold should contain its zero-phase branch");
+        let nominal = propagate_branch(
+            request.system.mu.raw(),
+            &request.system,
+            result.corrected_orbit.initial_state,
+            branch.times(),
+            stable,
+            integrator_config(&request).expect("test integrator should configure"),
+        )
+        .expect("nominal comparison orbit should propagate");
+        let initial = state_separation(
+            branch
+                .state_at_index(0)
+                .expect("branch should contain its initial state"),
+            nominal
+                .state_at_index(0)
+                .expect("nominal orbit should contain its initial state"),
+        );
+        let final_index = branch.n_points() - 1;
+        let final_separation = state_separation(
+            branch
+                .state_at_index(final_index)
+                .expect("branch should contain its final state"),
+            nominal
+                .state_at_index(final_index)
+                .expect("nominal orbit should contain its final state"),
+        );
+        final_separation / initial
     }
 
     #[test]
@@ -675,9 +935,136 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_manifold_rejects_step_limit_that_cannot_reach_endpoint() {
+        let mut request = sample_request();
+        request.dt = 1.0e-3;
+        request.integration_fraction = 0.5;
+        request.propagation_steps = 500;
+
+        let error = preflight_manifold_request(&request)
+            .expect_err("a mathematically insufficient max-step budget must fail preflight");
+
+        assert!(
+            error
+                .to_string()
+                .contains("requires at least 3142 accepted steps because max_step=dt=0.001"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn fixed_manifold_preflight_counts_last_seed_to_full_period_interval() {
+        let mut request = sample_request();
+        request.method = Cr3bpManifoldIntegrator::Fixed;
+        request.order = 8;
+        request.dt = 1.0;
+        request.integration_fraction = 1.0e-3;
+        request.propagation_steps = 1;
+
+        let error = preflight_manifold_request(&request)
+            .expect_err("two seed-to-period intervals cannot fit in a one-step budget");
+
+        assert!(
+            error.to_string().contains("requires 2 integration steps"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn full_period_monodromy_is_independent_of_seed_phase_step() {
+        let coarse_request = sample_request();
+        let corrected = corrected_orbit(&coarse_request);
+        let coarse = full_period_monodromy(&coarse_request, &corrected);
+        let mut fine_request = coarse_request;
+        fine_request.step = 0.2;
+        let fine = full_period_monodromy(&fine_request, &corrected);
+        let maximum_difference = coarse
+            .iter()
+            .zip(fine)
+            .map(|(coarse, fine)| (coarse - fine).abs())
+            .fold(0.0_f64, f64::max);
+
+        assert!(
+            maximum_difference < 1.0e-11,
+            "full-period monodromy changed with seed step by {maximum_difference:e}"
+        );
+    }
+
+    #[test]
+    fn dt_bounded_fixed_monodromy_matches_adaptive_full_period_solution() {
+        let adaptive_request = sample_request();
+        let corrected = corrected_orbit(&adaptive_request);
+        let adaptive = full_period_monodromy(&adaptive_request, &corrected);
+        let mut fixed_request = adaptive_request;
+        fixed_request.method = Cr3bpManifoldIntegrator::Fixed;
+        fixed_request.order = 8;
+        let fixed = full_period_monodromy(&fixed_request, &corrected);
+        let maximum_difference = adaptive
+            .iter()
+            .zip(fixed)
+            .map(|(adaptive, fixed)| (adaptive - fixed).abs())
+            .fold(0.0_f64, f64::max);
+
+        assert!(
+            maximum_difference < 1.0e-6,
+            "dt-bounded fixed monodromy differs from adaptive by {maximum_difference:e}"
+        );
+    }
+
+    #[test]
+    fn forward_monodromy_distinguishes_contracting_stable_floquet_direction() {
+        let request = sample_request();
+        let corrected = corrected_orbit(&request);
+        let monodromy = full_period_monodromy(&request, &corrected);
+        let direction = select_manifold_eigenvector(monodromy, true, 1)
+            .expect("corrected orbit should have a real stable direction");
+        let mapped_norm = vector_norm(&mul_mat6_vec6(&monodromy, &direction));
+
+        assert!(
+            mapped_norm < 1.0,
+            "stable Floquet direction expanded forward by {mapped_norm:e}"
+        );
+    }
+
+    #[test]
+    fn forward_monodromy_distinguishes_expanding_unstable_floquet_direction() {
+        let request = sample_request();
+        let corrected = corrected_orbit(&request);
+        let monodromy = full_period_monodromy(&request, &corrected);
+        let direction = select_manifold_eigenvector(monodromy, false, 1)
+            .expect("corrected orbit should have a real unstable direction");
+        let mapped_norm = vector_norm(&mul_mat6_vec6(&monodromy, &direction));
+
+        assert!(
+            mapped_norm > 1.0,
+            "unstable Floquet direction contracted forward by {mapped_norm:e}"
+        );
+    }
+
+    #[test]
+    fn stable_manifold_branch_expands_when_propagated_backward() {
+        let growth = first_branch_growth(true);
+
+        assert!(
+            growth > 1.25,
+            "stable branch separation grew by only {growth:e} backward in time"
+        );
+    }
+
+    #[test]
+    fn unstable_manifold_branch_expands_when_propagated_forward() {
+        let growth = first_branch_growth(false);
+
+        assert!(
+            growth > 2.0,
+            "unstable branch separation grew by only {growth:e} forward in time"
+        );
+    }
+
+    #[test]
     fn manifold_generation_returns_canonical_trajectory_history() {
         let result = generate_manifold(sample_request()).unwrap();
-        assert!(!result.trajectories.is_empty());
+        assert_eq!(result.trajectories.len(), 2);
         let trajectory = &result.trajectories[0];
         assert_eq!(trajectory.units(), UnitSystem::Nondimensional);
         assert_eq!(

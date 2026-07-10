@@ -409,8 +409,8 @@ pub(crate) fn validate_constraint_dto(
 /// access endpoint or a comms ground station), described by its parent
 /// body's canonical key and its distance from that body's center.
 ///
-/// Used by [`check_grounded_endpoint_grazing`] to reject specs whose
-/// endpoint sits exactly on (or inside) a blocking sphere.
+/// Used by [`check_grounded_endpoint_blocker`] to reject specs whose endpoint
+/// sits strictly inside a blocking sphere.
 pub(crate) struct GroundedEndpoint {
     /// Canonical (BodyRegistryKey) key of the parent body.
     pub body_key: BodyRegistryKey,
@@ -421,7 +421,7 @@ pub(crate) struct GroundedEndpoint {
     pub label: String,
 }
 
-/// Describe a `surface_point` access endpoint for the grazing guard.
+/// Describe a `surface_point` access endpoint for blocker validation.
 ///
 /// Returns `None` for non-surface endpoints. Surface bodies resolve against
 /// the caller's context registry; an unknown identity fails loudly before
@@ -454,18 +454,13 @@ pub(crate) fn grounded_surface_endpoint(
 }
 
 /// Reject `occlusion` / `line_of_sight` constraints whose blocking sphere
-/// reaches a ground-anchored endpoint on the same body.
+/// strictly contains a ground-anchored endpoint on the same body.
 ///
-/// When the endpoint sits exactly ON the blocking sphere (the default: a
-/// zero-altitude ground point against its own parent body's registry
-/// radius), the constraint's switching function is `g = 0` plus or minus
-/// only floating-point rotation noise for the entire visible arc, and
-/// `compute_access` requires strictly `g < 0` — the run silently returns
-/// zero windows (exact rotations) or dozens of noise-fragmented slivers
-/// (real SPICE rotations). An endpoint strictly INSIDE the sphere is
-/// permanently blocked. Both are silently-wrong-output shapes, so they are
-/// rejected here with an actionable message instead.
-pub(crate) fn check_grounded_endpoint_grazing(
+/// Boundary contact is valid: the core occultation function tests the open
+/// endpoint-to-endpoint segment and uses the endpoint direction at a limb.
+/// An endpoint strictly inside an expanded blocking sphere remains invalid
+/// because the line begins inside the configured clearance volume.
+pub(crate) fn check_grounded_endpoint_blocker(
     constraint: &LoweredAccessConstraint,
     endpoints: &[GroundedEndpoint],
     path: &str,
@@ -514,14 +509,13 @@ pub(crate) fn check_grounded_endpoint_grazing(
     for endpoint in endpoints {
         for (body_key, blocking_radius_km) in &blockers {
             if body_key == &endpoint.body_key
-                && endpoint.radius_from_center_km <= *blocking_radius_km
+                && endpoint.radius_from_center_km < *blocking_radius_km
             {
                 return Err(CliError::validation(format!(
-                    "{} sits {} km from the center of '{body_key}', on or inside this \
-                     constraint's blocking sphere ({blocking_radius_km} km): the switching \
-                     function cannot go strictly negative there, so the search would silently \
-                     return empty or noise-fragmented windows. Raise the endpoint altitude \
-                     strictly above the blocking radius (alt_km > skimming_altitude_km for a \
+                    "{} sits {} km from the center of '{body_key}', strictly inside this \
+                     constraint's blocking sphere ({blocking_radius_km} km), so the open line \
+                     segment begins inside the configured clearance volume. Raise the endpoint \
+                     altitude to the blocking radius (alt_km >= skimming_altitude_km for a \
                      same-body occluder) or remove '{body_key}' from this constraint",
                     endpoint.label, endpoint.radius_from_center_km
                 ))
@@ -635,9 +629,9 @@ fn run_access_with_projection(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Reject grazing-degenerate endpoint/occluder pairings before doing any
-    // (expensive) propagation: a ground endpoint on/inside a blocking sphere
-    // yields silently empty or noise-fragmented windows.
+    // Reject endpoints strictly inside a configured blocking sphere before
+    // doing any expensive propagation. Exact boundary contact is supported by
+    // the core open-segment occultation function.
     let grounded: Vec<GroundedEndpoint> = [
         grounded_surface_endpoint(&dto.observer, "/spec/observer", &ctx)?,
         grounded_surface_endpoint(&dto.target, "/spec/target", &ctx)?,
@@ -646,7 +640,7 @@ fn run_access_with_projection(
     .flatten()
     .collect();
     for (i, constraint) in constraints.iter().enumerate() {
-        check_grounded_endpoint_grazing(
+        check_grounded_endpoint_blocker(
             constraint,
             &grounded,
             &format!("/spec/constraints/{i}"),
@@ -1079,7 +1073,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             validate_endpoint(&dto.observer, "/spec/observer")?;
             validate_endpoint(&dto.target, "/spec/target")?;
             // Catalog-independent validation only. Body membership, default
-            // radii, and grazing checks require the run's explicit Context.
+            // radii, and grounded-endpoint checks require the run's explicit Context.
             for (i, constraint) in dto.constraints.iter().enumerate() {
                 validate_constraint_dto(constraint, &format!("/spec/constraints/{i}"))?;
             }
@@ -1186,10 +1180,8 @@ pub(crate) fn leo_propagation_block() -> Value {
 
 fn access_example() -> Value {
     // Observer = the spacecraft trajectory (the ElevationConstraint
-    // documents the observer as the spacecraft); target = a ground point
-    // raised strictly above the Earth occluder's blocking sphere (a
-    // zero-altitude point would sit exactly ON the sphere, which the
-    // grazing guard rejects as silently-degenerate geometry).
+    // documents the observer as the spacecraft); target = a ground point on
+    // the Earth sphere, which is a valid endpoint of the open LOS segment.
     json!({
         "schema_version": "1",
         "operation": "access",
@@ -1201,10 +1193,10 @@ fn access_example() -> Value {
                 "body": "earth",
                 "lat_deg": 0.0,
                 "lon_deg": 0.0,
-                "alt_km": 0.5
+                "alt_km": 0.0
             },
             "constraints": [
-                { "type": "elevation", "lat_deg": 0.0, "lon_deg": 0.0, "alt_km": 0.5,
+                { "type": "elevation", "lat_deg": 0.0, "lon_deg": 0.0, "alt_km": 0.0,
                   "min_elevation_deg": 5.0 },
                 { "type": "occlusion", "bodies": ["earth"] }
             ],
@@ -1328,7 +1320,7 @@ mod tests {
         super::constraint_into_core(dto, central_body.as_ref(), path, &test_context())
     }
 
-    fn check_grazing_in_spec(spec: Value) -> Result<(), CliError> {
+    fn check_blocker_in_spec(spec: Value) -> Result<(), CliError> {
         let dto: AccessDto = serde_json::from_value(spec).map_err(CliError::from)?;
         let ctx = test_context();
         let mut grounded = Vec::new();
@@ -1341,7 +1333,7 @@ mod tests {
         for (index, constraint) in dto.constraints.into_iter().enumerate() {
             let constraint =
                 lower_access_constraint(constraint, &format!("/spec/constraints/{index}"))?;
-            check_grounded_endpoint_grazing(
+            check_grounded_endpoint_blocker(
                 &constraint,
                 &grounded,
                 &format!("/spec/constraints/{index}"),
@@ -2054,56 +2046,50 @@ mod tests {
         assert_eq!(err.path.as_deref(), Some("/spec/constraints/0/bodies"));
     }
 
-    /// GRAZING GUARD: a zero-altitude surface point paired with an
-    /// occlusion of its own parent body sits exactly ON the blocking
-    /// sphere — the switching function is ~0 for the entire visible arc
-    /// and the run silently returns empty or noise-fragmented windows, so
-    /// runtime context-backed lowering must reject the pairing with an
-    /// actionable error.
+    /// A grounded endpoint may touch its blocking sphere, but it may not start
+    /// strictly inside an expanded clearance sphere.
     #[test]
-    fn grazing_surface_point_occlusion_rejected() {
+    fn surface_point_blocker_allows_boundary_and_rejects_inside() {
         let mut spec = access_spec();
         spec["target"]["alt_km"] = json!(0.0);
-        let err = check_grazing_in_spec(spec)
-            .expect_err("zero-altitude surface point + same-body occlusion must be rejected");
-        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
-        // The occlusion constraint is index 1 in the canonical example.
-        assert_eq!(err.path.as_deref(), Some("/spec/constraints/1"));
-        assert!(
-            err.message.contains("blocking"),
-            "message must explain the blocking-sphere degeneracy: {}",
-            err.message
-        );
+        check_blocker_in_spec(spec)
+            .expect("a zero-altitude surface endpoint may touch its same-body occluder");
 
-        // A skimming altitude at or above the endpoint altitude is equally
-        // degenerate (endpoint on/inside radius + skim).
+        // A positive skimming altitude strictly contains the endpoint.
         let mut spec = access_spec();
         spec["constraints"][1] =
             json!({ "type": "occlusion", "bodies": ["earth"], "skimming_altitude_km": 0.5 });
-        let err = check_grazing_in_spec(spec)
-            .expect_err("skimming altitude reaching the endpoint must be rejected");
+        let err = check_blocker_in_spec(spec)
+            .expect_err("an endpoint inside the skimming sphere must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/constraints/1"));
+        assert!(
+            err.message.contains("blocking"),
+            "message must explain the blocking sphere: {}",
+            err.message
+        );
 
-        // The same guard covers line_of_sight blocking spheres.
+        // Exact contact with the expanded sphere is also a valid boundary.
+        let mut spec = access_spec();
+        spec["target"]["alt_km"] = json!(0.5);
+        spec["constraints"][1] =
+            json!({ "type": "occlusion", "bodies": ["earth"], "skimming_altitude_km": 0.5 });
+        check_blocker_in_spec(spec)
+            .expect("an endpoint exactly on the expanded blocking sphere must be allowed");
+
+        // The same inside-volume guard covers line_of_sight constraints.
         let mut spec = access_spec();
         spec["constraints"][1] = json!({ "type": "line_of_sight", "skimming_altitude_km": 1.0 });
-        let err = check_grazing_in_spec(spec)
-            .expect_err("line_of_sight blocking sphere reaching the endpoint must be rejected");
+        let err = check_blocker_in_spec(spec)
+            .expect_err("line_of_sight skimming sphere containing the endpoint must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/constraints/1"));
 
-        // Control: a strictly-elevated endpoint against the plain occluder
-        // passes (the canonical example, alt_km 0.5 vs skim 0).
-        check_grazing_in_spec(access_spec())
-            .expect("the elevated canonical example must pass the runtime guard");
-
-        // Cross-body pairings are not degenerate: a Moon occluder never
-        // grazes an Earth surface point.
+        // Cross-body pairings do not compare unrelated body-centered radii.
         let mut spec = access_spec();
         spec["target"]["alt_km"] = json!(0.0);
         spec["constraints"][1] = json!({ "type": "occlusion", "bodies": ["moon"] });
-        check_grazing_in_spec(spec).expect("a cross-body occluder must not trip the guard");
+        check_blocker_in_spec(spec).expect("a cross-body occluder must not trip the guard");
     }
 
     #[test]

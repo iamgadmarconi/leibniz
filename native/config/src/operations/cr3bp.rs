@@ -1072,7 +1072,7 @@ fn manifold_example() -> Value {
             "dt": 1.0e-2,
             "method": "adaptive",
             "order": 8,
-            "propagation_steps": 200
+            "propagation_steps": 1000
         }
     })
 }
@@ -1104,7 +1104,7 @@ fn heteroclinic_example() -> Value {
             "dt": 1.0e-2,
             "method": "adaptive",
             "order": 8,
-            "propagation_steps": 400
+            "propagation_steps": 1000
         })
     };
     json!({
@@ -1482,6 +1482,18 @@ mod tests {
         assert_eq!(request.method, Cr3bpManifoldIntegrator::Adaptive);
         assert_eq!(request.eigenvector_index, 1);
         assert_eq!(request.amplitude_x, Some(0.01));
+    }
+
+    #[test]
+    fn manifold_dto_default_step_budget_has_adaptive_integration_margin() {
+        let mut spec = manifold_spec();
+        spec.as_object_mut()
+            .expect("manifold spec should be an object")
+            .remove("propagation_steps");
+        let dto: Cr3bpManifoldDto =
+            serde_json::from_value(spec).expect("defaulted spec should deserialize");
+
+        assert_eq!(dto.propagation_steps, 10_000);
     }
 
     #[test]

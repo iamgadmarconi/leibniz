@@ -237,6 +237,37 @@ class TestPlannerSolve:
         assert not hasattr(result.report, "burns")
         assert not hasattr(result.report, "total_delta_v")
 
+    def test_solve_returns_supplied_and_generated_commands_as_one_plan(self):
+        planner = (
+            Planner()
+            .add_impulsive_burn(0.01, 0.0, 0.0, frame="vnb", epoch=10.0)
+            .add_objective(circularize())
+        )
+
+        result = planner.solve(
+            _leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx()
+        )
+
+        assert result.steps[0].label == "Supplied maneuver commands"
+        assert result.steps[0].plan.commands[0].delta_v == [0.01, 0.0, 0.0]
+        assert result.plan.command_count == sum(
+            step.command_count for step in result.steps
+        )
+        assert result.plan.command_count > 1
+
+    def test_solve_applies_max_burns_to_complete_plan(self):
+        planner = (
+            Planner()
+            .add_impulsive_burn(0.01, 0.0, 0.0, frame="vnb", epoch=10.0)
+            .add_objective(circularize())
+            .set_constraints(constraints(max_burns=1))
+        )
+
+        with pytest.raises(ValueError, match="exceeding max_burns 1"):
+            planner.solve(
+                _leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx()
+            )
+
     def test_solve_report_keeps_finite_commands_visible(self, monkeypatch):
         monkeypatch.setattr(
             _native,

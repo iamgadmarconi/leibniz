@@ -487,6 +487,13 @@ def constraints(
     burn_timing_near_epoch_tolerance_s: float | None = None,
     burn_timing_window: tuple[float, float] | None = None,
 ) -> ObjectiveConstraints:
+    """Build constraints for the complete returned maneuver plan.
+
+    ``max_burns`` and ``max_total_dv_km_s`` include commands already supplied
+    to the planner as well as commands generated for its objectives. Timing
+    constraints and primer refinement apply to the objective-generated suffix;
+    supplied commands retain their explicit triggers and remain fixed.
+    """
     return ObjectiveConstraints._from_native(
         _native.PyObjectiveConstraints(
             max_burns=max_burns,

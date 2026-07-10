@@ -386,11 +386,19 @@ fn extract_executed_state(
 ) -> LeibnizResult<[f64; 6]> {
     const EXECUTED_EPOCH_TOL_S: f64 = 1.0e-6;
 
+    let trajectory_epoch = response.trajectory.metadata().epoch_et.unwrap_or(0.0);
+    let executed_time = executed_epoch - trajectory_epoch;
+    if !executed_time.is_finite() {
+        return Err(LeibnizError::validation(
+            "prior maneuver execution produced a non-finite trajectory-relative time",
+        ));
+    }
+
     let state_index = response
         .trajectory
         .times()
         .iter()
-        .position(|time| (*time - executed_epoch).abs() <= EXECUTED_EPOCH_TOL_S)
+        .position(|time| (*time - executed_time).abs() <= EXECUTED_EPOCH_TOL_S)
         .ok_or_else(|| {
             LeibnizError::validation(format!(
                 "prior maneuver execution did not preserve a trajectory sample at epoch {executed_epoch}"

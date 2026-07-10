@@ -869,15 +869,19 @@ impl PropagationRequest {
     ///
     /// When the requested `t_eval` rides the ABSOLUTE `et` axis (its first
     /// sample equals the non-zero scenario epoch), rebase the output grid
-    /// onto the epoch-RELATIVE axis and selectively rebase co-absolute
-    /// payload times (maneuver epochs/event windows, ZOH ticks). Relative-
-    /// axis payloads pass through. Downstream the engine then runs on ONE
-    /// axis: environment providers anchor absolute lookups as `epoch + t`,
-    /// and the emitted trajectory satisfies the frozen convention
-    /// (`metadata.epoch_et` set, `times` epoch-relative).
+    /// onto the epoch-RELATIVE axis. Independently of the grid axis, every
+    /// non-zero epoch anchor selectively rebases co-absolute payload times
+    /// (maneuver epochs/event windows, ZOH ticks); relative-axis payloads
+    /// pass through. This lets an absolute-ET planner result execute on an
+    /// epoch-relative grid without changing caller-authored relative burns.
+    /// Downstream the engine then runs on ONE axis: environment providers
+    /// anchor absolute lookups as `epoch + t`, and the emitted trajectory
+    /// satisfies the frozen convention (`metadata.epoch_et` set, `times`
+    /// epoch-relative).
     ///
-    /// Idempotent: a rebased grid starts at 0.0, which never re-matches a
-    /// non-zero epoch; a zero epoch is the identity and is skipped.
+    /// Idempotent: a rebased grid starts at 0.0, and selectively rebased
+    /// payloads are recognized as relative on subsequent validation. A zero
+    /// epoch is the identity and is skipped.
     ///
     /// # Errors
     /// Propagates [`crate::dynamics::propagation::time_axis::rebase_time_checked`]
@@ -887,16 +891,24 @@ impl PropagationRequest {
     /// mixed rebase/pass-through classification would otherwise corrupt
     /// ordering.
     fn normalize_time_axis(&mut self) -> LeibnizResult<()> {
-        let Some(shift_s) =
-            super::time_axis::absolute_axis_shift_s(self.scenario_epoch_et(), &self.options.t_eval)
-        else {
+        let Some(shift_s) = self.scenario_epoch_et().filter(|epoch| *epoch != 0.0) else {
             return Ok(());
         };
-        // Grid first sample == shift_s (the absolute-axis detection rule),
-        // so the last sample minus the shift is the full epoch-relative
-        // span; compute it BEFORE rebasing the grid in place.
-        let span_s = self.options.t_eval.last().copied().unwrap_or(shift_s) - shift_s;
-        super::time_axis::rebase_times_in_place(self.options.t_eval_mut(), shift_s);
+
+        let grid_shift_s =
+            super::time_axis::absolute_axis_shift_s(Some(shift_s), &self.options.t_eval);
+        // Measure the grid on its eventual relative axis before mutating it.
+        // The maximum magnitude also handles supported offset/negative grids
+        // without understating the ambiguity band around either origin.
+        let span_s = self
+            .options
+            .t_eval
+            .iter()
+            .map(|time| (time - grid_shift_s.unwrap_or(0.0)).abs())
+            .fold(0.0, f64::max);
+        if let Some(grid_shift_s) = grid_shift_s {
+            super::time_axis::rebase_times_in_place(self.options.t_eval_mut(), grid_shift_s);
+        }
         if !self.maneuver_plan.is_empty() {
             self.maneuver_plan = self.maneuver_plan.rebased_by_s(shift_s, span_s)?;
         }
@@ -931,7 +943,8 @@ mod tests {
             cr3bp::Cr3bpDynamicSystem,
             integrators::{IntegratorConfig, IntegratorMethod},
             maneuvers::types::{
-                BurnFrame, EventCondition, EventTrigger, ImpulsiveBurnSpec, ManeuverCommand,
+                BurnFrame, BurnTrigger, EventCondition, EventTrigger, ImpulsiveBurnSpec,
+                ManeuverCommand,
             },
         },
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
@@ -2173,6 +2186,102 @@ mod tests {
         assert_eq!(burn_epoch, 30.0);
     }
 
+    /// Planner results carry absolute-ET fixed triggers. They must execute on
+    /// the equally valid epoch-relative request grid, and the public report
+    /// must add the trajectory anchor exactly once.
+    #[test]
+    fn relative_grid_executes_absolute_burn_and_reports_absolute_et_once() {
+        let epoch = 8.0e8;
+        let burn_epoch = epoch + 30.0;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            burn_epoch,
+            [1.0e-3, 0.0, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let request = anchored_request(epoch, vec![0.0, 30.0, 60.0], plan);
+        let spice = CountingSpice {
+            calls: AtomicUsize::new(0),
+        };
+        let bodies = BodyRegistry::default_solar_system();
+
+        let response = crate::dynamics::propagation::PropagationService::propagate(
+            request,
+            Context::new(&spice, &bodies),
+        )
+        .expect("absolute planner burn should execute on a relative grid");
+        let outcome = &response
+            .maneuver_report
+            .expect("maneuver execution should produce a report")
+            .outcomes[0];
+
+        assert_eq!(
+            (
+                outcome.status,
+                outcome.scheduled_epoch_et,
+                outcome.executed_epoch_et,
+                outcome.completed_epoch_et,
+            ),
+            (
+                crate::dynamics::propagation::ManeuverOutcomeStatus::Executed,
+                Some(burn_epoch),
+                Some(burn_epoch),
+                Some(burn_epoch),
+            )
+        );
+    }
+
+    #[test]
+    fn relative_grid_rebases_absolute_event_windows_and_zoh_ticks() {
+        let epoch = 8.0e8;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::Apoapsis,
+                    occurrence: 1,
+                    window: Some([epoch, epoch + 60.0]),
+                    offset: 0.0,
+                },
+                [1.0e-3, 0.0, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect("event-triggered plan should validate")
+        .into_inner();
+        let schedule = ZohCommandSchedule::new(
+            vec![epoch, epoch + 60.0],
+            vec![
+                crate::dynamics::attitude::ActuatorCommands::default(),
+                crate::dynamics::attitude::ActuatorCommands::default(),
+            ],
+        )
+        .expect("absolute zoh schedule should validate");
+        let mut request =
+            anchored_request(epoch, vec![0.0, 30.0, 60.0], plan).with_attitude_commands(schedule);
+
+        request
+            .normalize_time_axis()
+            .expect("absolute payloads should normalize against a relative grid");
+
+        let burn = request
+            .maneuver_plan()
+            .impulsive_burns()
+            .next()
+            .expect("plan should retain its event-triggered burn");
+        let BurnTrigger::Event(trigger) = &burn.trigger else {
+            panic!("burn should retain its event trigger");
+        };
+        assert_eq!(trigger.window, Some([0.0, 60.0]));
+        assert_eq!(
+            request
+                .attitude_commands
+                .as_ref()
+                .expect("request should retain its zoh schedule")
+                .tick_times_s(),
+            &[0.0, 60.0]
+        );
+    }
+
     /// A scenario anchored one day after J2000 (`epoch = span = 86400 s`)
     /// makes a relative-looking burn at `t = 50000` ambiguous under the
     /// magnitude heuristic: it lies within one grid span of both axis
@@ -2196,6 +2305,26 @@ mod tests {
         assert!(matches!(err, LeibnizError::Validation(_)));
         let msg = err.to_string();
         assert!(msg.contains("ambiguous"), "message was: {msg}");
+    }
+
+    #[test]
+    fn relative_grid_rejects_ambiguous_maneuver_epoch() {
+        let epoch = 86_400.0;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            50_000.0,
+            [1.0e-3, 0.0, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let request = anchored_request(epoch, vec![0.0, epoch], plan);
+
+        let err = match Validatable::validate(request) {
+            Err(err) => err,
+            Ok(_) => panic!("ambiguous burn must be rejected on a relative grid"),
+        };
+
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        assert!(err.to_string().contains("ambiguous"));
     }
 
     /// Normalization is idempotent through repeated validation: the rebased

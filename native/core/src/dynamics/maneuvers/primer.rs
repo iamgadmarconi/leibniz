@@ -491,7 +491,9 @@ pub(crate) fn propagate_plan_response(
 fn executed_impulsive_burns<'a>(
     plan: &'a ManeuverPlan,
     report: &'a ManeuverExecutionReport,
+    trajectory: &Trajectory,
 ) -> LeibnizResult<Vec<ExecutedImpulsiveBurn<'a>>> {
+    let time_origin_epoch = trajectory.metadata().epoch_et.unwrap_or(0.0);
     let mut executed = Vec::new();
     for outcome in &report.outcomes {
         if outcome.kind != ManeuverOutcomeKind::Impulsive {
@@ -511,7 +513,7 @@ fn executed_impulsive_burns<'a>(
                     outcome.command_index
                 ))
             })?;
-        let executed_epoch = outcome
+        let absolute_epoch = outcome
             .executed_epoch_et
             .or(outcome.scheduled_epoch_et)
             .ok_or_else(|| {
@@ -520,6 +522,13 @@ fn executed_impulsive_burns<'a>(
                     outcome.command_index
                 ))
             })?;
+        let executed_epoch = absolute_epoch - time_origin_epoch;
+        if !executed_epoch.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "maneuver report outcome {} produced a non-finite trajectory-relative epoch",
+                outcome.command_index
+            )));
+        }
         executed.push(ExecutedImpulsiveBurn {
             burn,
             executed_epoch,
@@ -578,7 +587,7 @@ pub(crate) fn analyze_primer(
     let report = response.maneuver_report.as_ref().ok_or_else(|| {
         LeibnizError::validation("primer analysis requires a canonical maneuver execution report")
     })?;
-    let executed_burns = executed_impulsive_burns(plan, report)?;
+    let executed_burns = executed_impulsive_burns(plan, report, &response.trajectory)?;
     let n_burns = executed_burns.len();
     if n_burns < 2 {
         return Err(LeibnizError::validation(

@@ -770,10 +770,10 @@ impl SimulationSpec {
     /// epoch-relative), and epoch-anchored environment lookups
     /// (`epoch + t`) stop double-counting the epoch.
     ///
-    /// The rebase happens BEFORE lane propagation requests are derived, so
-    /// the per-request normalization in
-    /// `PropagationRequest::normalize_time_axis` sees an already-relative
-    /// grid and is a no-op (the rule is idempotent).
+    /// The grid rebase happens BEFORE lane propagation requests are derived.
+    /// Per-request normalization then selectively checks clock payloads once
+    /// more against the non-zero epoch; already-rebased values remain
+    /// relative, so the rule is idempotent.
     fn normalize_time_axis(&mut self) -> LeibnizResult<()> {
         let Some(shift_s) = crate::dynamics::propagation::time_axis::absolute_axis_shift_s(
             self.scenario.epoch_et(),

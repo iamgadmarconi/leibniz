@@ -1505,9 +1505,8 @@ mod tests {
             reference_body: Some(body("moon")),
         };
 
-        let track = CoverageService::ground_track(&request, ctx).expect(
-            "moon-centered ground track under an Earth-central scenario should compute",
-        );
+        let track = CoverageService::ground_track(&request, ctx)
+            .expect("moon-centered ground track under an Earth-central scenario should compute");
 
         assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
         assert!(

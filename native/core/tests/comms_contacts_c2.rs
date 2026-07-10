@@ -494,21 +494,20 @@ fn composite_and_only_shrinks() {
 /// with `LinkClosureConstraint` under AND semantics, truncating each pass
 /// where the observer-target segment dips below the Earth limb.
 ///
-/// The fixed point is raised 200 km above the registry Earth radius
-/// (6578.137 km): a point EXACTLY on the occluding sphere pins the
-/// occlusion switching function at exactly 0.0 throughout the visible arc
-/// (the segment's closest point to the body center clamps to the target
-/// endpoint), and `compute_access` requires strictly `g < 0` — the
-/// elevated point keeps the geometry well-posed while everything else
-/// (exact circular orbit, isotropic link) stays the analytic fixture. The
+/// The fixed point lies exactly on the registry Earth radius. The occultation
+/// test applies to the open observer-target segment, so the surface contact is
+/// clear above the local limb, tangent at the limb, and blocked below it. The
+/// exact circular orbit and isotropic link keep the complete fixture analytic.
+/// The
 /// 5000 km closure range makes the link window half-angle (0.751 rad)
 /// wider than the closed-form grazing half-angle
-/// `theta_h = acos(R/a) + acos(R/r_t)` (0.671 rad), so Earth blocks both
+/// `theta_h = acos(R/a) + acos(R/r_t)`, so Earth blocks both
 /// shoulders of every pass: the AND windows are strictly contained in the
 /// link-only windows, land on the `k P +- theta_h/n` closed forms within
-/// 1e-6 s, and total strictly less duration.
+/// 1e-6 s at fine, reference, and coarse sample steps, and total strictly less
+/// duration.
 #[test]
-fn occlusion_constraint_composes_with_link() {
+fn surface_endpoint_occlusion_composes_with_link_and_is_sample_step_stable() {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
@@ -517,7 +516,7 @@ fn occlusion_constraint_composes_with_link() {
     let earth_radius_km = bodies.get("earth").expect("registry has earth").radius_km;
     assert_eq!(earth_radius_km, 6378.137);
 
-    let target_radius_km = earth_radius_km + 200.0;
+    let target_radius_km = earth_radius_km;
     let orbit = CircularOrbitProvider::new(MU_KM3_S2, A_KM);
     let fixed = FixedStateProvider::on_x_axis(target_radius_km);
     let link = link_constraint(5000.0);
@@ -563,6 +562,24 @@ fn occlusion_constraint_composes_with_link() {
         })
         .collect();
     assert_edges_match(&and_windows, &expected_and, 1e-6, "link AND occlusion");
+    for sample_step_s in [15.0, 180.0] {
+        let windows = compute_access(
+            &orbit,
+            &fixed,
+            &[&link, &occlusion],
+            span,
+            sample_step_s,
+            &config,
+            &ctx,
+        )
+        .expect("surface-endpoint occlusion access computes across sample steps");
+        assert_edges_match(
+            &windows,
+            &expected_and,
+            1e-6,
+            &format!("link AND occlusion at {sample_step_s} s"),
+        );
+    }
 
     // Containment plus strictly smaller total duration (Earth blocks part
     // of each pass; the shrink is ~74 s per shoulder, far above the 1e-6 s

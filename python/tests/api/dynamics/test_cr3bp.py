@@ -86,6 +86,19 @@ class TestCR3BPContext:
         with pytest.raises(ValueError, match=message):
             CR3BP("earth_moon").manifold(config=config)
 
+    def test_manifold_rejects_adaptive_budget_that_cannot_reach_endpoint(self):
+        config = cr3bp_module.CR3BPManifoldConfig(
+            dt=1e-3,
+            integration_fraction=0.5,
+            propagation_steps=500,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"requires at least 3142 accepted steps because max_step=dt=0\.001",
+        ):
+            CR3BP("earth_moon").manifold(amplitude_z=0.01, config=config)
+
     def test_center_manifold_degree_is_bounded_before_polynomial_allocation(self):
         with pytest.raises(ValueError, match="normal-form degree"):
             CR3BP("earth_moon").center_manifold(degree=13)

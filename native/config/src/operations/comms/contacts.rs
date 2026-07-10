@@ -821,7 +821,7 @@ fn run_lowered_station_contacts(
         access_config,
         attitude,
     } = lowered;
-    check_terminal_grazing(&terminals, &extra_constraints, &ctx)?;
+    check_terminal_blockers(&terminals, &extra_constraints, &ctx)?;
     let direction = link.direction();
     let modem_enabled = modem.is_some();
     let tracking_limits_enabled = tracking_limits.is_some();

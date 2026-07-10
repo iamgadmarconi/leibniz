@@ -25,7 +25,10 @@ use crate::{
     },
     environment::{
         bodies::{BodyRegistryKey, IntoBodyRegistryKey},
-        frames::{Frame, FrameOrigin, FrameTransformService, LocalOrbitalBasis, frame::FrameAxes},
+        frames::{
+            Frame, FrameOrigin, FrameTransform, FrameTransformService, LocalOrbitalBasis,
+            frame::FrameAxes,
+        },
     },
     math::numerics::math::{dot3, norm3, sub3},
     runtime::{
@@ -550,18 +553,134 @@ impl AccessConstraint for ElevationConstraint {
 // LineOfSightConstraint
 // ---------------------------------------------------------------------------
 
+/// Signed occultation margin for the open observer-target segment.
+///
+/// The three margins are positive exactly when the infinite line penetrates
+/// the clearance sphere and its closest point lies strictly between the two
+/// endpoints. Taking their minimum therefore preserves a continuous switching
+/// function while allowing a legitimate endpoint to lie on the body surface.
+/// Both endpoints must lie on or outside the configured clearance sphere;
+/// grounded config requests enforce that domain before propagation.
+fn segment_occlusion_g(
+    observer: [f64; 3],
+    target: [f64; 3],
+    clearance_radius_km: f64,
+    observer_position_error_km: f64,
+    target_position_error_km: f64,
+) -> LeibnizResult<f64> {
+    let clearance_radius_sq = clearance_radius_km * clearance_radius_km;
+    let observer_radius_sq = dot3(observer, observer);
+    let target_radius_sq = dot3(target, target);
+    // A frame rotation and the following three-term dot product can move an
+    // exact surface point a handful of ulps across the spherical boundary.
+    // Scale the allowance to the squared-radius arithmetic rather than using
+    // a fixed geometric epsilon.
+    let observer_roundoff = 64.0 * f64::EPSILON * clearance_radius_sq.max(observer_radius_sq)
+        + 2.0 * observer_radius_sq.sqrt() * observer_position_error_km
+        + observer_position_error_km * observer_position_error_km;
+    let target_roundoff = 64.0 * f64::EPSILON * clearance_radius_sq.max(target_radius_sq)
+        + 2.0 * target_radius_sq.sqrt() * target_position_error_km
+        + target_position_error_km * target_position_error_km;
+    let observer_radial_delta = clearance_radius_sq - observer_radius_sq;
+    let target_radial_delta = clearance_radius_sq - target_radius_sq;
+    if observer_radial_delta > observer_roundoff || target_radial_delta > target_roundoff {
+        return Err(LeibnizError::validation(format!(
+            "occultation endpoint lies strictly inside the {clearance_radius_km} km clearance sphere"
+        )));
+    }
+
+    let segment = sub3(target, observer);
+    let segment_length = norm3(segment);
+    if segment_length == 0.0 {
+        // A zero-length open segment has no interior that can be occulted.
+        return Ok(-clearance_radius_km);
+    }
+
+    let direction = [
+        segment[0] / segment_length,
+        segment[1] / segment_length,
+        segment[2] / segment_length,
+    ];
+    let observer_projection_km = dot3(observer, direction);
+    let target_projection_km = dot3(target, direction);
+    let closest_after_observer_km = -observer_projection_km;
+    let closest_before_target_km = target_projection_km;
+
+    // The signed square root of the line/sphere discriminant is a continuous
+    // penetration margin. Evaluate it from the endpoint nearest the clearance
+    // sphere: for a surface endpoint, R^2 - |p|^2 cancels exactly and the
+    // margin reduces to |p·u| instead of subtracting nearly equal radii at the
+    // limb.
+    let (endpoint_radial_delta, endpoint_roundoff, endpoint_projection_km) =
+        if observer_radial_delta.abs() <= target_radial_delta.abs() {
+            (
+                observer_radial_delta,
+                observer_roundoff,
+                observer_projection_km,
+            )
+        } else {
+            (target_radial_delta, target_roundoff, target_projection_km)
+        };
+    let resolved_radial_delta = if endpoint_radial_delta.abs() <= endpoint_roundoff {
+        0.0
+    } else {
+        endpoint_radial_delta
+    };
+    let line_penetration_sq =
+        endpoint_projection_km.mul_add(endpoint_projection_km, resolved_radial_delta);
+    let line_penetration_km = line_penetration_sq
+        .abs()
+        .sqrt()
+        .copysign(line_penetration_sq);
+
+    Ok(closest_after_observer_km
+        .min(closest_before_target_km)
+        .min(line_penetration_km))
+}
+
+/// Conservative absolute error bound for a position after a frame transform.
+///
+/// Access endpoints may already contain the rounding from a prior large-origin
+/// translation (for example, an Earth surface point aligned into a heliocentric
+/// frame). The bound covers one ulp of input/translation uncertainty plus the
+/// subtraction and three-term rotation arithmetic, without introducing a
+/// fixed geometric tolerance that would hide a materially interior endpoint.
+fn transformed_position_error_km(transform: &FrameTransform, state: &[f64; 6]) -> f64 {
+    let translation = transform.translation.unwrap_or([0.0; 6]);
+    let mut component_bounds = [0.0; 3];
+    for (row_index, row) in transform.rotation.iter().enumerate() {
+        let operation_scale = row
+            .iter()
+            .enumerate()
+            .map(|(column, coefficient)| {
+                coefficient.abs() * (state[column].abs() + translation[column].abs())
+            })
+            .sum::<f64>();
+        component_bounds[row_index] = 8.0 * f64::EPSILON * operation_scale;
+    }
+    norm3(component_bounds)
+}
+
 /// Line of sight not blocked by an occulting body.
 ///
 /// Uses [`FrameTransformService`] to compute the full transform (origin shift +
 /// rotation) from the input frame to body-fixed. In body-fixed coordinates the
-/// body center is at the origin, so the minimum distance from the origin to the
-/// observer–target line segment determines occultation.
+/// body center is at the origin. The body blocks only the open interior of the
+/// observer-target segment, so a ground endpoint may legitimately lie on the
+/// body surface without pinning the switching function at zero.
 ///
 /// This handles heliocentric and multi-body scenarios where the body center is
 /// not at the coordinate origin of the input states.
 ///
-/// `g = (body_radius + skimming_altitude) - min_distance_along_LOS`
-/// (negative = clear line of sight = access).
+/// The switching function is the minimum of three signed margins: the closest
+/// point on the infinite line must lie after the observer, before the target,
+/// and inside the clearance radius. It is positive only when all three are
+/// positive (blocked), negative when any condition is false (clear), and zero
+/// at a limb or endpoint tangent.
+///
+/// Observer and target states must lie on or outside the configured clearance
+/// sphere. A body-interior state is not a valid access endpoint; config-backed
+/// grounded endpoints are validated before propagation.
 pub struct LineOfSightConstraint {
     source_frame: Frame,
     body_frame: Frame,
@@ -615,19 +734,13 @@ impl AccessConstraint for LineOfSightConstraint {
         let a = [obs_bf[0], obs_bf[1], obs_bf[2]];
         let b = [tgt_bf[0], tgt_bf[1], tgt_bf[2]];
 
-        // Minimum distance from the origin (body center) to the line segment A → B.
-        let ab = sub3(b, a);
-        let ab_sq = dot3(ab, ab);
-
-        let min_dist = if ab_sq < 1e-30 {
-            norm3(a)
-        } else {
-            let t = (-dot3(a, ab) / ab_sq).clamp(0.0, 1.0);
-            let closest = [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
-            norm3(closest)
-        };
-
-        Ok((self.body_radius_km + self.skimming_altitude_km) - min_dist)
+        segment_occlusion_g(
+            a,
+            b,
+            self.body_radius_km + self.skimming_altitude_km,
+            transformed_position_error_km(&xf, observer),
+            transformed_position_error_km(&xf, target),
+        )
     }
 
     fn name(&self) -> &str {
@@ -655,9 +768,9 @@ impl AccessConstraint for LineOfSightConstraint {
 ///
 /// Each occluder's geometric test is identical to [`LineOfSightConstraint`]:
 /// transform observer and target to that body's body-fixed frame (where the
-/// body is at the origin) and compute the minimum distance from the origin to
-/// the observer-target segment. If that distance is less than the body's
-/// radius (plus an optional skimming altitude), the line of sight is blocked.
+/// body is at the origin) and test whether the open observer-target segment
+/// penetrates the body's radius plus an optional skimming altitude.
+/// Endpoint states must lie on or outside every selected clearance sphere.
 pub struct OcclusionConstraint {
     occluders: Vec<OcclusionBody>,
     /// Exact source frame for the input observer/target states.
@@ -800,18 +913,13 @@ impl AccessConstraint for OcclusionConstraint {
             let a = [obs_bf[0], obs_bf[1], obs_bf[2]];
             let b = [tgt_bf[0], tgt_bf[1], tgt_bf[2]];
 
-            let ab = sub3(b, a);
-            let ab_sq = dot3(ab, ab);
-
-            let min_dist = if ab_sq < 1e-30 {
-                norm3(a)
-            } else {
-                let t = (-dot3(a, ab) / ab_sq).clamp(0.0, 1.0);
-                let closest = [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
-                norm3(closest)
-            };
-
-            let g_body = (body.radius_km + self.skimming_altitude_km) - min_dist;
+            let g_body = segment_occlusion_g(
+                a,
+                b,
+                body.radius_km + self.skimming_altitude_km,
+                transformed_position_error_km(&xf, observer),
+                transformed_position_error_km(&xf, target),
+            )?;
             if !g_body.is_finite() {
                 return Err(LeibnizError::runtime(format!(
                     "occlusion child {index} ('{}') returned non-finite switching value {g_body} at epoch {epoch_et}",
@@ -2045,6 +2153,133 @@ mod tests {
     // LineOfSightConstraint tests
     // -----------------------------------------------------------------------
 
+    fn state_at_position(position: [f64; 3]) -> [f64; 6] {
+        [position[0], position[1], position[2], 0.0, 0.0, 0.0]
+    }
+
+    fn earth_los_value(observer: [f64; 3], target: [f64; 3]) -> f64 {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let constraint =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_fixed("earth"), 0.0).unwrap();
+        constraint
+            .g(
+                0.0,
+                &state_at_position(observer),
+                &state_at_position(target),
+                &ctx,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn los_surface_endpoint_is_clear_when_segment_leaves_body() {
+        let g = earth_los_value([7000.0, 0.0, 0.0], [6378.0, 0.0, 0.0]);
+
+        assert!(g < 0.0, "outward surface contact must be clear, got {g}");
+    }
+
+    #[test]
+    fn los_accepts_surface_endpoint_shifted_inside_by_rotation_roundoff() {
+        let angle_rad: f64 = 0.37;
+        let (sin_angle, cos_angle) = angle_rad.sin_cos();
+        let roundoff_scale = 1.0 - 8.0 * f64::EPSILON;
+        let target_radius = 6378.0 * roundoff_scale;
+        let target = [target_radius * cos_angle, target_radius * sin_angle, 0.0];
+        let observer = [7000.0 * cos_angle, 7000.0 * sin_angle, 0.0];
+
+        let g = earth_los_value(observer, target);
+
+        assert!(
+            g < 0.0,
+            "roundoff-shifted surface contact must be clear, got {g}"
+        );
+    }
+
+    #[test]
+    fn los_accepts_surface_roundoff_after_large_origin_translation() {
+        let clearance_radius_km = 6378.137;
+        let origin_km = 150_000_000.0;
+        let transform = FrameTransform::from_translation([origin_km, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let observer = state_at_position([origin_km + 7000.0, 0.0, 0.0]);
+        let surface = state_at_position([origin_km + clearance_radius_km, 0.0, 0.0]);
+        let observer_bf = transform.apply(&observer);
+        let surface_bf = transform.apply(&surface);
+        let observer_position = [observer_bf[0], observer_bf[1], observer_bf[2]];
+        let surface_position = [surface_bf[0], surface_bf[1], surface_bf[2]];
+
+        assert!(
+            norm3(surface_position) < clearance_radius_km,
+            "fixture must reproduce large-origin cancellation inside the nominal surface"
+        );
+        let g = segment_occlusion_g(
+            observer_position,
+            surface_position,
+            clearance_radius_km,
+            transformed_position_error_km(&transform, &observer),
+            transformed_position_error_km(&transform, &surface),
+        )
+        .expect("large-origin roundoff must not invalidate a surface endpoint");
+        assert!(
+            g < 0.0,
+            "outward surface contact must remain clear, got {g}"
+        );
+
+        let interior = state_at_position([origin_km + clearance_radius_km - 0.001, 0.0, 0.0]);
+        let interior_bf = transform.apply(&interior);
+        let error = segment_occlusion_g(
+            observer_position,
+            [interior_bf[0], interior_bf[1], interior_bf[2]],
+            clearance_radius_km,
+            transformed_position_error_km(&transform, &observer),
+            transformed_position_error_km(&transform, &interior),
+        )
+        .expect_err("a materially interior endpoint must still be rejected");
+        assert!(error.to_string().contains("strictly inside"));
+    }
+
+    #[test]
+    fn los_surface_endpoint_is_blocked_when_segment_crosses_body() {
+        let g = earth_los_value([-7000.0, 0.0, 0.0], [6378.0, 0.0, 0.0]);
+
+        assert!(g > 0.0, "a segment through Earth must be blocked, got {g}");
+    }
+
+    #[test]
+    fn los_rejects_endpoint_strictly_inside_skimming_sphere() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let constraint =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_fixed("earth"), 100.0).unwrap();
+        let observer = state_at_position([7000.0, 0.0, 0.0]);
+        let target = state_at_position([6378.0, 0.0, 0.0]);
+
+        let error = constraint.g(0.0, &observer, &target, &ctx).unwrap_err();
+
+        assert!(error.to_string().contains("strictly inside"));
+    }
+
+    #[test]
+    fn los_surface_endpoint_is_zero_at_limb_tangent() {
+        let g = earth_los_value([6378.0, 1000.0, 0.0], [6378.0, 0.0, 0.0]);
+
+        assert_eq!(g, 0.0);
+    }
+
+    #[test]
+    fn los_satellite_pair_above_limb_is_clear() {
+        let g = earth_los_value([12000.0, 0.0, 0.0], [0.0, 12000.0, 0.0]);
+
+        assert!(g < 0.0, "high relay chord must clear Earth, got {g}");
+    }
+
+    #[test]
+    fn los_opposing_satellite_pair_is_blocked() {
+        let g = earth_los_value([7000.0, 0.0, 0.0], [-7000.0, 0.0, 0.0]);
+
+        assert!(g > 0.0, "opposing LEO chord must cross Earth, got {g}");
+    }
+
     #[test]
     fn los_stores_frame_pair() {
         let c =
@@ -2187,6 +2422,27 @@ mod tests {
                 .to_string()
                 .contains("not found in context body registry")
         );
+    }
+
+    #[test]
+    fn occlusion_allows_a_surface_endpoint_when_segment_leaves_body() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let earth = bodies.get("earth").expect("default registry has Earth");
+        let constraint = OcclusionConstraint::new_in(
+            std::slice::from_ref(&earth.key),
+            Frame::body_fixed("earth"),
+            0.0,
+            &ctx,
+        )
+        .unwrap();
+        let observer = state_at_position([earth.radius_km + 500.0, 0.0, 0.0]);
+        let target = state_at_position([earth.radius_km, 0.0, 0.0]);
+
+        let g = constraint.g(0.0, &observer, &target, &ctx).unwrap();
+
+        assert!(g < 0.0, "surface contact must not be occulted, got {g}");
     }
 
     #[test]

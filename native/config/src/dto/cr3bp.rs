@@ -459,7 +459,7 @@ fn default_manifold_order() -> u8 {
 }
 
 fn default_manifold_propagation_steps() -> usize {
-    200
+    10_000
 }
 
 /// Mirror of [`native_core::dynamics::cr3bp::Cr3bpManifoldRequest`].
@@ -518,7 +518,7 @@ pub struct Cr3bpManifoldDto {
     /// Fixed-step Runge-Kutta order (4/6/8) when `method = fixed`.
     #[serde(default = "default_manifold_order")]
     pub order: u8,
-    /// Maximum number of integrator steps per branch.
+    /// Maximum number of integrator steps per variational or branch propagation.
     #[serde(default = "default_manifold_propagation_steps")]
     pub propagation_steps: usize,
 }

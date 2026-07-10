@@ -394,12 +394,11 @@ pub(super) fn validate_unique_station_ids(
     Ok(())
 }
 
-/// Describe the lowered ground terminals as grazing-guard endpoints and
-/// reject `occlusion` / `line_of_sight` extra constraints whose blocking
-/// sphere reaches a station on the same body (a zero-altitude station
-/// against its own parent-body occluder sits exactly ON the sphere, which
-/// silently empties or noise-fragments every contact window).
-pub(super) fn check_terminal_grazing(
+/// Describe lowered ground terminals as grounded endpoints and reject an
+/// `occlusion` / `line_of_sight` extra constraint only when its blocking
+/// sphere strictly contains a station on the same body. Exact boundary
+/// contact is supported by the core open-segment occultation function.
+pub(super) fn check_terminal_blockers(
     terminals: &[GroundTerminalSpec],
     extra_constraints: &[LoweredAccessConstraint],
     ctx: &Context<'_>,
@@ -423,7 +422,7 @@ pub(super) fn check_terminal_grazing(
         })
         .collect();
     for (i, constraint) in extra_constraints.iter().enumerate() {
-        check_grounded_endpoint_grazing(
+        check_grounded_endpoint_blocker(
             constraint,
             &grounded,
             &format!("/spec/extra_constraints/{i}"),

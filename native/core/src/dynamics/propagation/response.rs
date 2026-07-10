@@ -181,6 +181,24 @@ pub(crate) fn build_maneuver_report(
     }
 }
 
+/// Convert scheduler-relative maneuver times into the absolute ET values
+/// promised by [`ManeuverOutcome`].
+fn anchor_maneuver_report_epochs(
+    mut report: ManeuverExecutionReport,
+    epoch_et: Option<f64>,
+) -> ManeuverExecutionReport {
+    let Some(epoch_et) = epoch_et else {
+        return report;
+    };
+
+    for outcome in &mut report.outcomes {
+        outcome.scheduled_epoch_et = outcome.scheduled_epoch_et.map(|time| epoch_et + time);
+        outcome.executed_epoch_et = outcome.executed_epoch_et.map(|time| epoch_et + time);
+        outcome.completed_epoch_et = outcome.completed_epoch_et.map(|time| epoch_et + time);
+    }
+    report
+}
+
 // ── Accumulator types ──────────────────────────────────────────────────────
 
 /// An accumulated integration segment for response assembly.
@@ -440,6 +458,8 @@ impl ResponseBuilder {
         metadata.accepted_steps = stitched.accepted_steps;
         metadata.rejected_steps = stitched.rejected_steps;
 
+        let maneuver_report =
+            maneuver_report.map(|report| anchor_maneuver_report_epochs(report, metadata.epoch_et));
         let trajectory = Trajectory::new(
             stitched.times,
             stitched.states_flat,
@@ -575,6 +595,50 @@ mod tests {
 
         assert_eq!(response.trajectory.metadata().accepted_steps, 12);
         assert_eq!(response.trajectory.metadata().rejected_steps, 3);
+    }
+
+    #[test]
+    fn build_anchors_all_maneuver_outcome_epochs_to_metadata_epoch() {
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            result: sample_result(),
+            segment_index: 0,
+            is_burn_segment: false,
+        });
+        builder.set_maneuver_report(ManeuverExecutionReport {
+            outcomes: vec![ManeuverOutcome {
+                command_index: 0,
+                kind: ManeuverOutcomeKind::Finite,
+                status: ManeuverOutcomeStatus::Executed,
+                scheduled_epoch_et: Some(2.0),
+                executed_epoch_et: Some(3.0),
+                completed_epoch_et: Some(4.0),
+                delta_v_mps: None,
+                mass_delta_kg: Some(-1.0),
+                message: None,
+            }],
+            executed_delta_v_mps: 0.0,
+            unresolved_command_count: 0,
+        });
+        let mut metadata = test_metadata();
+        metadata.epoch_et = Some(1_000.0);
+
+        let response = builder
+            .build(metadata, test_frame(), test_units())
+            .expect("builder should assemble an anchored response");
+        let outcome = &response
+            .maneuver_report
+            .expect("maneuver report should be retained")
+            .outcomes[0];
+
+        assert_eq!(
+            (
+                outcome.scheduled_epoch_et,
+                outcome.executed_epoch_et,
+                outcome.completed_epoch_et,
+            ),
+            (Some(1_002.0), Some(1_003.0), Some(1_004.0))
+        );
     }
 
     #[test]

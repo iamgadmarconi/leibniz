@@ -4,7 +4,7 @@ Demonstrates:
   - Propagating a relay pair in co-planar circular orbits
   - Inter-satellite access with pure geometry (no occluders)
   - Inter-satellite access with Earth occlusion
-  - Occluded visibility is never greater than geometric visibility
+  - Occluded visibility is contained within geometric visibility
   - Gantt timelines and access-duration comparison plots
 """
 
@@ -53,6 +53,18 @@ def access_summary(windows, duration_s: float) -> tuple[int, float, float]:
     return len(windows), total_s, pct
 
 
+def intervals_are_contained(inner, outer, *, tol_s: float = 1e-2) -> bool:
+    """Return whether every inner interval lies within an outer interval."""
+    return all(
+        any(
+            candidate.start_epoch_et >= container.start_epoch_et - tol_s
+            and candidate.end_epoch_et <= container.end_epoch_et + tol_s
+            for container in outer
+        )
+        for candidate in inner
+    )
+
+
 def compare_access(
     analyzer: CoverageAnalyzer,
     traj_a,
@@ -92,8 +104,8 @@ def compare_access(
     print(f"    Earth-occluded:           {occ_n} window(s), "
           f"{occ_s / 60:.1f} min ({occ_pct:.1f}% of span)")
 
-    assert occ_n <= geo_n, (
-        f"Earth-occluded window count ({occ_n}) exceeds geometric ({geo_n})"
+    assert intervals_are_contained(occ_windows, geo_windows), (
+        "every Earth-occluded interval must remain inside geometric visibility"
     )
     assert occ_s <= geo_s + 1.0, (
         f"Earth-occluded access ({occ_s:.1f} s) exceeds geometric ({geo_s:.1f} s)"
@@ -211,6 +223,16 @@ case2 = compare_access(
     label="Opposing sats (Earth between them)",
 )
 case2_duration = duration
+
+assert len(case1[0]) == len(case1[1]) == 1, \
+    "the high relay pair must have one continuous geometric and occluded window"
+assert abs(case1[2][1] - case1_duration) <= 1.0, \
+    "the high relay pair's geometric window must span the simulation"
+assert abs(case1[3][1] - case1_duration) <= 1.0, \
+    "Earth must not reduce the high relay pair's full-span visibility"
+assert len(case2[0]) == 1 and abs(case2[2][1] - case2_duration) <= 1.0, \
+    "the opposing low relay pair must have one full-span geometric window"
+assert not case2[1], "Earth must fully occlude the opposing low relay pair"
 
 print("\n  All visibility checks passed.")
 

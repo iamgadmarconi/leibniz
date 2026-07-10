@@ -1254,11 +1254,9 @@ fn replay_state_at_epoch(
     Ok(result)
 }
 
-fn validate_result_constraints(
+pub(crate) fn validate_complete_plan_limits(
     plan: &ManeuverPlan,
-    steps: &[StepResult],
     constraints: &ObjectiveConstraints,
-    ctx: &PreparedPlanningContext,
 ) -> LeibnizResult<()> {
     if let Some(max_burns) = constraints.max_burns
         && plan.len() > max_burns as usize
@@ -1277,6 +1275,17 @@ fn validate_result_constraints(
             "planning result delta-v {total_delta_v} km/s exceeds max_total_dv_km_s {max_delta_v}"
         )));
     }
+
+    Ok(())
+}
+
+fn validate_result_constraints(
+    plan: &ManeuverPlan,
+    steps: &[StepResult],
+    constraints: &ObjectiveConstraints,
+    ctx: &PreparedPlanningContext,
+) -> LeibnizResult<()> {
+    validate_complete_plan_limits(plan, constraints)?;
 
     if let Some(window) = constraints.time_window {
         for step in steps {

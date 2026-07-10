@@ -76,7 +76,6 @@ manifold_config = CR3BPManifoldConfig(
     direction="positive",
     displacement=1e-6,
     integration_fraction=0.5,
-    propagation_steps=500,
     method="adaptive",
     order=8,
 )
