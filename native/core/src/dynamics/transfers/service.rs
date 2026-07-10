@@ -1776,8 +1776,6 @@ mod tests {
 
     #[test]
     fn mga_ephemeris_tables_use_exact_body_velocities() {
-        use crate::mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec};
-
         const DAY: f64 = 86_400.0;
         let ctx = batch_only_context();
         let sample_times = vec![40.0 * DAY, 280.0 * DAY, 500.0 * DAY];
@@ -1785,23 +1783,23 @@ mod tests {
             DynamicsSpec::TwoBody,
             TRANSFER_FRAME_NAME,
             Some(sample_times[0]),
-            Some(BodyId::new("sun".into()).expect("sun body id")),
+            Some(BodyId::new("sun").expect("sun body id")),
             vec![
-                BodyId::new("earth".into()).expect("earth body id"),
-                BodyId::new("mars".into()).expect("mars body id"),
-                BodyId::new("sun".into()).expect("sun body id"),
+                BodyId::new("earth").expect("earth body id"),
+                BodyId::new("mars").expect("mars body id"),
+                BodyId::new("sun").expect("sun body id"),
             ],
             Vec::new(),
         )
         .expect("transfer scenario should validate");
-        let environment = resolve_transfer_environment(
+        let environment = super::resolve_transfer_environment(
             &scenario,
             sample_times[0],
             *sample_times.last().unwrap(),
             ctx,
         )
         .expect("transfer environment should resolve");
-        let tables = build_ephemeris_tables_from_environment(
+        let tables = super::build_ephemeris_tables_from_environment(
             environment.as_ref(),
             &scenario,
             &["earth", "mars"],
@@ -1811,7 +1809,7 @@ mod tests {
         .expect("MGA ephemeris tables should build");
 
         for table in &tables {
-            let exact = exact_body_states(
+            let exact = super::exact_body_states(
                 environment.as_ref(),
                 &scenario,
                 &table.body_id,
