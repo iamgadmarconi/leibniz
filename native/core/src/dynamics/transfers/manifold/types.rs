@@ -7,10 +7,7 @@ use crate::{
     },
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        validation::{
-            require_all_finite, require_finite, require_positive_finite,
-            require_strictly_increasing,
-        },
+        validation::{require_all_finite, require_positive_finite, require_strictly_increasing},
     },
 };
 
@@ -90,19 +87,41 @@ fn validate_branch_trajectory(trajectory: &Trajectory) -> LeibnizResult<()> {
 #[derive(Debug, Clone)]
 pub struct ManifoldConnectionsSectionSpec {
     pub surface: SurfaceEvent,
-    pub labels: (String, String),
+    pub projection_labels: (String, String),
     pub detection: SynodicDetectionSpec,
 }
 
 impl ManifoldConnectionsSectionSpec {
+    pub(crate) fn new(
+        surface: SurfaceEvent,
+        projection_labels: (String, String),
+        detection: SynodicDetectionSpec,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            surface,
+            projection_labels,
+            detection,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
     fn validate(&self) -> LeibnizResult<()> {
         self.detection.validate()?;
-        if self.labels.0.trim().is_empty() || self.labels.1.trim().is_empty() {
+        if self.projection_labels.0.trim().is_empty() || self.projection_labels.1.trim().is_empty()
+        {
             return Err(LeibnizError::validation(
-                "section labels must be non-empty strings",
+                "section projection labels must be non-empty strings",
             ));
         }
-        validate_surface(&self.surface)
+        if self.surface.expected_dim() != STATE_DIM {
+            return Err(LeibnizError::dimension_mismatch(
+                "manifold-connection section surface",
+                STATE_DIM,
+                self.surface.expected_dim(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -124,6 +143,16 @@ impl Default for ManifoldConnectionsOptions {
 }
 
 impl ManifoldConnectionsOptions {
+    pub(crate) fn new(delta_v_tol: f64, ballistic_tol: f64, eps2d: f64) -> LeibnizResult<Self> {
+        let options = Self {
+            delta_v_tol,
+            ballistic_tol,
+            eps2d,
+        };
+        options.validate()?;
+        Ok(options)
+    }
+
     fn validate(self) -> LeibnizResult<()> {
         require_positive_finite(self.delta_v_tol, "delta_v_tol")?;
         if !self.ballistic_tol.is_finite()
@@ -174,46 +203,13 @@ impl ManifoldConnectionsRequest {
     }
 }
 
-fn validate_surface(surface: &SurfaceEvent) -> LeibnizResult<()> {
-    let direction = surface.direction();
-    if !matches!(direction, None | Some(1) | Some(-1)) {
-        return Err(LeibnizError::validation(
-            "section surface direction must be one of {-1, 1} when provided",
-        ));
-    }
-    match surface {
-        SurfaceEvent::Plane {
-            component, value, ..
-        } => {
-            if *component >= STATE_DIM {
-                return Err(LeibnizError::validation(
-                    "section plane component must be in 0..6",
-                ));
-            }
-            require_finite(*value, "section plane offset")?;
-        }
-        SurfaceEvent::AffinePlane { normal, offset, .. } => {
-            if normal.len() != STATE_DIM {
-                return Err(LeibnizError::validation(
-                    "affine section normal must have length 6",
-                ));
-            }
-            require_all_finite(normal, "affine section data")?;
-            require_finite(*offset, "affine section data")?;
-        }
-        SurfaceEvent::Sphere { radius, .. } => {
-            require_positive_finite(*radius, "sphere section radius")?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
+            events::StateProjection2,
             trajectory::{Trajectory, TrajectoryMetadata},
         },
         environment::frames::Frame,
@@ -238,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_affine_section_dimension() {
+    fn rejects_section_surface_for_the_wrong_state_dimension() {
         let spec = ManifoldConnectionsSpec {
             source: ManifoldConnectionsBranchSpec {
                 trajectories: vec![sample_trajectory()],
@@ -249,17 +245,14 @@ mod tests {
                 time_direction: TrajectoryTimeDirection::Backward,
             },
             section: ManifoldConnectionsSectionSpec {
-                surface: SurfaceEvent::AffinePlane {
-                    normal: vec![1.0, 0.0],
-                    offset: 0.0,
-                    direction: Some(1),
-                },
-                labels: ("y".into(), "vy".into()),
-                detection: SynodicDetectionSpec::default(),
+                surface: SurfaceEvent::plane(2, 0, 0.0).unwrap(),
+                projection_labels: ("y".into(), "vy".into()),
+                detection: SynodicDetectionSpec::new(StateProjection2::new(6, [1, 4]).unwrap())
+                    .unwrap(),
             },
             options: ManifoldConnectionsOptions::default(),
         };
         let err = spec.validate().expect_err("section should be rejected");
-        assert!(err.to_string().contains("length 6"));
+        assert!(err.to_string().contains("expected 6, got 2"));
     }
 }

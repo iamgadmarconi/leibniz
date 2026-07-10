@@ -9,6 +9,12 @@ def _ctx() -> Context:
     return Context()
 
 
+def test_search_config_rejects_removed_phantom_worker_field() -> None:
+    assert "n_workers" not in cr3bp_module.CR3BPSearchConfig.__dataclass_fields__
+    with pytest.raises(TypeError, match="n_workers"):
+        cr3bp_module.CR3BPSearchConfig(n_workers=2)
+
+
 class TestCR3BPContext:
     def test_create_cr3bp_without_hidden_context(self):
         model = CR3BP("earth_moon")
@@ -23,6 +29,60 @@ class TestCR3BPContext:
                 amplitude_z=0.01,
             )
 
+    def test_orbit_family_reports_aligned_authoritative_outcomes(self):
+        result = CR3BP("earth_moon").orbit_family(
+            family="lyapunov",
+            libration_point=1,
+            amplitude_x=0.01,
+            step_size=0.02,
+            max_members=2,
+            propagation_steps=32,
+            ctx=_ctx(),
+        )
+
+        assert result.termination == "member_budget_exhausted"
+        assert result.member_convergence == ["corrector_converged"] * len(
+            result.trajectories
+        )
+        assert result.accepted_count == len(result.member_convergence)
+        payload = result.to_dict()
+        assert payload["termination"] == result.termination
+        assert payload["member_convergence"] == result.member_convergence
+
+    def test_orbit_family_rejects_oversized_grid_before_correction(self):
+        with pytest.raises(ValueError, match="integration step limit per member"):
+            CR3BP("earth_moon").orbit_family(
+                family="lyapunov",
+                libration_point=1,
+                amplitude_x=0.01,
+                max_members=1,
+                propagation_steps=250_000,
+                ctx=_ctx(),
+            )
+
+    @pytest.mark.parametrize(
+        ("method", "order", "message"),
+        [
+            ("unknown", 8, "method must be"),
+            ("fixed", 5, "orders 4, 6, and 8"),
+            ("adaptive", 6, "requires order 8"),
+            ("symplectic", 8, "symplectic"),
+        ],
+    )
+    def test_manifold_integrators_are_never_silently_substituted(
+        self,
+        method,
+        order,
+        message,
+    ):
+        config = cr3bp_module.CR3BPManifoldConfig(method=method, order=order)
+        with pytest.raises(ValueError, match=message):
+            CR3BP("earth_moon").manifold(config=config)
+
+    def test_center_manifold_degree_is_bounded_before_polynomial_allocation(self):
+        with pytest.raises(ValueError, match="normal-form degree"):
+            CR3BP("earth_moon").center_manifold(degree=13)
+
     def test_state_geometry_forwards_explicit_context(self, monkeypatch):
         ctx = _ctx()
         captured: dict[str, object] = {}
@@ -33,7 +93,9 @@ class TestCR3BPContext:
             captured["ctx"] = native_ctx
             return {"jacobi": 3.1}
 
-        monkeypatch.setattr(cr3bp_module._native, "cr3bp_state_geometry", fake_state_geometry)
+        monkeypatch.setattr(
+            cr3bp_module._native, "cr3bp_state_geometry", fake_state_geometry
+        )
 
         result = CR3BP("earth_moon").state_geometry([1, 0, 0, 0, 1, 0], ctx=ctx)
 
@@ -118,7 +180,11 @@ class TestCR3BPContext:
         def fake_make_manifold_config(config):
             marker = object()
             marker_to_role[id(marker)] = (
-                "source" if config is source_cfg else "target" if config is target_cfg else "other"
+                "source"
+                if config is source_cfg
+                else "target"
+                if config is target_cfg
+                else "other"
             )
             if config is source_cfg:
                 source_calls.append(config)
@@ -163,6 +229,27 @@ class TestCR3BPContext:
         assert captured["source_config_role"] == "source"
         assert captured["target_config_role"] == "target"
         assert captured["ctx"] is ctx.native
+
+    def test_heteroclinic_section_rejects_invalid_direction_and_projection(self):
+        search = cr3bp_module.CR3BPSearchConfig()
+
+        with pytest.raises(ValueError, match="exactly two coordinates"):
+            cr3bp_module._make_section_config(
+                cr3bp_module.CR3BPSectionConfig(plane_coords=("y",)),
+                search,
+            )
+
+        with pytest.raises(ValueError, match="crossing direction"):
+            cr3bp_module._make_section_config(
+                cr3bp_module.CR3BPSectionConfig(direction=2),
+                search,
+            )
+
+        with pytest.raises(ValueError, match="projection axes must be distinct"):
+            cr3bp_module._make_section_config(
+                cr3bp_module.CR3BPSectionConfig(plane_coords=("y", "y")),
+                search,
+            )
 
     def test_center_manifold_map_forwards_native_system_keyword_without_python_map_defaults(
         self,

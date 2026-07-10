@@ -68,9 +68,7 @@ def _bits(array) -> bytes:
 
 def _scenario() -> Scenario:
     return (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
 
 
@@ -302,9 +300,7 @@ def test_adcs_seeded_rerun_is_bit_exact() -> None:
     assert _bits(first_lane.object_state_times_s) == _bits(
         second_lane.object_state_times_s
     )
-    assert _bits(first_lane.object_state_array) == _bits(
-        second_lane.object_state_array
-    )
+    assert _bits(first_lane.object_state_array) == _bits(second_lane.object_state_array)
 
 
 def test_adcs_different_seed_changes_a_nav_dependent_channel() -> None:
@@ -360,8 +356,7 @@ def test_rpo_seeded_rerun_is_bit_exact() -> None:
         == np.float64(second.total_dv_km_s).tobytes()
     )
     assert (
-        np.float64(first.t_final_s).tobytes()
-        == np.float64(second.t_final_s).tobytes()
+        np.float64(first.t_final_s).tobytes() == np.float64(second.t_final_s).tobytes()
     )
     assert first.burns == second.burns
     assert first.phase_transitions == second.phase_transitions
@@ -369,6 +364,4 @@ def test_rpo_seeded_rerun_is_bit_exact() -> None:
     assert _bits(first_lane.object_state_times_s) == _bits(
         second_lane.object_state_times_s
     )
-    assert _bits(first_lane.object_state_array) == _bits(
-        second_lane.object_state_array
-    )
+    assert _bits(first_lane.object_state_array) == _bits(second_lane.object_state_array)

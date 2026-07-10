@@ -1,0 +1,323 @@
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
+
+/// Maximum samples accepted on any one transfer grid or propagation axis.
+pub const MAX_TRANSFER_AXIS_SAMPLES: usize = 250_000;
+/// Maximum cells materialized by one transfer operation.
+pub const MAX_TRANSFER_GRID_CELLS: usize = 1_000_000;
+/// Maximum bounded numerical evaluations requested by one transfer operation.
+pub const MAX_TRANSFER_SOLVER_EVALUATIONS: usize = 50_000_000;
+/// Maximum recursive flyby or Lambert-family assignment depth.
+pub const MAX_TRANSFER_RECURSION_DEPTH: usize = 16;
+/// Maximum sequences or family assignments materialized by one operation.
+pub const MAX_TRANSFER_RESULTS: usize = 100_000;
+/// Maximum Lambert revolution count accepted by transfer search surfaces.
+pub const MAX_TRANSFER_REVOLUTIONS: usize = 64;
+
+/// Allocation-free resource policy shared by every transfer entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferWorkBudget {
+    max_axis_samples: usize,
+    max_grid_cells: usize,
+    max_solver_evaluations: usize,
+    max_recursion_depth: usize,
+    max_results: usize,
+    max_revolutions: usize,
+}
+
+impl TransferWorkBudget {
+    pub const fn max_axis_samples(self) -> usize {
+        self.max_axis_samples
+    }
+
+    pub const fn max_grid_cells(self) -> usize {
+        self.max_grid_cells
+    }
+
+    pub const fn max_solver_evaluations(self) -> usize {
+        self.max_solver_evaluations
+    }
+
+    pub const fn max_recursion_depth(self) -> usize {
+        self.max_recursion_depth
+    }
+
+    pub const fn max_results(self) -> usize {
+        self.max_results
+    }
+
+    pub const fn max_revolutions(self) -> usize {
+        self.max_revolutions
+    }
+
+    pub fn validate_axis_count(
+        self,
+        label: &str,
+        count: usize,
+        minimum: usize,
+    ) -> LeibnizResult<()> {
+        validate_bounded_count(label, count, minimum, self.max_axis_samples)
+    }
+
+    pub fn validate_revolutions(self, revolutions: usize) -> LeibnizResult<()> {
+        validate_bounded_count("Lambert revolutions", revolutions, 0, self.max_revolutions)
+    }
+
+    pub fn validate_recursion_depth(self, label: &str, depth: usize) -> LeibnizResult<()> {
+        validate_bounded_count(label, depth, 0, self.max_recursion_depth)
+    }
+
+    pub fn validate_result_count(self, label: &str, count: usize) -> LeibnizResult<()> {
+        validate_bounded_count(label, count, 0, self.max_results)
+    }
+
+    /// Validate every axis, multiply with checked arithmetic, and enforce the
+    /// materialized-cell ceiling.
+    pub fn checked_grid_cells(
+        self,
+        label: &str,
+        axes: &[(&str, usize, usize)],
+    ) -> LeibnizResult<usize> {
+        let mut cells = 1usize;
+        for &(axis_label, count, minimum) in axes {
+            self.validate_axis_count(axis_label, count, minimum)?;
+            cells = cells.checked_mul(count).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "{label} cell-count arithmetic overflow while multiplying {axis_label}={count}"
+                ))
+            })?;
+        }
+        if cells > self.max_grid_cells {
+            return Err(LeibnizError::validation(format!(
+                "{label} cell count {cells} exceeds the supported limit of {}",
+                self.max_grid_cells
+            )));
+        }
+        Ok(cells)
+    }
+
+    /// Multiply numerical-work factors with checked arithmetic and enforce the
+    /// solver-evaluation ceiling.
+    pub fn checked_solver_evaluations(
+        self,
+        label: &str,
+        factors: &[(&str, usize)],
+    ) -> LeibnizResult<usize> {
+        let mut evaluations = 1usize;
+        for &(factor_label, factor) in factors {
+            evaluations = evaluations.checked_mul(factor).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "{label} evaluation-count arithmetic overflow while multiplying {factor_label}={factor}"
+                ))
+            })?;
+        }
+        if evaluations > self.max_solver_evaluations {
+            return Err(LeibnizError::validation(format!(
+                "{label} evaluation count {evaluations} exceeds the supported limit of {}",
+                self.max_solver_evaluations
+            )));
+        }
+        Ok(evaluations)
+    }
+
+    /// Compute a conservative sequence-count bound before recursive
+    /// enumeration. Filtering can reduce this count but can never increase it.
+    pub fn checked_sequence_result_upper_bound(
+        self,
+        candidate_count: usize,
+        max_flybys: usize,
+    ) -> LeibnizResult<usize> {
+        self.validate_axis_count("MGA flyby candidate count", candidate_count, 0)?;
+        self.validate_recursion_depth("MGA flyby recursion depth", max_flybys)?;
+
+        let mut total = 1usize;
+        let mut level = 1usize;
+        for _ in 0..max_flybys {
+            level = level.checked_mul(candidate_count).ok_or_else(|| {
+                LeibnizError::validation(
+                    "MGA sequence result-count arithmetic overflow during preflight",
+                )
+            })?;
+            total = total.checked_add(level).ok_or_else(|| {
+                LeibnizError::validation(
+                    "MGA sequence result-count arithmetic overflow during preflight",
+                )
+            })?;
+            self.validate_result_count("MGA sequence result count", total)?;
+        }
+        Ok(total)
+    }
+
+    /// Validate the bounded work performed while materializing capped family
+    /// assignments.
+    pub fn checked_family_assignment_work(
+        self,
+        n_legs: usize,
+        family_count: usize,
+        max_assignments: usize,
+    ) -> LeibnizResult<usize> {
+        let assignment_count =
+            self.checked_family_assignment_count(n_legs, family_count, max_assignments)?;
+        if assignment_count == 0 {
+            return Ok(0);
+        }
+        self.checked_solver_evaluations(
+            "MGA family assignment",
+            &[
+                ("assignment count", assignment_count),
+                ("leg count", n_legs),
+            ],
+        )
+    }
+
+    /// Compute the exact materialized assignment count, capped by the caller's
+    /// validated result limit, without exponentiating past that limit.
+    pub fn checked_family_assignment_count(
+        self,
+        n_legs: usize,
+        family_count: usize,
+        max_assignments: usize,
+    ) -> LeibnizResult<usize> {
+        self.validate_recursion_depth("MGA family recursion depth", n_legs)?;
+        self.validate_axis_count("MGA Lambert family count", family_count, 0)?;
+        self.validate_result_count("MGA family assignment limit", max_assignments)?;
+        if max_assignments == 0 {
+            return Ok(0);
+        }
+        if n_legs == 0 {
+            return Ok(1);
+        }
+        if family_count == 0 {
+            return Ok(0);
+        }
+        let mut assignment_count = 1usize;
+        for _ in 0..n_legs {
+            if assignment_count > max_assignments / family_count {
+                return Ok(max_assignments);
+            }
+            assignment_count *= family_count;
+        }
+        Ok(assignment_count.min(max_assignments))
+    }
+
+    /// Compute the exact number of enabled Lambert families without entering
+    /// the revolution loop.
+    pub fn checked_lambert_family_count(
+        self,
+        max_revolutions: usize,
+        enabled_path_count: usize,
+        enabled_branch_count: usize,
+    ) -> LeibnizResult<usize> {
+        self.validate_revolutions(max_revolutions)?;
+        let multi_revolution_families = max_revolutions
+            .checked_mul(enabled_path_count)
+            .and_then(|count| count.checked_mul(enabled_branch_count))
+            .ok_or_else(|| {
+                LeibnizError::validation(
+                    "MGA Lambert family-count arithmetic overflow during preflight",
+                )
+            })?;
+        let family_count = enabled_path_count
+            .checked_add(multi_revolution_families)
+            .ok_or_else(|| {
+                LeibnizError::validation(
+                    "MGA Lambert family-count arithmetic overflow during preflight",
+                )
+            })?;
+        self.validate_axis_count("MGA Lambert family count", family_count, 0)?;
+        Ok(family_count)
+    }
+}
+
+impl Default for TransferWorkBudget {
+    fn default() -> Self {
+        Self {
+            max_axis_samples: MAX_TRANSFER_AXIS_SAMPLES,
+            max_grid_cells: MAX_TRANSFER_GRID_CELLS,
+            max_solver_evaluations: MAX_TRANSFER_SOLVER_EVALUATIONS,
+            max_recursion_depth: MAX_TRANSFER_RECURSION_DEPTH,
+            max_results: MAX_TRANSFER_RESULTS,
+            max_revolutions: MAX_TRANSFER_REVOLUTIONS,
+        }
+    }
+}
+
+fn validate_bounded_count(
+    label: &str,
+    count: usize,
+    minimum: usize,
+    maximum: usize,
+) -> LeibnizResult<()> {
+    if count < minimum {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be at least {minimum}, got {count}"
+        )));
+    }
+    if count > maximum {
+        return Err(LeibnizError::validation(format!(
+            "{label} {count} exceeds the supported limit of {maximum}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_limit_plus_one_and_overflow_before_work() {
+        let budget = TransferWorkBudget::default();
+        assert!(
+            budget
+                .validate_axis_count("axis", budget.max_axis_samples(), 1)
+                .is_ok()
+        );
+        assert_eq!(
+            budget
+                .checked_grid_cells("grid", &[("rows", 1_000, 1), ("columns", 1_000, 1)],)
+                .expect("the exact cell cap must remain supported"),
+            budget.max_grid_cells()
+        );
+        assert_eq!(
+            budget
+                .checked_solver_evaluations("solver", &[("rows", 1_000_000), ("iterations", 50)],)
+                .expect("the exact evaluation cap must remain supported"),
+            budget.max_solver_evaluations()
+        );
+        assert!(
+            budget
+                .validate_recursion_depth("depth", budget.max_recursion_depth())
+                .is_ok()
+        );
+        assert!(
+            budget
+                .validate_result_count("results", budget.max_results())
+                .is_ok()
+        );
+        assert!(
+            budget
+                .validate_axis_count("axis", budget.max_axis_samples() + 1, 1,)
+                .is_err()
+        );
+        assert!(
+            budget
+                .checked_grid_cells("grid", &[("rows", usize::MAX, 1), ("columns", 2, 1)],)
+                .is_err()
+        );
+        assert!(
+            budget
+                .checked_solver_evaluations("solver", &[("rows", usize::MAX), ("columns", 2)],)
+                .is_err()
+        );
+        assert!(
+            budget
+                .validate_recursion_depth("depth", budget.max_recursion_depth() + 1,)
+                .is_err()
+        );
+        assert!(
+            budget
+                .validate_result_count("results", budget.max_results() + 1)
+                .is_err()
+        );
+    }
+}

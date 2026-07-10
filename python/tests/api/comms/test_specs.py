@@ -14,6 +14,7 @@ import dataclasses
 import math
 import re
 
+import numpy as np
 import pytest
 
 import leibniz._native as _native
@@ -51,7 +52,11 @@ def test_every_dataclass_to_native_constructs():
     """Every spec dataclass lowers to its `_native` DTO (no SPICE)."""
     antenna = _antenna()
     transmitter = Transmitter(
-        name="x-tx", frequency_hz=8.425e9, rf_power_w=20.0, antenna="hga", line_loss_db=1.0
+        name="x-tx",
+        frequency_hz=8.425e9,
+        rf_power_w=20.0,
+        antenna="hga",
+        line_loss_db=1.0,
     )
     receiver = Receiver(name="rx", antenna="hga", system_noise_temperature_k=150.0)
     transponder = Transponder(
@@ -122,6 +127,186 @@ def test_every_dataclass_to_native_constructs():
     assert entry.comms.to_native() is not None
 
 
+def test_tabulated_gain_collection_is_bounded_at_limit_plus_one():
+    pulls = 0
+
+    def points():
+        nonlocal pulls
+        for index in range(_native.MAX_GAIN_PATTERN_POINTS + 2):
+            pulls += 1
+            yield float(index), 0.0
+
+    with pytest.raises(ValueError, match="tabulated gain pattern point count"):
+        GainPattern.tabulated(points())
+    assert pulls == _native.MAX_GAIN_PATTERN_POINTS + 1
+
+
+def test_bounded_preflight_preserves_generator_inputs():
+    antenna = _antenna()
+    native_comms = CommsSubsystem(antennas=(item for item in (antenna,))).to_native()
+    assert "antennas=1" in repr(native_comms)
+
+    pattern = GainPattern(
+        kind="tabulated",
+        points_deg_dbi=(point for point in ((0.0, 5.0), (90.0, 0.0), (180.0, -10.0))),
+    )
+    assert pattern.to_native() is not None
+
+    modem = Modem(
+        symbol_rate_hz=1.0e6,
+        modcods=(modcod for modcod in ("dvbs2-qpsk-1/2", "dvbs2-qpsk-3/4")),
+        acm=Acm.fixed("dvbs2-qpsk-1/2"),
+    )
+    assert modem.to_native() is not None
+
+
+def test_native_deferred_sequences_bound_underreported_lengths():
+    class UnderReports:
+        def __init__(self, count, item):
+            self.count = count
+            self.item = item
+
+        def __len__(self):
+            return 0
+
+        def __iter__(self):
+            for _ in range(self.count):
+                yield self.item
+
+    acm = _native.Acm.fixed("dvbs2-qpsk-1/2")
+    with pytest.raises(ValueError, match="modem modcod_ids"):
+        _native.Modem(
+            1.0e6,
+            UnderReports(_native.MAX_MODEM_MODCODS + 1, "x"),
+            acm,
+        )
+    with pytest.raises(ValueError, match="tabulated gain pattern point count"):
+        _native.GainPattern.tabulated(
+            UnderReports(_native.MAX_GAIN_PATTERN_POINTS + 1, (0.0, 0.0))
+        )
+    with pytest.raises(ValueError, match="RF antenna count"):
+        _native.CommsSubsystem(
+            antennas=UnderReports(_native.MAX_RF_COMPONENTS_PER_KIND + 1, object())
+        )
+
+
+def test_rf_preflight_rejects_before_child_lowering_at_outer_boundaries():
+    class SentinelAntenna:
+        pattern = GainPattern.isotropic()
+        calls = 0
+
+        def to_native(self):
+            self.calls += 1
+            raise RuntimeError("child lowered")
+
+    sentinel = SentinelAntenna()
+    over = CommsSubsystem(
+        antennas=(sentinel,) * (_native.MAX_RF_COMPONENTS_PER_KIND + 1)
+    )
+    with pytest.raises(ValueError, match="RF antenna count"):
+        over.to_native()
+    assert sentinel.calls == 0
+
+    exact = CommsSubsystem(antennas=(sentinel,) * _native.MAX_RF_COMPONENTS_PER_KIND)
+    with pytest.raises(RuntimeError, match="child lowered"):
+        exact.to_native()
+    assert sentinel.calls == 1
+
+
+def test_rf_aggregate_and_nested_gain_budgets_precede_child_lowering():
+    class Sentinel:
+        def __init__(self, pattern=None):
+            self.pattern = pattern
+            self.calls = 0
+
+        def to_native(self):
+            self.calls += 1
+            raise RuntimeError("child lowered")
+
+    antenna = Sentinel(GainPattern.isotropic())
+    other = Sentinel()
+    quarter = _native.MAX_RF_COMPONENTS_TOTAL // 4
+    over = CommsSubsystem(
+        antennas=(antenna,) * (quarter + 1),
+        transmitters=(other,) * quarter,
+        receivers=(other,) * quarter,
+        transponders=(other,) * quarter,
+    )
+    with pytest.raises(ValueError, match="RF total component count"):
+        over.to_native()
+    assert antenna.calls == other.calls == 0
+
+    exact = CommsSubsystem(
+        antennas=(antenna,) * quarter,
+        transmitters=(other,) * quarter,
+        receivers=(other,) * quarter,
+        transponders=(other,) * quarter,
+    )
+    with pytest.raises(RuntimeError, match="child lowered"):
+        exact.to_native()
+    assert antenna.calls == 1
+
+    points_per_pattern = _native.MAX_GAIN_PATTERN_POINTS
+    exact_pattern = GainPattern(
+        kind="tabulated", points_deg_dbi=((0.0, 0.0),) * points_per_pattern
+    )
+    exact_antennas = tuple(
+        Sentinel(exact_pattern)
+        for _ in range(_native.MAX_RF_CHAIN_GAIN_POINTS // points_per_pattern)
+    )
+    with pytest.raises(RuntimeError, match="child lowered"):
+        CommsSubsystem(antennas=exact_antennas).to_native()
+
+    over_pattern = GainPattern(kind="tabulated", points_deg_dbi=((0.0, 0.0),) * 17)
+    over_antennas = exact_antennas + (Sentinel(over_pattern),)
+    with pytest.raises(ValueError, match="RF chain tabulated gain point count"):
+        CommsSubsystem(antennas=over_antennas).to_native()
+    assert over_antennas[-1].calls == 0
+
+
+def test_modem_and_attitude_budgets_precede_nested_conversion(monkeypatch):
+    class SentinelAcm:
+        calls = 0
+
+        def to_native(self):
+            self.calls += 1
+            raise RuntimeError("ACM lowered")
+
+    acm = SentinelAcm()
+    with pytest.raises(ValueError, match="modem modcod_ids"):
+        Modem(
+            symbol_rate_hz=1.0,
+            modcods=("x",) * (_native.MAX_MODEM_MODCODS + 1),
+            acm=acm,
+        ).to_native()
+    assert acm.calls == 0
+    with pytest.raises(RuntimeError, match="ACM lowered"):
+        Modem(
+            symbol_rate_hz=1.0,
+            modcods=("x",) * _native.MAX_MODEM_MODCODS,
+            acm=acm,
+        ).to_native()
+    assert acm.calls == 1
+
+    over_times = np.empty(_native.MAX_ATTITUDE_SOURCE_SAMPLES + 1)
+    quats = np.empty((_native.MAX_ATTITUDE_SOURCE_SAMPLES, 4))
+    with pytest.raises(ValueError, match="attitude times_s sample count"):
+        AttitudeTelemetry(times_s=over_times, q_bi=quats).to_native()
+
+    array_calls = 0
+
+    def reject_conversion(*args, **kwargs):
+        nonlocal array_calls
+        array_calls += 1
+        raise RuntimeError("array converted")
+
+    monkeypatch.setattr(comms_specs.np, "ascontiguousarray", reject_conversion)
+    exact_times = np.empty(_native.MAX_ATTITUDE_SOURCE_SAMPLES)
+    with pytest.raises(RuntimeError, match="array converted"):
+        AttitudeTelemetry(times_s=exact_times, q_bi=quats).to_native()
+    assert array_calls == 1
+
+
 def test_gaussian_pattern_lowers_degrees_to_radians():
     """MILESTONE KEY TEST (deg-to-rad lowering): the gaussian pattern's
     half-power beamwidth crosses the python boundary in DEGREES and is
@@ -137,7 +322,9 @@ def test_gaussian_pattern_lowers_degrees_to_radians():
     assert peak is not None and float(peak.group(1)) == 20.0
 
     # Tabulated points lower degree angles the same way.
-    tab = repr(GainPattern.tabulated([(0.0, 5.0), (90.0, 0.0), (180.0, -10.0)]).to_native())
+    tab = repr(
+        GainPattern.tabulated([(0.0, 5.0), (90.0, 0.0), (180.0, -10.0)]).to_native()
+    )
     assert f"{math.radians(90.0)}" in tab or "1.5707963267948966" in tab
 
 
@@ -217,7 +404,9 @@ def test_receiver_noise_exclusivity():
             system_noise_temperature_k=150.0,
             g_over_t_db_k=30.0,
         ).to_native()
-    assert Receiver(name="rx", antenna="dish", system_noise_temperature_k=150.0).to_native()
+    assert Receiver(
+        name="rx", antenna="dish", system_noise_temperature_k=150.0
+    ).to_native()
     assert Receiver(name="rx", antenna="dish", g_over_t_db_k=30.0).to_native()
 
 

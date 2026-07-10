@@ -5,11 +5,6 @@ use crate::math::polynomial::{
     ops::{self, Poly},
 };
 
-pub(super) struct CollinearRecurrences {
-    pub t: Vec<Poly>,
-    pub r: Vec<Poly>,
-}
-
 pub(super) struct TriangularRecurrences {
     pub positive_x: Vec<Poly>,
     pub negative_x: Vec<Poly>,
@@ -78,58 +73,6 @@ pub(super) fn build_t_recurrence(max_degree: usize, tables: &IndexTables) -> Vec
     build_t_recurrence_with_basis(&position, max_degree, tables)
 }
 
-fn build_r_recurrence_with_basis(
-    position: &[Poly; 3],
-    poly_t: &[Poly],
-    max_degree: usize,
-    tables: &IndexTables,
-) -> Vec<Poly> {
-    let mut rs: Vec<Poly> = Vec::with_capacity(max_degree + 1);
-
-    let mut r0 = ops::zero_list(max_degree, tables);
-    if !r0[0].is_empty() {
-        r0[0][0] = C64::new(-1.0, 0.0);
-    }
-    rs.push(r0);
-
-    if max_degree == 0 {
-        return rs;
-    }
-
-    let mut r1 = ops::zero_list(max_degree, tables);
-    ops::add_inplace(&mut r1, &position[0], C64::new(-3.0, 0.0), None);
-    rs.push(r1);
-
-    if max_degree < 2 {
-        return rs;
-    }
-
-    let rho2 = build_rho_squared(position, max_degree, tables);
-
-    for n in 2..=max_degree {
-        let nf = n as f64;
-        let c1 = C64::new((2.0 * nf + 3.0) / (nf + 2.0), 0.0);
-        let c2 = C64::new((2.0 * nf + 2.0) / (nf + 2.0), 0.0);
-        let c3 = C64::new((nf + 1.0) / (nf + 2.0), 0.0);
-
-        let x_rn1 = ops::multiply(&position[0], &rs[n - 1], max_degree, tables);
-        let rho2_rn2 = ops::multiply(&rho2, &rs[n - 2], max_degree, tables);
-
-        let mut rn = ops::zero_list(max_degree, tables);
-        ops::add_inplace(&mut rn, &x_rn1, c1, None);
-        ops::add_inplace(&mut rn, &poly_t[n], -c2, None);
-        ops::add_inplace(&mut rn, &rho2_rn2, -c3, None);
-        rs.push(rn);
-    }
-    rs
-}
-
-pub(super) fn build_r_recurrence(max_degree: usize, tables: &IndexTables) -> Vec<Poly> {
-    let position = build_position_basis(max_degree, tables);
-    let poly_t = build_t_recurrence_with_basis(&position, max_degree, tables);
-    build_r_recurrence_with_basis(&position, &poly_t, max_degree, tables)
-}
-
 fn build_a_recurrence_with_basis(
     position: &[Poly; 3],
     direction: (f64, f64),
@@ -190,25 +133,6 @@ fn build_a_recurrence_with_basis(
     as_
 }
 
-pub(super) fn build_a_recurrence(
-    direction: (f64, f64),
-    max_degree: usize,
-    tables: &IndexTables,
-) -> Vec<Poly> {
-    let position = build_position_basis(max_degree, tables);
-    build_a_recurrence_with_basis(&position, direction, max_degree, tables)
-}
-
-pub(super) fn build_collinear_recurrences(
-    max_degree: usize,
-    tables: &IndexTables,
-) -> CollinearRecurrences {
-    let position = build_position_basis(max_degree, tables);
-    let t = build_t_recurrence_with_basis(&position, max_degree, tables);
-    let r = build_r_recurrence_with_basis(&position, &t, max_degree, tables);
-    CollinearRecurrences { t, r }
-}
-
 pub(super) fn build_triangular_recurrences(
     sign: f64,
     max_degree: usize,
@@ -237,7 +161,7 @@ mod tests {
     use super::{
         super::{
             COEFF_ZERO_TOL,
-            point::{CollinearPointData, LibrationPoint, TriangularPointData},
+            point::{LibrationPoint, TriangularPointData},
         },
         *,
     };
@@ -245,19 +169,6 @@ mod tests {
         algebra::C64,
         base::{IndexTables, encode_multiindex},
     };
-
-    fn sample_collinear_point() -> LibrationPoint {
-        LibrationPoint::Collinear(CollinearPointData {
-            mu: 0.01215,
-            gamma: 0.15,
-            sign: 1.0,
-            a: -0.8,
-            cn_coeffs: vec![0.0, 0.0, 1.25, -0.5, 0.2],
-            linear_modes: (0.0, 0.0, 0.0),
-            nf_transform: [[C64::new(0.0, 0.0); 6]; 6],
-            nf_transform_inv: [[C64::new(0.0, 0.0); 6]; 6],
-        })
-    }
 
     fn sample_triangular_point() -> LibrationPoint {
         LibrationPoint::Triangular(TriangularPointData {
@@ -282,21 +193,10 @@ mod tests {
     }
 
     #[test]
-    fn r_recurrence_builds_expected_linear_seed() {
-        let tables = IndexTables::new(2);
-        let rs = build_r_recurrence(2, &tables);
-
-        assert!((rs[0][0][0] - C64::new(-1.0, 0.0)).norm() < COEFF_ZERO_TOL);
-
-        let x = [1, 0, 0, 0, 0, 0];
-        let idx = encode_multiindex(&x, 1, &tables).unwrap();
-        assert!((rs[1][1][idx] - C64::new(-3.0, 0.0)).norm() < COEFF_ZERO_TOL);
-    }
-
-    #[test]
     fn a_recurrence_builds_directional_linear_seed() {
         let tables = IndexTables::new(2);
-        let as_ = build_a_recurrence((0.5, -0.25), 2, &tables);
+        let position = build_position_basis(2, &tables);
+        let as_ = build_a_recurrence_with_basis(&position, (0.5, -0.25), 2, &tables);
 
         let x = [1, 0, 0, 0, 0, 0];
         let y = [0, 1, 0, 0, 0, 0];
@@ -305,18 +205,6 @@ mod tests {
 
         assert!((as_[1][1][x_idx] - C64::new(0.5, 0.0)).norm() < COEFF_ZERO_TOL);
         assert!((as_[1][1][y_idx] - C64::new(-0.25, 0.0)).norm() < COEFF_ZERO_TOL);
-    }
-
-    #[test]
-    fn recurrence_set_dispatch_builds_collinear_t_and_r_families() {
-        let tables = IndexTables::new(2);
-        let LibrationPoint::Collinear(_) = sample_collinear_point() else {
-            panic!("expected collinear sample point");
-        };
-        let collinear = build_collinear_recurrences(2, &tables);
-
-        assert_eq!(collinear.t.len(), 3);
-        assert_eq!(collinear.r.len(), 3);
     }
 
     #[test]

@@ -1,13 +1,32 @@
 use crate::{
     dynamics::{
-        events::{MapSection, SectionHit, SurfaceEvent, event_crossed},
+        events::{
+            CrossingDirection, MapSection, SectionHit, StateProjection2, SurfaceEvent,
+            event_crossed,
+        },
         integrators::utils::hermite_eval_dense,
     },
     math::numerics::interpolation::{hermite_derivative_scalar, hermite_scalar},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_all_finite, require_strictly_increasing},
+    },
 };
 
 const STATE_DIM: usize = 6;
+
+/// Maximum number of internal refinement points requested for one trajectory segment.
+///
+/// A cubic Hermite event interpolant has at most three real roots per segment;
+/// 1,024 refinement windows leave substantial resolution margin without allowing
+/// a request to amplify work without bound.
+pub const MAX_SEGMENT_REFINE: usize = 1_024;
+
+/// Maximum Newton corrections used to refine one cubic event candidate.
+///
+/// Sixty-four iterations exceed the useful convergence depth of `f64` while
+/// keeping a non-convergent candidate bounded.
+pub const MAX_NEWTON_ITERATIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleInterpolation {
@@ -17,7 +36,7 @@ pub enum SampleInterpolation {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SynodicDetectionSpec {
-    pub projection: [usize; 2],
+    projection: StateProjection2,
     pub interpolation: SampleInterpolation,
     pub segment_refine: usize,
     pub tol_on_surface: f64,
@@ -27,10 +46,17 @@ pub struct SynodicDetectionSpec {
     pub newton_max_iter: usize,
 }
 
-impl Default for SynodicDetectionSpec {
-    fn default() -> Self {
-        Self {
-            projection: [1, 4], // (y, vy)
+impl SynodicDetectionSpec {
+    pub fn new(projection: StateProjection2) -> LeibnizResult<Self> {
+        if projection.expected_dim() != STATE_DIM {
+            return Err(LeibnizError::dimension_mismatch(
+                "synodic state projection",
+                STATE_DIM,
+                projection.expected_dim(),
+            ));
+        }
+        Ok(Self {
+            projection,
             interpolation: SampleInterpolation::Linear,
             segment_refine: 0,
             tol_on_surface: 1.0e-12,
@@ -38,18 +64,25 @@ impl Default for SynodicDetectionSpec {
             dedup_point_tol: 1.0e-12,
             max_hits_per_trajectory: None,
             newton_max_iter: 4,
-        }
+        })
     }
-}
 
-impl SynodicDetectionSpec {
+    pub const fn projection(self) -> StateProjection2 {
+        self.projection
+    }
+
     pub fn validate(self) -> LeibnizResult<Self> {
-        for &idx in &self.projection {
-            if idx >= STATE_DIM {
-                return Err(LeibnizError::validation(format!(
-                    "projection index {idx} is out of range for 6D synodic states"
-                )));
-            }
+        self.validate_for_dim(STATE_DIM)?;
+        Ok(self)
+    }
+
+    fn validate_for_dim(self, expected_dim: usize) -> LeibnizResult<ValidatedSynodicDetectionSpec> {
+        if self.projection.expected_dim() != expected_dim {
+            return Err(LeibnizError::dimension_mismatch(
+                "synodic state projection",
+                expected_dim,
+                self.projection.expected_dim(),
+            ));
         }
         if !self.tol_on_surface.is_finite() || self.tol_on_surface < 0.0 {
             return Err(LeibnizError::validation(
@@ -66,7 +99,70 @@ impl SynodicDetectionSpec {
                 "dedup_point_tol must be finite and >= 0",
             ));
         }
-        Ok(self)
+        if self.segment_refine > MAX_SEGMENT_REFINE {
+            return Err(LeibnizError::validation(format!(
+                "segment_refine must be <= {MAX_SEGMENT_REFINE}"
+            )));
+        }
+        if self.newton_max_iter == 0 {
+            return Err(LeibnizError::validation(
+                "newton_max_iter must be greater than zero",
+            ));
+        }
+        if self.newton_max_iter > MAX_NEWTON_ITERATIONS {
+            return Err(LeibnizError::validation(format!(
+                "newton_max_iter must be <= {MAX_NEWTON_ITERATIONS}"
+            )));
+        }
+        if matches!(self.max_hits_per_trajectory, Some(0)) {
+            return Err(LeibnizError::validation(
+                "max_hits_per_trajectory must be greater than zero when provided",
+            ));
+        }
+        Ok(ValidatedSynodicDetectionSpec {
+            projection: self.projection,
+            interpolation: self.interpolation,
+            segment_refine: self.segment_refine,
+            tol_on_surface: self.tol_on_surface,
+            dedup_time_tol: self.dedup_time_tol,
+            dedup_point_tol: self.dedup_point_tol,
+            max_hits_per_trajectory: self.max_hits_per_trajectory,
+            newton_max_iter: self.newton_max_iter,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ValidatedSynodicDetectionSpec {
+    projection: StateProjection2,
+    interpolation: SampleInterpolation,
+    segment_refine: usize,
+    tol_on_surface: f64,
+    dedup_time_tol: f64,
+    dedup_point_tol: f64,
+    max_hits_per_trajectory: Option<usize>,
+    newton_max_iter: usize,
+}
+
+impl ValidatedSynodicDetectionSpec {
+    fn validate_work_for_samples(self, sample_count: usize) -> LeibnizResult<()> {
+        let segment_count = sample_count.saturating_sub(1);
+        let candidate_windows = self
+            .segment_refine
+            .checked_add(1)
+            .and_then(|windows_per_segment| segment_count.checked_mul(windows_per_segment))
+            .ok_or_else(|| {
+                LeibnizError::validation("synodic candidate work budget exceeds usize")
+            })?;
+
+        if matches!(self.interpolation, SampleInterpolation::Cubic) {
+            candidate_windows
+                .checked_mul(self.newton_max_iter)
+                .ok_or_else(|| {
+                    LeibnizError::validation("synodic Newton work budget exceeds usize")
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -79,20 +175,64 @@ pub struct TrajectorySamples<'a> {
 
 #[derive(Debug, Clone, Copy)]
 struct CandidateHit {
-    seg_order: usize,
     time: f64,
     state: [f64; STATE_DIM],
 }
 
-fn direction_code(event: &SurfaceEvent) -> i32 {
-    match event.direction() {
-        Some(v) => i32::from(v),
-        None => 0,
-    }
+struct BoundedHitCollector {
+    hits: Vec<SectionHit>,
+    projection: StateProjection2,
+    dedup_time_tol: f64,
+    dedup_point_tol: f64,
+    max_hits: Option<usize>,
+    trajectory_index: usize,
 }
 
-fn project_state(state: &[f64; STATE_DIM], projection: [usize; 2]) -> [f64; 2] {
-    [state[projection[0]], state[projection[1]]]
+impl BoundedHitCollector {
+    fn new(spec: ValidatedSynodicDetectionSpec, trajectory_index: usize) -> Self {
+        Self {
+            hits: Vec::new(),
+            projection: spec.projection,
+            dedup_time_tol: spec.dedup_time_tol,
+            dedup_point_tol: spec.dedup_point_tol,
+            max_hits: spec.max_hits_per_trajectory,
+            trajectory_index,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.max_hits.is_some_and(|limit| self.hits.len() >= limit)
+    }
+
+    fn push(&mut self, candidate: CandidateHit) -> LeibnizResult<bool> {
+        if self.is_full() {
+            return Ok(true);
+        }
+
+        let point2d = self.projection.project(&candidate.state)?;
+        if let Some(previous) = self.hits.last() {
+            if (candidate.time - previous.time).abs() <= self.dedup_time_tol {
+                return Ok(false);
+            }
+            let du = point2d[0] - previous.point2d[0];
+            let dv = point2d[1] - previous.point2d[1];
+            if du * du + dv * dv <= self.dedup_point_tol * self.dedup_point_tol {
+                return Ok(false);
+            }
+        }
+
+        self.hits.push(SectionHit {
+            time: candidate.time,
+            state: candidate.state.to_vec(),
+            point2d,
+            trajectory_index: self.trajectory_index,
+        });
+        Ok(self.is_full())
+    }
+
+    fn finish(self) -> Vec<SectionHit> {
+        self.hits
+    }
 }
 
 fn compute_event_values(
@@ -105,69 +245,22 @@ fn compute_event_values(
             "times and states must have the same length",
         ));
     }
-    Ok(times
+    times
         .iter()
         .zip(states.iter())
         .map(|(&t, y)| event.eval(t, y))
-        .collect())
+        .collect()
 }
 
-fn on_surface_indices(g_all: &[f64], tol: f64, direction: i32) -> Vec<usize> {
-    if g_all.len() < 2 {
-        return Vec::new();
+fn is_on_surface_sample(g_all: &[f64], k: usize, tol: f64, direction: CrossingDirection) -> bool {
+    if g_all[k].abs() > tol {
+        return false;
     }
-    let mut out = Vec::new();
-    for k in 0..(g_all.len() - 1) {
-        let gk = g_all[k];
-        if gk.abs() >= tol {
-            continue;
-        }
-        let accept = match direction {
-            0 => true,
-            1 => {
-                let cond_next = g_all[k + 1] >= 0.0;
-                let cond_prev = k > 0 && g_all[k - 1] <= 0.0;
-                cond_next || cond_prev
-            }
-            _ => {
-                let cond_next = g_all[k + 1] <= 0.0;
-                let cond_prev = k > 0 && g_all[k - 1] >= 0.0;
-                cond_next || cond_prev
-            }
-        };
-        if accept {
-            out.push(k);
-        }
+    match direction {
+        CrossingDirection::Either => true,
+        CrossingDirection::Ascending => g_all[k + 1] >= 0.0 || (k > 0 && g_all[k - 1] <= 0.0),
+        CrossingDirection::Descending => g_all[k + 1] <= 0.0 || (k > 0 && g_all[k - 1] >= 0.0),
     }
-    out
-}
-
-fn crossing_indices_and_alpha(
-    g0: &[f64],
-    g1: &[f64],
-    on_mask: &[bool],
-    direction: i32,
-) -> (Vec<usize>, Vec<f64>) {
-    let mut idx = Vec::new();
-    let mut alpha = Vec::new();
-
-    for k in 0..g0.len() {
-        if on_mask[k] {
-            continue;
-        }
-        if !event_crossed(g0[k], g1[k], direction) {
-            continue;
-        }
-        idx.push(k);
-        let denom = g0[k] - g1[k];
-        let a = if denom == 0.0 {
-            0.5
-        } else {
-            (g0[k] / denom).clamp(0.0, 1.0)
-        };
-        alpha.push(a);
-    }
-    (idx, alpha)
 }
 
 fn scalar_segment_slopes(times: &[f64], values: &[f64], k: usize) -> Option<(f64, f64)> {
@@ -232,11 +325,7 @@ fn linear_candidate(
     for i in 0..STATE_DIM {
         state[i] = states[k][i] + alpha * (states[k + 1][i] - states[k][i]);
     }
-    CandidateHit {
-        seg_order: k,
-        time: t,
-        state,
-    }
+    CandidateHit { time: t, state }
 }
 
 fn cubic_candidate(
@@ -281,54 +370,7 @@ fn cubic_candidate(
         }
     }
 
-    CandidateHit {
-        seg_order: k,
-        time: t,
-        state,
-    }
-}
-
-fn order_and_dedup_hits(
-    mut candidates: Vec<CandidateHit>,
-    projection: [usize; 2],
-    dedup_time_tol: f64,
-    dedup_point_tol: f64,
-    max_hits_per_trajectory: Option<usize>,
-    trajectory_index: usize,
-) -> Vec<SectionHit> {
-    candidates.sort_by(|a, b| {
-        a.seg_order
-            .cmp(&b.seg_order)
-            .then_with(|| a.time.total_cmp(&b.time))
-    });
-
-    let mut hits: Vec<SectionHit> = Vec::with_capacity(candidates.len());
-    for cand in candidates {
-        let point2d = project_state(&cand.state, projection);
-        if let Some(prev) = hits.last() {
-            if (cand.time - prev.time).abs() <= dedup_time_tol {
-                continue;
-            }
-            let du = point2d[0] - prev.point2d[0];
-            let dv = point2d[1] - prev.point2d[1];
-            if du * du + dv * dv <= dedup_point_tol * dedup_point_tol {
-                continue;
-            }
-        }
-
-        hits.push(SectionHit {
-            time: cand.time,
-            state: cand.state.to_vec(),
-            point2d,
-            trajectory_index,
-        });
-        if let Some(limit) = max_hits_per_trajectory
-            && hits.len() >= limit
-        {
-            break;
-        }
-    }
-    hits
+    CandidateHit { time: t, state }
 }
 
 fn detect_with_segment_refine(
@@ -336,19 +378,25 @@ fn detect_with_segment_refine(
     states: &[[f64; STATE_DIM]],
     g_all: &[f64],
     event: &SurfaceEvent,
-    spec: SynodicDetectionSpec,
+    spec: ValidatedSynodicDetectionSpec,
     trajectory_index: usize,
-) -> Vec<SectionHit> {
-    let direction = direction_code(event);
+) -> LeibnizResult<Vec<SectionHit>> {
+    let direction = event.direction();
     let subdivisions = spec.segment_refine;
     if subdivisions == 0 || times.len() < 2 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    let mut candidates = Vec::new();
-    let step = 1.0 / (subdivisions as f64 + 1.0);
+    let mut collector = BoundedHitCollector::new(spec, trajectory_index);
+    let window_count = subdivisions.checked_add(1).ok_or_else(|| {
+        LeibnizError::validation("synodic segment refinement count exceeds usize")
+    })?;
+    let step = 1.0 / window_count as f64;
 
     for k in 0..(times.len() - 1) {
+        if collector.is_full() {
+            break;
+        }
         let t0 = times[k];
         let t1 = times[k + 1];
         let dt = t1 - t0;
@@ -365,30 +413,29 @@ fn detect_with_segment_refine(
         };
 
         let mut accept_left = false;
-        if gk.abs() < spec.tol_on_surface {
+        if gk.abs() <= spec.tol_on_surface {
             accept_left = match direction {
-                0 => true,
-                1 => gk1 >= 0.0 || (k > 0 && g_all[k - 1] <= 0.0),
-                _ => gk1 <= 0.0 || (k > 0 && g_all[k - 1] >= 0.0),
+                CrossingDirection::Either => true,
+                CrossingDirection::Ascending => gk1 >= 0.0 || (k > 0 && g_all[k - 1] <= 0.0),
+                CrossingDirection::Descending => gk1 <= 0.0 || (k > 0 && g_all[k - 1] >= 0.0),
             };
             if accept_left {
-                candidates.push(CandidateHit {
-                    seg_order: k,
+                let full = collector.push(CandidateHit {
                     time: t0,
                     state: states[k],
-                });
+                })?;
+                if full {
+                    break;
+                }
             }
         }
 
-        for m in 0..=subdivisions {
+        for m in 0..window_count {
             if accept_left && m == 0 {
                 continue;
             }
             let s_lo = m as f64 * step;
             let s_hi = (m + 1) as f64 * step;
-            if s_hi > 1.0 + 1.0e-15 {
-                break;
-            }
 
             let (g_lo, g_hi) = match g_slopes {
                 Some((dg0, dg1)) => (
@@ -419,28 +466,19 @@ fn detect_with_segment_refine(
                     for i in 0..STATE_DIM {
                         state[i] = states[k][i] + s * (states[k + 1][i] - states[k][i]);
                     }
-                    CandidateHit {
-                        seg_order: k,
-                        time: t,
-                        state,
-                    }
+                    CandidateHit { time: t, state }
                 }
                 SampleInterpolation::Cubic => {
                     cubic_candidate(times, states, g_all, k, s, s_lo, s_hi, spec.newton_max_iter)
                 }
             };
-            candidates.push(candidate);
+            if collector.push(candidate)? {
+                break;
+            }
         }
     }
 
-    order_and_dedup_hits(
-        candidates,
-        spec.projection,
-        spec.dedup_time_tol,
-        spec.dedup_point_tol,
-        spec.max_hits_per_trajectory,
-        trajectory_index,
-    )
+    Ok(collector.finish())
 }
 
 pub fn detect_on_trajectory(
@@ -448,11 +486,24 @@ pub fn detect_on_trajectory(
     event: &SurfaceEvent,
     spec: SynodicDetectionSpec,
 ) -> LeibnizResult<Vec<SectionHit>> {
-    spec.validate()?;
+    let spec = spec.validate_for_dim(STATE_DIM)?;
+    spec.validate_work_for_samples(samples.times.len())?;
+    if event.expected_dim() != STATE_DIM {
+        return Err(LeibnizError::dimension_mismatch(
+            "synodic section surface",
+            STATE_DIM,
+            event.expected_dim(),
+        ));
+    }
     if samples.times.len() != samples.states.len() {
         return Err(LeibnizError::validation(
             "times and states must have the same length",
         ));
+    }
+    require_all_finite(samples.times, "synodic trajectory times")?;
+    require_strictly_increasing(samples.times, "synodic trajectory times")?;
+    for (index, state) in samples.states.iter().enumerate() {
+        require_all_finite(state, &format!("synodic trajectory state {index}"))?;
     }
     if samples.times.len() < 2 {
         return Ok(Vec::new());
@@ -461,60 +512,57 @@ pub fn detect_on_trajectory(
     let g_all = compute_event_values(event, samples.times, samples.states)?;
 
     if spec.segment_refine > 0 {
-        return Ok(detect_with_segment_refine(
+        return detect_with_segment_refine(
             samples.times,
             samples.states,
             &g_all,
             event,
             spec,
             samples.trajectory_index,
-        ));
+        );
     }
 
-    let direction = direction_code(event);
-    let mut on_mask = vec![false; samples.times.len() - 1];
-    let on_idx = on_surface_indices(&g_all, spec.tol_on_surface, direction);
-    for &k in &on_idx {
-        on_mask[k] = true;
-    }
-
-    let g0 = &g_all[..g_all.len() - 1];
-    let g1 = &g_all[1..];
-    let (cr_idx, alpha) = crossing_indices_and_alpha(g0, g1, &on_mask, direction);
-
-    let mut candidates = Vec::with_capacity(on_idx.len() + cr_idx.len());
-    for &k in &on_idx {
-        candidates.push(CandidateHit {
-            seg_order: k,
-            time: samples.times[k],
-            state: samples.states[k],
-        });
-    }
-    for (&k, &a) in cr_idx.iter().zip(alpha.iter()) {
-        let cand = match spec.interpolation {
-            SampleInterpolation::Linear => linear_candidate(samples.times, samples.states, k, a),
-            SampleInterpolation::Cubic => cubic_candidate(
-                samples.times,
-                samples.states,
-                &g_all,
-                k,
-                a,
-                0.0,
-                1.0,
-                spec.newton_max_iter,
-            ),
+    let direction = event.direction();
+    let mut collector = BoundedHitCollector::new(spec, samples.trajectory_index);
+    for k in 0..(samples.times.len() - 1) {
+        let candidate = if is_on_surface_sample(&g_all, k, spec.tol_on_surface, direction) {
+            Some(CandidateHit {
+                time: samples.times[k],
+                state: samples.states[k],
+            })
+        } else if event_crossed(g_all[k], g_all[k + 1], direction) {
+            let denominator = g_all[k] - g_all[k + 1];
+            let alpha = if denominator == 0.0 {
+                0.5
+            } else {
+                (g_all[k] / denominator).clamp(0.0, 1.0)
+            };
+            Some(match spec.interpolation {
+                SampleInterpolation::Linear => {
+                    linear_candidate(samples.times, samples.states, k, alpha)
+                }
+                SampleInterpolation::Cubic => cubic_candidate(
+                    samples.times,
+                    samples.states,
+                    &g_all,
+                    k,
+                    alpha,
+                    0.0,
+                    1.0,
+                    spec.newton_max_iter,
+                ),
+            })
+        } else {
+            None
         };
-        candidates.push(cand);
-    }
 
-    Ok(order_and_dedup_hits(
-        candidates,
-        spec.projection,
-        spec.dedup_time_tol,
-        spec.dedup_point_tol,
-        spec.max_hits_per_trajectory,
-        samples.trajectory_index,
-    ))
+        if let Some(candidate) = candidate
+            && collector.push(candidate)?
+        {
+            break;
+        }
+    }
+    Ok(collector.finish())
 }
 
 pub fn detect_trajectories(
@@ -543,11 +591,11 @@ mod tests {
     use super::*;
 
     fn x_plane() -> SurfaceEvent {
-        SurfaceEvent::AffinePlane {
-            normal: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            offset: 0.0,
-            direction: None,
-        }
+        SurfaceEvent::affine_plane(6, vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0).unwrap()
+    }
+
+    fn detection_spec() -> SynodicDetectionSpec {
+        SynodicDetectionSpec::new(StateProjection2::new(6, [1, 4]).unwrap()).unwrap()
     }
 
     #[test]
@@ -564,10 +612,7 @@ mod tests {
                 trajectory_index: 7,
             },
             &x_plane(),
-            SynodicDetectionSpec {
-                projection: [1, 4],
-                ..Default::default()
-            },
+            detection_spec(),
         )
         .unwrap();
 
@@ -593,11 +638,134 @@ mod tests {
                 trajectory_index: 0,
             },
             &x_plane(),
-            SynodicDetectionSpec::default(),
+            detection_spec(),
         )
         .unwrap();
 
         assert_eq!(hits.len(), 1);
         assert!((hits[0].time - 0.0).abs() < 1.0e-14);
+    }
+
+    #[test]
+    fn malformed_projection_is_rejected_before_event_evaluation() {
+        let result = std::panic::catch_unwind(|| StateProjection2::new(STATE_DIM, [1, STATE_DIM]));
+
+        let error = result
+            .expect("invalid projection must not panic")
+            .expect_err("invalid projection must be rejected");
+        assert!(error.to_string().contains("projection axes"));
+    }
+
+    #[test]
+    fn synodic_detection_rejects_unbounded_work_before_trajectory_scan() {
+        let times = [0.0, f64::NAN];
+        let states = [[-1.0; STATE_DIM], [1.0; STATE_DIM]];
+        let mut spec = detection_spec();
+        spec.segment_refine = MAX_SEGMENT_REFINE + 1;
+
+        let error = detect_on_trajectory(
+            TrajectorySamples {
+                times: &times,
+                states: &states,
+                trajectory_index: 0,
+            },
+            &x_plane(),
+            spec,
+        )
+        .expect_err("an oversized refinement budget must be rejected");
+
+        assert!(error.to_string().contains("segment_refine must be <="));
+    }
+
+    #[test]
+    fn synodic_detection_rejects_excessive_newton_iterations_before_trajectory_scan() {
+        let times = [0.0, f64::NAN];
+        let states = [[-1.0; STATE_DIM], [1.0; STATE_DIM]];
+        let mut spec = detection_spec();
+        spec.newton_max_iter = MAX_NEWTON_ITERATIONS + 1;
+
+        let error = detect_on_trajectory(
+            TrajectorySamples {
+                times: &times,
+                states: &states,
+                trajectory_index: 0,
+            },
+            &x_plane(),
+            spec,
+        )
+        .expect_err("an oversized Newton budget must be rejected");
+
+        assert!(error.to_string().contains("newton_max_iter must be <="));
+    }
+
+    #[test]
+    fn synodic_detection_rejects_overflowing_derived_work_budget() {
+        let mut spec = detection_spec();
+        spec.interpolation = SampleInterpolation::Cubic;
+        spec.segment_refine = MAX_SEGMENT_REFINE;
+        spec.newton_max_iter = MAX_NEWTON_ITERATIONS;
+        let validated = spec.validate_for_dim(STATE_DIM).unwrap();
+
+        let error = validated
+            .validate_work_for_samples(usize::MAX)
+            .expect_err("derived trajectory work must use checked arithmetic");
+
+        assert!(error.to_string().contains("work budget exceeds usize"));
+    }
+
+    #[test]
+    fn segment_refinement_obeys_hit_limit_during_candidate_collection() {
+        let times = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let states = [
+            [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            [-1.0, 2.0, 0.0, 0.0, 2.0, 0.0],
+            [1.0, 3.0, 0.0, 0.0, 3.0, 0.0],
+            [-1.0, 4.0, 0.0, 0.0, 4.0, 0.0],
+        ];
+        let mut spec = detection_spec();
+        spec.segment_refine = 8;
+        spec.max_hits_per_trajectory = Some(1);
+
+        let hits = detect_on_trajectory(
+            TrajectorySamples {
+                times: &times,
+                states: &states,
+                trajectory_index: 0,
+            },
+            &x_plane(),
+            spec,
+        )
+        .unwrap();
+
+        assert_eq!((hits.len(), hits[0].time), (1, 0.5));
+    }
+
+    #[test]
+    fn nonfinite_or_nonincreasing_history_is_rejected() {
+        let states = [[-1.0; STATE_DIM], [1.0; STATE_DIM]];
+        let nonfinite_times = [0.0, f64::NAN];
+        let nonfinite = detect_on_trajectory(
+            TrajectorySamples {
+                times: &nonfinite_times,
+                states: &states,
+                trajectory_index: 0,
+            },
+            &x_plane(),
+            detection_spec(),
+        );
+        assert!(nonfinite.is_err());
+
+        let decreasing_times = [1.0, 0.0];
+        let decreasing = detect_on_trajectory(
+            TrajectorySamples {
+                times: &decreasing_times,
+                states: &states,
+                trajectory_index: 0,
+            },
+            &x_plane(),
+            detection_spec(),
+        );
+        assert!(decreasing.is_err());
     }
 }

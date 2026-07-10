@@ -29,8 +29,8 @@
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
         MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -49,7 +49,7 @@ use native_core::{
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
     run_adcs_component_attitude_only, run_adcs_component_with_run,
 };
 

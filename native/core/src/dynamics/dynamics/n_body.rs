@@ -11,6 +11,7 @@ use super::{
     state::{TranslationalState6, TypedDynamics},
 };
 use crate::{
+    environment::frames::InertialAxes,
     math::numerics::math::{scale3, sub3},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -39,20 +40,18 @@ pub(crate) fn build_spec(
     sample_times: Arc<[f64]>,
 ) -> LeibnizResult<ModelSpec> {
     if central_mu <= 0.0 {
-        return Err(LeibnizError::model_config(
-            "n_body central_mu must be positive",
-        ));
+        return Err(LeibnizError::config("n_body central_mu must be positive"));
     }
     let n_third_bodies = mus.len();
     if n_third_bodies > 0 {
         if sample_times.is_empty() {
-            return Err(LeibnizError::model_config(
+            return Err(LeibnizError::config(
                 "n_body sample_times must be non-empty when third bodies are present",
             ));
         }
         let expected_len = n_third_bodies * sample_times.len() * 3;
         if positions.len() != expected_len {
-            return Err(LeibnizError::model_config(format!(
+            return Err(LeibnizError::config(format!(
                 "n_body positions length ({}) != n_third_bodies * n_samples * 3 ({expected_len})",
                 positions.len()
             )));
@@ -100,6 +99,7 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<NBody> {
 /// The pre-sampled third-body `positions` must be supplied in that same frame.
 #[derive(Debug, Clone)]
 pub struct NBody {
+    axes: InertialAxes,
     central_mu: f64,
     n_third_bodies: usize,
     n_samples: usize,
@@ -118,6 +118,16 @@ impl NBody {
         positions: Arc<[f64]>,
         times: Arc<[f64]>,
     ) -> LeibnizResult<Self> {
+        Self::new_in_axes(central_mu, mus, positions, times, InertialAxes::J2000)
+    }
+
+    pub(crate) fn new_in_axes(
+        central_mu: f64,
+        mus: &[f64],
+        positions: Arc<[f64]>,
+        times: Arc<[f64]>,
+        axes: InertialAxes,
+    ) -> LeibnizResult<Self> {
         let n_third_bodies = mus.len();
         let n_samples = times.len();
         if central_mu <= 0.0 {
@@ -132,6 +142,7 @@ impl NBody {
             validate_sampled_series_len("positions", positions.len(), expected_len)?;
         }
         Ok(Self {
+            axes,
             central_mu,
             n_third_bodies,
             n_samples,
@@ -231,7 +242,7 @@ impl TypedDynamics for NBody {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext::inertial_translational()
+        DynamicsContext::inertial_translational(self.axes)
     }
 }
 
@@ -253,7 +264,7 @@ impl DynamicsModel for NBody {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext::inertial_translational()
+        DynamicsContext::inertial_translational(self.axes)
     }
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
@@ -274,30 +285,68 @@ impl DynamicsModel for NBody {
 }
 
 impl AccelDiagnosticsProvider for NBody {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        out.push("base.n_body.keplerian".to_string());
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        let mut terms = Vec::with_capacity(self.n_third_bodies + 1);
+        terms.push("base.n_body.keplerian".to_string());
         for b in 0..self.n_third_bodies {
-            out.push(format!("base.n_body.third_body_{b}"));
+            terms.push(format!("base.n_body.third_body_{b}"));
         }
+        Ok(terms)
     }
 
-    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
-        if y.len() < 6 {
-            return;
+    fn accel_terms(&self, t: f64, y: &[f64]) -> LeibnizResult<Vec<AccelTermSample>> {
+        super::perturbations::diagnostics::validate_diagnostic_query(
+            "n-body acceleration",
+            t,
+            y,
+            6,
+        )?;
+        if self.n_third_bodies > 0 && (t < self.times[0] || t > self.times[self.n_samples - 1]) {
+            return Err(LeibnizError::runtime(format!(
+                "n-body acceleration diagnostics time {t} is outside sampled interval [{}, {}]",
+                self.times[0],
+                self.times[self.n_samples - 1]
+            )));
         }
         let position = [y[0], y[1], y[2]];
-        out.push(AccelTermSample::new(
+        let r2 = position.iter().map(|value| value * value).sum::<f64>();
+        if r2 <= 0.0 {
+            return Err(LeibnizError::runtime(format!(
+                "n-body acceleration diagnostic term 'base.n_body.keplerian' is singular at time {t}"
+            )));
+        }
+        let mut terms = Vec::with_capacity(self.n_third_bodies + 1);
+        terms.push(AccelTermSample::new(
             "base.n_body.keplerian",
             self.keplerian_acceleration(position),
         ));
         if self.n_third_bodies > 0 {
             let segment = interpolation_segment(&self.times, t);
             for b in 0..self.n_third_bodies {
-                out.push(AccelTermSample::new(
-                    format!("base.n_body.third_body_{b}"),
+                let body_position = self.body_position(b, segment);
+                let relative = sub3(body_position, position);
+                let body_r2 = body_position.iter().map(|value| value * value).sum::<f64>();
+                let relative_r2 = relative.iter().map(|value| value * value).sum::<f64>();
+                let term_id = format!("base.n_body.third_body_{b}");
+                if body_r2 <= 0.0 || relative_r2 <= 0.0 {
+                    return Err(LeibnizError::runtime(format!(
+                        "n-body acceleration diagnostic term '{term_id}' is singular at time {t}"
+                    )));
+                }
+                terms.push(AccelTermSample::new(
+                    term_id,
                     self.third_body_perturbation(b, segment, position),
                 ));
             }
         }
+        for term in &terms {
+            super::perturbations::diagnostics::validate_diagnostic_vector(
+                "acceleration",
+                &term.term_id,
+                t,
+                term.accel,
+            )?;
+        }
+        Ok(terms)
     }
 }

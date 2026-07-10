@@ -39,10 +39,9 @@
 
 use native_core::{
     analysis::{
-        access::{
-            AccessConfig, AccessConstraint, AccessWindow, OcclusionConstraint, compute_access,
-        },
+        access::{AccessConfig, AccessConstraint, AccessPass, OcclusionConstraint, compute_access},
         coverage::GroundStationSpec,
+        interval::EphemerisInterval,
     },
     comms::{
         ContactResult, GainPattern, GroundTerminalSpec, LinkDirection, LinkEnd, LinkSpec,
@@ -60,14 +59,14 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
             TransmitterSpec, TransponderSpec,
         },
-        scenario::BodyId,
+        scenario::BodyRegistryKey,
     },
     runtime::{context::Context, errors::LeibnizResult},
 };
@@ -91,6 +90,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -98,7 +101,7 @@ impl SpiceBackend for IdentitySpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -253,7 +256,8 @@ fn isl_subsystem() -> CommsSubsystem {
 /// Ground terminal at (0, 0) mirroring the relay chain (same gain/noise/
 /// line losses, same power, one shared carrier), 30 degree mask.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![antenna("dish")])
         .expect("antennas should validate")
@@ -335,8 +339,8 @@ fn crosslink_link_spec() -> LinkSpec {
     )
 }
 
-fn earth_occluders() -> Vec<BodyId> {
-    vec![BodyId::new("earth").expect("earth id should build")]
+fn earth_occluders() -> Vec<BodyRegistryKey> {
+    vec![BodyRegistryKey::new("earth").expect("earth id should build")]
 }
 
 fn crosslink_request(closure_threshold_db: f64) -> CrosslinkContactRequest {
@@ -396,7 +400,7 @@ fn relay_request(closure_threshold_db: f64) -> RelayContactRequest {
 
 fn compute_crosslink(request: CrosslinkContactRequest) -> CrosslinkContactResult {
     let spice = IdentitySpice;
-    let bodies = BodyRegistry::new();
+    let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     CrosslinkContactService::compute(request, ctx).expect("crosslink compute should succeed")
 }
@@ -415,49 +419,40 @@ fn ground_result(leg: &RelayLegContact) -> &ContactResult {
     }
 }
 
-fn leg_windows(leg: &RelayLegContact) -> &[AccessWindow] {
+fn leg_windows(leg: &RelayLegContact) -> &[AccessPass] {
     match leg {
         RelayLegContact::Ground(result) => &result.windows,
         RelayLegContact::Crosslink(result) => &result.windows,
     }
 }
 
-fn assert_windows_bit_identical(got: &[AccessWindow], oracle: &[AccessWindow]) {
+fn assert_windows_bit_identical(got: &[AccessPass], oracle: &[AccessPass]) {
     assert_eq!(got.len(), oracle.len(), "window counts differ");
     for (i, (a, b)) in got.iter().zip(oracle.iter()).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start: {} vs {}",
-            a.start_epoch_et,
-            b.start_epoch_et
+            a.start_epoch_et(),
+            b.start_epoch_et()
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end: {} vs {}",
-            a.end_epoch_et,
-            b.end_epoch_et
+            a.end_epoch_et(),
+            b.end_epoch_et()
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
     }
 }
 
-fn simple_window(start: f64, end: f64) -> AccessWindow {
-    AccessWindow {
-        start_epoch_et: start,
-        end_epoch_et: end,
-        duration_s: end - start,
-        tca_epoch_et: 0.5 * (start + end),
-        tca_range_km: 1000.0,
-        max_elevation_rad: None,
-        observer_id: None,
-        target_id: None,
-    }
+fn simple_window(start: f64, end: f64) -> AccessPass {
+    AccessPass::interval_only(EphemerisInterval::new(start, end).unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -492,11 +487,11 @@ fn c5_reexports_reachable_at_comms_root() {
     let _ = comms::relay::RelayContactService;
 
     // intervals.rs functions (root re-export = module item).
-    let _: fn(&[AccessWindow], &[AccessWindow]) -> Vec<AccessWindow> = comms::intersect_windows;
-    let _: fn(&[AccessWindow], &[AccessWindow]) -> Vec<AccessWindow> =
+    let _: fn(&[AccessPass], &[AccessPass]) -> Vec<AccessPass> = comms::intersect_windows;
+    let _: fn(&[AccessPass], &[AccessPass]) -> Vec<AccessPass> =
         comms::intervals::intersect_windows;
-    let _: fn(&[Vec<AccessWindow>]) -> Vec<AccessWindow> = comms::intersect_all;
-    let _: fn(&[Vec<AccessWindow>]) -> Vec<AccessWindow> = comms::intervals::intersect_all;
+    let _: fn(&[Vec<AccessPass>]) -> Vec<AccessPass> = comms::intersect_all;
+    let _: fn(&[Vec<AccessPass>]) -> Vec<AccessPass> = comms::intervals::intersect_all;
 
     // units.rs single-home helper and the mission-side transponder spec.
     let _: fn(&[f64]) -> f64 = comms::link::units::combined_cn0_dbhz;
@@ -522,15 +517,18 @@ fn c5_reexports_reachable_at_comms_root() {
 #[test]
 fn isl_windows_bit_equal_access_windows_when_rf_unconstrained() {
     let spice = IdentitySpice;
-    let bodies = BodyRegistry::new();
+    let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
 
     let request = crosslink_request(-1.0e6);
 
     // Direct access-engine oracle on identical inputs (public API).
-    let oracle_occlusion = OcclusionConstraint::new(&request.occluders)
-        .expect("oracle occlusion should build")
-        .with_skimming_altitude(request.skimming_altitude_km);
+    let oracle_occlusion = OcclusionConstraint::new(
+        &request.occluders,
+        Frame::body_j2000("earth"),
+        request.skimming_altitude_km,
+    )
+    .expect("oracle occlusion should build");
     let oracle_constraints: [&dyn AccessConstraint; 1] = [&oracle_occlusion];
     let tx_trajectory = circular_trajectory(N_A_RAD_S, 0.0);
     let rx_trajectory = circular_trajectory(N_B_RAD_S, DELTA0_RAD);
@@ -561,7 +559,7 @@ fn isl_windows_bit_equal_access_windows_when_rf_unconstrained() {
         result.series.iter().any(|sample| !sample.occluded),
         "no clear sample: the equivalence would be vacuous"
     );
-    let total_window_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
+    let total_window_s: f64 = result.windows.iter().map(|w| w.duration_s()).sum();
     assert!(
         total_window_s < ISL_SPAN_END_S - ISL_STEP_S,
         "windows cover the whole span ({total_window_s} s): no blocked gap"
@@ -681,17 +679,17 @@ fn intersect_windows_hand_oracle_and_properties() {
     let expected: [(f64, f64); 4] = [(5.0, 10.0), (20.0, 25.0), (45.0, 50.0), (52.0, 55.0)];
     assert_eq!(ab.len(), expected.len());
     for (w, (start, end)) in ab.iter().zip(expected) {
-        assert_eq!(w.start_epoch_et, start);
-        assert_eq!(w.end_epoch_et, end);
-        assert_eq!(w.duration_s, end - start);
+        assert_eq!(w.start_epoch_et(), start);
+        assert_eq!(w.end_epoch_et(), end);
+        assert_eq!(w.duration_s(), end - start);
     }
 
     // Commutativity: bit-equal epoch sequences.
     let ba = intersect_windows(&b, &a);
     assert_eq!(ab.len(), ba.len());
     for (x, y) in ab.iter().zip(&ba) {
-        assert_eq!(x.start_epoch_et.to_bits(), y.start_epoch_et.to_bits());
-        assert_eq!(x.end_epoch_et.to_bits(), y.end_epoch_et.to_bits());
+        assert_eq!(x.start_epoch_et().to_bits(), y.start_epoch_et().to_bits());
+        assert_eq!(x.end_epoch_et().to_bits(), y.end_epoch_et().to_bits());
     }
 
     // Subset: every output window is contained in exactly one window of
@@ -699,11 +697,15 @@ fn intersect_windows_hand_oracle_and_properties() {
     for w in &ab {
         let in_a = a
             .iter()
-            .filter(|p| p.start_epoch_et <= w.start_epoch_et && w.end_epoch_et <= p.end_epoch_et)
+            .filter(|p| {
+                p.start_epoch_et() <= w.start_epoch_et() && w.end_epoch_et() <= p.end_epoch_et()
+            })
             .count();
         let in_b = b
             .iter()
-            .filter(|p| p.start_epoch_et <= w.start_epoch_et && w.end_epoch_et <= p.end_epoch_et)
+            .filter(|p| {
+                p.start_epoch_et() <= w.start_epoch_et() && w.end_epoch_et() <= p.end_epoch_et()
+            })
             .count();
         assert_eq!(in_a, 1, "subset-of-a containment count");
         assert_eq!(in_b, 1, "subset-of-b containment count");
@@ -713,8 +715,8 @@ fn intersect_windows_hand_oracle_and_properties() {
     let aa = intersect_windows(&a, &a);
     assert_eq!(aa.len(), a.len());
     for (x, y) in aa.iter().zip(&a) {
-        assert_eq!(x.start_epoch_et.to_bits(), y.start_epoch_et.to_bits());
-        assert_eq!(x.end_epoch_et.to_bits(), y.end_epoch_et.to_bits());
+        assert_eq!(x.start_epoch_et().to_bits(), y.start_epoch_et().to_bits());
+        assert_eq!(x.end_epoch_et().to_bits(), y.end_epoch_et().to_bits());
     }
     assert!(intersect_windows(&a, &[]).is_empty());
     assert!(
@@ -728,8 +730,8 @@ fn intersect_windows_hand_oracle_and_properties() {
     let folded = intersect_all(&[a, b, c]);
     assert_eq!(folded.len(), nested.len());
     for (x, y) in folded.iter().zip(&nested) {
-        assert_eq!(x.start_epoch_et.to_bits(), y.start_epoch_et.to_bits());
-        assert_eq!(x.end_epoch_et.to_bits(), y.end_epoch_et.to_bits());
+        assert_eq!(x.start_epoch_et().to_bits(), y.start_epoch_et().to_bits());
+        assert_eq!(x.end_epoch_et().to_bits(), y.end_epoch_et().to_bits());
     }
     assert!(intersect_all(&[]).is_empty());
 }

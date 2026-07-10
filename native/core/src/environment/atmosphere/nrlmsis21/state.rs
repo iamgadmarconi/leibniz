@@ -2,9 +2,8 @@ use std::path::PathBuf;
 
 use crate::environment::atmosphere::nrlmsis21::{
     constants::{
-        CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF,
-        NDNO, NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS,
-        ZETA_GAMMA, ZETA_REF_NO, ZETA_REF_O1,
+        CSFXMOD, CSPW, CTIDE, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF, NDNO, NDO1, NL,
+        NODES_NO, NODES_O1, NODES_TN, NSPEC, SPECMASS, ZETA_GAMMA, ZETA_REF_NO, ZETA_REF_O1,
     },
     error::Nrlmsis21Error,
     parameter_adapter::Nrlmsis21ParameterFileAdapter,
@@ -15,7 +14,6 @@ use crate::environment::atmosphere::nrlmsis21::{
 pub struct MsisInitOptions {
     pub parameter_file: Option<PathBuf>,
     pub switch_gfn: Option<[bool; MAXNBF]>,
-    pub switch_legacy: Option<[f64; 25]>,
     pub zalt_type_geodetic: Option<bool>,
     pub spec_select: Option<[bool; NSPEC]>,
     pub mass_include: Option<[bool; NSPEC]>,
@@ -43,9 +41,6 @@ pub struct MsisFlags {
 pub struct MsisParameters {
     pub params: MsisParams,
     pub masswgt: [f64; NSPEC],
-    pub swleg: [f64; 25],
-    pub swc: [f64; 25],
-    pub sav: [f64; 25],
     pub eta_tn: [[f64; 5]; 31],
     pub eta_o1: [[f64; 5]; 31],
     pub eta_no: [[f64; 5]; 31],
@@ -88,8 +83,6 @@ impl MsisState {
         }
         let mut swg = [false; MAXNBF];
         swg.fill(true);
-        let mut swleg = [0.0_f64; 25];
-        swleg.fill(1.0);
         Self {
             flags: MsisFlags {
                 initflag: false,
@@ -107,9 +100,6 @@ impl MsisState {
             params: MsisParameters {
                 params: MsisParams::new_empty(),
                 masswgt: [0.0; NSPEC],
-                swleg,
-                swc: [0.0; 25],
-                sav: [0.0; 25],
                 eta_tn: [[0.0; 5]; 31],
                 eta_o1: [[0.0; 5]; 31],
                 eta_no: [[0.0; 5]; 31],
@@ -157,13 +147,8 @@ impl MsisState {
         self.loadparmset(&parameter_values)?;
 
         self.flags.swg.fill(true);
-        self.params.swleg.fill(1.0);
         if let Some(swg) = options.switch_gfn {
             self.flags.swg = swg;
-        } else if let Some(swlegacy) = options.switch_legacy {
-            self.params.swleg = swlegacy;
-            let legacy = self.params.swleg;
-            self.tselec(&legacy);
         }
 
         self.flags.zaltflag = options.zalt_type_geodetic.unwrap_or(true);
@@ -443,199 +428,6 @@ impl MsisState {
             j += 1;
         }
     }
-
-    pub fn tselec(&mut self, sv: &[f64; 25]) {
-        let mut i = 0usize;
-        while i < 25 {
-            self.params.sav[i] = sv[i];
-            self.params.swleg[i] = sv[i] % 2.0;
-            if sv[i].abs() == 1.0 || sv[i].abs() == 2.0 {
-                self.params.swc[i] = 1.0;
-            } else {
-                self.params.swc[i] = 0.0;
-            }
-            i += 1;
-        }
-
-        self.flags.swg[0] = true;
-        set_range_bool(
-            &mut self.flags.swg,
-            CSFX,
-            CSFX + NSFX - 1,
-            self.params.swleg[0] == 1.0,
-        );
-        self.flags.swg[310] = self.params.swleg[0] == 1.0;
-        set_range_bool(&mut self.flags.swg, 1, 6, self.params.swleg[1] == 1.0);
-        set_range_bool(&mut self.flags.swg, 304, 305, self.params.swleg[1] == 1.0);
-        set_range_bool(&mut self.flags.swg, 311, 312, self.params.swleg[1] == 1.0);
-        set_range_bool(&mut self.flags.swg, 313, 314, self.params.swleg[1] == 1.0);
-        set_indices_bool(
-            &mut self.flags.swg,
-            &[7, 8, 11, 12, 15, 16, 19, 20],
-            self.params.swleg[2] == 1.0,
-        );
-        set_range_bool(&mut self.flags.swg, 306, 307, self.params.swleg[2] == 1.0);
-        set_indices_bool(
-            &mut self.flags.swg,
-            &[21, 22, 25, 26, 29, 30, 33, 34],
-            self.params.swleg[3] == 1.0,
-        );
-        set_range_bool(&mut self.flags.swg, 308, 309, self.params.swleg[3] == 1.0);
-        set_indices_bool(
-            &mut self.flags.swg,
-            &[9, 10, 13, 14, 17, 18],
-            self.params.swleg[4] == 1.0,
-        );
-        set_indices_bool(
-            &mut self.flags.swg,
-            &[23, 24, 27, 28, 31, 32],
-            self.params.swleg[5] == 1.0,
-        );
-        set_range_bool(&mut self.flags.swg, 35, 94, self.params.swleg[6] == 1.0);
-        set_range_bool(&mut self.flags.swg, 300, 303, self.params.swleg[6] == 1.0);
-        set_range_bool(&mut self.flags.swg, 95, 144, self.params.swleg[7] == 1.0);
-        set_range_bool(&mut self.flags.swg, 145, 184, self.params.swleg[13] == 1.0);
-
-        set_range_bool(&mut self.flags.swg, CMAG, CMAG + 1, false);
-        if self.params.swleg[8] > 0.0 || self.params.swleg[12] == 1.0 {
-            self.flags.swg[CMAG] = true;
-            self.flags.swg[CMAG + 1] = true;
-        }
-        if self.params.swleg[8] < 0.0 {
-            self.flags.swg[CMAG] = false;
-            self.flags.swg[CMAG + 1] = true;
-        }
-        set_range_bool(
-            &mut self.flags.swg,
-            CMAG + 2,
-            CMAG + 12,
-            self.params.swleg[8] == 1.0,
-        );
-        set_range_bool(
-            &mut self.flags.swg,
-            CMAG + 28,
-            CMAG + 40,
-            self.params.swleg[8] == -1.0,
-        );
-        set_range_bool(
-            &mut self.flags.swg,
-            CSPW,
-            CSFX - 1,
-            self.params.swleg[10] == 1.0 && self.params.swleg[9] == 1.0,
-        );
-        set_range_bool(
-            &mut self.flags.swg,
-            CUT,
-            CUT + NUT - 1,
-            self.params.swleg[11] == 1.0 && self.params.swleg[9] == 1.0,
-        );
-        set_range_bool(
-            &mut self.flags.swg,
-            CMAG + 13,
-            CMAG + 25,
-            self.params.swleg[12] == 1.0 && self.params.swleg[9] == 1.0,
-        );
-        set_range_bool(
-            &mut self.flags.swg,
-            CMAG + 41,
-            CMAG + 53,
-            self.params.swleg[12] == 1.0 && self.params.swleg[9] == 1.0,
-        );
-
-        set_range_bool(
-            &mut self.flags.swg,
-            CSFXMOD,
-            CSFXMOD + NSFXMOD - 1,
-            self.params.swc[0] == 1.0,
-        );
-        if self.params.swc[0] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 302, 303, false);
-            set_range_bool(&mut self.flags.swg, 304, 305, false);
-            set_range_bool(&mut self.flags.swg, 306, 307, false);
-            set_range_bool(&mut self.flags.swg, 308, 309, false);
-            set_range_bool(&mut self.flags.swg, 311, 314, false);
-            self.flags.swg[447] = false;
-            self.flags.swg[454] = false;
-        }
-        if self.params.swc[1] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 9, 20, false);
-            set_range_bool(&mut self.flags.swg, 23, 34, false);
-            set_range_bool(&mut self.flags.swg, 35, 184, false);
-            set_range_bool(&mut self.flags.swg, 185, 294, false);
-            set_range_bool(&mut self.flags.swg, 392, 414, false);
-            set_range_bool(&mut self.flags.swg, 420, 442, false);
-            set_range_bool(&mut self.flags.swg, 449, 453, false);
-        }
-        if self.params.swc[2] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 201, 204, false);
-            set_range_bool(&mut self.flags.swg, 209, 212, false);
-            set_range_bool(&mut self.flags.swg, 217, 220, false);
-            set_range_bool(&mut self.flags.swg, 255, 258, false);
-            set_range_bool(&mut self.flags.swg, 263, 266, false);
-            set_range_bool(&mut self.flags.swg, 271, 274, false);
-            set_range_bool(&mut self.flags.swg, 306, 307, false);
-        }
-        if self.params.swc[3] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 225, 228, false);
-            set_range_bool(&mut self.flags.swg, 233, 236, false);
-            set_range_bool(&mut self.flags.swg, 241, 244, false);
-            set_range_bool(&mut self.flags.swg, 275, 278, false);
-            set_range_bool(&mut self.flags.swg, 283, 286, false);
-            set_range_bool(&mut self.flags.swg, 291, 294, false);
-            set_range_bool(&mut self.flags.swg, 308, 309, false);
-        }
-        if self.params.swc[4] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 47, 50, false);
-            set_range_bool(&mut self.flags.swg, 51, 54, false);
-            set_range_bool(&mut self.flags.swg, 55, 58, false);
-            set_range_bool(&mut self.flags.swg, 59, 62, false);
-            set_range_bool(&mut self.flags.swg, 63, 66, false);
-            set_range_bool(&mut self.flags.swg, 67, 70, false);
-            set_range_bool(&mut self.flags.swg, 105, 108, false);
-            set_range_bool(&mut self.flags.swg, 109, 112, false);
-            set_range_bool(&mut self.flags.swg, 113, 116, false);
-            set_range_bool(&mut self.flags.swg, 117, 120, false);
-            set_range_bool(&mut self.flags.swg, 121, 124, false);
-            set_range_bool(&mut self.flags.swg, 153, 156, false);
-            set_range_bool(&mut self.flags.swg, 157, 160, false);
-            set_range_bool(&mut self.flags.swg, 161, 164, false);
-            set_range_bool(&mut self.flags.swg, 165, 168, false);
-            set_range_bool(&mut self.flags.swg, 197, 200, false);
-            set_range_bool(&mut self.flags.swg, 205, 208, false);
-            set_range_bool(&mut self.flags.swg, 213, 216, false);
-            set_range_bool(&mut self.flags.swg, 259, 262, false);
-            set_range_bool(&mut self.flags.swg, 267, 270, false);
-            set_range_bool(&mut self.flags.swg, 394, 397, false);
-            set_range_bool(&mut self.flags.swg, 407, 410, false);
-            set_range_bool(&mut self.flags.swg, 422, 425, false);
-            set_range_bool(&mut self.flags.swg, 435, 438, false);
-            self.flags.swg[446] = false;
-        }
-        if self.params.swc[5] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 221, 224, false);
-            set_range_bool(&mut self.flags.swg, 229, 232, false);
-            set_range_bool(&mut self.flags.swg, 237, 240, false);
-            set_range_bool(&mut self.flags.swg, 279, 282, false);
-            set_range_bool(&mut self.flags.swg, 287, 290, false);
-        }
-        if self.params.swc[6] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 398, 401, false);
-            set_range_bool(&mut self.flags.swg, 426, 429, false);
-        }
-        if self.params.swc[10] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 402, 410, false);
-            set_range_bool(&mut self.flags.swg, 430, 438, false);
-            set_range_bool(&mut self.flags.swg, 452, 453, false);
-        }
-        if self.params.swc[11] == 0.0 {
-            set_range_bool(&mut self.flags.swg, 411, 414, false);
-            set_range_bool(&mut self.flags.swg, 439, 440, false);
-        }
-    }
-
-    pub fn tretrv(&self) -> [f64; 25] {
-        self.params.sav
-    }
 }
 
 fn set_range_bool(arr: &mut [bool], start: usize, end: usize, value: bool) {
@@ -647,13 +439,5 @@ fn set_range_bool(arr: &mut [bool], start: usize, end: usize, value: bool) {
     while i <= hi {
         arr[i] = value;
         i += 1;
-    }
-}
-
-fn set_indices_bool(arr: &mut [bool], indices: &[usize], value: bool) {
-    for idx in indices {
-        if *idx < arr.len() {
-            arr[*idx] = value;
-        }
     }
 }

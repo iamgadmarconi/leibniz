@@ -59,24 +59,22 @@ def _render_inputs(run):
 
     # (a) positions from the object-state trace.
     position_offset = layout["position_offset"]
-    positions = array[:, position_offset:position_offset + 3]
+    positions = array[:, position_offset : position_offset + 3]
 
     # (a) positions from the trajectory, matched on the shared grid.
     trajectory_times = np.asarray(result.trajectory.times)
     trajectory_states = np.asarray(result.trajectory.states)
     row_by_time = {float(t): index for index, t in enumerate(trajectory_times)}
-    trajectory_rows = np.array(
-        [row_by_time[float(t)] for t in times], dtype=np.intp
-    )
+    trajectory_rows = np.array([row_by_time[float(t)] for t in times], dtype=np.intp)
     trajectory_positions = trajectory_states[
-        trajectory_rows, position_offset:position_offset + 3
+        trajectory_rows, position_offset : position_offset + 3
     ]
 
     # (b) attitudes from the quaternion block of the trace (None for
     # translational-only lanes, which carry no quaternion block).
     quat_offset = layout["quat_offset"]
     attitudes = (
-        array[:, quat_offset:quat_offset + 4] if quat_offset is not None else None
+        array[:, quat_offset : quat_offset + 4] if quat_offset is not None else None
     )
 
     # (c) commands from the ADCS component payload telemetry (None for
@@ -195,7 +193,7 @@ def test_event_render_inputs_carry_a_real_event_from_the_run_alone():
     (record,) = event_records
     assert record.quantity == "event"
     assert record.producer_component_id == "trajectory"
-    assert "EventOutcome" in record.payload_type
+    assert record.payload_type == "event_outcome"
 
     # The serialized run carries the same event content.
     serialized_event = run["sat"].to_dict()["event"]
@@ -227,9 +225,7 @@ def test_examples_contain_no_analytic_reconstruction_patterns():
         source = example.read_text(encoding="utf-8")
         for forbidden in _FORBIDDEN_EXAMPLE_SUBSTRINGS:
             if forbidden in source:
-                violations.append(
-                    f"{example.relative_to(examples_root)}: {forbidden}"
-                )
+                violations.append(f"{example.relative_to(examples_root)}: {forbidden}")
 
     assert not violations, (
         "examples must render kernel truth from the SimulationRun trace; "

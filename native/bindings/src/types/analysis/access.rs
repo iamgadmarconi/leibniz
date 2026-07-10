@@ -3,12 +3,14 @@ use std::sync::Arc;
 use native_core::{
     analysis::{
         access::{
-            AccessConfig, AccessConstraint, AccessWindow, AngularSeparationConstraint,
-            CompositeConstraint, ElevationConstraint, FovConstraint, LineOfSightConstraint,
-            RangeConstraint, StateProvider, SurfacePoint,
+            AccessConfig, AccessConstraint, AccessPass, AngularSeparationConstraint,
+            BodySurfacePoint, CompositeConstraint, ConstraintWork, ElevationConstraint,
+            FovConstraint, LineOfSightConstraint, RangeConstraint, StateProvider,
+            ValidatedAccessConfig,
         },
         coverage::station::GroundStationSpec,
     },
+    environment::{bodies::BodyRegistryKey, frames::Frame},
     runtime::{context::Context, errors::LeibnizResult},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -31,6 +33,9 @@ impl StateProvider for ArcProvider {
     fn position_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 3]> {
         self.0.position_at(epoch_et, ctx)
     }
+    fn frame(&self) -> Frame {
+        self.0.frame()
+    }
     fn time_bounds(&self) -> (f64, f64) {
         self.0.time_bounds()
     }
@@ -39,11 +44,20 @@ impl StateProvider for ArcProvider {
 pub(crate) struct ArcConstraint(pub Arc<dyn AccessConstraint>);
 
 impl AccessConstraint for ArcConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         self.0.g(epoch_et, observer, target, ctx)
     }
     fn name(&self) -> &str {
         self.0.name()
+    }
+    fn constraint_work(&self) -> LeibnizResult<ConstraintWork> {
+        self.0.constraint_work()
     }
 }
 
@@ -85,14 +99,22 @@ impl PyStateProvider {
         alt_km: f64,
         body: &str,
         body_radius_km: f64,
-    ) -> Self {
-        let spec = GroundStationSpec::new(id, lat_deg, lon_deg)
-            .with_altitude(alt_km)
-            .with_min_elevation_deg(min_elevation_deg)
-            .with_body(body, body_radius_km);
-        Self {
+    ) -> PyResult<Self> {
+        let body =
+            BodyRegistryKey::new(body).map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let spec = GroundStationSpec::new(
+            id,
+            lat_deg,
+            lon_deg,
+            alt_km,
+            min_elevation_deg,
+            body,
+            body_radius_km,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
             inner: Arc::new(spec),
-        }
+        })
     }
 
     /// Create a surface-point provider on a body.
@@ -104,23 +126,23 @@ impl PyStateProvider {
         body: &str,
         body_radius_km: f64,
         alt_km: f64,
-    ) -> Self {
-        Self {
-            inner: Arc::new(SurfacePoint::new(
-                lat_deg,
-                lon_deg,
-                alt_km,
-                body,
-                body_radius_km,
-            )),
-        }
+    ) -> PyResult<Self> {
+        let body =
+            BodyRegistryKey::new(body).map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(
+                BodySurfacePoint::new(lat_deg, lon_deg, alt_km, body, body_radius_km)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            ),
+        })
     }
 
     /// Create a celestial-body provider (resolves from the body registry).
     #[staticmethod]
     #[pyo3(signature = (name, ctx))]
     fn celestial_body(name: &str, ctx: &PyContext) -> PyResult<Self> {
-        let registry = ctx.get().bodies();
+        let context = ctx.get();
+        let registry = context.bodies();
         let body = registry
             .get(name)
             .ok_or_else(|| {
@@ -166,10 +188,12 @@ pub struct PyAccessConstraint {
 impl PyAccessConstraint {
     /// Elevation above local horizon at a ground station.
     #[staticmethod]
-    fn elevation(station: &GroundStation) -> Self {
-        Self {
-            inner: Arc::new(ElevationConstraint::new(&station.spec)),
-        }
+    fn elevation(station: &GroundStation) -> PyResult<Self> {
+        let constraint = ElevationConstraint::new(&station.spec, station.spec.frame())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(constraint),
+        })
     }
 
     /// Target inside sensor field of view.
@@ -183,31 +207,44 @@ impl PyAccessConstraint {
     /// Line of sight not blocked by an occulting body.
     #[staticmethod]
     #[pyo3(signature = (body_name, body_radius_km, *, skimming_altitude_km=0.0))]
-    fn line_of_sight(body_name: &str, body_radius_km: f64, skimming_altitude_km: f64) -> Self {
-        let c = LineOfSightConstraint::new(body_name, body_radius_km)
-            .with_skimming_altitude(skimming_altitude_km);
-        Self { inner: Arc::new(c) }
+    fn line_of_sight(
+        body_name: &str,
+        body_radius_km: f64,
+        skimming_altitude_km: f64,
+    ) -> PyResult<Self> {
+        let body_name = BodyRegistryKey::new(body_name)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let source_frame = Frame::body_j2000(&body_name);
+        let c = LineOfSightConstraint::new(
+            body_name,
+            body_radius_km,
+            source_frame,
+            skimming_altitude_km,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner: Arc::new(c) })
     }
 
     /// Maximum range between observer and target.
     #[staticmethod]
-    fn range(max_km: f64) -> Self {
-        Self {
-            inner: Arc::new(RangeConstraint::new(max_km)),
-        }
+    fn range(max_km: f64) -> PyResult<Self> {
+        let constraint = RangeConstraint::new(max_km)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(constraint),
+        })
     }
 
     /// Minimum angular separation from a third body (e.g. solar exclusion).
     #[staticmethod]
-    fn angular_separation(body_provider: &PyStateProvider, min_deg: f64) -> Self {
+    fn angular_separation(body_provider: &PyStateProvider, min_deg: f64) -> PyResult<Self> {
         let provider: Box<dyn StateProvider> =
             Box::new(ArcProvider(Arc::clone(&body_provider.inner)));
-        Self {
-            inner: Arc::new(AngularSeparationConstraint::new(
-                provider,
-                min_deg.to_radians(),
-            )),
-        }
+        let constraint = AngularSeparationConstraint::new(provider, min_deg.to_radians())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(constraint),
+        })
     }
 
     /// AND: both ``self`` and ``other`` must be satisfied.
@@ -255,14 +292,14 @@ impl PyAccessConstraint {
 // PyAccessWindow (frozen result)
 // ---------------------------------------------------------------------------
 
-/// A single access window between an observer and target.
-#[pyclass(name = "AccessWindow", frozen)]
+/// A single access pass between an observer and target.
+#[pyclass(name = "AccessPass", frozen)]
 pub struct PyAccessWindow {
-    inner: AccessWindow,
+    inner: AccessPass,
 }
 
 impl PyAccessWindow {
-    pub fn from_core(w: AccessWindow) -> Self {
+    pub fn from_core(w: AccessPass) -> Self {
         Self { inner: w }
     }
 }
@@ -272,55 +309,57 @@ impl PyAccessWindow {
     /// Start of window (ET seconds past J2000).
     #[getter]
     fn start_epoch_et(&self) -> f64 {
-        self.inner.start_epoch_et
+        self.inner.start_epoch_et()
     }
 
     /// End of window (ET seconds past J2000).
     #[getter]
     fn end_epoch_et(&self) -> f64 {
-        self.inner.end_epoch_et
+        self.inner.end_epoch_et()
     }
 
     /// Duration (seconds).
     #[getter]
     fn duration_s(&self) -> f64 {
-        self.inner.duration_s
+        self.inner.duration_s()
     }
 
     /// Time of closest approach (ET seconds past J2000).
     #[getter]
-    fn tca_epoch_et(&self) -> f64 {
-        self.inner.tca_epoch_et
+    fn tca_epoch_et(&self) -> Option<f64> {
+        self.inner.tca_epoch_et()
     }
 
     /// Range at closest approach (km).
     #[getter]
-    fn tca_range_km(&self) -> f64 {
-        self.inner.tca_range_km
+    fn tca_range_km(&self) -> Option<f64> {
+        self.inner.tca_range_km()
     }
 
     /// Maximum elevation angle (degrees), if populated.
     #[getter]
     fn max_elevation_deg(&self) -> Option<f64> {
-        self.inner.max_elevation_rad.map(|r| r.to_degrees())
+        self.inner.max_elevation_rad().map(|r| r.to_degrees())
     }
 
     /// Observer identifier.
     #[getter]
     fn observer_id(&self) -> Option<&str> {
-        self.inner.observer_id.as_deref()
+        self.inner.observer_id()
     }
 
     /// Target identifier.
     #[getter]
     fn target_id(&self) -> Option<&str> {
-        self.inner.target_id.as_deref()
+        self.inner.target_id()
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "AccessWindow(start={:.1}, end={:.1}, dur={:.1}s)",
-            self.inner.start_epoch_et, self.inner.end_epoch_et, self.inner.duration_s
+            "AccessPass(start={:.1}, end={:.1}, dur={:.1}s)",
+            self.inner.start_epoch_et(),
+            self.inner.end_epoch_et(),
+            self.inner.duration_s()
         )
     }
 }
@@ -329,42 +368,77 @@ impl PyAccessWindow {
 // PyAccessConfig
 // ---------------------------------------------------------------------------
 
-/// Tuning parameters for access window detection.
+/// Tuning parameters for access-pass detection.
 #[pyclass(name = "AccessConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyAccessConfig {
-    pub(crate) inner: AccessConfig,
+    pub(crate) inner: ValidatedAccessConfig,
 }
 
 #[pymethods]
 impl PyAccessConfig {
     #[new]
     #[pyo3(signature = (*, brent_tol_s=1e-3, brent_max_iter=50, tca_tol_s=1.0, tca_max_iter=50))]
-    fn new(brent_tol_s: f64, brent_max_iter: usize, tca_tol_s: f64, tca_max_iter: usize) -> Self {
-        Self {
-            inner: AccessConfig {
-                brent_tol_s,
-                brent_max_iter,
-                tca_tol_s,
-                tca_max_iter,
-            },
-        }
+    fn new(
+        brent_tol_s: f64,
+        brent_max_iter: usize,
+        tca_tol_s: f64,
+        tca_max_iter: usize,
+    ) -> PyResult<Self> {
+        let inner = AccessConfig {
+            brent_tol_s,
+            brent_max_iter,
+            tca_tol_s,
+            tca_max_iter,
+        };
+        let inner = inner
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
     }
 
     #[getter]
     fn brent_tol_s(&self) -> f64 {
-        self.inner.brent_tol_s
+        self.inner.brent_tol_s()
     }
 
     #[getter]
     fn tca_tol_s(&self) -> f64 {
-        self.inner.tca_tol_s
+        self.inner.tca_tol_s()
     }
 
     fn __repr__(&self) -> String {
         format!(
             "AccessConfig(brent_tol={:.0e}, tca_tol={:.1})",
-            self.inner.brent_tol_s, self.inner.tca_tol_s
+            self.inner.brent_tol_s(),
+            self.inner.tca_tol_s()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_constraint_construction_propagates_native_domain_errors() {
+        for max_km in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(PyAccessConstraint::range(max_km).is_err());
+        }
+
+        for body_radius_km in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(PyAccessConstraint::line_of_sight("earth", body_radius_km, 0.0).is_err());
+        }
+        for skimming_altitude_km in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                PyAccessConstraint::line_of_sight("earth", 6378.137, skimming_altitude_km,)
+                    .is_err()
+            );
+        }
+
+        let provider = PyStateProvider::surface_point(0.0, 0.0, "earth", 6378.137, 0.0).unwrap();
+        for min_deg in [0.0, -1.0, 180.0, f64::NAN, f64::INFINITY] {
+            assert!(PyAccessConstraint::angular_separation(&provider, min_deg).is_err());
+        }
     }
 }

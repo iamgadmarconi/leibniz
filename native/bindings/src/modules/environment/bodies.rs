@@ -1,8 +1,15 @@
+use std::sync::Arc;
+
 use native_core::environment::bodies::{
-    BodyRegistry as CoreRegistry, CelestialBody as CoreBody, MultiBodyStates as CoreMultiBodyStates,
+    BodyRegistry as CoreRegistry, BodyRegistryKey as CoreBodyRegistryKey,
+    CelestialBody as CoreBody, MultiBodyStates as CoreMultiBodyStates,
 };
 use numpy::{PyArray1, PyArray2};
-use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::{PyKeyError, PyValueError},
+    prelude::*,
+    types::PyDict,
+};
 
 use crate::{
     support::py_errors::to_py_err,
@@ -23,7 +30,7 @@ pub struct PyCelestialBody {
 impl PyCelestialBody {
     #[getter]
     fn key(&self) -> &str {
-        &self.inner.key
+        self.inner.key.as_str()
     }
 
     #[getter]
@@ -88,7 +95,11 @@ impl PyCelestialBody {
 
     #[getter]
     fn orbital_parent_key(&self) -> Option<&str> {
-        self.inner.physical.orbital_parent_key.as_deref()
+        self.inner
+            .physical
+            .orbital_parent_key
+            .as_ref()
+            .map(CoreBodyRegistryKey::as_str)
     }
 
     #[getter]
@@ -97,18 +108,18 @@ impl PyCelestialBody {
     }
 
     #[getter]
-    fn atmo_rho0(&self) -> f64 {
-        self.inner.physical.atmosphere.map_or(0.0, |a| a.rho0)
+    fn atmo_rho0(&self) -> Option<f64> {
+        self.inner.physical.atmosphere.map(|a| a.rho0)
     }
 
     #[getter]
-    fn atmo_h0(&self) -> f64 {
-        self.inner.physical.atmosphere.map_or(0.0, |a| a.h0_km)
+    fn atmo_h0(&self) -> Option<f64> {
+        self.inner.physical.atmosphere.map(|a| a.h0_km)
     }
 
     #[getter]
-    fn atmo_scale_h(&self) -> f64 {
-        self.inner.physical.atmosphere.map_or(0.0, |a| a.scale_h_km)
+    fn atmo_scale_h(&self) -> Option<f64> {
+        self.inner.physical.atmosphere.map(|a| a.scale_h_km)
     }
 
     /// State [x,y,z,vx,vy,vz] (km, km/s) relative to observer at epoch_et.
@@ -149,15 +160,17 @@ impl PyCelestialBody {
     }
 
     /// SOI radius (km) relative to a parent body (Hill sphere approximation).
-    fn soi_km(&self, parent: &PyCelestialBody) -> f64 {
-        self.inner.soi_km(&parent.inner)
+    fn soi_km(&self, parent: &PyCelestialBody) -> PyResult<f64> {
+        self.inner.soi_km(&parent.inner).map_err(to_py_err)
     }
 
     /// Visual spin angle at an epoch (radians).
     ///
-    /// Returns None if the body has no PCK/frame coverage in SPICE.
-    fn spin_angle_at(&self, epoch_et: f64, ctx: &PyContext) -> Option<f64> {
-        self.inner.spin_angle_at(epoch_et, &ctx.get())
+    /// Raises when the body has no PCK/frame coverage in the runtime context.
+    fn spin_angle_at(&self, epoch_et: f64, ctx: &PyContext) -> PyResult<f64> {
+        self.inner
+            .spin_angle_at(epoch_et, &ctx.get())
+            .map_err(to_py_err)
     }
 
     fn __repr__(&self) -> String {
@@ -183,33 +196,39 @@ impl PyMultiBodyStates {
     /// Body names in query order.
     #[getter]
     fn body_names(&self) -> Vec<String> {
-        self.inner.body_names.clone()
+        self.inner
+            .body_names()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     /// Query times as ndarray.
     #[getter]
     fn times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.inner.times)
+        PyArray1::from_slice(py, self.inner.times())
     }
 
     #[getter]
     fn n_bodies(&self) -> usize {
-        self.inner.n_bodies
+        self.inner.n_bodies()
     }
 
     #[getter]
     fn n_times(&self) -> usize {
-        self.inner.n_times
+        self.inner.n_times()
     }
 
     /// States for a single body as ndarray(n_times, 6).
     fn body_states<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let key = CoreBodyRegistryKey::new(name)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let states = self
             .inner
-            .body_states(name)
+            .body_states(&key)
             .ok_or_else(|| PyKeyError::new_err(format!("Unknown body: '{name}'")))?;
         // states is &[f64] of length n_times * 6 — reshape to (n_times, 6)
-        let n = self.inner.n_times;
+        let n = self.inner.n_times();
         let rows: Vec<Vec<f64>> = (0..n)
             .map(|i| states[i * 6..(i + 1) * 6].to_vec())
             .collect();
@@ -223,11 +242,13 @@ impl PyMultiBodyStates {
         py: Python<'py>,
         name: &str,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let key = CoreBodyRegistryKey::new(name)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let states = self
             .inner
-            .body_states(name)
+            .body_states(&key)
             .ok_or_else(|| PyKeyError::new_err(format!("Unknown body: '{name}'")))?;
-        let n = self.inner.n_times;
+        let n = self.inner.n_times();
         let rows: Vec<Vec<f64>> = (0..n).map(|i| states[i * 6..i * 6 + 3].to_vec()).collect();
         PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
@@ -236,18 +257,18 @@ impl PyMultiBodyStates {
     /// Convert to dict: {name: ndarray(n_times, 6)}.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
-        for name in &self.inner.body_names {
+        for name in self.inner.body_names() {
             let states = self
                 .inner
                 .body_states(name)
                 .ok_or_else(|| PyKeyError::new_err(format!("Unknown body: '{name}'")))?;
-            let n = self.inner.n_times;
+            let n = self.inner.n_times();
             let rows: Vec<Vec<f64>> = (0..n)
                 .map(|i| states[i * 6..(i + 1) * 6].to_vec())
                 .collect();
             let arr = PyArray2::from_vec2(py, &rows)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-            dict.set_item(name, arr)?;
+            dict.set_item(name.as_str(), arr)?;
         }
         Ok(dict)
     }
@@ -255,8 +276,13 @@ impl PyMultiBodyStates {
     fn __repr__(&self) -> String {
         format!(
             "MultiBodyStates(bodies=[{}], n_times={})",
-            self.inner.body_names.join(", "),
-            self.inner.n_times
+            self.inner
+                .body_names()
+                .iter()
+                .map(CoreBodyRegistryKey::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.inner.n_times()
         )
     }
 }
@@ -268,7 +294,7 @@ impl PyMultiBodyStates {
 /// Read-only view of the context-backed body registry.
 #[pyclass(name = "BodyRegistry")]
 pub struct PyBodyRegistry {
-    pub(crate) inner: &'static CoreRegistry,
+    pub(crate) inner: Arc<CoreRegistry>,
 }
 
 #[pymethods]
@@ -296,13 +322,22 @@ impl PyBodyRegistry {
     }
 
     /// SOI radius (km) for a body by key, resolving parent automatically.
-    fn soi_km(&self, name: &str) -> f64 {
-        self.inner.soi_km(name)
+    fn soi_km(&self, name: &str) -> PyResult<Option<f64>> {
+        let key = CoreBodyRegistryKey::new(name)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        self.inner.soi_km(key).map_err(to_py_err)
     }
 
     /// Infer central body for a Lambert arc between two bodies.
-    fn infer_central_body(&self, departure: &str, arrival: &str) -> String {
-        self.inner.infer_central_body(departure, arrival)
+    fn infer_central_body(&self, departure: &str, arrival: &str) -> PyResult<String> {
+        let departure = CoreBodyRegistryKey::new(departure)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let arrival = CoreBodyRegistryKey::new(arrival)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(self
+            .inner
+            .infer_central_body(&departure, &arrival)
+            .to_string())
     }
 
     /// Multi-body batch query — states for all named bodies at all epochs.
@@ -317,14 +352,16 @@ impl PyBodyRegistry {
         frame: &str,
     ) -> PyResult<PyMultiBodyStates> {
         let ctx = ctx.get();
-        let registry = self.inner;
-        let observer = observer.to_owned();
+        let registry = Arc::clone(&self.inner);
+        let names = names
+            .into_iter()
+            .map(CoreBodyRegistryKey::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_py_err)?;
+        let observer = CoreBodyRegistryKey::new(observer).map_err(to_py_err)?;
         let frame = frame.to_owned();
         let inner = py
-            .detach(move || {
-                let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                registry.states_for_bodies(&name_refs, &epochs, &observer, &frame, &ctx)
-            })
+            .detach(move || registry.states_for_bodies(&names, &epochs, &observer, &frame, &ctx))
             .map_err(to_py_err)?;
         Ok(PyMultiBodyStates { inner })
     }
@@ -332,33 +369,36 @@ impl PyBodyRegistry {
     /// Batch spin angles for named bodies at an epoch.
     ///
     /// Returns a dict-like `SpiceSpinAngles` mapping body name → angle (radians).
-    /// Bodies without IAU frame coverage are silently skipped.
+    /// Unknown bodies and missing body-fixed frame coverage are errors.
     fn spin_angles(
         &self,
         py: Python<'_>,
         names: Vec<String>,
         epoch_et: f64,
         ctx: &PyContext,
-    ) -> SpiceSpinAngles {
+    ) -> PyResult<SpiceSpinAngles> {
         let ctx = ctx.get();
-        let registry = self.inner;
-        let (out_names, out_angles) = py.detach(move || {
-            let mut out_names = Vec::new();
-            let mut out_angles = Vec::new();
-            for name in &names {
-                if let Some(body) = registry.get(name)
-                    && let Some(angle) = body.spin_angle_at(epoch_et, &ctx)
-                {
-                    out_names.push(name.clone());
-                    out_angles.push(angle);
+        let registry = Arc::clone(&self.inner);
+        let (out_names, out_angles) = py
+            .detach(move || -> native_core::runtime::errors::LeibnizResult<_> {
+                let mut out_names = Vec::new();
+                let mut out_angles = Vec::new();
+                for name in &names {
+                    let body = registry.get(name).ok_or_else(|| {
+                        native_core::runtime::errors::LeibnizError::validation(format!(
+                            "unknown body '{name}' in spin-angle request",
+                        ))
+                    })?;
+                    out_names.push(body.key.to_string());
+                    out_angles.push(body.spin_angle_at(epoch_et, &ctx)?);
                 }
-            }
-            (out_names, out_angles)
-        });
-        SpiceSpinAngles {
+                Ok((out_names, out_angles))
+            })
+            .map_err(to_py_err)?;
+        Ok(SpiceSpinAngles {
             names: out_names,
             angles: out_angles,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -370,7 +410,16 @@ impl PyBodyRegistry {
 // Module registration
 // ---------------------------------------------------------------------------
 
+/// Canonicalize and validate a celestial-body registry identity.
+#[pyfunction]
+fn canonical_body_registry_key(value: &str) -> PyResult<String> {
+    CoreBodyRegistryKey::new(value)
+        .map(|key| key.to_string())
+        .map_err(to_py_err)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(canonical_body_registry_key, m)?)?;
     m.add_class::<PyCelestialBody>()?;
     m.add_class::<PyMultiBodyStates>()?;
     m.add_class::<PyBodyRegistry>()?;

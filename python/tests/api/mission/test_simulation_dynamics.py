@@ -3,9 +3,11 @@
 ``dynamics=`` is the ONLY way to select a lane's truth dynamics; the
 deprecated boolean lane flag was deleted at K8:
 
-* ``dynamics=None`` -- component-only lane (no truth trajectory).
 * ``dynamics="scenario"`` -- scenario-derived auto trajectory (the default).
 * ``dynamics=<mapping>`` -- explicit lane dynamics (shorthand or full block).
+
+Every lane requires one truth writer, so explicit ``dynamics=None`` is rejected
+at authoring time rather than constructing an invalid component-only lane.
 
 Existing pinned suites (``test_simulation.py``, ``test_unified_simulation_migration.py``)
 are NOT touched; this file imports their fixture helpers read-only.
@@ -39,18 +41,16 @@ TWO_BODY_BLOCK = {"model": {"type": "two_body", "mu_km3_s2": MU_EARTH}}
 class TestDynamicsSurface:
     def test_dynamics_none_adcs_lane_is_rejected(self):
         # K3: the ADCS component never owns object-state truth. A component-only
-        # ADCS lane (dynamics=None) therefore has no truth writer and the native
-        # compiler rejects it -- attach lane dynamics instead.
+        # ADCS lane (dynamics=None) therefore has no truth writer and is
+        # rejected at authoring time -- attach lane dynamics instead.
         sim = Simulation(_leo_scenario(), ctx=_ctx())
-        sim.add_spacecraft(
-            _leo_adcs_spacecraft("host"),
-            _leo_rigid_body_state(),
-            components=[{"type": "adcs", "id": "loop", "spec": _adcs_sim()}],
-            dynamics=None,
-        )
-
-        with pytest.raises(ValueError, match="object-state authority"):
-            sim.run(time_span=(0.0, 60.0), num_points=2)
+        with pytest.raises(ValueError, match="dynamics cannot be None"):
+            sim.add_spacecraft(
+                _leo_adcs_spacecraft("host"),
+                _leo_rigid_body_state(),
+                components=[{"type": "adcs", "id": "loop", "spec": _adcs_sim()}],
+                dynamics=None,
+            )
 
     def test_add_spacecraft_rejects_deleted_boolean_lane_flag(self):
         # K8 grep gate: the deprecated boolean lane flag was deleted outright;
@@ -82,17 +82,15 @@ class TestDynamicsSurface:
 
     def test_component_only_adcs_lane_via_dynamics_none_is_rejected(self):
         # A component-only lane (dynamics=None) with an ADCS component has no
-        # truth writer under K3, so the native compiler rejects it at run.
+        # truth writer under K3, so authoring rejects it immediately.
         sim = Simulation(_leo_scenario(), ctx=_ctx())
-        sim.add_spacecraft(
-            _leo_adcs_spacecraft("s"),
-            _leo_rigid_body_state(),
-            components=[{"type": "adcs", "id": "loop", "spec": _adcs_sim()}],
-            dynamics=None,
-        )
-
-        with pytest.raises(ValueError, match="object-state authority"):
-            sim.run(time_span=(0.0, 60.0), num_points=2)
+        with pytest.raises(ValueError, match="dynamics cannot be None"):
+            sim.add_spacecraft(
+                _leo_adcs_spacecraft("s"),
+                _leo_rigid_body_state(),
+                components=[{"type": "adcs", "id": "loop", "spec": _adcs_sim()}],
+                dynamics=None,
+            )
 
     def test_run_simulation_rejects_unknown_dynamics_spacecraft_id(self):
         # A typo'd spacecraft id in dynamics= must fail loudly instead of
@@ -147,7 +145,9 @@ class TestDynamicsSurface:
     def test_bad_dynamics_mapping_surfaces_helpful_error(self):
         sim = Simulation(_leo_scenario(), ctx=_ctx())
         with pytest.raises(ValueError, match="model"):
-            sim.add_spacecraft(_leo_spacecraft("s"), _leo_state(), dynamics={"foo": "bar"})
+            sim.add_spacecraft(
+                _leo_spacecraft("s"), _leo_state(), dynamics={"foo": "bar"}
+            )
 
 
 class TestDynamicsBlockLowering:
@@ -277,7 +277,8 @@ class TestDynamicsNativeRun:
         ]
         assert object_state_records
         assert any(
-            record.producer_component_id == "trajectory" for record in object_state_records
+            record.producer_component_id == "trajectory"
+            for record in object_state_records
         )
 
     def test_full_block_matches_shorthand_run(self):

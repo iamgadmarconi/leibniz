@@ -31,14 +31,18 @@
 //! genuinely closed instant.
 
 use crate::{
-    analysis::access::{
-        AccessConfig, AccessConstraint, AccessWindow, OcclusionConstraint, StateProvider,
-        computation::refine_crossing,
+    analysis::{
+        access::{
+            AccessConfig, AccessConstraint, AccessPass, OcclusionConstraint, StateProvider,
+            switching::find_switching_windows,
+        },
+        budget::SampleGrid,
     },
     comms::{
         constraints::LinkClosureConstraint,
         contacts::{ContactRequest, ContactResult, ContactService},
         crosslink::{CrosslinkContactRequest, CrosslinkContactResult, CrosslinkContactService},
+        input_budget::CommsInputBudget,
         intervals::{intersect_all, intersect_windows},
         link::{
             budget::LinkDirection,
@@ -49,7 +53,7 @@ use crate::{
             relay::RelayPath,
         },
     },
-    mission::scenario::BodyId,
+    mission::scenario::BodyRegistryKey,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -69,7 +73,7 @@ pub struct RelayContactRequest {
     /// Bodies that occlude the line of sight on the crosslink legs
     /// (applied to EVERY crosslink leg); an empty list means the geometry
     /// is never blocked.
-    pub occluders: Vec<BodyId>,
+    pub occluders: Vec<BodyRegistryKey>,
     /// Grazing altitude added to each occluder radius, km (line-of-sight
     /// skimming margin).
     pub skimming_altitude_km: f64,
@@ -92,9 +96,9 @@ pub struct RelayContactRequest {
 impl Validatable for RelayContactRequest {
     /// Validate the request: the path (already validated by construction
     /// of [`RelayPath`], re-run defensively), the closure threshold, the
-    /// access-engine tuning, the occlusion/Doppler-model scalars
-    /// (INCLUDING occluder registry resolution — see rule (f)), and the
-    /// span/step numeric bounds.
+    /// access-engine tuning, the occlusion/Doppler-model scalars, and the
+    /// span/step numeric bounds. Catalog-backed occluders are resolved by
+    /// [`RelayContactService::compute`] against its caller-supplied context.
     ///
     /// Leg-level span containment and sample caps are DELEGATED to the
     /// per-leg sub-request validations inside
@@ -102,11 +106,10 @@ impl Validatable for RelayContactRequest {
     /// [`CrosslinkContactRequest`] validate at their own boundaries, and
     /// compute validates EVERY leg's sub-request before running any of
     /// them — errors still surface before any windows are computed.
-    /// Occluders are deliberately NOT delegated: only crosslink legs
-    /// forward them, so a path with no crosslink leg (the canonical
-    /// two-leg bent pipe) would otherwise silently discard a misspelled
-    /// occluder instead of rejecting it.
     fn validate(self) -> LeibnizResult<Validated<Self>> {
+        CommsInputBudget
+            .validate_relay_path_shape(self.path.legs().len(), self.path.transponders().len())?;
+        crate::analysis::budget::validate_occluder_count(self.occluders.len())?;
         // (a) The path (constructed valid; re-run at the service
         //     boundary).
         self.path.validate()?;
@@ -121,29 +124,9 @@ impl Validatable for RelayContactRequest {
             )));
         }
 
-        // (c) Access-engine tuning: tolerances finite and strictly
-        //     positive, iteration budgets at least 1 (the
-        //     `comms/contacts.rs` checks).
-        for (value, field) in [
-            (self.access_config.brent_tol_s, "brent_tol_s"),
-            (self.access_config.tca_tol_s, "tca_tol_s"),
-        ] {
-            if !value.is_finite() || value <= 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "relay request access_config.{field} must be finite and > 0, got {value}"
-                )));
-            }
-        }
-        for (value, field) in [
-            (self.access_config.brent_max_iter, "brent_max_iter"),
-            (self.access_config.tca_max_iter, "tca_max_iter"),
-        ] {
-            if value < 1 {
-                return Err(LeibnizError::validation(format!(
-                    "relay request access_config.{field} must be at least 1, got {value}"
-                )));
-            }
-        }
+        // (c) Shared access-engine tuning, including A02's upper iteration
+        //     bound. No relay-specific partial validation is permitted.
+        self.access_config.validate()?;
 
         // (d) Skimming altitude: finite and non-negative.
         if !self.skimming_altitude_km.is_finite() || self.skimming_altitude_km < 0.0 {
@@ -162,14 +145,7 @@ impl Validatable for RelayContactRequest {
             )));
         }
 
-        // (f) Occluders must resolve against the global body registry
-        //     REGARDLESS of the leg mix (mirroring crosslink rule (f)):
-        //     ground legs ignore the occluder list entirely, so without
-        //     this check a bent pipe made only of uplink/downlink legs
-        //     would silently accept — and discard — an unknown body.
-        let _ = OcclusionConstraint::new(&self.occluders)?;
-
-        // (g) Time span and step numeric bounds (containment per leg is
+        // (f) Time span and step numeric bounds (containment per leg is
         //     delegated, see above).
         let (start, end) = self.time_span;
         if !start.is_finite() || !end.is_finite() || start >= end {
@@ -184,6 +160,20 @@ impl Validatable for RelayContactRequest {
                 self.sample_step_s
             )));
         }
+        let sample_grid = SampleGrid::new(self.time_span, self.sample_step_s)?;
+        let crosslink_leg_count =
+            self.path
+                .legs()
+                .iter()
+                .try_fold(0usize, |count, leg| -> LeibnizResult<usize> {
+                    Ok(count + usize::from(leg.direction()? == LinkDirection::Crosslink))
+                })?;
+        CommsInputBudget.validate_relay_execution(
+            self.path.legs().len(),
+            crosslink_leg_count,
+            self.occluders.len(),
+            sample_grid.sample_count(),
+        )?;
 
         Ok(Validated::new(self))
     }
@@ -244,7 +234,7 @@ pub struct RelayContactResult {
     /// closure) further gated on the composed transparent-transponder
     /// margin (`margin_db >= closure_threshold_db`, Brent-refined
     /// edges): every instant inside a window closes END TO END.
-    pub end_to_end_windows: Vec<AccessWindow>,
+    pub end_to_end_windows: Vec<AccessPass>,
     /// The composed end-to-end per-sample series.
     pub series: Vec<RelayEndToEndSample>,
 }
@@ -283,10 +273,23 @@ fn leg_sample(leg: &RelayLegContact, i: usize) -> (f64, f64, bool) {
 }
 
 /// The windows of a leg's contact result.
-fn leg_windows(leg: &RelayLegContact) -> &[AccessWindow] {
+fn leg_windows(leg: &RelayLegContact) -> &[AccessPass] {
     match leg {
         RelayLegContact::Ground(result) => &result.windows,
         RelayLegContact::Crosslink(result) => &result.windows,
+    }
+}
+
+/// Keep the relay composition boundary free of numeric sentinels. Per-leg
+/// services guarantee finite samples, but recovering and combining C/N0 adds
+/// new arithmetic that can still overflow for extreme finite inputs.
+fn finite_relay_value(label: &str, value: f64, epoch_et: f64) -> LeibnizResult<f64> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(LeibnizError::runtime(format!(
+            "relay {label} is non-finite ({value}) at epoch {epoch_et}"
+        )))
     }
 }
 
@@ -370,82 +373,51 @@ impl<'a> LegMarginEvaluator<'a> {
     }
 
     /// The leg margin at `t` (dB, FROZEN sign): `closure_threshold_db -
-    /// g(t)`, inverting the switching function exactly. Provider
-    /// failures and the constraint's fail-safe `+INFINITY` map to
-    /// `-INFINITY` margin (never closed) — the same fail-safe direction
-    /// `compute_access` applies inside its own sampling loop.
-    fn margin_db_at(&self, t_et_s: f64, ctx: &Context<'_>) -> f64 {
-        let Ok(observer) = self.observer.state_at(t_et_s, ctx) else {
-            return f64::NEG_INFINITY;
-        };
-        let Ok(target) = self.target.state_at(t_et_s, ctx) else {
-            return f64::NEG_INFINITY;
-        };
-        self.closure_threshold_db - self.constraint.g(t_et_s, &observer, &target, ctx)
+    /// g(t)`, inverting the switching function exactly. Provider and
+    /// constraint failures are propagated.
+    fn margin_db_at(&self, t_et_s: f64, ctx: &Context<'_>) -> LeibnizResult<f64> {
+        let observer = self.observer.state_at(t_et_s, ctx).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "relay observer state provider failed at epoch {t_et_s}: {error}"
+            ))
+        })?;
+        let target = self.target.state_at(t_et_s, ctx).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "relay target state provider failed at epoch {t_et_s}: {error}"
+            ))
+        })?;
+        let g = self.constraint.g(t_et_s, &observer, &target, ctx)?;
+        finite_relay_value("leg margin", self.closure_threshold_db - g, t_et_s)
     }
 }
 
-/// A minimal window over one closed interval of the composed margin.
-/// The tca fields are placeholders: the end-to-end intersection keeps
-/// tca provenance from its a-side (the per-leg envelope), so these
-/// never surface in any result.
-fn interval_window(t_start: f64, t_end: f64) -> AccessWindow {
-    AccessWindow {
-        start_epoch_et: t_start,
-        end_epoch_et: t_end,
-        duration_s: t_end - t_start,
-        tca_epoch_et: t_start,
-        tca_range_km: 0.0,
-        max_elevation_rad: None,
-        observer_id: None,
-        target_id: None,
-    }
-}
-
-/// Closed intervals (`g < 0`) of a continuous switching function over
-/// `time_span`, on the same coarse grid `compute_access` uses (ceil
-/// count, last sample clamped to the span end) with every crossing
-/// Brent-refined through the shared [`refine_crossing`] — the
-/// compute-access phase-1/2 pattern without TCA characterization. The
-/// grid size needs no re-guarding: every per-leg engine already ran
-/// `compute_access` over the SAME span/step, which enforces the sample
-/// cap.
-fn closed_windows_of(
-    eval_g: &impl Fn(f64) -> f64,
-    time_span: (f64, f64),
-    sample_step_s: f64,
-    config: &AccessConfig,
-) -> Vec<AccessWindow> {
-    let (start, end) = time_span;
-    let n_samples = ((end - start) / sample_step_s).ceil() as usize + 1;
-    let times: Vec<f64> = (0..n_samples)
-        .map(|i| (start + i as f64 * sample_step_s).min(end))
-        .collect();
-    let g_values: Vec<f64> = times.iter().map(|&t| eval_g(t)).collect();
-
-    let mut windows = Vec::new();
-    let mut access_start: Option<f64> = None;
-    if g_values[0] < 0.0 {
-        access_start = Some(times[0]);
-    }
-    for i in 0..n_samples - 1 {
-        let (g_curr, g_next) = (g_values[i], g_values[i + 1]);
-        if g_curr >= 0.0 && g_next < 0.0 {
-            // Falling crossing: the composed link closes.
-            access_start = Some(refine_crossing(eval_g, times[i], times[i + 1], config));
-        } else if g_curr < 0.0
-            && g_next >= 0.0
-            && let Some(t_start) = access_start.take()
-        {
-            // Rising crossing: the composed link opens.
-            let t_end = refine_crossing(eval_g, times[i], times[i + 1], config);
-            windows.push(interval_window(t_start, t_end));
-        }
-    }
-    if let Some(t_start) = access_start {
-        windows.push(interval_window(t_start, times[n_samples - 1]));
-    }
-    windows
+fn composed_switching_value(
+    epoch_et: f64,
+    evaluators: &[LegMarginEvaluator<'_>],
+    closure_threshold_db: f64,
+    required_ebn0_db: f64,
+    rate_db: f64,
+    ctx: &Context<'_>,
+) -> LeibnizResult<f64> {
+    let leg_cn0_dbhz = evaluators
+        .iter()
+        .map(|leg| {
+            let margin_db = leg.margin_db_at(epoch_et, ctx)?;
+            finite_relay_value(
+                "recovered leg C/N0",
+                margin_db + required_ebn0_db + rate_db,
+                epoch_et,
+            )
+        })
+        .collect::<LeibnizResult<Vec<_>>>()?;
+    let cn0_dbhz = finite_relay_value("composed C/N0", combined_cn0_dbhz(&leg_cn0_dbhz), epoch_et)?;
+    let ebn0_db = finite_relay_value("composed Eb/N0", cn0_dbhz - rate_db, epoch_et)?;
+    let margin_db = finite_relay_value("composed margin", ebn0_db - required_ebn0_db, epoch_et)?;
+    finite_relay_value(
+        "composed switching value",
+        closure_threshold_db - margin_db,
+        epoch_et,
+    )
 }
 
 /// Application service computing end-to-end bent-pipe relay contacts:
@@ -470,6 +442,13 @@ impl RelayContactService {
     ) -> LeibnizResult<RelayContactResult> {
         run_observed("comms.relay", || {
             let request = request.validate()?.into_inner();
+            let sample_grid = SampleGrid::new(request.time_span, request.sample_step_s)?;
+            let access_config = request.access_config.validate()?;
+
+            // Resolve even for an all-ground path: those legs do not consume
+            // occluders, but an unknown caller-supplied identity must still
+            // fail loudly instead of being silently discarded.
+            OcclusionConstraint::validate_bodies_in(&request.occluders, &ctx)?;
 
             // (1) Build EVERY per-leg sub-request by leg direction and
             //     validate each at its own boundary first (delegated
@@ -527,11 +506,11 @@ impl RelayContactService {
             let mut legs = Vec::with_capacity(leg_requests.len());
             for leg_request in leg_requests {
                 let contact = match leg_request {
-                    LegRequest::Ground(contact_request) => {
-                        RelayLegContact::Ground(ContactService::compute(contact_request, &[], ctx)?)
-                    }
+                    LegRequest::Ground(contact_request) => RelayLegContact::Ground(
+                        ContactService::compute(contact_request, &[], ctx.clone())?,
+                    ),
                     LegRequest::Crosslink(crosslink_request) => RelayLegContact::Crosslink(
-                        CrosslinkContactService::compute(crosslink_request, ctx)?,
+                        CrosslinkContactService::compute(crosslink_request, ctx.clone())?,
                     ),
                 };
                 legs.push(contact);
@@ -556,7 +535,7 @@ impl RelayContactService {
             //          10*log10(2) dB lower, so the envelope alone would
             //          report windows whose composed margin sits below
             //          the threshold at every sample.
-            let per_leg_windows: Vec<Vec<AccessWindow>> =
+            let per_leg_windows: Vec<Vec<AccessPass>> =
                 legs.iter().map(|leg| leg_windows(leg).to_vec()).collect();
             let envelope = intersect_all(&per_leg_windows);
 
@@ -571,23 +550,23 @@ impl RelayContactService {
                 .iter()
                 .map(|leg| LegMarginEvaluator::build(leg, request.closure_threshold_db))
                 .collect::<LeibnizResult<Vec<_>>>()?;
-            let composed_g = |t_et_s: f64| -> f64 {
-                let leg_cn0_dbhz: Vec<f64> = leg_margin_evaluators
-                    .iter()
-                    .map(|leg| leg.margin_db_at(t_et_s, &ctx) + required_ebn0_db + rate_db)
-                    .collect();
-                let margin_db = combined_cn0_dbhz(&leg_cn0_dbhz) - rate_db - required_ebn0_db;
-                let g = request.closure_threshold_db - margin_db;
-                if g.is_nan() { f64::INFINITY } else { g }
-            };
-            let composed_closed = closed_windows_of(
-                &composed_g,
-                request.time_span,
-                request.sample_step_s,
-                &request.access_config,
-            );
-            // Envelope first (a-side) so the intersected windows keep
-            // the envelope's tca provenance, exactly as before.
+            let composed_closed = find_switching_windows(
+                sample_grid,
+                &access_config,
+                |point| {
+                    composed_switching_value(
+                        point.epoch_et(),
+                        &leg_margin_evaluators,
+                        request.closure_threshold_db,
+                        required_ebn0_db,
+                        rate_db,
+                        &ctx,
+                    )
+                },
+                |interval| Ok(AccessPass::interval_only(interval)),
+            )?;
+            // The intersection algebra intentionally clears characterization;
+            // no leg TCA provenance survives an end-to-end interval change.
             let end_to_end_windows = intersect_windows(&envelope, &composed_closed);
 
             // (4) End-to-end series. Every leg shares (time_span,
@@ -623,15 +602,21 @@ impl RelayContactService {
                     // (ebn0 = cn0 - db(rate), margin = ebn0 - required),
                     // at most a few ulp from the unexposed per-leg
                     // breakdown C/N0.
-                    leg_cn0_dbhz[k] = margin_db + required_ebn0_db + rate_db;
+                    leg_cn0_dbhz[k] = finite_relay_value(
+                        "recovered leg C/N0",
+                        margin_db + required_ebn0_db + rate_db,
+                        t_et_s,
+                    )?;
                     all_legs_feasible &= feasible;
                 }
                 // Transparent-transponder composition in the LINEAR
                 // domain through the single named helper, then back down
                 // the frozen chain tail.
-                let cn0_dbhz = combined_cn0_dbhz(&leg_cn0_dbhz);
-                let ebn0_db = cn0_dbhz - rate_db;
-                let margin_db = ebn0_db - required_ebn0_db;
+                let cn0_dbhz =
+                    finite_relay_value("composed C/N0", combined_cn0_dbhz(&leg_cn0_dbhz), t_et_s)?;
+                let ebn0_db = finite_relay_value("composed Eb/N0", cn0_dbhz - rate_db, t_et_s)?;
+                let margin_db =
+                    finite_relay_value("composed margin", ebn0_db - required_ebn0_db, t_et_s)?;
                 series.push(RelayEndToEndSample {
                     t_et_s,
                     cn0_dbhz,
@@ -700,6 +685,12 @@ mod tests {
     /// equals J2000 and the flyby geometry has closed forms.
     struct IdentitySpice;
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -771,7 +762,8 @@ mod tests {
     /// losses), with a parametric transmit power for the asymmetric
     /// fixtures.
     fn ground_terminal(tx_power_w: f64) -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![antenna("dish")])
             .expect("antennas should validate")
@@ -988,7 +980,7 @@ mod tests {
         request: RelayContactRequest,
     ) -> LeibnizResult<RelayContactResult> {
         let spice = IdentitySpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         RelayContactService::compute(request, ctx)
     }
@@ -1007,8 +999,29 @@ mod tests {
         }
     }
 
-    fn earth_occluders() -> Vec<BodyId> {
-        vec![BodyId::new("earth").expect("earth id should build")]
+    fn earth_occluders() -> Vec<BodyRegistryKey> {
+        vec![BodyRegistryKey::new("earth").expect("earth id should build")]
+    }
+
+    #[test]
+    fn relay_composition_rejects_nonfinite_intermediates_before_series_output() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(finite_relay_value("test value", value, 42.0).is_err());
+        }
+        assert_eq!(
+            finite_relay_value("test value", 12.5, 42.0)
+                .expect("finite relay value should pass")
+                .to_bits(),
+            12.5_f64.to_bits()
+        );
+
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        assert!(
+            composed_switching_value(42.0, &[], 0.0, 0.0, 0.0, &ctx).is_err(),
+            "the raw combination helper's empty-chain infinity sentinel must not escape relay evaluation"
+        );
     }
 
     /// `M0 = margin_db + fspl_db` of any evaluated breakdown (constant in
@@ -1016,7 +1029,8 @@ mod tests {
     /// range <= r_star with `fspl_db(r_star, f) = M0 - T` (the
     /// contacts.rs m0 trick).
     fn m0_of(budget: &LinkBudget) -> f64 {
-        let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+        let sample = LinkSample::ideal_free_space(1000.0).expect("valid probe sample");
+        let probe = budget.evaluate(&sample).expect("valid probe evaluation");
         probe.margin_db + probe.fspl_db
     }
 
@@ -1028,7 +1042,8 @@ mod tests {
         r_star_km: f64,
         threshold_db: f64,
     ) -> f64 {
-        let m0_target = threshold_db + fspl_db(r_star_km, probe_budget.frequency_hz());
+        let m0_target = threshold_db
+            + fspl_db(r_star_km, probe_budget.frequency_hz()).expect("valid closure path loss");
         probe_power_w * undb(m0_target - m0_of(probe_budget))
     }
 
@@ -1037,29 +1052,34 @@ mod tests {
     /// range dependence about the 1000 km reference.
     fn r_star_of(budget: &LinkBudget, threshold_db: f64) -> f64 {
         let fspl_target = m0_of(budget) - threshold_db;
-        1000.0 * 10f64.powf((fspl_target - fspl_db(1000.0, budget.frequency_hz())) / 20.0)
+        1000.0
+            * 10f64.powf(
+                (fspl_target
+                    - fspl_db(1000.0, budget.frequency_hz()).expect("valid reference path loss"))
+                    / 20.0,
+            )
     }
 
-    fn assert_windows_bit_identical(got: &[AccessWindow], oracle: &[AccessWindow]) {
+    fn assert_windows_bit_identical(got: &[AccessPass], oracle: &[AccessPass]) {
         assert_eq!(got.len(), oracle.len(), "window counts differ");
         for (i, (a, b)) in got.iter().zip(oracle.iter()).enumerate() {
             assert_eq!(
-                a.start_epoch_et.to_bits(),
-                b.start_epoch_et.to_bits(),
+                a.start_epoch_et().to_bits(),
+                b.start_epoch_et().to_bits(),
                 "window {i} start: {} vs {}",
-                a.start_epoch_et,
-                b.start_epoch_et
+                a.start_epoch_et(),
+                b.start_epoch_et()
             );
             assert_eq!(
-                a.end_epoch_et.to_bits(),
-                b.end_epoch_et.to_bits(),
+                a.end_epoch_et().to_bits(),
+                b.end_epoch_et().to_bits(),
                 "window {i} end: {} vs {}",
-                a.end_epoch_et,
-                b.end_epoch_et
+                a.end_epoch_et(),
+                b.end_epoch_et()
             );
             assert_eq!(
-                a.duration_s.to_bits(),
-                b.duration_s.to_bits(),
+                a.duration_s().to_bits(),
+                b.duration_s().to_bits(),
                 "window {i} duration"
             );
         }
@@ -1186,11 +1206,15 @@ mod tests {
             assert_eq!(sample.t_et_s.to_bits(), t.to_bits(), "sample {i} time");
             let y_km = FLYBY_Y0_KM + FLYBY_VY_KM_S * t;
             let range_km = (FLYBY_ALT_KM * FLYBY_ALT_KM + y_km * y_km).sqrt();
+            let link_sample =
+                LinkSample::ideal_free_space(range_km).expect("valid free-space sample");
             let cn0_up = up_budget
-                .evaluate(&LinkSample::ideal_free_space(range_km))
+                .evaluate(&link_sample)
+                .expect("valid uplink evaluation")
                 .cn0_dbhz;
             let cn0_down = down_budget
-                .evaluate(&LinkSample::ideal_free_space(range_km))
+                .evaluate(&link_sample)
+                .expect("valid downlink evaluation")
                 .cn0_dbhz;
             // Raw-f64 linear-domain combination (no units.rs helpers).
             let inv_sum = 10f64.powf(-cn0_up / 10.0) + 10f64.powf(-cn0_down / 10.0);
@@ -1251,8 +1275,12 @@ mod tests {
             * (10f64.powf(-m0_of(&up_budget) / 10.0) + 10f64.powf(-m0_of(&down_budget) / 10.0))
                 .log10());
         let frequency_hz = up_budget.frequency_hz();
-        let r_star_e2e =
-            1000.0 * 10f64.powf(((m0_e2e - threshold_db) - fspl_db(1000.0, frequency_hz)) / 20.0);
+        let r_star_e2e = 1000.0
+            * 10f64.powf(
+                ((m0_e2e - threshold_db)
+                    - fspl_db(1000.0, frequency_hz).expect("valid reference path loss"))
+                    / 20.0,
+            );
         assert!(
             1000.0 < r_star_e2e && r_star_e2e < r_star_down,
             "fixture geometry: composed closure range {r_star_e2e} must sit strictly inside \
@@ -1281,15 +1309,15 @@ mod tests {
         assert_eq!(result.end_to_end_windows.len(), 1);
         let window = &result.end_to_end_windows[0];
         assert!(
-            (window.start_epoch_et - expected_e2e.0).abs() <= 1e-6,
+            (window.start_epoch_et() - expected_e2e.0).abs() <= 1e-6,
             "end-to-end start {} vs composed closed form {}",
-            window.start_epoch_et,
+            window.start_epoch_et(),
             expected_e2e.0
         );
         assert!(
-            (window.end_epoch_et - expected_e2e.1).abs() <= 1e-6,
+            (window.end_epoch_et() - expected_e2e.1).abs() <= 1e-6,
             "end-to-end end {} vs composed closed form {}",
-            window.end_epoch_et,
+            window.end_epoch_et(),
             expected_e2e.1
         );
 
@@ -1299,20 +1327,20 @@ mod tests {
         let down_windows = leg_windows(&result.legs[1]);
         assert_eq!(down_windows.len(), 1);
         assert!(
-            (down_windows[0].start_epoch_et - expected_down.0).abs() <= 1e-6,
+            (down_windows[0].start_epoch_et() - expected_down.0).abs() <= 1e-6,
             "downlink start {} vs closed form {}",
-            down_windows[0].start_epoch_et,
+            down_windows[0].start_epoch_et(),
             expected_down.0
         );
         assert!(
-            (down_windows[0].end_epoch_et - expected_down.1).abs() <= 1e-6,
+            (down_windows[0].end_epoch_et() - expected_down.1).abs() <= 1e-6,
             "downlink end {} vs closed form {}",
-            down_windows[0].end_epoch_et,
+            down_windows[0].end_epoch_et(),
             expected_down.1
         );
         assert!(
-            down_windows[0].start_epoch_et < window.start_epoch_et - 1.0
-                && window.end_epoch_et < down_windows[0].end_epoch_et - 1.0,
+            down_windows[0].start_epoch_et() < window.start_epoch_et() - 1.0
+                && window.end_epoch_et() < down_windows[0].end_epoch_et() - 1.0,
             "the end-to-end window must sit strictly inside the downlink window"
         );
 
@@ -1325,7 +1353,7 @@ mod tests {
             let inside = result
                 .end_to_end_windows
                 .iter()
-                .any(|w| sample.t_et_s >= w.start_epoch_et && sample.t_et_s <= w.end_epoch_et);
+                .any(|w| sample.t_et_s >= w.start_epoch_et() && sample.t_et_s <= w.end_epoch_et());
             assert_eq!(
                 inside, sample.closed,
                 "sample at {} s: inside-window {inside} vs closed {}",
@@ -1338,6 +1366,58 @@ mod tests {
         assert!(
             closed_count < result.series.len(),
             "non-vacuous: some samples must be open"
+        );
+    }
+
+    /// The composed margin can open and close entirely between adjacent
+    /// coarse samples. The shared switching-window finder must recover that
+    /// end-to-end window instead of treating the two positive samples as an
+    /// always-open gap.
+    #[test]
+    fn relay_detects_composed_window_narrower_than_sample_step() {
+        let threshold_db = 0.0;
+        let probe = bent_pipe_path(POWER_W, POWER_W);
+        // For two identical legs the linear-domain C/N0 composition costs
+        // sqrt(2) in range. Tune each leg so the composed closure range has a
+        // 25 km half chord about the 1000 km closest approach.
+        let composed_r_star_km = (1_000_000.0_f64 + 25.0_f64.powi(2)).sqrt();
+        let leg_r_star_km = composed_r_star_km * 2.0_f64.sqrt();
+        let ground_power_w = power_for_r_star(
+            &probe.legs()[0].budget().expect("uplink probe budget"),
+            POWER_W,
+            leg_r_star_km,
+            threshold_db,
+        );
+        let relay_power_w = power_for_r_star(
+            &probe.legs()[1].budget().expect("downlink probe budget"),
+            POWER_W,
+            leg_r_star_km,
+            threshold_db,
+        );
+
+        let mut request =
+            relay_request(bent_pipe_path(ground_power_w, relay_power_w), threshold_db);
+        // Samples occur at 570 and 630 seconds around the 600 second TCA;
+        // both are outside the expected [595, 605] second window.
+        request.time_span = (30.0, 1170.0);
+        request.sample_step_s = 60.0;
+        request.access_config = AccessConfig {
+            brent_tol_s: 1e-8,
+            ..AccessConfig::default()
+        };
+
+        let result = compute_with_identity_spice(request).expect("relay compute should succeed");
+        assert_eq!(result.end_to_end_windows.len(), 1);
+        let window = &result.end_to_end_windows[0];
+        assert!(
+            (window.start_epoch_et() - 595.0).abs() <= 1e-5,
+            "sub-sample relay window starts at {}, expected 595",
+            window.start_epoch_et()
+        );
+        assert!(
+            (window.end_epoch_et() - 605.0).abs() <= 1e-5,
+            "sub-sample relay window ends at {}, expected 605",
+            window.end_epoch_et()
         );
     }
 
@@ -1355,7 +1435,9 @@ mod tests {
         let budget = path.legs()[0].budget().expect("budget should build");
         // Peak per-leg margin occurs at the 1000 km TCA; the threshold
         // sits 1.0 dB below it.
-        let threshold_db = m0_of(&budget) - fspl_db(1000.0, budget.frequency_hz()) - 1.0;
+        let threshold_db = m0_of(&budget)
+            - fspl_db(1000.0, budget.frequency_hz()).expect("valid closure path loss")
+            - 1.0;
         let result = compute_with_identity_spice(relay_request(path, threshold_db))
             .expect("relay compute should succeed");
 
@@ -1416,11 +1498,15 @@ mod tests {
         assert!(crosslink_series.iter().any(|s| s.occluded));
         assert!(crosslink_series.iter().any(|s| !s.occluded));
         assert!(!blocked.end_to_end_windows.is_empty());
-        let clear_total_s: f64 = clear.end_to_end_windows.iter().map(|w| w.duration_s).sum();
+        let clear_total_s: f64 = clear
+            .end_to_end_windows
+            .iter()
+            .map(|w| w.duration_s())
+            .sum();
         let blocked_total_s: f64 = blocked
             .end_to_end_windows
             .iter()
-            .map(|w| w.duration_s)
+            .map(|w| w.duration_s())
             .sum();
         assert!(
             blocked_total_s < clear_total_s - 1.0,
@@ -1452,7 +1538,7 @@ mod tests {
             attitude: None,
         };
         let spice = IdentitySpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let direct =
             ContactService::compute(direct_request, &[], ctx).expect("direct compute should run");
@@ -1461,14 +1547,20 @@ mod tests {
         assert!(!direct.windows.is_empty());
         assert_windows_bit_identical(&embedded.windows, &direct.windows);
         for (a, b) in embedded.windows.iter().zip(&direct.windows) {
-            assert_eq!(a.tca_epoch_et.to_bits(), b.tca_epoch_et.to_bits());
-            assert_eq!(a.tca_range_km.to_bits(), b.tca_range_km.to_bits());
             assert_eq!(
-                a.max_elevation_rad.map(f64::to_bits),
-                b.max_elevation_rad.map(f64::to_bits)
+                a.tca_epoch_et().map(f64::to_bits),
+                b.tca_epoch_et().map(f64::to_bits)
             );
-            assert_eq!(a.target_id, b.target_id);
-            assert_eq!(a.observer_id, b.observer_id);
+            assert_eq!(
+                a.tca_range_km().map(f64::to_bits),
+                b.tca_range_km().map(f64::to_bits)
+            );
+            assert_eq!(
+                a.max_elevation_rad().map(f64::to_bits),
+                b.max_elevation_rad().map(f64::to_bits)
+            );
+            assert_eq!(a.target_id(), b.target_id());
+            assert_eq!(a.observer_id(), b.observer_id());
         }
 
         // Series bit-identical across every column.
@@ -1550,7 +1642,8 @@ mod tests {
     fn closed_flag_equals_margin_at_least_threshold() {
         let path = bent_pipe_path(POWER_W, POWER_W);
         let budget = path.legs()[0].budget().expect("budget should build");
-        let threshold_db = m0_of(&budget) - fspl_db(2000.0, budget.frequency_hz());
+        let threshold_db = m0_of(&budget)
+            - fspl_db(2000.0, budget.frequency_hz()).expect("valid closure path loss");
         let result = compute_with_identity_spice(relay_request(path, threshold_db))
             .expect("relay compute should succeed");
 
@@ -1637,14 +1730,17 @@ mod tests {
         request.central_mu_km3_s2 = f64::NAN;
         expect_rejection(request, "central_mu_km3_s2");
 
-        // An occluder that fails registry resolution is rejected AT THE
-        // REQUEST BOUNDARY even though `base()` has NO crosslink leg
-        // (the canonical ground-relay-ground bent pipe): occluders are
-        // resolved once here, never silently discarded on ground-only
-        // paths.
+        // Even a path with no crosslink leg resolves occluders against the
+        // service's caller context instead of silently discarding them.
         let mut request = base();
-        request.occluders = vec![BodyId::new("mun").expect("id should build")];
-        expect_rejection(request, "mun");
+        request.occluders = vec![BodyRegistryKey::new("mun").expect("id should build")];
+        request
+            .clone()
+            .validate()
+            .expect("a canonical body identity is structurally valid");
+        let error = compute_with_identity_spice(request)
+            .expect_err("a body absent from the caller context must be rejected");
+        assert!(error.to_string().contains("mun"));
 
         // Inverted span names the field.
         let mut request = base();

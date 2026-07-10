@@ -1,20 +1,27 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationProviders, PerturbationStepContext,
+    Perturbation, PerturbationEvaluation, PerturbationProviders, PerturbationStepContext,
     config::{GravityConfig, PerturbationKind},
     ephemeris::EphemerisProvider,
     registry::PerturbationDescriptor,
     rotation::RotationProvider,
 };
-use crate::{math::numerics::math::sub3, runtime::errors::LeibnizResult};
+use crate::{
+    math::numerics::math::{is_finite_vec3, sub3},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 pub trait GravityFieldModel: Send + Sync {
     /// Add gravitational correction acceleration in body-fixed coordinates.
     ///
     /// The correction must exclude the central point-mass term, so it can be
     /// safely stacked on top of two-body or n-body base dynamics.
-    fn acceleration_correction_fixed(&self, r_fixed: &[f64; 3], a_fixed_out: &mut [f64; 3]);
+    fn acceleration_correction_fixed(
+        &self,
+        r_fixed: &[f64; 3],
+        a_fixed_out: &mut [f64; 3],
+    ) -> LeibnizResult<()>;
 }
 
 pub struct ZonalFieldModel {
@@ -24,12 +31,38 @@ pub struct ZonalFieldModel {
 }
 
 impl ZonalFieldModel {
-    pub fn new(mu: f64, body_radius_km: f64, j_coeffs: Vec<f64>) -> Self {
-        Self {
+    pub fn new(mu: f64, body_radius_km: f64, j_coeffs: Vec<f64>) -> LeibnizResult<Self> {
+        if !mu.is_finite() || mu <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "zonal gravity mu must be finite and strictly positive, got {mu}"
+            )));
+        }
+        if !body_radius_km.is_finite() || body_radius_km <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "zonal gravity body radius must be finite and strictly positive, got {body_radius_km}"
+            )));
+        }
+        if j_coeffs.is_empty() {
+            return Err(LeibnizError::validation(
+                "zonal gravity requires at least one coefficient beginning with J2",
+            ));
+        }
+        if let Some((index, coefficient)) = j_coeffs
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, coefficient)| !coefficient.is_finite())
+        {
+            return Err(LeibnizError::validation(format!(
+                "zonal gravity J{} coefficient must be finite, got {coefficient}",
+                index + 2
+            )));
+        }
+        Ok(Self {
             mu,
             body_radius_km,
             j_coeffs,
-        }
+        })
     }
 }
 
@@ -44,37 +77,45 @@ pub(crate) fn build_zonal(
     config: GravityConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
+    if providers.rotation.is_none() {
+        return Err(LeibnizError::validation(format!(
+            "zonal_harmonics perturbation for body '{}' requires a resolved \
+             scenario-to-body-fixed rotation provider",
+            config.body
+        )));
+    }
     let field = Box::new(ZonalFieldModel::new(
         config.body_mu.raw(),
         config.body_radius.raw(),
         config.j_coeffs,
-    ));
-    // Build a local provider set that includes the pole-derived rotation
-    // alongside the central-body ephemeris from the parent set.
-    let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(
-        config.pole_ra.raw(),
-        config.pole_dec.raw(),
-    ));
-    let local_providers = PerturbationProviders {
-        rotation: Some(pole_rotation),
-        ..providers.clone()
-    };
+    )?);
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        &local_providers,
+        providers,
         "gravity.zonal",
     )))
 }
 
 impl GravityFieldModel for ZonalFieldModel {
-    fn acceleration_correction_fixed(&self, r_fixed: &[f64; 3], a_fixed_out: &mut [f64; 3]) {
+    fn acceleration_correction_fixed(
+        &self,
+        r_fixed: &[f64; 3],
+        a_fixed_out: &mut [f64; 3],
+    ) -> LeibnizResult<()> {
+        if !is_finite_vec3(*r_fixed) {
+            return Err(LeibnizError::runtime(
+                "zonal gravity received a non-finite body-fixed position",
+            ));
+        }
         let rx = r_fixed[0];
         let ry = r_fixed[1];
         let rz = r_fixed[2];
         let r2 = rx * rx + ry * ry + rz * rz;
         let r_mag = r2.sqrt();
-        if r_mag < 1.0e-10 {
-            return;
+        if !r_mag.is_finite() || r_mag < 1.0e-10 {
+            return Err(LeibnizError::runtime(format!(
+                "zonal gravity geometry is singular at radius {r_mag} km"
+            )));
         }
         let r_inv = 1.0 / r_mag;
         let sin_phi = rz * r_inv;
@@ -115,9 +156,28 @@ impl GravityFieldModel for ZonalFieldModel {
         let e_r = [cos_phi * cos_lon, cos_phi * sin_lon, sin_phi];
         let e_phi = [-sin_phi * cos_lon, -sin_phi * sin_lon, cos_phi];
 
-        a_fixed_out[0] += a_radial * e_r[0] + a_phi * e_phi[0];
-        a_fixed_out[1] += a_radial * e_r[1] + a_phi * e_phi[1];
-        a_fixed_out[2] += a_radial * e_r[2] + a_phi * e_phi[2];
+        let correction = [
+            a_radial * e_r[0] + a_phi * e_phi[0],
+            a_radial * e_r[1] + a_phi * e_phi[1],
+            a_radial * e_r[2] + a_phi * e_phi[2],
+        ];
+        if !is_finite_vec3(correction) {
+            return Err(LeibnizError::runtime(
+                "zonal gravity produced non-finite acceleration",
+            ));
+        }
+        let candidate = [
+            a_fixed_out[0] + correction[0],
+            a_fixed_out[1] + correction[1],
+            a_fixed_out[2] + correction[2],
+        ];
+        if !is_finite_vec3(candidate) {
+            return Err(LeibnizError::runtime(
+                "zonal gravity acceleration accumulation became non-finite",
+            ));
+        }
+        *a_fixed_out = candidate;
+        Ok(())
     }
 }
 
@@ -150,42 +210,80 @@ impl GravityModelPerturbation {
         r: &[f64; 3],
         mut step: Option<&mut PerturbationStepContext>,
         a_out: &mut [f64; 3],
-    ) {
+    ) -> LeibnizResult<()> {
+        if !t.is_finite() || !is_finite_vec3(*r) {
+            return Err(LeibnizError::runtime(
+                "gravity perturbation requires finite time and position",
+            ));
+        }
         let r_rel = if let Some(ref prov) = self.cb_provider {
             let cb = match step.as_mut() {
-                Some(s) => prov.position_at_in_step(t, s),
-                None => prov.position_at(t),
+                Some(s) => prov.try_position_at_in_step(t, s)?,
+                None => prov.try_position_at(t)?,
             };
+            if !is_finite_vec3(cb) {
+                return Err(LeibnizError::runtime(
+                    "gravity ephemeris provider returned a non-finite position",
+                ));
+            }
             sub3(*r, cb)
         } else {
             *r
         };
+        if !is_finite_vec3(r_rel) {
+            return Err(LeibnizError::runtime(
+                "gravity relative position is non-finite",
+            ));
+        }
 
         let r_fixed = if let Some(ref rot) = self.rotation_provider {
             match step.as_mut() {
-                Some(s) => rot.inertial_to_fixed_in_step(t, &r_rel, s),
-                None => rot.inertial_to_fixed(t, &r_rel),
+                Some(s) => rot.inertial_to_fixed_in_step(t, &r_rel, s)?,
+                None => rot.inertial_to_fixed(t, &r_rel)?,
             }
         } else {
             r_rel
         };
+        if !is_finite_vec3(r_fixed) {
+            return Err(LeibnizError::runtime(
+                "gravity rotation provider returned a non-finite position",
+            ));
+        }
 
         let mut a_fixed = [0.0; 3];
         self.field
-            .acceleration_correction_fixed(&r_fixed, &mut a_fixed);
+            .acceleration_correction_fixed(&r_fixed, &mut a_fixed)?;
+        if !is_finite_vec3(a_fixed) {
+            return Err(LeibnizError::runtime(
+                "gravity field model returned non-finite acceleration",
+            ));
+        }
 
         let a_inertial = if let Some(ref rot) = self.rotation_provider {
             match step.as_mut() {
-                Some(s) => rot.fixed_to_inertial_in_step(t, &a_fixed, s),
-                None => rot.fixed_to_inertial(t, &a_fixed),
+                Some(s) => rot.fixed_to_inertial_in_step(t, &a_fixed, s)?,
+                None => rot.fixed_to_inertial(t, &a_fixed)?,
             }
         } else {
             a_fixed
         };
-
-        a_out[0] += a_inertial[0];
-        a_out[1] += a_inertial[1];
-        a_out[2] += a_inertial[2];
+        if !is_finite_vec3(a_inertial) {
+            return Err(LeibnizError::runtime(
+                "gravity rotation provider returned non-finite acceleration",
+            ));
+        }
+        let candidate = [
+            a_out[0] + a_inertial[0],
+            a_out[1] + a_inertial[1],
+            a_out[2] + a_inertial[2],
+        ];
+        if !is_finite_vec3(candidate) {
+            return Err(LeibnizError::runtime(
+                "gravity acceleration accumulation became non-finite",
+            ));
+        }
+        *a_out = candidate;
+        Ok(())
     }
 }
 
@@ -194,8 +292,15 @@ impl Perturbation for GravityModelPerturbation {
         self.term_label
     }
 
-    fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
-        self.acceleration_impl(t, r, None, a_out);
+    fn acceleration(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        _v: &[f64; 3],
+        a_out: &mut [f64; 3],
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        self.acceleration_impl(t, r, None, a_out)?;
+        Ok(PerturbationEvaluation::default())
     }
 
     fn acceleration_with_context(
@@ -205,8 +310,9 @@ impl Perturbation for GravityModelPerturbation {
         _v: &[f64; 3],
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
-    ) {
-        self.acceleration_impl(t, r, Some(step), a_out);
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        self.acceleration_impl(t, r, Some(step), a_out)?;
+        Ok(PerturbationEvaluation::default())
     }
 }
 
@@ -216,26 +322,29 @@ pub struct ZonalHarmonics {
 }
 
 impl ZonalHarmonics {
+    /// Build zonal gravity with the authoritative scenario-to-body-fixed
+    /// rotation used by the propagated state.
+    ///
+    /// The provider must accept vectors expressed on the same inertial axes
+    /// as each subsequent [`Perturbation::acceleration`] call. Zonal gravity
+    /// is evaluated on its body-fixed axes and rotated back through this same
+    /// provider; catalog pole coordinates are not an interchangeable frame
+    /// transform.
     pub fn new(
         mu: f64,
         body_radius_km: f64,
         j_coeffs: Vec<f64>,
-        pole_ra_deg: f64,
-        pole_dec_deg: f64,
+        scenario_to_body_fixed: Arc<RotationProvider>,
         cb_provider: Option<Arc<EphemerisProvider>>,
-    ) -> Self {
-        let field = Box::new(ZonalFieldModel::new(mu, body_radius_km, j_coeffs));
-        let rotation = Arc::new(RotationProvider::from_pole_ra_dec(
-            pole_ra_deg,
-            pole_dec_deg,
-        ));
+    ) -> LeibnizResult<Self> {
+        let field = Box::new(ZonalFieldModel::new(mu, body_radius_km, j_coeffs)?);
         let providers = super::PerturbationProviders {
             ephemeris: cb_provider,
-            rotation: Some(rotation),
+            rotation: Some(scenario_to_body_fixed),
             ..super::PerturbationProviders::default()
         };
         let inner = GravityModelPerturbation::new(field, &providers, "gravity.zonal");
-        Self { inner }
+        Ok(Self { inner })
     }
 }
 
@@ -244,22 +353,44 @@ impl Perturbation for ZonalHarmonics {
         self.inner.term_id()
     }
 
-    fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
-        self.inner.acceleration(t, r, v, a_out);
+    fn acceleration(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        v: &[f64; 3],
+        a_out: &mut [f64; 3],
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        self.inner.acceleration(t, r, v, a_out)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GravityFieldModel, ZonalFieldModel};
+    use std::sync::Arc;
+
+    use super::{GravityFieldModel, ZonalFieldModel, ZonalHarmonics};
+    use crate::dynamics::dynamics::perturbations::{Perturbation, rotation::RotationProvider};
+
+    fn identity_rotation_samples() -> Arc<[f64]> {
+        Arc::from(vec![
+            1.0, 0.0, 0.0, // t = 0 row 1
+            0.0, 1.0, 0.0, // t = 0 row 2
+            0.0, 0.0, 1.0, // t = 0 row 3
+            1.0, 0.0, 0.0, // t = 1 row 1
+            0.0, 1.0, 0.0, // t = 1 row 2
+            0.0, 0.0, 1.0, // t = 1 row 3
+        ])
+    }
 
     /// Zonal must produce zero out-of-plane acceleration for equatorial orbits (nodal precession stops at i=0).
     #[test]
     fn zonal_equatorial_has_zero_z_acceleration() {
-        let model = ZonalFieldModel::new(398600.4418, 6378.1363, vec![1.08262668e-3]);
+        let model = ZonalFieldModel::new(398600.4418, 6378.1363, vec![1.08262668e-3]).unwrap();
         let r_equatorial = [7000.0, 5000.0, 0.0]; // z=0 in body-fixed
         let mut accel = [0.0; 3];
-        model.acceleration_correction_fixed(&r_equatorial, &mut accel);
+        model
+            .acceleration_correction_fixed(&r_equatorial, &mut accel)
+            .expect("finite nonsingular zonal geometry should evaluate");
         assert!(
             accel[2].abs() < 1e-15,
             "equatorial orbit must have zero z-acceleration, got {}",
@@ -269,10 +400,24 @@ mod tests {
 
     #[test]
     fn zonal_produces_finite_acceleration() {
-        let model = ZonalFieldModel::new(398600.4418, 6378.1363, vec![1.08262668e-3]);
+        let model = ZonalFieldModel::new(398600.4418, 6378.1363, vec![1.08262668e-3]).unwrap();
         let mut accel = [0.0; 3];
-        model.acceleration_correction_fixed(&[7000.0, 0.0, 500.0], &mut accel);
+        model
+            .acceleration_correction_fixed(&[7000.0, 0.0, 500.0], &mut accel)
+            .expect("finite nonsingular zonal geometry should evaluate");
         assert!(accel.into_iter().all(f64::is_finite));
+    }
+
+    #[test]
+    fn zonal_rejects_singular_or_nonfinite_geometry_without_output() {
+        let model = ZonalFieldModel::new(398600.4418, 6378.1363, vec![1.08262668e-3]).unwrap();
+        for position in [[0.0; 3], [f64::NAN, 0.0, 0.0]] {
+            let mut acceleration = [0.0; 3];
+            model
+                .acceleration_correction_fixed(&position, &mut acceleration)
+                .expect_err("invalid zonal geometry must fail explicitly");
+            assert_eq!(acceleration, [0.0; 3]);
+        }
     }
 
     #[test]
@@ -291,9 +436,11 @@ mod tests {
             factor * r[2] * (5.0 * z2_r2 - 3.0),
         ];
 
-        let model = ZonalFieldModel::new(mu, radius, vec![j2]);
+        let model = ZonalFieldModel::new(mu, radius, vec![j2]).unwrap();
         let mut actual = [0.0; 3];
-        model.acceleration_correction_fixed(&r, &mut actual);
+        model
+            .acceleration_correction_fixed(&r, &mut actual)
+            .expect("finite nonsingular zonal geometry should evaluate");
 
         for idx in 0..3 {
             assert!(
@@ -303,5 +450,50 @@ mod tests {
                 expected[idx]
             );
         }
+    }
+
+    #[test]
+    fn zonal_construction_rejects_invalid_physics_before_evaluation() {
+        for mu in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(ZonalFieldModel::new(mu, 6378.0, vec![1.0e-3]).is_err());
+        }
+        for radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(ZonalFieldModel::new(398600.0, radius, vec![1.0e-3]).is_err());
+        }
+        assert!(ZonalFieldModel::new(398600.0, 6378.0, Vec::new()).is_err());
+        assert!(ZonalFieldModel::new(398600.0, 6378.0, vec![f64::NAN]).is_err());
+    }
+
+    #[test]
+    fn zonal_gravity_propagates_rotation_coverage_failure_without_output() {
+        let rotation = Arc::new(
+            RotationProvider::new_sampled(identity_rotation_samples(), Arc::from(vec![0.0, 1.0]))
+                .expect("sampled identity rotation should build"),
+        );
+        let gravity = ZonalHarmonics::new(
+            398_600.441_8,
+            6_378.136_3,
+            vec![1.082_626_68e-3],
+            rotation,
+            None,
+        )
+        .expect("zonal gravity should build");
+        let mut acceleration = [0.0; 3];
+
+        let error = gravity
+            .acceleration(
+                2.0,
+                &[7_000.0, 0.0, 500.0],
+                &[0.0, 7.5, 0.0],
+                &mut acceleration,
+            )
+            .expect_err("gravity must reject a rotation query beyond prepared coverage");
+
+        assert!(
+            error
+                .to_string()
+                .contains("outside closed sampled interval")
+        );
+        assert_eq!(acceleration, [0.0; 3]);
     }
 }

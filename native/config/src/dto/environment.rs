@@ -44,8 +44,24 @@ pub struct CustomBodyDto {
     /// Mean radius (km).
     #[serde(default)]
     pub radius_km: f64,
+    /// Registry collision behavior. Existing catalog bodies are protected by
+    /// default; replacement must be requested explicitly.
+    #[serde(default)]
+    pub registration_policy: CustomBodyRegistrationPolicyDto,
     /// Where the body's states come from.
     pub ephemeris: CustomBodyEphemerisDto,
+}
+
+/// Explicit policy for custom-body identity collisions.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomBodyRegistrationPolicyDto {
+    /// Reject an existing registry key or NAIF ID.
+    #[default]
+    RejectExisting,
+    /// Replace the body at the same key while retaining NAIF uniqueness.
+    ReplaceExplicit,
 }
 
 fn default_center() -> String {
@@ -80,4 +96,40 @@ pub enum CustomBodyEphemerisDto {
     },
     /// Two-line element set, propagated with SGP4 (Earth-anchored).
     Tle { line1: String, line2: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_body_registration_policy_defaults_to_reject_existing() {
+        let body: CustomBodyDto = serde_json::from_value(serde_json::json!({
+            "name": "test",
+            "naif_id": 1_000_001,
+            "ephemeris": { "type": "spice" }
+        }))
+        .expect("custom body DTO should deserialize");
+
+        assert!(matches!(
+            body.registration_policy,
+            CustomBodyRegistrationPolicyDto::RejectExisting
+        ));
+    }
+
+    #[test]
+    fn custom_body_registration_policy_parses_explicit_replacement() {
+        let body: CustomBodyDto = serde_json::from_value(serde_json::json!({
+            "name": "test",
+            "naif_id": 1_000_001,
+            "registration_policy": "replace_explicit",
+            "ephemeris": { "type": "spice" }
+        }))
+        .expect("custom body DTO should deserialize");
+
+        assert!(matches!(
+            body.registration_policy,
+            CustomBodyRegistrationPolicyDto::ReplaceExplicit
+        ));
+    }
 }

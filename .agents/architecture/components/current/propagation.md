@@ -2,7 +2,26 @@
 
 ## Overview
 
-Propagation is the native-core service boundary for executing typed dynamics requests. It owns the request model, validation, environment resolution, maneuver execution, event detection, diagnostics, and batch parallelism. Since the unified-simulation cutover it is consumed in two ways: as the lane truth engine of the unified kernel (`PropagationLaneRuntime` driven by the lane `TrajectoryComponent` — see [trajectory.md](trajectory.md) and `.agents/architecture/kernel-unification.md`) and as the internal engine of analysis operations; the standalone Python `Propagator` facade and the `propagate` operation were retired (execution flows through `Simulation.run()` / the unified `simulate` operation).
+Propagation is the native-core service boundary for executing typed dynamics requests. It owns the request model, validation, environment resolution, maneuver execution, event detection, and diagnostics. Since the unified-simulation cutover it is consumed as the lane truth engine of the unified kernel and as the internal engine of analysis operations; standalone batch and Python propagation runners were retired (execution flows through `Simulation.run()` / the unified `simulate` operation).
+
+### Environment demand and execution preparation
+
+Validation produces one canonical `EnvironmentDemand` from the complete
+request. It selects either the scenario force world or a detached explicit or
+reference model, then accumulates exact metadata, vector, and rotation
+requirements from maneuver triggers and frames, aero/SRP/magnetic torque
+configs, and magnetic-field actuators. Positional event-body references are
+resolved to canonical `BodyRegistryKey` identities at the request boundary, so
+index semantics do not cross into provider resolution.
+
+Standalone internal propagation may resolve that demand directly. Unified
+simulation instead retains the validated request and demand during compilation,
+unions every lane demand into the run-scoped environment plan, and prepares the
+runtime only after execution begins. `PropagationContext` receives two explicit
+facets: an optional force environment that alone may select scenario dynamics
+and perturbations, and an optional provider world used by maneuver geometry,
+finite-burn guidance, rigid-body torques, and actuators. A detached lane can
+therefore use provider data without inheriting scenario forces.
 
 ## Native Core
 
@@ -11,8 +30,8 @@ Propagation is the native-core service boundary for executing typed dynamics req
 - `native/core/src/dynamics/propagation/mod.rs`
 - `native/core/src/dynamics/propagation/request.rs`
 - `native/core/src/dynamics/propagation/service.rs`
+- `native/core/src/dynamics/propagation/environment_demand.rs`
 - `native/core/src/dynamics/propagation/shared_context.rs`
-- `native/core/src/dynamics/propagation/batch.rs`
 - `native/core/src/dynamics/propagation/options.rs`
 - `native/core/src/dynamics/propagation/events.rs`
 - `native/core/src/dynamics/propagation/diagnostics.rs`
@@ -31,26 +50,23 @@ Propagation is the native-core service boundary for executing typed dynamics req
 | `EventOutcome` | `native/core/src/dynamics/propagation/service.rs:58` | Detected event time, state, edge, and value |
 | `NativeEventKind` | `native/core/src/dynamics/propagation/events.rs:18` | Enum: PlaneCrossing, SphereCrossing |
 | `NativeEventDescriptor` | `native/core/src/dynamics/propagation/events.rs:8` | Static descriptor for a native event kind |
-| `DiagnosticsOptions` | `native/core/src/dynamics/propagation/diagnostics.rs:11` | Accel diagnostics enable flag and max_points |
+| `DiagnosticsOptions` | `native/core/src/dynamics/propagation/diagnostics.rs` | Independent acceleration and rigid-body torque request flags plus one shared bounded `max_points` |
 | `PropagationExecutionInputs` | `native/core/src/dynamics/propagation/request.rs:70` | Flattened y0, t_eval, integrator, event, diagnostics |
 | `ManeuverOutcome` | `native/core/src/dynamics/propagation/service.rs:91` | Per-command maneuver result with epochs and delta-v |
 | `ManeuverOutcomeKind` | `native/core/src/dynamics/propagation/service.rs:71` | Impulsive or Finite |
-| `ManeuverOutcomeStatus` | `native/core/src/dynamics/propagation/service.rs:80` | Executed, Unresolved, or Skipped |
+| `ManeuverOutcomeStatus` | `native/core/src/dynamics/propagation/service.rs:80` | Executed, Incomplete, Unresolved, or Skipped with one canonical wire tag |
 | `ManeuverExecutionReport` | `native/core/src/dynamics/propagation/service.rs:130` | Summary: outcomes list, total delta-v, unresolved count |
-| `BatchPropagationService` | `native/core/src/dynamics/propagation/batch.rs:258` | Stateless batch runner using rayon parallelism |
-| `BatchPropagationResponse` | `native/core/src/dynamics/propagation/batch.rs:221` | Batch result: per-item results and wall_time_ms |
-| `BatchItemResult` | `native/core/src/dynamics/propagation/batch.rs:26` | Ok(PropagationResponse) or Err(LeibnizError) |
-| `MAX_BATCH_SIZE` | `native/core/src/dynamics/propagation/batch.rs:19` | 100,000 item cap |
 | `MAX_T_EVAL_POINTS` | `native/core/src/dynamics/propagation/request.rs:25` | 250,000 point cap |
 | `MAX_INTEGRATOR_STEPS` | `native/core/src/dynamics/propagation/request.rs:26` | 10,000,000 step cap |
 | `DEFAULT_ACCEL_DIAGNOSTIC_POINTS` | `native/core/src/dynamics/propagation/diagnostics.rs:6` | 4,000 default |
 | `MAX_ACCEL_DIAGNOSTIC_POINTS` | `native/core/src/dynamics/propagation/diagnostics.rs:7` | 50,000 cap |
+| `MAX_DIAGNOSTIC_POINTS` | `native/core/src/dynamics/propagation/diagnostics.rs` | Canonical 50,000-point cap shared by acceleration and torque diagnostics |
 
 ### Public API
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
 | `PropagationService::propagate` | `native/core/src/dynamics/propagation/service.rs:301` | Full pipeline: validate, prepare, run |
-| `PropagationService::prepare_with_context` | `native/core/src/dynamics/propagation/service.rs:315` | Validate and resolve environment into PreparedPropagation |
+| `PropagationService::prepare_with_context` | `native/core/src/dynamics/propagation/service.rs` | Validate, derive demand, resolve its exact environment facets, and build PreparedPropagation |
 | `PropagationService::run` | `native/core/src/dynamics/propagation/service.rs:336` | Execute a PreparedPropagation, return response |
 | `PropagationRequest::new` | `native/core/src/dynamics/propagation/request.rs:107` | Build request with empty maneuver plan |
 | `PropagationRequest::from_scenario_spec_with_spacecraft_state` | `native/core/src/dynamics/propagation/request.rs:380` | Build request with all parts including maneuver plan |
@@ -63,9 +79,6 @@ Propagation is the native-core service boundary for executing typed dynamics req
 | `PropagationRequest::frame_origin` | `native/core/src/dynamics/propagation/request.rs:337` | Derive FrameOrigin from model spec |
 | `PropagationOptions::new` | `native/core/src/dynamics/propagation/options.rs:21` | Build options with RequestedGrid default, then validate |
 | `PropagationOptions::with_output_sampling` | `native/core/src/dynamics/propagation/options.rs:38` | Override output sampling policy |
-| `BatchPropagationService::run_with_parallelism` | `native/core/src/dynamics/propagation/batch.rs:278` | Batch entrypoint with optional thread cap |
-| `BatchPropagationResponse::success_count` | `native/core/src/dynamics/propagation/batch.rs:239` | Count of Ok results |
-| `BatchPropagationResponse::failure_count` | `native/core/src/dynamics/propagation/batch.rs:244` | Count of Err results |
 | `validate_t_eval` | `native/core/src/dynamics/propagation/request.rs:28` | Require >= 2 sorted finite points within cap |
 | `validate_direction` | `native/core/src/dynamics/propagation/events.rs:66` | Direction must be -1, 0, or 1 |
 | `validate_event_tolerances` | `native/core/src/dynamics/propagation/events.rs:73` | xtol and gtol must be finite and positive |
@@ -74,18 +87,21 @@ Propagation is the native-core service boundary for executing typed dynamics req
 | `DiagnosticsOptions::validate` | `native/core/src/dynamics/propagation/diagnostics.rs:26` | Reject zero or oversized max_points |
 | `validate_history_budget` | `native/core/src/dynamics/propagation/diagnostics.rs:42` | Reject excessive steps * dim product |
 | `collect_requested_accel_diagnostics` | `native/core/src/dynamics/propagation/diagnostics.rs:58` | Sample accel breakdown from integration result |
+| `collect_requested_torque_diagnostics` | `native/core/src/dynamics/propagation/diagnostics.rs` | Require prepared rigid-body dynamics and sample the existing fallible atomic torque provider from the same stitched history |
 
 ### Internal Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `SharedPropagationContext` | `native/core/src/dynamics/propagation/shared_context.rs:19` | Enum: ScenarioResolved or ModelOnly |
-| `SharedPropagationContext::from_scenario_with_requirements` | `native/core/src/dynamics/propagation/shared_context.rs:64` | Resolve environment for a scenario group |
-| `SharedPropagationContext::from_registered_model` | `native/core/src/dynamics/propagation/shared_context.rs:55` | ModelOnly variant from a registered dynamics model |
-| `SharedPropagationContext::from_scenario` | HISTORY — deleted | The default-requirements convenience was folded into its call sites (a source-scan test pins its absence, `shared_context.rs:232`); callers use `from_scenario_with_requirements` |
+| `EnvironmentDemand` | `native/core/src/dynamics/propagation/environment_demand.rs` | Single request-level authority for force-world selection and exact provider requirements |
+| `ForceWorldDemand` | `native/core/src/dynamics/propagation/environment_demand.rs` | Distinguishes scenario-owned translational truth from detached explicit/reference truth |
+| `SharedPropagationContext` | `native/core/src/dynamics/propagation/shared_context.rs` | Invariant-bearing scenario model specification plus non-optional resolved full environment |
+| `SharedPropagationContext::from_scenario_with_requirements` | `native/core/src/dynamics/propagation/shared_context.rs` | Resolve a full scenario force world with additional provider requirements |
+| `PropagationContext` | `native/core/src/dynamics/propagation/service.rs` | Preparation aggregate with separate force-environment and provider-world facets |
 | `PreparedPropagation` | `native/core/src/dynamics/propagation/service.rs:2319` | Carries y0, t_eval, integrator, event, dynamics, plan |
 | `PreparedExecutionPlan` | `native/core/src/dynamics/propagation/service.rs:242` | Ordered list of prepared runtime commands |
 | `PreparedRuntimeCommand` | `native/core/src/dynamics/propagation/service.rs:221` | Impulsive or Finite prepared command |
 | `PropagationService::prepare_with_shared_context` | `native/core/src/dynamics/propagation/service.rs:323` | Prepare using pre-resolved shared context (batch path) |
+| `PropagationService::prepare_validated_with_execution_environment` | `native/core/src/dynamics/propagation/service.rs` | Compile a validated lane against the exact run-scoped force/provider facets selected by its Environment Demand |
 | `PropagationService::propagate_registered_model_analysis` | `native/core/src/dynamics/propagation/service.rs:340` | Internal path for registered-model analysis |
 | `PropagationRequest::validate_rigid_body` | `native/core/src/dynamics/propagation/request.rs:590` | M3 cross-field validation (runs before dimension checks, `:431`): rigid-body state requires a spec; spec re-validates; state layout must equal the spec layout exactly; coupled-only; two-body/n-body scenarios only; schedule/suite per-device count agreement |
 | `coast_rigid_body_segments` | `native/core/src/dynamics/propagation/service.rs:1989` | M3 ZOH tick segmentation: coasts split at every command discontinuity strictly inside `(t_start, t_end)`; renormalizes the flat handoff state's quaternion between segments; stops early on a terminal event |
@@ -153,26 +169,22 @@ Propagation is the native-core service boundary for executing typed dynamics req
 ### Source Files
 
 - `native/bindings/src/modules/dynamics/propagation.rs`
-- `native/bindings/src/types/dynamics/propagation_request.rs`
 - `native/bindings/src/types/dynamics/propagation_options.rs`
 - `native/bindings/src/types/runtime/result.rs`
 
 ### Types
 | Binding Type | Location | Maps To |
 |--------------|----------|---------|
-| `PyPropagationRequest` | `native/bindings/src/types/dynamics/propagation_request.rs:18` | `PropagationRequest` |
 | `PyPropagationOptions` | `native/bindings/src/types/dynamics/propagation_options.rs:64` | `PropagationOptions` |
 | `DiagnosticsConfig` | `native/bindings/src/types/dynamics/propagation_options.rs:15` | `DiagnosticsOptions` |
-| `PropagationResponse` (binding) | `native/bindings/src/types/runtime/result.rs:383` | `PropagationResponse` (core) |
-| `BatchItemResult` (binding) | `native/bindings/src/types/runtime/result.rs:754` | `BatchItemResult` (core) |
-| `BatchPropagationResponse` (binding) | `native/bindings/src/types/runtime/result.rs:805` | `BatchPropagationResponse` (core) |
 | `LeibnizErrorInfo` | `native/bindings/src/types/runtime/result.rs:681` | `LeibnizError` |
 | `ManeuverOutcome` (binding) | `native/bindings/src/types/runtime/result.rs:22` | `ManeuverOutcome` (core) |
 | `ManeuverExecutionReport` (binding) | `native/bindings/src/types/runtime/result.rs:134` | `ManeuverExecutionReport` (core) |
 | `PyEventOutcome` | `native/bindings/src/types/runtime/result.rs:189` | `EventOutcome` (core) |
-| `PyCacheStats` | `native/bindings/src/types/runtime/result.rs:247` | `CacheStats` |
-| `PyProviderCacheStats` | `native/bindings/src/types/runtime/result.rs:331` | `ProviderCacheStats` |
+| `PyCacheStats` | `native/bindings/src/types/runtime/result.rs` | Runtime cache observability only; not canonical simulation truth |
+| `PyProviderCacheStats` | `native/bindings/src/types/runtime/result.rs` | Runtime provider-cache observability only; not a Simulation Run field |
 | `AccelerationDiagnostics` (binding) | `native/bindings/src/types/runtime/result.rs:484` | `AccelDiagnostics` (core) |
+| `RigidBodyTorqueDiagnostics` (binding) | `native/bindings/src/types/runtime/result.rs` | `TorqueDiagnostics` (core), including aligned density provenance and shared vector reshaping helpers |
 | `TrajectoryQuantities` | `native/bindings/src/types/runtime/result.rs:858` | Derived trajectory quantities |
 | `ModelInfo` | `native/bindings/src/types/runtime/result.rs:935` | Dynamics model descriptor |
 
@@ -183,7 +195,7 @@ Propagation is the native-core service boundary for executing typed dynamics req
 | `list_models` | `native/bindings/src/modules/dynamics/propagation.rs:19` | List registered dynamics model descriptors |
 | `resample_trajectory` | `native/bindings/src/modules/dynamics/propagation.rs:36` | Interpolate trajectory onto new time grid |
 | `trajectory_derived_quantities` | `native/bindings/src/modules/dynamics/propagation.rs:58` | Compute radius, speed, energy, angular momentum |
-| `register` | `native/bindings/src/modules/dynamics/propagation.rs:68` | Register the surviving exports plus the `MAX_ACCEL_DIAGNOSTIC_POINTS` / `MAX_INTEGRATOR_STEPS` constants |
+| `register` | `native/bindings/src/modules/dynamics/propagation.rs:68` | Register the surviving exports plus the shared `MAX_DIAGNOSTIC_POINTS`, compatibility `MAX_ACCEL_DIAGNOSTIC_POINTS`, and integrator/time-grid limits |
 
 ## Python API
 
@@ -196,7 +208,9 @@ retirement, and `python/tests/api/mission/unified_simulation_migration_checklist
 surface. Propagation is configured per spacecraft via the `dynamics` block
 (`Simulation.add_spacecraft(..., dynamics=...)`) plus the simulation-level
 propagation options (integrator at `/spec/simulate/integrator` on the
-assess operation).
+assess operation). `PropagationDiagnosticsConfig` independently requests
+acceleration and rigid-body torque diagnostics; the legacy
+`AccelerationDiagnosticsConfig` is a thin acceleration-only adapter.
 
 ## Validation Rules
 
@@ -206,10 +220,18 @@ assess operation).
 - Event tolerances (xtol, gtol): must be finite and positive
 - Diagnostics max_points: must be 1..50,000
 - Diagnostic history budget: `max_steps * model_dim <= 12,000,000`
+- Torque diagnostics require rigid-body truth with at least one configured torque source
 - `y0` must be non-empty, all finite, length matches model dimension
 - Spacecraft and state validated independently
 - Scenario epoch and state epoch must be compatible when both present
 - Maneuver plan validated against state layout
+- Every finite burn is bounded by the requested propagation end. Fixed burns
+  stop at the earlier of their natural end or the request deadline; event and
+  depletion searches run only inside that same interval.
+- A burn that began but did not satisfy its duration condition by the deadline
+  reports `Incomplete`, its partial mass and delta-v contribution, and no
+  completion epoch. It is executed, not completed, and does not increment the
+  unresolved-trigger count.
 - Batch size capped at 100,000
 - Rigid-body requests (M3, `native/core/src/dynamics/propagation/request.rs:563`):
   - A rigid-body initial-state layout requires an attached `RigidBodySpec`
@@ -229,6 +251,14 @@ assess operation).
   - Mass-sensitive propagation (drag or SRP) over a rigid-body layout
     requires `has_mass = true` so the mass state lives in the flat state
     (`native/core/src/dynamics/propagation/service.rs:2470`)
+- Propagation event locators validate their raw transport values and build an
+  opaque `SurfaceEvent` before integration. There is no unchecked event
+  builder; wrong dimensions, non-finite targets, non-positive sphere radii,
+  and unknown direction codes remain errors.
+- Event evaluation and root refinement propagate non-finite values and
+  dimension mismatches. `CrossingDirection` is the only direction type in
+  the integration loop; integer conversion is confined to validated wire
+  boundaries.
 
 ## Cross-References
 
@@ -236,6 +266,6 @@ assess operation).
 - [spacecraft.md](../spacecraft.md) — Spacecraft and SpacecraftState are required inputs
 - [maneuver.md](../maneuver.md) — ManeuverPlan is optionally attached to requests
 - [trajectory.md](../trajectory.md) — Trajectory is the primary output on PropagationResponse
-- [context.md](../context.md) — Context supplies runtime environment (SPICE, bodies)
-- [environment.md](../environment.md) — SharedPropagationContext resolves ResolvedEnvironment from Context
-- [attitude.md](attitude.md) — `RigidBodySpec`, `ActuatorSuiteSpec`, `ActuatorCommands`, and `ZohCommandSchedule` consumed by the M3 rigid-body path; validation coverage in `validation/VALIDATION_MATRIX.md`, section "Actuators and ZOH Command Segmentation (M3) Native Cases" (public-API tests `native/core/tests/attitude_actuators_m3.rs`, `native/core/tests/rigid_body_layout_audit.rs`)
+- [context.md](../context.md) — Context supplies runtime capabilities (SPICE, bodies)
+- [environment.md](../environment.md) — Environment Demand, scenario force world, Provider World, and run-scoped resolution
+- [attitude.md](attitude.md) — `RigidBodySpec`, `ActuatorSuiteSpec`, `ActuatorCommands`, and `ZohCommandSchedule` consumed by the M3 rigid-body path; validation coverage in `validation/VALIDATION_MATRIX.md`, section "Actuators and ZOH Command Segmentation (M3) Native Cases" (in-module tests `native/core/src/dynamics/propagation/tests_actuators_m3.rs`, plus `native/core/tests/rigid_body_layout_audit.rs`)

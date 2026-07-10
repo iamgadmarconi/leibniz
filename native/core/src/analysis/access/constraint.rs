@@ -9,30 +9,176 @@
 //!
 //! The continuity requirement ensures reliable root detection via Brent's method.
 
+use std::f64::consts::PI;
+
 use crate::{
     analysis::{
         access::StateProvider,
+        budget::validate_occluder_count,
         coverage::{
-            scan,
-            sensor::{FovGeometry, IlluminationRequirement, PointingMode, SensorSpec},
+            sensor::{
+                ExactFovEvaluator, FovGeometry, IlluminationRequirement, PointingMode,
+                ValidatedSensorSpec, validate_fov_and_pointing,
+            },
             station::{GroundStationSpec, StationGeometry, compute_elevation},
         },
     },
-    environment::frames::{
-        Frame, FrameTransformService, frame::FrameAxes, orientation::j2000_to_axes_rotation,
-        rsw_basis_from_rv,
+    environment::{
+        bodies::{BodyRegistryKey, IntoBodyRegistryKey},
+        frames::{Frame, FrameOrigin, FrameTransformService, LocalOrbitalBasis, frame::FrameAxes},
     },
-    math::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3},
-    mission::scenario::BodyId,
+    math::numerics::math::{dot3, norm3, sub3},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        validation::{require_non_negative_finite, require_positive_finite},
     },
 };
+
+/// Finite switching-function identities used for intentional no-op/cull cases.
+///
+/// Constraint composition requires finite child values. These extrema retain
+/// the sign semantics of the historical infinities without allowing a NaN or
+/// infinity to disappear inside `f64::min`/`f64::max`.
+const ALWAYS_SATISFIED_G: f64 = -f64::MAX;
+const ALWAYS_VIOLATED_G: f64 = f64::MAX;
+
+fn validate_constraint_source_frame(label: &str, frame: &Frame) -> LeibnizResult<()> {
+    if matches!(&frame.origin, FrameOrigin::Opaque(_))
+        || matches!(&frame.axes, FrameAxes::Unknown | FrameAxes::LocalOrbital(_))
+    {
+        return Err(LeibnizError::validation(format!(
+            "{label}: source frame '{frame}' cannot be transformed without explicit ephemeris and axes authority"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_clearance(
+    label: &str,
+    body_radius_km: f64,
+    skimming_altitude_km: f64,
+) -> LeibnizResult<()> {
+    validate_occultation_clearance(body_radius_km, skimming_altitude_km)
+        .map_err(|error| LeibnizError::validation(format!("{label}: {error}")))
+}
+
+/// Validate a radius consumed by an access occultation constraint.
+pub fn validate_occulting_body_radius_km(body_radius_km: f64) -> LeibnizResult<()> {
+    require_positive_finite(body_radius_km, "body_radius_km")
+}
+
+/// Validate a line-of-sight or occlusion skimming altitude.
+pub fn validate_skimming_altitude_km(skimming_altitude_km: f64) -> LeibnizResult<()> {
+    require_non_negative_finite(skimming_altitude_km, "skimming_altitude_km")
+}
+
+/// Validate the complete radius-plus-skimming domain used by line of sight.
+pub fn validate_occultation_clearance(
+    body_radius_km: f64,
+    skimming_altitude_km: f64,
+) -> LeibnizResult<()> {
+    validate_occulting_body_radius_km(body_radius_km)?;
+    validate_skimming_altitude_km(skimming_altitude_km)?;
+    if !(body_radius_km + skimming_altitude_km).is_finite() {
+        return Err(LeibnizError::validation(
+            "body_radius_km + skimming_altitude_km must be finite",
+        ));
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Trait
 // ---------------------------------------------------------------------------
+
+/// Checked count of leaf switching-function evaluations.
+///
+/// A top-level constraint object is not necessarily one unit of work:
+/// composites recursively sum their children and an occlusion constraint
+/// evaluates one geometric leaf per selected body. Zero is used only while
+/// summing an empty supplied-constraint set; every executable constraint
+/// reports at least one unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstraintWork {
+    leaf_evaluations: usize,
+}
+
+impl ConstraintWork {
+    const fn zero() -> Self {
+        Self {
+            leaf_evaluations: 0,
+        }
+    }
+
+    /// One ordinary leaf constraint evaluation.
+    pub const fn leaf() -> Self {
+        Self {
+            leaf_evaluations: 1,
+        }
+    }
+
+    /// Work for one occlusion constraint over the selected bodies.
+    ///
+    /// An empty selection still invokes the constraint once to produce the
+    /// explicit always-satisfied sentinel.
+    pub const fn for_selected_occluders(selected_body_count: usize) -> Self {
+        Self {
+            leaf_evaluations: if selected_body_count == 0 {
+                1
+            } else {
+                selected_body_count
+            },
+        }
+    }
+
+    /// Sum recursively reported work for a supplied constraint chain.
+    pub fn sum<'a>(
+        constraints: impl IntoIterator<Item = &'a dyn AccessConstraint>,
+    ) -> LeibnizResult<Self> {
+        constraints
+            .into_iter()
+            .try_fold(Self::zero(), |total, constraint| {
+                total.checked_add(constraint.constraint_work()?)
+            })
+    }
+
+    /// Exact maximum constraint work performed for one coverage cell across
+    /// all assets.
+    ///
+    /// Every asset evaluates FOV and surface horizon, zero to three validated
+    /// sensor observation filters, and the complete supplied constraint chain.
+    pub fn for_coverage<'a>(
+        sensors: impl IntoIterator<Item = &'a ValidatedSensorSpec>,
+        supplied: Self,
+    ) -> LeibnizResult<Self> {
+        sensors.into_iter().try_fold(Self::zero(), |total, sensor| {
+            let observation_units = usize::from(sensor.constraints.max_range_km.is_some())
+                + usize::from(sensor.constraints.min_solar_exclusion_rad.is_some())
+                + usize::from(sensor.constraints.illumination != IlluminationRequirement::Any);
+            let built_in = Self {
+                // FOV + surface horizon + observation filters.
+                leaf_evaluations: 2 + observation_units,
+            };
+            total.checked_add(built_in.checked_add(supplied)?)
+        })
+    }
+
+    /// Number of leaf evaluations represented by this checked value.
+    pub const fn leaf_evaluations(self) -> usize {
+        self.leaf_evaluations
+    }
+
+    fn checked_add(self, other: Self) -> LeibnizResult<Self> {
+        let leaf_evaluations = self
+            .leaf_evaluations
+            .checked_add(other.leaf_evaluations)
+            .ok_or_else(|| {
+                LeibnizError::validation("access constraint-work arithmetic overflow")
+            })?;
+        Ok(Self { leaf_evaluations })
+    }
+}
 
 /// A switching function for access detection.
 ///
@@ -42,17 +188,51 @@ use crate::{
 ///
 /// Follows Orekit's `EventDetector.g()` pattern.
 ///
-/// Implementations must never panic. If a backing data source fails,
-/// return `f64::INFINITY` (fail-safe: constraint maximally violated, no access).
+/// Implementations must never panic and must return a finite switching value.
+/// Backing data, frame, and attitude failures are returned as errors; they are
+/// not switching-function values. Intentional no-op or conservative cull cases
+/// use finite extrema rather than infinities.
 pub trait AccessConstraint: Send + Sync {
     /// Evaluate the switching function.
     ///
     /// `observer` and `target` are `[x, y, z, vx, vy, vz]` state vectors
     /// in J2000 equatorial coordinates (km, km/s).
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64;
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64>;
 
     /// Human-readable name for reporting.
     fn name(&self) -> &str;
+
+    /// Recursive leaf-evaluation work for one call to [`Self::g`].
+    fn constraint_work(&self) -> LeibnizResult<ConstraintWork> {
+        Ok(ConstraintWork::leaf())
+    }
+}
+
+/// Evaluate one constraint while enforcing the finite switching-value
+/// contract before a caller composes it with sibling values.
+pub(crate) fn checked_constraint_value(
+    constraint: &dyn AccessConstraint,
+    index: usize,
+    context: &str,
+    epoch_et: f64,
+    observer: &[f64; 6],
+    target: &[f64; 6],
+    ctx: &Context<'_>,
+) -> LeibnizResult<f64> {
+    let value = constraint.g(epoch_et, observer, target, ctx)?;
+    if !value.is_finite() {
+        return Err(LeibnizError::runtime(format!(
+            "{context} {index} ('{}') returned non-finite switching value {value} at epoch {epoch_et}",
+            constraint.name()
+        )));
+    }
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -125,25 +305,62 @@ impl CompositeConstraint {
 }
 
 impl AccessConstraint for CompositeConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         match self.mode {
             CompositeMode::And => {
                 // max(g_i): positive (violated) when ANY child is positive
-                self.children
-                    .iter()
-                    .map(|c| c.g(epoch_et, observer, target, ctx))
-                    .fold(f64::NEG_INFINITY, f64::max)
+                self.children.iter().enumerate().try_fold(
+                    ALWAYS_SATISFIED_G,
+                    |g, (index, child)| {
+                        checked_constraint_value(
+                            child.as_ref(),
+                            index,
+                            "composite(AND) child",
+                            epoch_et,
+                            observer,
+                            target,
+                            ctx,
+                        )
+                        .map(|child_g| g.max(child_g))
+                    },
+                )
             }
             CompositeMode::Or => {
                 // min(g_i): negative (satisfied) when ANY child is negative
                 self.children
                     .iter()
-                    .map(|c| c.g(epoch_et, observer, target, ctx))
-                    .fold(f64::INFINITY, f64::min)
+                    .enumerate()
+                    .try_fold(ALWAYS_VIOLATED_G, |g, (index, child)| {
+                        checked_constraint_value(
+                            child.as_ref(),
+                            index,
+                            "composite(OR) child",
+                            epoch_et,
+                            observer,
+                            target,
+                            ctx,
+                        )
+                        .map(|child_g| g.min(child_g))
+                    })
             }
             CompositeMode::Not => {
                 // Negate the single child
-                -self.children[0].g(epoch_et, observer, target, ctx)
+                checked_constraint_value(
+                    self.children[0].as_ref(),
+                    0,
+                    "composite(NOT) child",
+                    epoch_et,
+                    observer,
+                    target,
+                    ctx,
+                )
+                .map(|g| -g)
             }
         }
     }
@@ -154,6 +371,10 @@ impl AccessConstraint for CompositeConstraint {
             CompositeMode::Or => "composite(OR)",
             CompositeMode::Not => "composite(NOT)",
         }
+    }
+
+    fn constraint_work(&self) -> LeibnizResult<ConstraintWork> {
+        ConstraintWork::sum(self.children.iter().map(|child| child.as_ref()))
     }
 }
 
@@ -187,40 +408,54 @@ impl AccessConstraint for CompositeConstraint {
 ///
 /// `g = min_elevation - elevation` (negative = above threshold = access).
 pub struct ElevationConstraint {
+    source_frame: Frame,
+    body_frame: Frame,
     min_elevation_rad: f64,
-    body_axes: FrameAxes,
     geometry: StationGeometry,
 }
 
 impl ElevationConstraint {
     /// Create an elevation constraint from a ground station specification.
     ///
-    /// Precomputes the station ECEF position, ENU trig constants, and
-    /// body-fixed frame axes from the geodetic coordinates in `station`.
-    pub fn new(station: &GroundStationSpec) -> Self {
-        Self {
-            min_elevation_rad: station.min_elevation_rad,
-            body_axes: FrameAxes::BodyFixed(station.body_name.clone()),
-            geometry: StationGeometry::from_spec(station, station.body_radius_km),
-        }
+    /// Precomputes station geometry and records the exact coordinate system of
+    /// the observer states supplied to [`AccessConstraint::g`].
+    pub fn new(station: &GroundStationSpec, source_frame: Frame) -> LeibnizResult<Self> {
+        validate_constraint_source_frame("ElevationConstraint", &source_frame)?;
+        Ok(Self {
+            source_frame,
+            body_frame: Frame::body_fixed(station.body_name()),
+            min_elevation_rad: station.min_elevation_rad(),
+            geometry: StationGeometry::from_spec(station),
+        })
     }
 }
 
 impl AccessConstraint for ElevationConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], _target: &[f64; 6], ctx: &Context<'_>) -> f64 {
-        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, ctx, None) {
-            Ok(t) => t,
-            Err(_) => return f64::INFINITY,
-        };
-
-        let sc_j2000 = [observer[0], observer[1], observer[2]];
-        let sc_ecef = mul_mat3_vec3(transform.rotation, sc_j2000);
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        _target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        let transform = FrameTransformService::new(ctx).compute(
+            &self.source_frame,
+            &self.body_frame,
+            epoch_et,
+            None,
+        )?;
+        let observer_body_fixed = transform.apply(observer);
+        let sc_ecef = [
+            observer_body_fixed[0],
+            observer_body_fixed[1],
+            observer_body_fixed[2],
+        ];
 
         // Reuse the shared ENU/elevation geometry so this switching function and
         // the elevation-series output stay byte-for-byte consistent.
         let elevation = compute_elevation(sc_ecef, &self.geometry);
 
-        self.min_elevation_rad - elevation
+        Ok(self.min_elevation_rad - elevation)
     }
 
     fn name(&self) -> &str {
@@ -254,45 +489,40 @@ pub struct LineOfSightConstraint {
 impl LineOfSightConstraint {
     /// Create a line-of-sight constraint for the given occulting body.
     ///
-    /// Assumes input states are in body-centered J2000 (the common case for
-    /// LEO/GEO scenarios). Use [`with_source_frame`](Self::with_source_frame)
-    /// for heliocentric or multi-body setups.
-    pub fn new(body_name: impl Into<String>, body_radius_km: f64) -> Self {
-        let name = body_name.into();
-        Self {
-            source_frame: Frame::body_j2000(&name),
+    /// The source frame and skimming altitude are explicit domain inputs;
+    /// transport adapters may supply their own documented defaults.
+    pub fn new(
+        body_name: impl IntoBodyRegistryKey,
+        body_radius_km: f64,
+        source_frame: Frame,
+        skimming_altitude_km: f64,
+    ) -> LeibnizResult<Self> {
+        validate_constraint_source_frame("LineOfSightConstraint", &source_frame)?;
+        validate_clearance(
+            "LineOfSightConstraint",
+            body_radius_km,
+            skimming_altitude_km,
+        )?;
+        let name = body_name.into_body_registry_key();
+        Ok(Self {
+            source_frame,
             body_frame: Frame::body_fixed(&name),
             body_radius_km,
-            skimming_altitude_km: 0.0,
-        }
-    }
-
-    /// Override the source frame for the input states.
-    ///
-    /// Use this when the observer/target states are not body-centered J2000
-    /// (e.g., `Frame::sun_j2000()` for heliocentric trajectories).
-    pub fn with_source_frame(mut self, frame: Frame) -> Self {
-        self.source_frame = frame;
-        self
-    }
-
-    /// Set a minimum skimming altitude above the body surface.
-    ///
-    /// The line of sight is considered blocked if it passes within
-    /// `body_radius + skimming_altitude` of the body center.
-    pub fn with_skimming_altitude(mut self, alt_km: f64) -> Self {
-        self.skimming_altitude_km = alt_km;
-        self
+            skimming_altitude_km,
+        })
     }
 }
 
 impl AccessConstraint for LineOfSightConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         let svc = FrameTransformService::new(ctx);
-        let xf = match svc.compute(&self.source_frame, &self.body_frame, epoch_et, None) {
-            Ok(t) => t,
-            Err(_) => return f64::INFINITY,
-        };
+        let xf = svc.compute(&self.source_frame, &self.body_frame, epoch_et, None)?;
 
         // Apply full transform (translation + rotation) to body-fixed.
         // In body-fixed, the body center is at the origin.
@@ -314,7 +544,7 @@ impl AccessConstraint for LineOfSightConstraint {
             norm3(closest)
         };
 
-        (self.body_radius_km + self.skimming_altitude_km) - min_dist
+        Ok((self.body_radius_km + self.skimming_altitude_km) - min_dist)
     }
 
     fn name(&self) -> &str {
@@ -347,67 +577,94 @@ impl AccessConstraint for LineOfSightConstraint {
 /// radius (plus an optional skimming altitude), the line of sight is blocked.
 pub struct OcclusionConstraint {
     occluders: Vec<OcclusionBody>,
-    /// Source frame for the input observer/target states. Defaults to
-    /// `Frame::j2000_earth_centered()` — override via
-    /// [`with_source_frame`](Self::with_source_frame) for multi-body scenarios.
+    /// Exact source frame for the input observer/target states.
     source_frame: Frame,
     skimming_altitude_km: f64,
 }
 
 struct OcclusionBody {
-    body_key: String,
-    body_frame: Frame,
-    radius_km: f64,
+    body_key: BodyRegistryKey,
 }
 
 impl OcclusionConstraint {
-    /// Create an occlusion constraint from a list of body keys.
+    /// Create an occlusion constraint from a list of body keys and the exact
+    /// coordinate system of the input states.
     ///
-    /// Body radii are resolved from the registry's default solar system at
-    /// construction time. Returns a validation error if any body key is
-    /// unknown.
-    pub fn new(bodies: &[BodyId]) -> LeibnizResult<Self> {
-        let registry = crate::environment::bodies::global_body_registry();
-        let occluders: Vec<OcclusionBody> = bodies
+    /// Construction records normalized identities only. Body metadata is
+    /// resolved from the caller's [`Context`] by [`validate_in`](Self::validate_in)
+    /// and at evaluation time.
+    pub fn new(
+        bodies: &[BodyRegistryKey],
+        source_frame: Frame,
+        skimming_altitude_km: f64,
+    ) -> LeibnizResult<Self> {
+        validate_occluder_count(bodies.len())?;
+        validate_skimming_altitude_km(skimming_altitude_km)?;
+        if !bodies.is_empty() {
+            validate_constraint_source_frame("OcclusionConstraint", &source_frame)?;
+        }
+        let occluders = bodies
             .iter()
-            .map(|body_id| {
-                let body = registry.get(body_id.as_str()).ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "OcclusionConstraint: body '{}' not found in registry",
-                        body_id.as_str()
-                    ))
-                })?;
-                Ok::<_, LeibnizError>(OcclusionBody {
-                    body_key: body.key.clone(),
-                    body_frame: Frame::body_fixed(&body.key),
-                    radius_km: body.radius_km,
-                })
-            })
-            .collect::<LeibnizResult<Vec<_>>>()?;
-
+            .cloned()
+            .map(|body_key| OcclusionBody { body_key })
+            .collect();
         Ok(Self {
             occluders,
-            source_frame: Frame::body_j2000("earth"),
-            skimming_altitude_km: 0.0,
+            source_frame,
+            skimming_altitude_km,
         })
     }
 
-    /// Override the source frame for the input observer/target states.
-    ///
-    /// Use this when the states are not body-centered J2000 around Earth
-    /// (e.g., heliocentric or centered on a different scenario body).
-    pub fn with_source_frame(mut self, frame: Frame) -> Self {
-        self.source_frame = frame;
-        self
+    /// Construct and resolve every configured body in the supplied context.
+    pub fn new_in(
+        bodies: &[BodyRegistryKey],
+        source_frame: Frame,
+        skimming_altitude_km: f64,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<Self> {
+        let constraint = Self::new(bodies, source_frame, skimming_altitude_km)?;
+        constraint.validate_in(ctx)?;
+        Ok(constraint)
     }
 
-    /// Set a minimum skimming altitude above the body surface for all occluders.
-    ///
-    /// A line of sight is considered blocked if it passes within
-    /// `body_radius + skimming_altitude` of the body center.
-    pub fn with_skimming_altitude(mut self, alt_km: f64) -> Self {
-        self.skimming_altitude_km = alt_km;
-        self
+    /// Resolve body identities without constructing a frame-dependent
+    /// constraint. This supports callers that validate configured occluders
+    /// even when no crosslink will evaluate them.
+    pub fn validate_bodies_in(bodies: &[BodyRegistryKey], ctx: &Context<'_>) -> LeibnizResult<()> {
+        validate_occluder_count(bodies.len())?;
+        for body in bodies {
+            Self::validate_body_in(body, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Validate that every configured body is visible in this context.
+    pub fn validate_in(&self, ctx: &Context<'_>) -> LeibnizResult<()> {
+        for occluder in &self.occluders {
+            let body = Self::resolve_body_in(&occluder.body_key, ctx)?;
+            validate_clearance(
+                "OcclusionConstraint",
+                body.radius_km,
+                self.skimming_altitude_km,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_body_in(body: &BodyRegistryKey, ctx: &Context<'_>) -> LeibnizResult<()> {
+        Self::resolve_body_in(body, ctx).map(drop)
+    }
+
+    fn resolve_body_in<'a>(
+        body: &BodyRegistryKey,
+        ctx: &'a Context<'_>,
+    ) -> LeibnizResult<&'a crate::environment::bodies::CelestialBody> {
+        ctx.bodies().get(body.as_str()).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "OcclusionConstraint: body '{}' not found in context body registry",
+                body.as_str()
+            ))
+        })
     }
 
     /// Number of configured occluders.
@@ -427,19 +684,32 @@ impl OcclusionConstraint {
 }
 
 impl AccessConstraint for OcclusionConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         if self.occluders.is_empty() {
             // No occluders configured: geometry alone, never blocked.
-            return f64::NEG_INFINITY;
+            return Ok(ALWAYS_SATISFIED_G);
         }
 
         let svc = FrameTransformService::new(ctx);
-        let mut worst = f64::NEG_INFINITY;
-        for body in &self.occluders {
-            let xf = match svc.compute(&self.source_frame, &body.body_frame, epoch_et, None) {
-                Ok(t) => t,
-                Err(_) => return f64::INFINITY,
-            };
+        let mut worst = ALWAYS_SATISFIED_G;
+        for (index, occluder) in self.occluders.iter().enumerate() {
+            let body = ctx
+                .bodies()
+                .get(occluder.body_key.as_str())
+                .ok_or_else(|| {
+                    LeibnizError::validation(format!(
+                        "OcclusionConstraint: body '{}' not found in context body registry",
+                        occluder.body_key.as_str()
+                    ))
+                })?;
+            let body_frame = Frame::body_fixed(&body.key);
+            let xf = svc.compute(&self.source_frame, &body_frame, epoch_et, None)?;
 
             let obs_bf = xf.apply(observer);
             let tgt_bf = xf.apply(target);
@@ -459,16 +729,26 @@ impl AccessConstraint for OcclusionConstraint {
             };
 
             let g_body = (body.radius_km + self.skimming_altitude_km) - min_dist;
+            if !g_body.is_finite() {
+                return Err(LeibnizError::runtime(format!(
+                    "occlusion child {index} ('{}') returned non-finite switching value {g_body} at epoch {epoch_et}",
+                    occluder.body_key.as_str()
+                )));
+            }
             // AND across occluders: max(g_i). Any g_body > 0 means blocked.
             if g_body > worst {
                 worst = g_body;
             }
         }
-        worst
+        Ok(worst)
     }
 
     fn name(&self) -> &str {
         "occlusion"
+    }
+
+    fn constraint_work(&self) -> LeibnizResult<ConstraintWork> {
+        Ok(ConstraintWork::for_selected_occluders(self.occluders.len()))
     }
 }
 
@@ -489,12 +769,13 @@ pub struct FovConstraint {
 
 impl FovConstraint {
     /// Create a FOV constraint with the given geometry and pointing mode.
-    pub fn new(fov: FovGeometry, pointing: PointingMode) -> Self {
-        Self { fov, pointing }
+    pub fn new(fov: FovGeometry, pointing: PointingMode) -> LeibnizResult<Self> {
+        validate_fov_and_pointing(fov, pointing)?;
+        Ok(Self { fov, pointing })
     }
 
     /// Create a FOV constraint from a sensor specification.
-    pub fn from_sensor(sensor: &SensorSpec) -> Self {
+    pub fn from_sensor(sensor: &ValidatedSensorSpec) -> Self {
         Self {
             fov: sensor.fov,
             pointing: sensor.pointing,
@@ -503,32 +784,29 @@ impl FovConstraint {
 }
 
 impl AccessConstraint for FovConstraint {
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        _epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        _ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         let obs_pos = [observer[0], observer[1], observer[2]];
         let tgt_pos = [target[0], target[1], target[2]];
         let dir_j2000 = sub3(tgt_pos, obs_pos);
 
         let d = norm3(dir_j2000);
         if d < 1e-15 {
-            return f64::INFINITY;
+            return Ok(ALWAYS_VIOLATED_G);
         }
 
         // RSW basis: rows are [r_hat, s_hat, w_hat] in J2000.
         // This matrix maps J2000 -> LVLH (R, S, W).
         let obs_r = [observer[0], observer[1], observer[2]];
         let obs_v = [observer[3], observer[4], observer[5]];
-        let rsw_mat = rsw_basis_from_rv(obs_r, obs_v);
-
-        // Transform target direction to LVLH
-        let dir_lvlh = mul_mat3_vec3(rsw_mat, dir_j2000);
-
-        // PointingMode::rotation_matrix maps sensor -> LVLH.
-        // We need LVLH -> sensor, so use the transpose.
-        let pointing_rot = self.pointing.rotation_matrix();
-        let dir_sensor = mul_mat3_vec3(transpose3(pointing_rot), dir_lvlh);
-
-        // Canonical FOV membership shared with the footprint-scan engine.
-        scan::fov_boundary_offset(dir_sensor, self.fov)
+        let basis = LocalOrbitalBasis::rsw(obs_r, obs_v)?;
+        let dir_lvlh = basis.source_to_local(dir_j2000);
+        ExactFovEvaluator::new(self.fov, self.pointing).boundary_offset_lvlh(dir_lvlh)
     }
 
     fn name(&self) -> &str {
@@ -563,7 +841,13 @@ impl SurfaceHorizonConstraint {
 }
 
 impl AccessConstraint for SurfaceHorizonConstraint {
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        _epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        _ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         let obs_pos = [observer[0], observer[1], observer[2]];
         let tgt_pos = [target[0], target[1], target[2]];
         let tgt_norm = norm3(tgt_pos);
@@ -571,11 +855,11 @@ impl AccessConstraint for SurfaceHorizonConstraint {
         let range = norm3(look_from_target);
 
         if tgt_norm < 1e-15 || range < 1e-15 {
-            return f64::INFINITY;
+            return Ok(ALWAYS_VIOLATED_G);
         }
 
         let sin_elevation = dot3(tgt_pos, look_from_target) / (tgt_norm * range);
-        -sin_elevation
+        Ok(-sin_elevation)
     }
 
     fn name(&self) -> &str {
@@ -612,18 +896,25 @@ pub struct RangeConstraint {
 
 impl RangeConstraint {
     /// Create a range constraint with the given maximum distance in kilometers.
-    pub fn new(max_km: f64) -> Self {
-        Self { max_km }
+    pub fn new(max_km: f64) -> LeibnizResult<Self> {
+        require_positive_finite(max_km, "RangeConstraint max_km")?;
+        Ok(Self { max_km })
     }
 }
 
 impl AccessConstraint for RangeConstraint {
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        _epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        _ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         let rel = sub3(
             [target[0], target[1], target[2]],
             [observer[0], observer[1], observer[2]],
         );
-        norm3(rel) - self.max_km
+        Ok(norm3(rel) - self.max_km)
     }
 
     fn name(&self) -> &str {
@@ -654,21 +945,32 @@ impl AngularSeparationConstraint {
     ///
     /// - `body_provider`: provides the J2000 position of the exclusion body (e.g. the Sun).
     /// - `min_separation_rad`: minimum required angular separation in radians.
-    pub fn new(body_provider: Box<dyn StateProvider>, min_separation_rad: f64) -> Self {
-        Self {
+    pub fn new(
+        body_provider: Box<dyn StateProvider>,
+        min_separation_rad: f64,
+    ) -> LeibnizResult<Self> {
+        if !min_separation_rad.is_finite() || min_separation_rad <= 0.0 || min_separation_rad >= PI
+        {
+            return Err(LeibnizError::validation(
+                "AngularSeparationConstraint min_separation_rad must be finite and in (0, PI)",
+            ));
+        }
+        Ok(Self {
             body_provider,
             min_separation_rad,
-        }
+        })
     }
 }
 
 impl AccessConstraint for AngularSeparationConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
-        // Get the third body's position; on failure, return INFINITY (fail-safe: no access).
-        let body_pos = match self.body_provider.position_at(epoch_et, ctx) {
-            Ok(p) => p,
-            Err(_) => return f64::INFINITY,
-        };
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        let body_pos = self.body_provider.position_at(epoch_et, ctx)?;
 
         let obs_pos = [observer[0], observer[1], observer[2]];
         let tgt_pos = [target[0], target[1], target[2]];
@@ -682,7 +984,7 @@ impl AccessConstraint for AngularSeparationConstraint {
 
         // Guard against zero-length direction vectors
         if norm_target < 1e-15 || norm_body < 1e-15 {
-            return f64::INFINITY;
+            return Ok(ALWAYS_VIOLATED_G);
         }
 
         // cos(angle) = (to_target . to_body) / (|to_target| * |to_body|)
@@ -690,7 +992,7 @@ impl AccessConstraint for AngularSeparationConstraint {
         let angle = cos_angle.acos();
 
         // g < 0 when angle > min_separation (sufficient separation = access)
-        self.min_separation_rad - angle
+        Ok(self.min_separation_rad - angle)
     }
 
     fn name(&self) -> &str {
@@ -712,11 +1014,10 @@ impl AccessConstraint for AngularSeparationConstraint {
 ///
 /// - [`IlluminationRequirement::Sunlit`]: `g = -sin(solar_elevation)`
 /// - [`IlluminationRequirement::Dark`]: `g = sin(solar_elevation)`
-/// - [`IlluminationRequirement::Any`]: `g = -∞` (never constrains)
+/// - [`IlluminationRequirement::Any`]: `g = -f64::MAX` (never constrains)
 ///
 /// `g = 0` on the terminator, so the switching function stays continuous for
-/// Brent refinement. On Sun-provider failure the constraint fails safe to
-/// `+∞` (no access), matching the other ephemeris-backed constraints.
+/// Brent refinement. Sun-provider failures are returned to the caller.
 pub struct IlluminationConstraint {
     requirement: IlluminationRequirement,
     sun_provider: Box<dyn StateProvider>,
@@ -737,15 +1038,18 @@ impl IlluminationConstraint {
 }
 
 impl AccessConstraint for IlluminationConstraint {
-    fn g(&self, epoch_et: f64, _observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+    fn g(
+        &self,
+        epoch_et: f64,
+        _observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         if self.requirement == IlluminationRequirement::Any {
-            return f64::NEG_INFINITY;
+            return Ok(ALWAYS_SATISFIED_G);
         }
 
-        let sun_pos = match self.sun_provider.position_at(epoch_et, ctx) {
-            Ok(p) => p,
-            Err(_) => return f64::INFINITY,
-        };
+        let sun_pos = self.sun_provider.position_at(epoch_et, ctx)?;
 
         let tgt_pos = [target[0], target[1], target[2]];
         let tgt_norm = norm3(tgt_pos);
@@ -753,15 +1057,15 @@ impl AccessConstraint for IlluminationConstraint {
         let sun_range = norm3(to_sun);
 
         if tgt_norm < 1e-15 || sun_range < 1e-15 {
-            return f64::INFINITY;
+            return Ok(ALWAYS_VIOLATED_G);
         }
 
         let sin_solar_elevation = dot3(tgt_pos, to_sun) / (tgt_norm * sun_range);
-        match self.requirement {
+        Ok(match self.requirement {
             IlluminationRequirement::Sunlit => -sin_solar_elevation,
             IlluminationRequirement::Dark => sin_solar_elevation,
-            IlluminationRequirement::Any => f64::NEG_INFINITY,
-        }
+            IlluminationRequirement::Any => ALWAYS_SATISFIED_G,
+        })
     }
 
     fn name(&self) -> &str {
@@ -779,9 +1083,9 @@ impl AccessConstraint for IlluminationConstraint {
 /// when observer/target states are centered on `observer_body` (the coverage
 /// reference body). Fails with a validation error when either body is missing
 /// from the registry; callers ([`AngularSeparationConstraint`],
-/// [`IlluminationConstraint`]) treat that as "no access" (fail-safe).
+/// [`IlluminationConstraint`]) propagate that failure.
 struct SunStateProvider {
-    observer_body: String,
+    observer_body: BodyRegistryKey,
 }
 
 impl StateProvider for SunStateProvider {
@@ -790,13 +1094,17 @@ impl StateProvider for SunStateProvider {
         let sun = bodies
             .get("sun")
             .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
-        let observer = bodies.get(&self.observer_body).ok_or_else(|| {
+        let observer = bodies.get_by_key(&self.observer_body).ok_or_else(|| {
             LeibnizError::validation(format!(
                 "body '{}' not found in body registry",
                 self.observer_body
             ))
         })?;
         sun.state_at(epoch_et, observer, "J2000", ctx)
+    }
+
+    fn frame(&self) -> Frame {
+        Frame::body_j2000(&self.observer_body)
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -819,30 +1127,30 @@ impl StateProvider for SunStateProvider {
 /// on (the coverage reference body); it anchors the Sun ephemeris lookups.
 /// Returns an empty vector when the sensor carries no observation constraints.
 pub fn sensor_observation_constraints(
-    sensor: &SensorSpec,
-    body_name: &str,
-) -> Vec<Box<dyn AccessConstraint>> {
+    sensor: &ValidatedSensorSpec,
+    body_name: &BodyRegistryKey,
+) -> LeibnizResult<Vec<Box<dyn AccessConstraint>>> {
     let mut chain: Vec<Box<dyn AccessConstraint>> = Vec::new();
     if let Some(max_range_km) = sensor.constraints.max_range_km {
-        chain.push(Box::new(RangeConstraint::new(max_range_km)));
+        chain.push(Box::new(RangeConstraint::new(max_range_km)?));
     }
     if let Some(min_solar_exclusion_rad) = sensor.constraints.min_solar_exclusion_rad {
         chain.push(Box::new(AngularSeparationConstraint::new(
             Box::new(SunStateProvider {
-                observer_body: body_name.to_string(),
+                observer_body: body_name.clone(),
             }),
             min_solar_exclusion_rad,
-        )));
+        )?));
     }
     if sensor.constraints.illumination != IlluminationRequirement::Any {
         chain.push(Box::new(IlluminationConstraint::new(
             sensor.constraints.illumination,
             Box::new(SunStateProvider {
-                observer_body: body_name.to_string(),
+                observer_body: body_name.clone(),
             }),
         )));
     }
-    chain
+    Ok(chain)
 }
 
 // ---------------------------------------------------------------------------
@@ -853,8 +1161,12 @@ pub fn sensor_observation_constraints(
 mod tests {
     use super::*;
     use crate::{
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
-        runtime::context::Context,
+        analysis::coverage::SensorSpec,
+        environment::{
+            bodies::{BodyRegistry, CustomBody, EphemerisSource, RegistrationPolicy},
+            spice::{SpiceBackend, SpiceCapabilities},
+        },
+        runtime::{context::Context, validation::Validatable},
     };
 
     /// Stub SPICE backend for tests that don't exercise ephemeris queries.
@@ -881,6 +1193,11 @@ mod tests {
         (NullSpice, BodyRegistry::new())
     }
 
+    fn ground_station(id: &str, lat_deg: f64, lon_deg: f64) -> GroundStationSpec {
+        GroundStationSpec::new(id, lat_deg, lon_deg, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station must be valid")
+    }
+
     // -----------------------------------------------------------------------
     // Mock StateProvider for testing
     // -----------------------------------------------------------------------
@@ -903,6 +1220,10 @@ mod tests {
             Ok(self.state)
         }
 
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
+        }
+
         fn time_bounds(&self) -> (f64, f64) {
             (f64::NEG_INFINITY, f64::INFINITY)
         }
@@ -914,6 +1235,10 @@ mod tests {
     impl StateProvider for FailingStateProvider {
         fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Err(LeibnizError::runtime("provider failed"))
+        }
+
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
         }
 
         fn time_bounds(&self) -> (f64, f64) {
@@ -940,8 +1265,8 @@ mod tests {
             _observer: &[f64; 6],
             _target: &[f64; 6],
             _ctx: &Context<'_>,
-        ) -> f64 {
-            self.value
+        ) -> LeibnizResult<f64> {
+            Ok(self.value)
         }
 
         fn name(&self) -> &str {
@@ -957,11 +1282,13 @@ mod tests {
     fn range_negative_when_within() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
-        let c = RangeConstraint::new(1000.0);
+        let c = RangeConstraint::new(1000.0).unwrap();
         // Observer at origin, target at 500 km along x
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g < 0.0, "g should be negative when within range, got {g}");
         assert!((g - (-500.0)).abs() < 1e-10);
     }
@@ -970,10 +1297,12 @@ mod tests {
     fn range_positive_when_beyond() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
-        let c = RangeConstraint::new(1000.0);
+        let c = RangeConstraint::new(1000.0).unwrap();
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g > 0.0, "g should be positive when beyond range, got {g}");
         assert!((g - 500.0).abs() < 1e-10);
     }
@@ -982,10 +1311,12 @@ mod tests {
     fn range_zero_at_boundary() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
-        let c = RangeConstraint::new(1000.0);
+        let c = RangeConstraint::new(1000.0).unwrap();
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g.abs() < 1e-10, "g should be zero at boundary, got {g}");
     }
 
@@ -993,17 +1324,19 @@ mod tests {
     fn range_3d_distance() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
-        let c = RangeConstraint::new(1000.0);
+        let c = RangeConstraint::new(1000.0).unwrap();
         let obs = [100.0, 200.0, 300.0, 0.0, 0.0, 0.0];
         let tgt = [400.0, 600.0, 300.0, 0.0, 0.0, 0.0];
         // distance = sqrt(300^2 + 400^2) = 500
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!((g - (-500.0)).abs() < 1e-10);
     }
 
     #[test]
     fn range_name() {
-        let c = RangeConstraint::new(1000.0);
+        let c = RangeConstraint::new(1000.0).unwrap();
         assert_eq!(c.name(), "range");
     }
 
@@ -1020,10 +1353,13 @@ mod tests {
         let c = AngularSeparationConstraint::new(
             Box::new(body),
             30.0_f64.to_radians(), // require 30 deg
-        );
+        )
+        .unwrap();
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1e6, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         // angle = 90 deg, min = 30 deg => g = 30 - 90 = -60 deg (in radians)
         assert!(
             g < 0.0,
@@ -1042,10 +1378,13 @@ mod tests {
         let c = AngularSeparationConstraint::new(
             Box::new(body),
             30.0_f64.to_radians(), // require 30 deg
-        );
+        )
+        .unwrap();
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         // angle = 0 deg, min = 30 deg => g = 30 - 0 > 0
         assert!(
             g > 0.0,
@@ -1056,25 +1395,140 @@ mod tests {
     }
 
     #[test]
-    fn angular_separation_fail_safe_on_provider_error() {
+    fn angular_separation_propagates_provider_error() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
         let c =
-            AngularSeparationConstraint::new(Box::new(FailingStateProvider), 30.0_f64.to_radians());
+            AngularSeparationConstraint::new(Box::new(FailingStateProvider), 30.0_f64.to_radians())
+                .unwrap();
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1e6, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
-        assert!(
-            g == f64::INFINITY,
-            "g should be INFINITY on provider failure, got {g}"
-        );
+        let error = c.g(0.0, &obs, &tgt, &ctx).unwrap_err();
+        assert!(error.to_string().contains("provider failed"));
     }
 
     #[test]
     fn angular_separation_name() {
         let body = FixedStateProvider::new([0.0, 0.0, 0.0]);
-        let c = AngularSeparationConstraint::new(Box::new(body), 0.0);
+        let c = AngularSeparationConstraint::new(Box::new(body), 30.0_f64.to_radians()).unwrap();
         assert_eq!(c.name(), "angular_separation");
+    }
+
+    #[test]
+    fn constraint_constructors_reject_nonfinite_negative_or_degenerate_physical_domains() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(RangeConstraint::new(bad).is_err(), "range accepted {bad}");
+        }
+        for bad in [-1.0, 0.0, PI, PI + 1.0e-12, f64::NAN, f64::INFINITY] {
+            assert!(
+                AngularSeparationConstraint::new(
+                    Box::new(FixedStateProvider::new([1.0, 0.0, 0.0])),
+                    bad,
+                )
+                .is_err(),
+                "angular separation accepted {bad}"
+            );
+        }
+        for bad in [
+            -1.0,
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(
+                FovConstraint::new(
+                    FovGeometry::Circular {
+                        half_angle_rad: bad,
+                    },
+                    PointingMode::Nadir,
+                )
+                .is_err(),
+                "circular FOV accepted {bad}"
+            );
+            assert!(
+                FovConstraint::new(
+                    FovGeometry::Rectangular {
+                        cross_track_rad: bad,
+                        along_track_rad: 0.1,
+                    },
+                    PointingMode::Nadir,
+                )
+                .is_err(),
+                "rectangular cross-track FOV accepted {bad}"
+            );
+            assert!(
+                FovConstraint::new(
+                    FovGeometry::Rectangular {
+                        cross_track_rad: 0.1,
+                        along_track_rad: bad,
+                    },
+                    PointingMode::Nadir,
+                )
+                .is_err(),
+                "rectangular along-track FOV accepted {bad}"
+            );
+        }
+        for pointing in [
+            PointingMode::OffNadir {
+                roll_rad: PI + 1.0e-12,
+                pitch_rad: 0.0,
+            },
+            PointingMode::OffNadir {
+                roll_rad: 0.0,
+                pitch_rad: f64::NAN,
+            },
+        ] {
+            assert!(
+                FovConstraint::new(
+                    FovGeometry::Circular {
+                        half_angle_rad: 0.1,
+                    },
+                    pointing,
+                )
+                .is_err()
+            );
+        }
+
+        let source_frame = Frame::body_j2000("earth");
+        for bad_radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                LineOfSightConstraint::new("earth", bad_radius, source_frame.clone(), 0.0,)
+                    .is_err(),
+                "line of sight accepted radius {bad_radius}"
+            );
+        }
+        for bad_altitude in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                LineOfSightConstraint::new("earth", 6378.137, source_frame.clone(), bad_altitude,)
+                    .is_err(),
+                "line of sight accepted skimming altitude {bad_altitude}"
+            );
+            assert!(
+                OcclusionConstraint::new(&[], source_frame.clone(), bad_altitude).is_err(),
+                "occlusion accepted skimming altitude {bad_altitude}"
+            );
+        }
+        assert!(
+            LineOfSightConstraint::new("earth", f64::MAX, source_frame.clone(), f64::MAX,).is_err(),
+            "line of sight accepted overflowing clearance"
+        );
+
+        let opaque = Frame::new(
+            FrameOrigin::Opaque("unresolved".to_owned()),
+            FrameAxes::Inertial(crate::environment::frames::InertialAxes::J2000),
+        );
+        assert!(LineOfSightConstraint::new("earth", 6378.137, opaque.clone(), 0.0).is_err());
+        assert!(
+            OcclusionConstraint::new(
+                &[BodyRegistryKey::from_static("earth")],
+                opaque.clone(),
+                0.0,
+            )
+            .is_err()
+        );
+        let station = ground_station("station", 0.0, 0.0);
+        assert!(ElevationConstraint::new(&station, opaque).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1093,7 +1547,9 @@ mod tests {
         let c = CompositeConstraint::and(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         // max(-5, -3) = -3
         assert!(
             (g - (-3.0)).abs() < 1e-10,
@@ -1114,13 +1570,34 @@ mod tests {
         let c = CompositeConstraint::and(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         // max(-5, 2) = 2
         assert!(
             (g - 2.0).abs() < 1e-10,
             "AND one violated: g = max(-5, 2) = 2, got {g}"
         );
         assert!(g > 0.0);
+    }
+
+    #[test]
+    fn composite_and_rejects_nan_child_before_composition() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let children: Vec<Box<dyn AccessConstraint>> = vec![
+            Box::new(FixedConstraint::new(-1.0, "valid")),
+            Box::new(FixedConstraint::new(f64::NAN, "nan")),
+        ];
+        let constraint = CompositeConstraint::and(children).unwrap();
+
+        let error = constraint.g(42.0, &[0.0; 6], &[0.0; 6], &ctx).unwrap_err();
+
+        assert!(matches!(error, LeibnizError::Runtime(_)));
+        let message = error.to_string();
+        assert!(message.contains("composite(AND) child 1 ('nan')"));
+        assert!(message.contains("NaN"));
+        assert!(message.contains("epoch 42"));
     }
 
     #[test]
@@ -1135,7 +1612,9 @@ mod tests {
         let c = CompositeConstraint::or(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         // min(-5, 2) = -5
         assert!(
             (g - (-5.0)).abs() < 1e-10,
@@ -1156,7 +1635,9 @@ mod tests {
         let c = CompositeConstraint::or(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         // min(3, 7) = 3
         assert!(
             (g - 3.0).abs() < 1e-10,
@@ -1172,7 +1653,9 @@ mod tests {
         let c = CompositeConstraint::not(Box::new(FixedConstraint::new(-5.0, "a")));
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             (g - 5.0).abs() < 1e-10,
             "NOT should negate: -(-5) = 5, got {g}"
@@ -1186,7 +1669,9 @@ mod tests {
         let c = CompositeConstraint::not(Box::new(FixedConstraint::new(3.0, "a")));
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             (g - (-3.0)).abs() < 1e-10,
             "NOT should negate: -(3) = -3, got {g}"
@@ -1236,6 +1721,67 @@ mod tests {
         assert_eq!(not.name(), "composite(NOT)");
     }
 
+    #[test]
+    fn constraint_work_recurses_through_composites_and_selected_occluders() {
+        let occluders = [
+            BodyRegistryKey::from_static("earth"),
+            BodyRegistryKey::from_static("moon"),
+            BodyRegistryKey::from_static("sun"),
+        ];
+        let occlusion = OcclusionConstraint::new(&occluders, Frame::body_j2000("earth"), 0.0)
+            .expect("test occlusion constraint must be structurally valid");
+        let nested = CompositeConstraint::not(Box::new(
+            CompositeConstraint::and(vec![
+                Box::new(FixedConstraint::new(-1.0, "leaf")),
+                Box::new(occlusion),
+            ])
+            .expect("nested composite must be valid"),
+        ));
+
+        assert_eq!(
+            nested
+                .constraint_work()
+                .expect("constraint work must be representable")
+                .leaf_evaluations(),
+            4,
+            "one ordinary leaf plus three selected occluders must all be budgeted",
+        );
+    }
+
+    #[test]
+    fn occluder_count_is_bounded_before_identity_clones() {
+        let at_limit = vec![
+            BodyRegistryKey::from_static("earth");
+            crate::analysis::budget::MAX_OCCLUSION_BODIES
+        ];
+        OcclusionConstraint::new(&at_limit, Frame::body_j2000("earth"), 0.0)
+            .expect("occluder limit should validate structurally");
+
+        let above_limit = vec![
+            BodyRegistryKey::from_static("earth");
+            crate::analysis::budget::MAX_OCCLUSION_BODIES + 1
+        ];
+        let error = match OcclusionConstraint::new(&above_limit, Frame::body_j2000("earth"), 0.0) {
+            Err(error) => error,
+            Ok(_) => panic!("occluder limit + 1 must fail"),
+        };
+        assert!(error.to_string().contains("occluder count"));
+    }
+
+    #[test]
+    fn empty_occlusion_still_reports_one_constraint_evaluation() {
+        let constraint = OcclusionConstraint::new(&[], Frame::body_j2000("earth"), 0.0)
+            .expect("empty occlusion constraint must be valid");
+
+        assert_eq!(
+            constraint
+                .constraint_work()
+                .expect("constraint work must be representable")
+                .leaf_evaluations(),
+            1,
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Trait object safety
     // -----------------------------------------------------------------------
@@ -1244,10 +1790,12 @@ mod tests {
     fn trait_is_object_safe() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
-        let c: Box<dyn AccessConstraint> = Box::new(RangeConstraint::new(1000.0));
+        let c: Box<dyn AccessConstraint> = Box::new(RangeConstraint::new(1000.0).unwrap());
         let obs = [0.0; 6];
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g < 0.0);
     }
 
@@ -1257,11 +1805,10 @@ mod tests {
 
     #[test]
     fn elevation_precomputes_ecef_at_equator_zero_lon() {
-        use crate::analysis::coverage::station::GroundStationSpec;
-        let station = GroundStationSpec::new("eq", 0.0, 0.0);
-        let c = ElevationConstraint::new(&station);
+        let station = ground_station("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station, station.frame()).unwrap();
         // Station at equator, lon=0 => ECEF should be [R, 0, 0]
-        let r = station.body_radius_km;
+        let r = station.body_radius_km();
         assert!((c.geometry.ecef[0] - r).abs() < 1e-10);
         assert!(c.geometry.ecef[1].abs() < 1e-10);
         assert!(c.geometry.ecef[2].abs() < 1e-10);
@@ -1269,9 +1816,9 @@ mod tests {
 
     #[test]
     fn elevation_precomputes_enu_dcm_at_equator_zero_lon() {
-        use crate::analysis::coverage::station::{GroundStationSpec, ecef_to_enu};
-        let station = GroundStationSpec::new("eq", 0.0, 0.0);
-        let c = ElevationConstraint::new(&station);
+        use crate::analysis::coverage::station::ecef_to_enu;
+        let station = ground_station("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station, station.frame()).unwrap();
         // At lat=0, lon=0 the ENU rotation maps ECEF axes as:
         //   East  = +Y, North = +Z, Up = +X
         // so applying it to the ECEF basis vectors verifies the shared DCM.
@@ -1300,22 +1847,23 @@ mod tests {
     }
 
     #[test]
-    fn elevation_stores_body_fixed_axes() {
-        use crate::{
-            analysis::coverage::station::GroundStationSpec, environment::frames::frame::FrameAxes,
-        };
-        let station = GroundStationSpec::new("eq", 0.0, 0.0);
-        let c = ElevationConstraint::new(&station);
-        assert_eq!(c.body_axes, FrameAxes::BodyFixed("earth".to_string()));
+    fn elevation_stores_body_fixed_frame() {
+        let station = ground_station("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station, station.frame()).unwrap();
+        assert_eq!(
+            c.body_frame,
+            Frame::body_fixed(BodyRegistryKey::from_static("earth"))
+        );
     }
 
     #[test]
-    fn elevation_returns_infinity_with_stub_spice() {
-        // NullSpice panics on pxform — ElevationConstraint should fail-safe to INFINITY.
-        // We use a SPICE stub that returns an error instead of panicking.
-        use crate::analysis::coverage::station::GroundStationSpec;
+    fn elevation_propagates_frame_failure() {
         struct FailSpice;
         impl SpiceBackend for FailSpice {
+            fn capabilities(&self) -> SpiceCapabilities {
+                SpiceCapabilities::ALL
+            }
+
             fn load_kernels(&self) -> LeibnizResult<()> {
                 Ok(())
             }
@@ -1342,22 +1890,18 @@ mod tests {
         let spice = FailSpice;
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
-        let station = GroundStationSpec::new("eq", 0.0, 0.0);
-        let c = ElevationConstraint::new(&station);
+        let station = ground_station("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station, station.frame()).unwrap();
         let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0]; // spacecraft
         let tgt = [0.0; 6]; // station (unused)
-        let g = c.g(0.0, &obs, &tgt, &ctx);
-        assert!(
-            g == f64::INFINITY,
-            "g should be INFINITY without SPICE, got {g}"
-        );
+        let error = c.g(0.0, &obs, &tgt, &ctx).unwrap_err();
+        assert!(error.to_string().contains("no spice"));
     }
 
     #[test]
     fn elevation_name() {
-        use crate::analysis::coverage::station::GroundStationSpec;
-        let station = GroundStationSpec::new("eq", 0.0, 0.0);
-        let c = ElevationConstraint::new(&station);
+        let station = ground_station("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station, station.frame()).unwrap();
         assert_eq!(c.name(), "elevation");
     }
 
@@ -1367,16 +1911,21 @@ mod tests {
 
     #[test]
     fn los_stores_frame_pair() {
-        let c = LineOfSightConstraint::new("earth", 6378.0);
+        let c =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_j2000("earth"), 0.0).unwrap();
         assert_eq!(c.source_frame, Frame::body_j2000("earth"));
         assert_eq!(c.body_frame, Frame::body_fixed("earth"));
     }
 
     #[test]
-    fn los_returns_infinity_with_stub_spice() {
-        // Stub SPICE that returns errors — LOS should fail-safe to INFINITY.
+    fn los_propagates_frame_failure() {
+        // Stub SPICE that returns errors.
         struct FailSpice;
         impl SpiceBackend for FailSpice {
+            fn capabilities(&self) -> SpiceCapabilities {
+                SpiceCapabilities::ALL
+            }
+
             fn load_kernels(&self) -> LeibnizResult<()> {
                 Ok(())
             }
@@ -1403,33 +1952,126 @@ mod tests {
         let spice = FailSpice;
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
-        let c = LineOfSightConstraint::new("earth", 6378.0);
+        let c =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_j2000("earth"), 0.0).unwrap();
         let obs = [7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [-7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
-        assert!(
-            g == f64::INFINITY,
-            "g should be INFINITY without SPICE, got {g}"
-        );
+        let error = c.g(0.0, &obs, &tgt, &ctx).unwrap_err();
+        assert!(error.to_string().contains("no spice"));
     }
 
     #[test]
     fn los_with_skimming_altitude() {
-        let c = LineOfSightConstraint::new("earth", 6378.0).with_skimming_altitude(100.0);
+        let c =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_j2000("earth"), 100.0).unwrap();
         assert!((c.skimming_altitude_km - 100.0).abs() < 1e-10);
     }
 
     #[test]
     fn los_with_source_frame_override() {
-        let c = LineOfSightConstraint::new("earth", 6378.0).with_source_frame(Frame::sun_j2000());
+        let c = LineOfSightConstraint::new("earth", 6378.0, Frame::sun_j2000(), 0.0).unwrap();
         assert_eq!(c.source_frame, Frame::sun_j2000());
         assert_eq!(c.body_frame, Frame::body_fixed("earth"));
     }
 
     #[test]
     fn los_name() {
-        let c = LineOfSightConstraint::new("earth", 6378.0);
+        let c =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_j2000("earth"), 0.0).unwrap();
         assert_eq!(c.name(), "line_of_sight");
+    }
+
+    fn registry_with_probe(radius_km: f64) -> (BodyRegistry, BodyRegistryKey) {
+        let mut registry = BodyRegistry::new();
+        let key = registry
+            .register_custom_body(
+                CustomBody::new(
+                    "Context Probe",
+                    Some(9_234_567),
+                    0.0,
+                    radius_km,
+                    EphemerisSource::Spice,
+                )
+                .expect("probe body should be valid"),
+                RegistrationPolicy::RejectExisting,
+            )
+            .expect("probe body registration should succeed");
+        (registry, key)
+    }
+
+    #[test]
+    fn occlusion_resolves_identity_and_radius_from_evaluation_context() {
+        let spice = NullSpice;
+        let missing_registry = BodyRegistry::new();
+        let missing_ctx = Context::new(&spice, &missing_registry);
+        let (large_registry, key) = registry_with_probe(100.0);
+        let large_ctx = Context::new(&spice, &large_registry);
+
+        assert!(
+            OcclusionConstraint::new_in(
+                std::slice::from_ref(&key),
+                Frame::body_fixed(&key),
+                0.0,
+                &missing_ctx,
+            )
+            .is_err()
+        );
+        let constraint = OcclusionConstraint::new_in(
+            std::slice::from_ref(&key),
+            Frame::body_fixed(&key),
+            0.0,
+            &large_ctx,
+        )
+        .expect("custom body must be visible through the caller context");
+
+        let observer = [50.0, -200.0, 0.0, 0.0, 0.0, 0.0];
+        let target = [50.0, 200.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(
+            constraint
+                .g(0.0, &observer, &target, &large_ctx)
+                .expect("constraint evaluation should succeed")
+                > 0.0,
+            "the 100 km caller-context radius must block a segment passing at 50 km"
+        );
+
+        let (small_registry, _) = registry_with_probe(10.0);
+        let small_ctx = Context::new(&spice, &small_registry);
+        assert!(
+            constraint
+                .g(0.0, &observer, &target, &small_ctx)
+                .expect("constraint evaluation should succeed")
+                < 0.0,
+            "evaluation must re-resolve the 10 km radius from its own context snapshot"
+        );
+        let error = constraint
+            .g(0.0, &observer, &target, &missing_ctx)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not found in context body registry")
+        );
+    }
+
+    #[test]
+    fn occlusion_rejects_an_opaque_source_origin_instead_of_assuming_ssb_or_earth() {
+        let source_frame = Frame::new(
+            FrameOrigin::Opaque("undeclared_access_origin".to_string()),
+            FrameAxes::Inertial(crate::environment::frames::InertialAxes::J2000),
+        );
+        assert!(
+            OcclusionConstraint::new(&[], source_frame.clone(), 0.0).is_ok(),
+            "an empty occluder list performs no frame transform"
+        );
+        let error = OcclusionConstraint::new(
+            &[BodyRegistryKey::new("earth").expect("body key")],
+            source_frame,
+            0.0,
+        )
+        .err()
+        .expect("opaque occlusion origins must not enter the ephemeris tree");
+
+        assert!(error.to_string().contains("explicit ephemeris"), "{error}");
     }
 
     // -----------------------------------------------------------------------
@@ -1450,11 +2092,13 @@ mod tests {
         let fov = FovGeometry::Circular {
             half_angle_rad: 10.0_f64.to_radians(),
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target directly below (along -R = nadir boresight direction)
         let tgt = [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g < 0.0,
             "target along boresight should be inside circular FOV, got g={g}"
@@ -1468,11 +2112,13 @@ mod tests {
         let fov = FovGeometry::Circular {
             half_angle_rad: 5.0_f64.to_radians(),
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target far off to the side (along +Y from observer, perpendicular to boresight)
         let tgt = [7000.0, 5000.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g > 0.0,
             "target 90 deg off boresight should be outside 5-deg FOV, got g={g}"
@@ -1487,7 +2133,7 @@ mod tests {
         let fov = FovGeometry::Circular {
             half_angle_rad: half,
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target at angle slightly less than 30 degrees from nadir.
         // Direction in LVLH: boresight is -R = [-1,0,0].
@@ -1505,7 +2151,9 @@ mod tests {
             0.0,
             0.0,
         ];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g < 0.0,
             "25-deg offset should be inside 30-deg FOV, got g={g}"
@@ -1520,7 +2168,7 @@ mod tests {
         let fov = FovGeometry::Circular {
             half_angle_rad: half,
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // 15 degrees off boresight should be outside 10-deg FOV
         let angle = 15.0_f64.to_radians();
@@ -1534,7 +2182,9 @@ mod tests {
             0.0,
             0.0,
         ];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g > 0.0,
             "15-deg offset should be outside 10-deg FOV, got g={g}"
@@ -1549,11 +2199,13 @@ mod tests {
             cross_track_rad: 20.0_f64.to_radians(),
             along_track_rad: 30.0_f64.to_radians(),
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target directly below => both angles are 0 => inside
         let tgt = [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g < 0.0, "nadir target should be inside rect FOV, got g={g}");
     }
 
@@ -1565,7 +2217,7 @@ mod tests {
             cross_track_rad: 30.0_f64.to_radians(),
             along_track_rad: 5.0_f64.to_radians(),
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target offset along along-track axis (W-hat = +Z in J2000 for this geometry).
         // 10 degrees off nadir in the W direction:
@@ -1582,7 +2234,9 @@ mod tests {
             0.0,
             0.0,
         ];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g > 0.0,
             "10-deg along-track offset should exceed 5-deg along-track FOV, got g={g}"
@@ -1590,22 +2244,21 @@ mod tests {
     }
 
     #[test]
-    fn fov_rectangular_target_behind_sensor() {
+    fn fov_rectangular_target_behind_sensor_returns_finite_cull() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Rectangular {
             cross_track_rad: 30.0_f64.to_radians(),
             along_track_rad: 30.0_f64.to_radians(),
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target above the observer (opposite to nadir boresight = +R direction)
         let tgt = [14000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt, &ctx);
-        assert!(
-            g == f64::INFINITY,
-            "target behind sensor should return INFINITY, got g={g}"
-        );
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
+        assert_eq!(g, f64::MAX, "target behind sensor must cull finitely");
     }
 
     #[test]
@@ -1633,8 +2286,10 @@ mod tests {
         ];
 
         // With nadir pointing, should be outside
-        let c_nadir = FovConstraint::new(fov, PointingMode::Nadir);
-        let g_nadir = c_nadir.g(0.0, &obs, &tgt, &ctx);
+        let c_nadir = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
+        let g_nadir = c_nadir
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g_nadir > 0.0,
             "should be outside nadir 10-deg FOV, got g={g_nadir}"
@@ -1649,8 +2304,11 @@ mod tests {
                 roll_rad: 0.0,
                 pitch_rad: -15.0_f64.to_radians(),
             },
-        );
-        let g_tilted = c_tilted.g(0.0, &obs, &tgt, &ctx);
+        )
+        .unwrap();
+        let g_tilted = c_tilted
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g_tilted < 0.0,
             "15-deg pitch should bring target into 10-deg FOV, got g={g_tilted}"
@@ -1659,7 +2317,7 @@ mod tests {
 
     #[test]
     fn fov_from_sensor_extracts_fields() {
-        let sensor = SensorSpec::circular("test", 0.3);
+        let sensor = SensorSpec::circular("test", 0.3).validate().unwrap();
         let c = FovConstraint::from_sensor(&sensor);
         assert_eq!(c.name(), "fov");
         match c.fov {
@@ -1672,21 +2330,20 @@ mod tests {
     }
 
     #[test]
-    fn fov_coincident_positions_returns_infinity() {
+    fn fov_coincident_positions_returns_finite_cull() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Circular {
             half_angle_rad: 10.0_f64.to_radians(),
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         let obs = leo_observer();
         // Target at same position as observer
         let tgt = obs;
-        let g = c.g(0.0, &obs, &tgt, &ctx);
-        assert!(
-            g == f64::INFINITY,
-            "coincident positions should return INFINITY, got g={g}"
-        );
+        let g = c
+            .g(0.0, &obs, &tgt, &ctx)
+            .expect("constraint evaluation should succeed");
+        assert_eq!(g, f64::MAX, "coincident positions must cull finitely");
     }
 
     #[test]
@@ -1694,7 +2351,7 @@ mod tests {
         let fov = FovGeometry::Circular {
             half_angle_rad: 0.1,
         };
-        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let c = FovConstraint::new(fov, PointingMode::Nadir).unwrap();
         assert_eq!(c.name(), "fov");
     }
 
@@ -1714,7 +2371,9 @@ mod tests {
         // Sun along +X: directly above the target's local horizon.
         let sun = FixedStateProvider::new([1.5e8, 0.0, 0.0]);
         let c = IlluminationConstraint::new(IlluminationRequirement::Sunlit, Box::new(sun));
-        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        let g = c
+            .g(0.0, &[0.0; 6], &surface_target(), &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g < 0.0, "sunlit target should satisfy Sunlit, got g={g}");
     }
 
@@ -1725,7 +2384,9 @@ mod tests {
         // Sun along -X: target on the far side of the body.
         let sun = FixedStateProvider::new([-1.5e8, 0.0, 0.0]);
         let c = IlluminationConstraint::new(IlluminationRequirement::Sunlit, Box::new(sun));
-        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        let g = c
+            .g(0.0, &[0.0; 6], &surface_target(), &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             g > 0.0,
             "night-side target should violate Sunlit, got g={g}"
@@ -1738,7 +2399,9 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let sun = FixedStateProvider::new([-1.5e8, 0.0, 0.0]);
         let c = IlluminationConstraint::new(IlluminationRequirement::Dark, Box::new(sun));
-        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        let g = c
+            .g(0.0, &[0.0; 6], &surface_target(), &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(g < 0.0, "night-side target should satisfy Dark, got g={g}");
     }
 
@@ -1750,20 +2413,22 @@ mod tests {
             IlluminationRequirement::Any,
             Box::new(FailingStateProvider),
         );
-        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
-        assert_eq!(g, f64::NEG_INFINITY);
+        let g = c
+            .g(0.0, &[0.0; 6], &surface_target(), &ctx)
+            .expect("constraint evaluation should succeed");
+        assert_eq!(g, -f64::MAX);
     }
 
     #[test]
-    fn illumination_fails_safe_on_provider_error() {
+    fn illumination_propagates_provider_error() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
         let c = IlluminationConstraint::new(
             IlluminationRequirement::Sunlit,
             Box::new(FailingStateProvider),
         );
-        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
-        assert_eq!(g, f64::INFINITY);
+        let error = c.g(0.0, &[0.0; 6], &surface_target(), &ctx).unwrap_err();
+        assert!(error.to_string().contains("provider failed"));
     }
 
     #[test]
@@ -1781,20 +2446,62 @@ mod tests {
 
     #[test]
     fn sensor_observation_constraints_empty_for_default_sensor() {
-        let sensor = SensorSpec::circular("cam", 0.3);
-        assert!(sensor_observation_constraints(&sensor, "earth").is_empty());
+        let sensor = SensorSpec::circular("cam", 0.3).validate().unwrap();
+        assert!(
+            sensor_observation_constraints(&sensor, &BodyRegistryKey::from_static("earth"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn sensor_observation_constraints_maps_all_fields() {
         use crate::analysis::coverage::sensor::ObservationConstraints;
-        let sensor = SensorSpec::circular("cam", 0.3).with_constraints(ObservationConstraints {
-            illumination: IlluminationRequirement::Sunlit,
-            max_range_km: Some(1200.0),
-            min_solar_exclusion_rad: Some(0.3),
-        });
-        let chain = sensor_observation_constraints(&sensor, "earth");
+        let sensor = SensorSpec::circular("cam", 0.3)
+            .with_constraints(ObservationConstraints {
+                illumination: IlluminationRequirement::Sunlit,
+                max_range_km: Some(1200.0),
+                min_solar_exclusion_rad: Some(0.3),
+            })
+            .validate()
+            .unwrap();
+        let chain = sensor_observation_constraints(&sensor, &BodyRegistryKey::from_static("earth"))
+            .unwrap();
         let names: Vec<&str> = chain.iter().map(|c| c.name()).collect();
         assert_eq!(names, vec!["range", "angular_separation", "illumination"]);
+    }
+
+    #[test]
+    fn coverage_constraint_work_includes_every_asset_and_sensor_filter() {
+        use crate::analysis::coverage::sensor::ObservationConstraints;
+
+        let default_sensor = SensorSpec::circular("default", 0.3)
+            .validate()
+            .expect("default sensor must be valid");
+        let filtered_sensor = SensorSpec::circular("filtered", 0.3)
+            .with_constraints(ObservationConstraints {
+                illumination: IlluminationRequirement::Sunlit,
+                max_range_km: Some(1200.0),
+                min_solar_exclusion_rad: Some(0.3),
+            })
+            .validate()
+            .expect("filtered sensor must be valid");
+        let supplied = CompositeConstraint::and(vec![
+            Box::new(FixedConstraint::new(-1.0, "a")),
+            Box::new(FixedConstraint::new(-1.0, "b")),
+            Box::new(FixedConstraint::new(-1.0, "c")),
+        ])
+        .expect("supplied composite must be valid")
+        .constraint_work()
+        .expect("supplied work must be representable");
+
+        let work = ConstraintWork::for_coverage([&default_sensor, &filtered_sensor], supplied)
+            .expect("coverage work must be representable");
+
+        assert_eq!(
+            work.leaf_evaluations(),
+            13,
+            "default asset: FOV + horizon + 3 supplied; filtered asset: those plus 3 observation filters",
+        );
     }
 }

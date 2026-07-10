@@ -1,14 +1,24 @@
 /// Types for the general-purpose nonlinear optimizer.
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Bounds on a single decision variable.
 #[derive(Debug, Clone, Copy)]
 pub struct Bounds {
-    pub lower: f64,
-    pub upper: f64,
+    pub(crate) lower: f64,
+    pub(crate) upper: f64,
 }
 
 impl Bounds {
-    pub fn new(lower: f64, upper: f64) -> Self {
+    pub fn try_new(lower: f64, upper: f64) -> LeibnizResult<Self> {
+        if lower.is_nan() || upper.is_nan() || lower > upper {
+            return Err(LeibnizError::validation(format!(
+                "optimization bounds must be ordered non-NaN values, got [{lower}, {upper}]"
+            )));
+        }
+        Ok(Self { lower, upper })
+    }
+
+    pub(crate) fn new(lower: f64, upper: f64) -> Self {
         Self { lower, upper }
     }
 
@@ -17,6 +27,24 @@ impl Bounds {
             lower: f64::NEG_INFINITY,
             upper: f64::INFINITY,
         }
+    }
+
+    pub const fn lower(self) -> f64 {
+        self.lower
+    }
+
+    pub const fn upper(self) -> f64 {
+        self.upper
+    }
+
+    pub(crate) fn validate(self, label: &str) -> LeibnizResult<()> {
+        if self.lower.is_nan() || self.upper.is_nan() || self.lower > self.upper {
+            return Err(LeibnizError::validation(format!(
+                "{label} must be ordered non-NaN values, got [{}, {}]",
+                self.lower, self.upper
+            )));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -63,6 +91,77 @@ pub struct OptimizationResult {
     pub termination: TerminationReason,
 }
 
+/// Validate an optimizer result before a meta-algorithm or domain orchestrator
+/// treats its decision vector as an executable candidate.
+pub(crate) fn validate_converged_result(
+    result: &OptimizationResult,
+    dimension: usize,
+    equality_constraints: usize,
+    inequality_constraints: usize,
+    bounds: &[Bounds],
+    label: &str,
+) -> LeibnizResult<()> {
+    if result.termination != TerminationReason::Converged {
+        return Err(LeibnizError::runtime(format!(
+            "{label} did not converge: {:?}",
+            result.termination
+        )));
+    }
+    if result.x.len() != dimension {
+        return Err(LeibnizError::dimension_mismatch(
+            format!("{label} decision vector"),
+            dimension,
+            result.x.len(),
+        ));
+    }
+    let expected_constraints = equality_constraints
+        .checked_add(inequality_constraints)
+        .ok_or_else(|| LeibnizError::runtime(format!("{label} constraint count overflows")))?;
+    if result.constraints.len() != expected_constraints {
+        return Err(LeibnizError::dimension_mismatch(
+            format!("{label} constraint vector"),
+            expected_constraints,
+            result.constraints.len(),
+        ));
+    }
+    if !result.f.is_finite()
+        || result.x.iter().any(|value| !value.is_finite())
+        || result.constraints.iter().any(|value| !value.is_finite())
+    {
+        return Err(LeibnizError::runtime(format!(
+            "{label} returned non-finite decisions, objective, or constraints"
+        )));
+    }
+    if bounds.len() != dimension {
+        return Err(LeibnizError::dimension_mismatch(
+            format!("{label} bounds"),
+            dimension,
+            bounds.len(),
+        ));
+    }
+    if let Some((index, bound)) = bounds.iter().copied().enumerate().find(|(_, bound)| {
+        !bound.lower.is_finite() || !bound.upper.is_finite() || bound.lower > bound.upper
+    }) {
+        return Err(LeibnizError::runtime(format!(
+            "{label} has invalid bound {index}=[{}, {}]",
+            bound.lower, bound.upper
+        )));
+    }
+    if let Some((index, value)) = result
+        .x
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(index, value)| *value < bounds[*index].lower || *value > bounds[*index].upper)
+    {
+        return Err(LeibnizError::runtime(format!(
+            "{label} returned decision {index}={value} outside [{}, {}]",
+            bounds[index].lower, bounds[index].upper
+        )));
+    }
+    Ok(())
+}
+
 /// SQP solver configuration.
 #[derive(Debug, Clone)]
 pub struct SqpOptions {
@@ -102,5 +201,72 @@ impl Default for SqpOptions {
             armijo_c1: 1.0e-4,
             bfgs_damping_threshold: 0.2,
         }
+    }
+}
+
+impl SqpOptions {
+    pub(crate) fn validate_for_problem(
+        &self,
+        variables: usize,
+        equality_constraints: usize,
+        inequality_constraints: usize,
+    ) -> LeibnizResult<()> {
+        self.work_for_problem(variables, equality_constraints, inequality_constraints)
+            .map(|_| ())
+    }
+
+    pub(crate) fn work_for_problem(
+        &self,
+        variables: usize,
+        equality_constraints: usize,
+        inequality_constraints: usize,
+    ) -> LeibnizResult<crate::math::optimization::budget::OptimizationWork> {
+        let work = crate::math::optimization::budget::OptimizationWorkBudget.sqp_work(
+            variables,
+            equality_constraints,
+            inequality_constraints,
+            self.max_iterations,
+            self.max_line_search_steps,
+        )?;
+        for (label, value) in [
+            ("KKT tolerance", self.kkt_tolerance),
+            ("step tolerance", self.step_tolerance),
+            ("objective tolerance", self.f_tolerance),
+            ("constraint tolerance", self.constraint_tolerance),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "SQP {label} must be finite and nonnegative, got {value}"
+                )));
+            }
+        }
+        if !self.finite_diff_step.is_finite() || self.finite_diff_step <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SQP finite-difference step must be finite and positive, got {}",
+                self.finite_diff_step
+            )));
+        }
+        if !self.initial_penalty.is_finite() || self.initial_penalty <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SQP initial penalty must be finite and positive, got {}",
+                self.initial_penalty
+            )));
+        }
+        if !self.armijo_c1.is_finite() || self.armijo_c1 <= 0.0 || self.armijo_c1 >= 1.0 {
+            return Err(LeibnizError::validation(format!(
+                "SQP Armijo parameter must be finite and in (0, 1), got {}",
+                self.armijo_c1
+            )));
+        }
+        if !self.bfgs_damping_threshold.is_finite()
+            || self.bfgs_damping_threshold <= 0.0
+            || self.bfgs_damping_threshold >= 1.0
+        {
+            return Err(LeibnizError::validation(format!(
+                "SQP BFGS damping threshold must be finite and in (0, 1), got {}",
+                self.bfgs_damping_threshold
+            )));
+        }
+        Ok(work)
     }
 }

@@ -1,11 +1,12 @@
-pub use super::drag::DragParameters as DragConfig;
+pub use super::drag::DragConfig;
 use super::srp::EclipseModel;
 pub use crate::environment::atmosphere::{
     AtmosphereConfig, normalize_atmosphere_name, validate_weather_series,
 };
 use crate::{
-    mission::scenario::BodyId,
-    runtime::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam},
+    environment::gravity::SphericalHarmonicTruncation,
+    mission::scenario::BodyRegistryKey,
+    runtime::units::{AreaM2, BodyRadiusKm, GravitationalParameterKm3S2},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,27 +33,24 @@ impl PerturbationKind {
 
 #[derive(Debug, Clone)]
 pub struct GravityConfig {
-    pub body: BodyId,
-    pub body_mu: GravParam,
+    pub body: BodyRegistryKey,
+    pub body_mu: GravitationalParameterKm3S2,
     pub body_radius: BodyRadiusKm,
     pub j_coeffs: Vec<f64>,
-    pub pole_ra: AngleDeg,
-    pub pole_dec: AngleDeg,
 }
 
 #[derive(Debug, Clone)]
 pub struct SphericalHarmonicsConfig {
-    pub body: BodyId,
-    pub body_mu: GravParam,
+    pub body: BodyRegistryKey,
+    pub body_mu: GravitationalParameterKm3S2,
     pub body_radius: BodyRadiusKm,
     pub coeff_path: String,
-    pub degree: usize,
-    pub order: usize,
+    pub truncation: SphericalHarmonicTruncation,
 }
 
 #[derive(Debug, Clone)]
 pub struct SrpConfig {
-    pub occulting_body: BodyId,
+    pub occulting_body: BodyRegistryKey,
     pub cr: f64,
     pub area_m2: AreaM2,
     pub occulting_body_radius_km: BodyRadiusKm,
@@ -70,28 +68,25 @@ pub(crate) struct DragPerturbationConfig {
 #[derive(Debug, Clone)]
 pub enum PerturbationConfig {
     ZonalHarmonics {
-        body: BodyId,
-        body_mu: GravParam,
+        body: BodyRegistryKey,
+        body_mu: GravitationalParameterKm3S2,
         body_radius: BodyRadiusKm,
         j_coeffs: Vec<f64>,
-        pole_ra: AngleDeg,
-        pole_dec: AngleDeg,
     },
     SphericalHarmonics {
-        body: BodyId,
-        body_mu: GravParam,
+        body: BodyRegistryKey,
+        body_mu: GravitationalParameterKm3S2,
         body_radius: BodyRadiusKm,
         coeff_path: String,
-        degree: usize,
-        order: usize,
+        truncation: SphericalHarmonicTruncation,
     },
     Drag {
-        body: BodyId,
+        body: BodyRegistryKey,
         drag: DragConfig,
         atmosphere: AtmosphereConfig,
     },
     Srp {
-        occulting_body: BodyId,
+        occulting_body: BodyRegistryKey,
         cr: f64,
         area_m2: AreaM2,
         occulting_body_radius_km: BodyRadiusKm,
@@ -111,20 +106,18 @@ impl PerturbationConfig {
     }
 
     pub fn resolved_spherical_harmonics(
-        body: BodyId,
-        body_mu: GravParam,
+        body: BodyRegistryKey,
+        body_mu: GravitationalParameterKm3S2,
         body_radius: BodyRadiusKm,
         coefficients_file: String,
-        degree: usize,
-        order: usize,
+        truncation: SphericalHarmonicTruncation,
     ) -> Self {
         Self::SphericalHarmonics {
             body,
             body_mu,
             body_radius,
             coeff_path: coefficients_file,
-            degree,
-            order,
+            truncation,
         }
     }
 }

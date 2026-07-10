@@ -47,7 +47,6 @@ pub struct MsisCalcCache {
     last_sflux: f64,
     last_sfluxavg: f64,
     last_ap: [f64; 7],
-    gf: [f64; MAXNBF],
     sz: SplineTable,
     iz: isize,
     tpro: TnProfile,
@@ -75,29 +74,11 @@ impl MsisCalcCache {
             last_sflux: CACHE_SENTINEL,
             last_sfluxavg: CACHE_SENTINEL,
             last_ap: [CACHE_SENTINEL; 7],
-            gf: [0.0; MAXNBF],
             sz: [[0.0; 5]; 6],
             iz: -1,
             tpro: TnProfile::default(),
             dpro: vec![DnProfile::default(); NSPEC],
         }
-    }
-
-    /// Reset all cached inputs so the next evaluation recomputes everything.
-    pub fn invalidate(&mut self) {
-        self.last_day = CACHE_SENTINEL;
-        self.last_utsec = CACHE_SENTINEL;
-        self.last_lat = CACHE_SENTINEL;
-        self.last_lon = CACHE_SENTINEL;
-        self.last_z = CACHE_SENTINEL;
-        self.last_sflux = CACHE_SENTINEL;
-        self.last_sfluxavg = CACHE_SENTINEL;
-        self.last_ap = [CACHE_SENTINEL; 7];
-        self.gf = [0.0; MAXNBF];
-        self.sz = [[0.0; 5]; 6];
-        self.iz = -1;
-        self.tpro = TnProfile::default();
-        self.dpro = vec![DnProfile::default(); NSPEC];
     }
 
     /// Check whether the cached altitude-dependent spline state still matches `z`.
@@ -130,7 +111,6 @@ impl MsisCalcCache {
     pub fn store_globe_state(
         &mut self,
         input: &MsisCalcInput,
-        gf: [f64; MAXNBF],
         tpro: TnProfile,
         dpro: Vec<DnProfile>,
     ) {
@@ -141,13 +121,8 @@ impl MsisCalcCache {
         self.last_sflux = input.sflux;
         self.last_sfluxavg = input.sfluxavg;
         self.last_ap = input.ap;
-        self.gf = gf;
         self.tpro = tpro;
         self.dpro = dpro;
-    }
-
-    pub fn globe_factors(&self) -> &[f64; MAXNBF] {
-        &self.gf
     }
 
     pub fn temperature_profile(&self) -> &TnProfile {
@@ -223,7 +198,7 @@ pub fn msiscalc(
                 dpro[ispec] = dfnparm(state, ispec, &gf, &tpro)?;
             }
         }
-        cache.store_globe_state(&input, gf, tpro, dpro);
+        cache.store_globe_state(&input, tpro, dpro);
     } else {
         cache.record_hit();
     }
@@ -315,9 +290,7 @@ pub fn msiscalc(
 mod tests {
     use super::{MsisCalcCache, MsisCalcInput};
     use crate::environment::atmosphere::nrlmsis21::{
-        constants::{MAXNBF, NSPEC},
-        dfn::DnProfile,
-        tfn::TnProfile,
+        constants::NSPEC, dfn::DnProfile, tfn::TnProfile,
     };
 
     fn sample_input() -> MsisCalcInput {
@@ -345,14 +318,13 @@ mod tests {
         assert!(!cache.globe_matches(&input));
         assert!(!cache.altitude_matches(120.0));
 
-        cache.store_globe_state(&input, [2.0; MAXNBF], tpro.clone(), dpro.clone());
+        cache.store_globe_state(&input, tpro.clone(), dpro.clone());
 
         assert!(cache.globe_matches(&input));
         assert!(
             !cache.altitude_matches(120.0),
             "refreshing globe coefficients should not implicitly validate altitude splines"
         );
-        assert_eq!(cache.globe_factors()[0], 2.0);
         assert_eq!(cache.temperature_profile().tex, 900.0);
         assert_eq!(cache.density_profile(3).ispec, 3);
 
@@ -364,24 +336,5 @@ mod tests {
         let mut shifted = input;
         shifted.lon += 1.0;
         assert!(!cache.globe_matches(&shifted));
-    }
-
-    #[test]
-    fn invalidate_clears_globe_and_altitude_validity() {
-        let mut cache = MsisCalcCache::new();
-        let input = sample_input();
-
-        cache.store_globe_state(
-            &input,
-            [1.0; MAXNBF],
-            TnProfile::default(),
-            vec![DnProfile::default(); NSPEC],
-        );
-        cache.store_altitude_spline(95.0, [[0.0; 5]; 6], 1);
-
-        cache.invalidate();
-
-        assert!(!cache.globe_matches(&input));
-        assert!(!cache.altitude_matches(95.0));
     }
 }

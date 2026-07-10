@@ -521,13 +521,10 @@ mod tests {
     #[test]
     fn fer_stable_form_matches_naive_power_form() {
         let ber = 1e-3;
-        let frame_bits = 8_920u32;
-        let stable = frame_error_rate(ber, frame_bits);
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "8920 fits in i32; test-only naive-form oracle"
-        )]
-        let naive = 1.0 - (1.0 - ber).powi(frame_bits as i32);
+        const FRAME_BITS_U32: u32 = 8_920;
+        const FRAME_BITS_I32: i32 = 8_920;
+        let stable = frame_error_rate(ber, FRAME_BITS_U32);
+        let naive = 1.0 - (1.0 - ber).powi(FRAME_BITS_I32);
         let rel = ((stable - naive) / naive).abs();
         assert!(
             rel <= 1e-12,

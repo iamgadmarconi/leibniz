@@ -20,7 +20,7 @@
 //! | `y[7]..y[9]` | `omega_err = nav.omega_b_rad_s - reference.omega_ref_b_rad_s` (componentwise) | rad/s   |
 //! | `y[10]..y[12]` | `omega_est = nav.omega_b_rad_s`                          | rad/s   |
 //! | `y[13]..y[15]` | harness-owned leaky integral slots, updated BEFORE evaluation each tick (the current tick's error is included): per axis `k`, `i_new = (1 - integral_leak_per_s * dt) * i_old + e_k * dt`, clamped to `±integral_limit_rad_s` | rad*s   |
-//! | `y[16]..y[18]` | FSW body-frame magnetic field `inputs.b_field_b_t`, or zeros when `None` | tesla   |
+//! | `y[16]..y[18]` | FSW body-frame magnetic field `inputs.b_field_b_t`; scripts that reference these slots require a configured field | tesla   |
 //! | `y[19]`      | wheel momentum RSS `sqrt(sum h_i^2)` over `inputs.wheel_momenta_nms` (axis-agnostic, mirroring `analysis/adcs` budgets) | N*m*s   |
 //! | `y[20]`      | `t_in_mode_s` — seconds since the last `reset()` (the `FswPipeline` resets on every guidance mode transition); `0.0` on the first control call after construction or reset | s       |
 //! | `y[21]`      | `dt_s = inputs.dt_s` — control tick length                 | s       |
@@ -165,6 +165,17 @@ fn check_y_indices(ast: &Ast, axis: &str) -> LeibnizResult<()> {
     }
 }
 
+/// Whether an expression AST reads one of the three magnetic-field slots.
+fn reads_magnetic_field(ast: &Ast) -> bool {
+    match ast {
+        Ast::Num(_) | Ast::VarT | Ast::Param(_) => false,
+        Ast::VarY(index) => (16..=18).contains(index),
+        Ast::UnaryNeg(inner) => reads_magnetic_field(inner),
+        Ast::BinOp(_, lhs, rhs) => reads_magnetic_field(lhs) || reads_magnetic_field(rhs),
+        Ast::Call(_, args) => args.iter().any(reads_magnetic_field),
+    }
+}
+
 /// Parse, index-check, and compile one axis expression against the
 /// constants map. Parse and compile failures surface as validation errors
 /// naming the failing axis and the underlying jit error.
@@ -189,6 +200,27 @@ fn compile_axis(
 }
 
 impl ScriptedControllerConfig {
+    /// True when any output expression reads `y[16]..y[18]`, the magnetic
+    /// field input slots. Parsing/index errors are returned exactly as they
+    /// are during validation so preparation cannot guess at dependencies.
+    pub fn requires_magnetic_field(&self) -> LeibnizResult<bool> {
+        for (axis, source) in AXIS_NAMES
+            .iter()
+            .zip([&self.tau_x, &self.tau_y, &self.tau_z])
+        {
+            let ast = parse(source).map_err(|err| {
+                LeibnizError::validation(format!(
+                    "scripted controller: {axis} expression {source:?} failed to parse: {err}",
+                ))
+            })?;
+            check_y_indices(&ast, axis)?;
+            if reads_magnetic_field(&ast) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Structural validation of the scripted configuration:
     /// - `params` names are unique after trim, none shadow the reserved
     ///   jit identifiers `t`/`y`/`pi`/`e`, and every value is finite,
@@ -274,6 +306,9 @@ pub struct ScriptedController {
     integral_limit_rad_s: f64,
     /// Per-axis output clamp (N*m or A*m^2).
     output_limit: [f64; 3],
+    /// Statically derived from the expression ASTs; a required field may not
+    /// be replaced by a zero vector at runtime.
+    requires_magnetic_field: bool,
     /// Harness-owned integral slots (`y[13]..y[15]`), rad*s.
     integral_rad_s: [f64; 3],
     /// Seconds since the last `reset()` (`y[20]`).
@@ -284,6 +319,7 @@ impl ScriptedController {
     /// Compile a validated configuration into a scripted controller.
     pub fn new(config: ScriptedControllerConfig) -> LeibnizResult<Self> {
         config.validate()?;
+        let requires_magnetic_field = config.requires_magnetic_field()?;
         let constants = constants_map(&config.params)?;
         let programs = [
             compile_axis(AXIS_NAMES[0], &config.tau_x, &constants)?,
@@ -296,6 +332,7 @@ impl ScriptedController {
             integral_leak_per_s: config.integral_leak_per_s,
             integral_limit_rad_s: config.integral_limit_rad_s,
             output_limit: config.output_limit,
+            requires_magnetic_field,
             integral_rad_s: [0.0; 3],
             t_in_mode_s: 0.0,
         })
@@ -341,7 +378,16 @@ impl AttitudeController for ScriptedController {
         }
 
         // 4. Assemble the frozen input vector (module-level table).
-        let b_field_b_t = inputs.b_field_b_t.unwrap_or([0.0; 3]);
+        let b_field_b_t = match inputs.b_field_b_t {
+            Some(field) => field,
+            None if self.requires_magnetic_field => {
+                return Err(LeibnizError::validation(
+                    "ScriptedController: an expression reads magnetic-field slots \
+                     y[16]..y[18], but ControlInputs.b_field_b_t is None",
+                ));
+            }
+            None => [0.0; 3],
+        };
         let wheel_momentum_rss_nms = inputs
             .wheel_momenta_nms
             .iter()
@@ -508,6 +554,46 @@ mod tests {
             control_x(&mut controller, &nav, &reference, 0.0, 0.1).to_bits(),
             expected.to_bits(),
         );
+    }
+
+    #[test]
+    fn magnetic_slot_dependency_is_static_and_missing_runtime_field_is_an_error() {
+        let field_config = config("y[16]");
+        assert!(
+            field_config
+                .requires_magnetic_field()
+                .expect("valid expression dependency scan")
+        );
+        assert!(
+            !config("y[15] + y[19]")
+                .requires_magnetic_field()
+                .expect("valid nonmagnetic expression dependency scan")
+        );
+
+        let mut controller = ScriptedController::new(field_config).expect("controller builds");
+        let nav = nav(QUAT_IDENTITY, [0.0; 3]);
+        let reference = reference(QUAT_IDENTITY);
+        let missing = ControlInputs {
+            t_s: 0.0,
+            dt_s: 0.1,
+            nav: &nav,
+            reference: &reference,
+            wheel_momenta_nms: &[],
+            b_field_b_t: None,
+        };
+        let error = controller
+            .control(&missing)
+            .expect_err("a required magnetic input must not become zero");
+        assert!(error.to_string().contains("y[16]..y[18]"), "{error}");
+
+        let with_field = ControlInputs {
+            b_field_b_t: Some([2.5e-5, -1.0e-5, 4.0e-5]),
+            ..missing
+        };
+        let output = controller
+            .control(&with_field)
+            .expect("configured magnetic input should evaluate");
+        assert_eq!(body_torque(&output)[0].to_bits(), 2.5e-5_f64.to_bits());
     }
 
     #[test]

@@ -1,5 +1,12 @@
-use native_core::analysis::coverage::{
-    CoverageService, GroundTrackRequest, terminator::TerminatorService,
+use native_core::analysis::{
+    budget::AnalysisBudget,
+    coverage::{
+        CoverageService, GroundTrackRequest,
+        terminator::{
+            MAX_TERMINATOR_CURVE_POINTS, MAX_TERMINATOR_TIMES, TerminatorService,
+            validate_curve_points,
+        },
+    },
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{prelude::*, types::PyModule};
@@ -24,6 +31,12 @@ fn compute_terminator<'py>(
     ctx: &PyContext,
     n_curve_points: usize,
 ) -> PyResult<Option<TerminatorResult>> {
+    if !sample_times.as_array().is_empty() {
+        AnalysisBudget::default()
+            .validate_sample_count(sample_times.as_array().len())
+            .map_err(to_py_err)?;
+    }
+    validate_curve_points(n_curve_points).map_err(to_py_err)?;
     let ctx = ctx.get();
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let reference_body = reference_body.to_owned();
@@ -46,10 +59,13 @@ fn compute_scenario_ground_track(
     ctx: &PyContext,
     reference_body: Option<&str>,
 ) -> PyResult<GroundTrackResult> {
+    AnalysisBudget::default()
+        .validate_sample_count(trajectory.inner.n_points())
+        .map_err(to_py_err)?;
     let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
     let reference_body = reference_body
-        .map(native_core::mission::scenario::BodyId::new)
+        .map(native_core::mission::scenario::BodyRegistryKey::new)
         .transpose()
         .map_err(to_py_err)?;
     let ctx = ctx.get();
@@ -69,6 +85,8 @@ fn compute_scenario_ground_track(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("MAX_TERMINATOR_TIMES", MAX_TERMINATOR_TIMES)?;
+    m.add("MAX_TERMINATOR_CURVE_POINTS", MAX_TERMINATOR_CURVE_POINTS)?;
     m.add_function(wrap_pyfunction!(compute_scenario_ground_track, m)?)?;
     m.add_function(wrap_pyfunction!(compute_terminator, m)?)?;
     Ok(())

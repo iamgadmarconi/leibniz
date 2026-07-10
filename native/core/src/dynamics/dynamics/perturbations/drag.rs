@@ -1,16 +1,14 @@
-use std::sync::Arc;
-
 use super::{
-    Perturbation, PerturbationProviders, PerturbationStepContext,
+    Perturbation, PerturbationEvaluation, PerturbationProviders, PerturbationStateRequirement,
+    PerturbationStepContext,
+    atmospheric_flow::AtmosphericRelativeFlowEvaluator,
     config::{DragPerturbationConfig, PerturbationKind},
-    ephemeris::EphemerisProvider,
     registry::PerturbationDescriptor,
-    rotation::RotationProvider,
 };
 use crate::{
     dynamics::dynamics::DynamicsState,
     environment::atmosphere::{AtmosphereModel, build_atmosphere},
-    math::numerics::math::{cross3, norm3, scale3, sub3},
+    math::numerics::math::{is_finite_vec3, scale3},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         units::{AreaM2, BodyRadiusKm},
@@ -23,17 +21,22 @@ use crate::{
 /// reference area from m^2 to km^2 so the resulting acceleration comes
 /// out in km/s^2.
 #[derive(Debug, Clone, Copy)]
-pub struct DragParameters {
+pub struct DragConfig {
     pub cd: f64,
     pub area_m2: AreaM2,
     pub body_radius_km: BodyRadiusKm,
+    /// Atmosphere-body angular velocity expressed in the same inertial axes
+    /// as the propagated position and velocity supplied to this perturbation.
     pub omega: [f64; 3],
 }
 
 /// Compute the angular velocity vector from pole orientation and rotation rate.
 ///
 /// Returns `rate * [cos(dec)*cos(ra), cos(dec)*sin(ra), sin(dec)]`
-/// where `ra` and `dec` are converted from degrees to radians internally.
+/// where `ra` and `dec` are converted from degrees to radians internally. The
+/// returned components use the axes in which `ra` and `dec` were declared;
+/// catalog poles are J2000-equatorial and are reframed during environment
+/// resolution before atmospheric flow consumes them.
 pub fn omega_from_pole(pole_ra_deg: f64, pole_dec_deg: f64, rate: f64) -> [f64; 3] {
     let ra = pole_ra_deg.to_radians();
     let dec = pole_dec_deg.to_radians();
@@ -47,14 +50,8 @@ pub fn omega_from_pole(pole_ra_deg: f64, pole_dec_deg: f64, rate: f64) -> [f64; 
 pub struct DragWithAtmosphereModel {
     cd: f64,
     area_m2: f64,
-    body_radius_km: f64,
-    omega: [f64; 3],
-    cb_provider: Option<Arc<EphemerisProvider>>,
-    rotation_provider: Option<Arc<RotationProvider>>,
-    atmosphere: Box<dyn AtmosphereModel>,
+    flow: AtmosphericRelativeFlowEvaluator,
 }
-
-const KG_PER_M3_TO_KG_PER_KM3: f64 = 1.0e9;
 
 pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
@@ -70,36 +67,56 @@ pub(crate) fn build_drag(
     Ok(Box::new(DragWithAtmosphereModel::new(
         config.drag,
         providers,
-        build_atmosphere(config.atmosphere).map_err(LeibnizError::provider_config)?,
-    )))
+        build_atmosphere(config.atmosphere)
+            .map_err(|error| LeibnizError::config(error.to_string()))?,
+    )?))
 }
 
 impl DragWithAtmosphereModel {
     pub(crate) fn new(
-        params: DragParameters,
+        params: DragConfig,
         providers: &PerturbationProviders,
         atmosphere: Box<dyn AtmosphereModel>,
-    ) -> Self {
-        Self {
+    ) -> LeibnizResult<Self> {
+        if !params.cd.is_finite() || params.cd <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "drag coefficient must be finite and positive, got {}",
+                params.cd
+            )));
+        }
+        if !params.area_m2.raw().is_finite() || params.area_m2.raw() <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "drag area must be finite and positive, got {} m^2",
+                params.area_m2.raw()
+            )));
+        }
+        Ok(Self {
             cd: params.cd,
             area_m2: params.area_m2.raw(),
-            body_radius_km: params.body_radius_km.raw(),
-            omega: params.omega,
-            cb_provider: providers.ephemeris.clone(),
-            rotation_provider: providers.rotation.clone(),
-            atmosphere,
-        }
+            flow: AtmosphericRelativeFlowEvaluator::from_providers(
+                params.body_radius_km.raw(),
+                params.omega,
+                providers,
+                atmosphere,
+            )?,
+        })
     }
 
-    fn dynamic_mass_kg(&self, state: &[f64]) -> Option<f64> {
-        match crate::dynamics::dynamics::TranslationalMassState7::decode(state) {
-            Ok(state) if state.mass_kg.is_finite() && state.mass_kg > 0.0 => Some(state.mass_kg),
-            _ => None,
+    fn dynamic_mass_kg(&self, state: &[f64]) -> LeibnizResult<f64> {
+        let state =
+            crate::dynamics::dynamics::TranslationalMassState7::decode(state).map_err(|_| {
+                LeibnizError::validation(format!(
+                    "drag requires a translational-mass 7-state, got {} values",
+                    state.len()
+                ))
+            })?;
+        if !state.mass_kg.is_finite() || state.mass_kg <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "drag requires finite runtime mass > 0 kg, got {}",
+                state.mass_kg
+            )));
         }
-    }
-
-    fn area_over_mass_km2_per_kg(&self, current_mass_kg: f64) -> f64 {
-        (self.area_m2 * 1.0e-6) / current_mass_kg
+        Ok(state.mass_kg)
     }
 
     fn acceleration_impl(
@@ -107,91 +124,59 @@ impl DragWithAtmosphereModel {
         t: f64,
         r: &[f64; 3],
         v: &[f64; 3],
-        current_mass_kg: Option<f64>,
-        mut step: Option<&mut PerturbationStepContext>,
+        current_mass_kg: f64,
+        step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
-    ) {
-        let Some(current_mass_kg) = current_mass_kg else {
-            return;
-        };
+    ) -> LeibnizResult<PerturbationEvaluation> {
         if !current_mass_kg.is_finite() || current_mass_kg <= 0.0 {
-            return;
+            return Err(LeibnizError::validation(format!(
+                "drag requires finite runtime mass > 0 kg, got {current_mass_kg}"
+            )));
         }
 
-        let r_rel = if let Some(ref prov) = self.cb_provider {
-            let body_pos = match step.as_mut() {
-                Some(s) => prov.position_at_in_step(t, s),
-                None => prov.position_at(t),
-            };
-            sub3(*r, body_pos)
-        } else {
-            *r
-        };
-
-        let r_mag = norm3(r_rel);
-        if r_mag < 1.0 {
-            return;
+        let flow = self.flow.sample(t, *r, *v, step)?;
+        let force_i_n = flow.drag_force_i_n(self.cd, self.area_m2)?;
+        // N / kg gives m/s^2; divide by 1000 for the kernel's km/s^2.
+        let a_drag = scale3(force_i_n, 1.0 / (current_mass_kg * 1.0e3));
+        if !is_finite_vec3(a_drag) {
+            return Err(LeibnizError::runtime(
+                "drag evaluation produced non-finite acceleration",
+            ));
         }
-        let h = r_mag - self.body_radius_km;
-        if h < 0.0 {
-            return;
+        let candidate = [
+            a_out[0] + a_drag[0],
+            a_out[1] + a_drag[1],
+            a_out[2] + a_drag[2],
+        ];
+        if !is_finite_vec3(candidate) {
+            return Err(LeibnizError::runtime(
+                "drag acceleration accumulation became non-finite",
+            ));
         }
-
-        let (lat, lon) = if let Some(rot) = &self.rotation_provider {
-            let fixed = match step.as_mut() {
-                Some(s) => rot.inertial_to_fixed_in_step(t, &r_rel, s),
-                None => rot.inertial_to_fixed(t, &r_rel),
-            };
-            (
-                fixed[2].atan2(norm3([fixed[0], fixed[1], 0.0])),
-                fixed[1].atan2(fixed[0]),
-            )
-        } else {
-            (
-                r_rel[2].atan2(norm3([r_rel[0], r_rel[1], 0.0])),
-                r_rel[1].atan2(r_rel[0]),
-            )
-        };
-        let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
-        if !rho.is_finite() || rho < 1.0e-30 {
-            return;
-        }
-
-        let vrel = sub3(*v, cross3(self.omega, r_rel));
-        let vrel_mag = norm3(vrel);
-        let factor = 0.5
-            * self.cd
-            * self.area_over_mass_km2_per_kg(current_mass_kg)
-            * rho
-            * KG_PER_M3_TO_KG_PER_KM3
-            * vrel_mag;
-        let a_drag = scale3(vrel, -factor);
-        a_out[0] += a_drag[0];
-        a_out[1] += a_drag[1];
-        a_out[2] += a_drag[2];
+        *a_out = candidate;
+        Ok(PerturbationEvaluation {
+            density_provenance: Some(flow.density().provenance().clone()),
+        })
     }
 
     fn acceleration_for_state_impl(
         &self,
         t: f64,
         state: &[f64],
-        step: Option<&mut PerturbationStepContext>,
+        step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
-    ) {
-        let Some(position) = state.get(0..3) else {
-            return;
-        };
-        let Some(velocity) = state.get(3..6) else {
-            return;
-        };
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        let mass_kg = self.dynamic_mass_kg(state)?;
+        let position = &state[0..3];
+        let velocity = &state[3..6];
         self.acceleration_impl(
             t,
             &[position[0], position[1], position[2]],
             &[velocity[0], velocity[1], velocity[2]],
-            self.dynamic_mass_kg(state),
+            mass_kg,
             step,
             a_out,
-        );
+        )
     }
 }
 
@@ -200,12 +185,31 @@ impl Perturbation for DragWithAtmosphereModel {
         "drag"
     }
 
-    fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
-        self.acceleration_impl(t, r, v, None, None, a_out);
+    fn required_state_layout(&self) -> PerturbationStateRequirement {
+        PerturbationStateRequirement::TranslationalMass
     }
 
-    fn acceleration_for_state(&self, t: f64, state: &[f64], a_out: &mut [f64; 3]) {
-        self.acceleration_for_state_impl(t, state, None, a_out);
+    fn acceleration(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        v: &[f64; 3],
+        a_out: &mut [f64; 3],
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        let _ = (t, r, v, a_out);
+        Err(LeibnizError::validation(
+            "drag acceleration requires a translational-mass 7-state",
+        ))
+    }
+
+    fn acceleration_for_state(
+        &self,
+        t: f64,
+        state: &[f64],
+        a_out: &mut [f64; 3],
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        let mut step = PerturbationStepContext::default();
+        self.acceleration_for_state_impl(t, state, &mut step, a_out)
     }
 
     fn acceleration_with_context(
@@ -215,8 +219,11 @@ impl Perturbation for DragWithAtmosphereModel {
         v: &[f64; 3],
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
-    ) {
-        self.acceleration_impl(t, r, v, None, Some(step), a_out);
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        let _ = (t, r, v, step, a_out);
+        Err(LeibnizError::validation(
+            "drag acceleration requires a translational-mass 7-state",
+        ))
     }
 
     fn acceleration_for_state_with_context(
@@ -225,28 +232,71 @@ impl Perturbation for DragWithAtmosphereModel {
         state: &[f64],
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
-    ) {
-        self.acceleration_for_state_impl(t, state, Some(step), a_out);
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        self.acceleration_for_state_impl(t, state, step, a_out)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DragParameters, DragWithAtmosphereModel};
+    use std::sync::Arc;
+
+    use super::{DragConfig, DragWithAtmosphereModel};
     use crate::{
         dynamics::dynamics::{
             DynamicsState, TranslationalMassState7, TranslationalState6,
-            perturbations::{Perturbation, config::DragPerturbationConfig},
+            perturbations::{
+                Perturbation, PerturbationProviders, config::DragPerturbationConfig,
+                rotation::RotationProvider,
+            },
         },
-        environment::atmosphere::{AtmosphereConfig, AtmosphereModel, ExponentialAtmosphereConfig},
+        environment::{
+            atmosphere::{
+                AtmosphereConfig, AtmosphereError, AtmosphereModel, DensitySample, DensitySource,
+                ExponentialAtmosphereConfig,
+            },
+            frames::ecliptic::j2000_to_eclipj2000_matrix,
+        },
+        math::numerics::math::mul_mat3_vec3,
         runtime::units::{AreaM2, BodyRadiusKm},
     };
 
     struct FixedAtmosphere(f64);
 
+    struct FailingAtmosphere;
+
     impl AtmosphereModel for FixedAtmosphere {
-        fn density_kg_m3(&self, _t: f64, _altitude_km: f64, _lat_rad: f64, _lon_rad: f64) -> f64 {
-            self.0
+        fn source(&self) -> DensitySource {
+            DensitySource::Other("fixed-test")
+        }
+
+        fn density_sample(
+            &self,
+            _t: f64,
+            _altitude_km: f64,
+            _lat_rad: f64,
+            _lon_rad: f64,
+        ) -> Result<DensitySample, AtmosphereError> {
+            DensitySample::primary(self.0, self.source())
+        }
+    }
+
+    impl AtmosphereModel for FailingAtmosphere {
+        fn source(&self) -> DensitySource {
+            DensitySource::Other("failing-drag-test")
+        }
+
+        fn density_sample(
+            &self,
+            _t: f64,
+            _altitude_km: f64,
+            _lat_rad: f64,
+            _lon_rad: f64,
+        ) -> Result<DensitySample, AtmosphereError> {
+            Err(AtmosphereError::model_failure(
+                self.source(),
+                "drag density provider failed",
+            ))
         }
     }
 
@@ -277,7 +327,7 @@ mod tests {
     #[test]
     fn drag_uses_injected_atmosphere_model() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(2.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -285,7 +335,8 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let state = TranslationalMassState7 {
             translational: TranslationalState6 {
@@ -295,15 +346,149 @@ mod tests {
             mass_kg: 4.0,
         };
         let mut accel = [0.0; 3];
-        drag.acceleration_for_state(0.0, &state.encode(), &mut accel);
+        drag.acceleration_for_state(0.0, &state.encode(), &mut accel)
+            .expect("drag should evaluate");
 
         assert!(accel[1] < 0.0);
     }
 
     #[test]
+    fn drag_vacuum_is_an_exact_successful_zero() {
+        let drag = DragWithAtmosphereModel::new(
+            DragConfig {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0; 3],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FixedAtmosphere(0.0)),
+        )
+        .expect("vacuum drag model should build");
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6878.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let mut acceleration = [0.0; 3];
+
+        drag.acceleration_for_state(0.0, &state.encode(), &mut acceleration)
+            .expect("physical vacuum must remain a successful drag sample");
+
+        assert_eq!(acceleration, [0.0; 3]);
+    }
+
+    #[test]
+    fn drag_rejects_invalid_runtime_mass_without_output() {
+        let drag = DragWithAtmosphereModel::new(
+            DragConfig {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0; 3],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FixedAtmosphere(1.0e-12)),
+        )
+        .expect("drag model should build");
+
+        for invalid_mass in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let state = [6878.0, 0.0, 0.0, 0.0, 7.5, 0.0, invalid_mass];
+            let mut acceleration = [0.0; 3];
+            drag.acceleration_for_state(0.0, &state, &mut acceleration)
+                .expect_err("invalid runtime mass must fail explicitly");
+            assert_eq!(acceleration, [0.0; 3]);
+        }
+    }
+
+    #[test]
+    fn drag_propagates_atmosphere_failure() {
+        let drag = DragWithAtmosphereModel::new(
+            DragConfig {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0; 3],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FailingAtmosphere),
+        )
+        .expect("drag model should build");
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6878.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let mut accel = [0.0; 3];
+
+        let error = drag
+            .acceleration_for_state(0.0, &state.encode(), &mut accel)
+            .expect_err("atmosphere failure must escape the drag force path");
+
+        assert!(error.to_string().contains("drag density provider failed"));
+        assert_eq!(accel, [0.0; 3]);
+    }
+
+    #[test]
+    fn drag_propagates_rotation_coverage_failure_without_output() {
+        let rotation = Arc::new(
+            RotationProvider::new_sampled(
+                Arc::from(vec![
+                    1.0, 0.0, 0.0, // t = 0 row 1
+                    0.0, 1.0, 0.0, // t = 0 row 2
+                    0.0, 0.0, 1.0, // t = 0 row 3
+                    1.0, 0.0, 0.0, // t = 1 row 1
+                    0.0, 1.0, 0.0, // t = 1 row 2
+                    0.0, 0.0, 1.0, // t = 1 row 3
+                ]),
+                Arc::from(vec![0.0, 1.0]),
+            )
+            .expect("sampled identity rotation should build"),
+        );
+        let providers = PerturbationProviders {
+            rotation: Some(rotation),
+            ..PerturbationProviders::default()
+        };
+        let drag = DragWithAtmosphereModel::new(
+            DragConfig {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6_378.0),
+                omega: [0.0; 3],
+            },
+            &providers,
+            Box::new(FixedAtmosphere(1.0e-12)),
+        )
+        .expect("drag model should build");
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6_878.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let mut acceleration = [0.0; 3];
+
+        let error = drag
+            .acceleration_for_state(2.0, &state.encode(), &mut acceleration)
+            .expect_err("drag must reject a rotation query beyond prepared coverage");
+
+        assert!(
+            error
+                .to_string()
+                .contains("outside closed sampled interval")
+        );
+        assert_eq!(acceleration, [0.0; 3]);
+    }
+
+    #[test]
     fn drag_acceleration_for_state_uses_live_mass_from_mass_extended_state() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(2.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -311,7 +496,8 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let state_mass_4 = TranslationalMassState7 {
             translational: TranslationalState6 {
@@ -329,10 +515,12 @@ mod tests {
         };
 
         let mut accel_mass_4 = [0.0; 3];
-        drag.acceleration_for_state(0.0, &state_mass_4.encode(), &mut accel_mass_4);
+        drag.acceleration_for_state(0.0, &state_mass_4.encode(), &mut accel_mass_4)
+            .expect("drag should evaluate");
 
         let mut accel_mass_2 = [0.0; 3];
-        drag.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2);
+        drag.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2)
+            .expect("drag should evaluate");
 
         assert!((accel_mass_2[1] - 2.0 * accel_mass_4[1]).abs() < 1.0e-18);
     }
@@ -340,7 +528,7 @@ mod tests {
     #[test]
     fn drag_acceleration_for_state_with_context_uses_live_mass_from_mass_extended_state() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(2.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -348,7 +536,8 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let state_mass_4 = TranslationalMassState7 {
             translational: TranslationalState6 {
@@ -374,21 +563,23 @@ mod tests {
             &state_mass_4.encode(),
             &mut step,
             &mut accel_mass_4,
-        );
+        )
+        .expect("drag should evaluate");
         drag.acceleration_for_state_with_context(
             0.0,
             &state_mass_2.encode(),
             &mut step,
             &mut accel_mass_2,
-        );
+        )
+        .expect("drag should evaluate");
 
         assert!((accel_mass_2[1] - 2.0 * accel_mass_4[1]).abs() < 1.0e-18);
     }
 
     #[test]
-    fn drag_acceleration_trait_path_preserves_no_op_without_runtime_mass() {
+    fn drag_acceleration_trait_path_rejects_missing_runtime_mass() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(2.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -396,7 +587,8 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let translational = TranslationalState6 {
             position: [6878.0, 0.0, 0.0],
@@ -408,15 +600,16 @@ mod tests {
             &translational.position,
             &translational.velocity,
             &mut accel,
-        );
+        )
+        .expect_err("massless drag trait path must fail explicitly");
 
         assert_eq!(accel, [0.0; 3]);
     }
 
     #[test]
-    fn drag_acceleration_with_context_trait_path_preserves_no_op_without_runtime_mass() {
+    fn drag_acceleration_with_context_trait_path_rejects_missing_runtime_mass() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(2.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -424,7 +617,8 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let translational = TranslationalState6 {
             position: [6878.0, 0.0, 0.0],
@@ -438,15 +632,16 @@ mod tests {
             &translational.velocity,
             &mut step,
             &mut accel,
-        );
+        )
+        .expect_err("massless drag trait path must fail explicitly");
 
         assert_eq!(accel, [0.0; 3]);
     }
 
     #[test]
-    fn drag_state_path_ignores_non_mass_extended_state() {
+    fn drag_state_path_rejects_non_mass_extended_state() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(2.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -454,14 +649,16 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let translational = TranslationalState6 {
             position: [6878.0, 0.0, 0.0],
             velocity: [0.0, 7.5, 0.0],
         };
         let mut accel = [0.0; 3];
-        drag.acceleration_for_state(0.0, &translational.encode(), &mut accel);
+        drag.acceleration_for_state(0.0, &translational.encode(), &mut accel)
+            .expect_err("non-mass drag state must fail explicitly");
 
         assert_eq!(accel, [0.0; 3]);
     }
@@ -469,7 +666,7 @@ mod tests {
     #[test]
     fn drag_magnitude_matches_si_formula_at_400km() {
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(10.0),
                 body_radius_km: BodyRadiusKm::new(6378.0),
@@ -477,7 +674,8 @@ mod tests {
             },
             &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(2.36e-12)),
-        );
+        )
+        .expect("drag model should build");
 
         let state = TranslationalMassState7 {
             translational: TranslationalState6 {
@@ -487,7 +685,8 @@ mod tests {
             mass_kg: 1000.0,
         };
         let mut accel = [0.0; 3];
-        drag.acceleration_for_state(0.0, &state.encode(), &mut accel);
+        drag.acceleration_for_state(0.0, &state.encode(), &mut accel)
+            .expect("drag should evaluate");
 
         // Reference SI calculation:
         //   a_si = 0.5 * Cd * (A/m) * rho * v^2
@@ -503,10 +702,68 @@ mod tests {
     }
 
     #[test]
+    fn drag_acceleration_is_transform_equivalent_between_j2000_and_eclipj2000() {
+        let j2000_to_eclipj2000 = j2000_to_eclipj2000_matrix();
+        let omega_j2000 = [1.5e-5, -2.0e-5, 7.0e-5];
+        let omega_eclipj2000 = mul_mat3_vec3(j2000_to_eclipj2000, omega_j2000);
+        let position_j2000 = [6_900.0, 250.0, -125.0];
+        let velocity_j2000 = [1.25, 7.4, 0.8];
+        let mass_kg = 500.0;
+
+        let build = |omega| {
+            DragWithAtmosphereModel::new(
+                DragConfig {
+                    cd: 2.2,
+                    area_m2: AreaM2::new(10.0),
+                    body_radius_km: BodyRadiusKm::new(6378.0),
+                    omega,
+                },
+                &super::PerturbationProviders::default(),
+                Box::new(FixedAtmosphere(2.36e-12)),
+            )
+            .expect("drag model should build")
+        };
+        let j2000 = build(omega_j2000);
+        let eclipj2000 = build(omega_eclipj2000);
+        let j2000_state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: position_j2000,
+                velocity: velocity_j2000,
+            },
+            mass_kg,
+        };
+        let eclipj2000_state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: mul_mat3_vec3(j2000_to_eclipj2000, position_j2000),
+                velocity: mul_mat3_vec3(j2000_to_eclipj2000, velocity_j2000),
+            },
+            mass_kg,
+        };
+
+        let mut j2000_acceleration = [0.0; 3];
+        j2000
+            .acceleration_for_state(0.0, &j2000_state.encode(), &mut j2000_acceleration)
+            .expect("J2000 drag should evaluate");
+        let mut eclipj2000_acceleration = [0.0; 3];
+        eclipj2000
+            .acceleration_for_state(
+                0.0,
+                &eclipj2000_state.encode(),
+                &mut eclipj2000_acceleration,
+            )
+            .expect("ECLIPJ2000 drag should evaluate");
+
+        let expected_eclipj2000 = mul_mat3_vec3(j2000_to_eclipj2000, j2000_acceleration);
+        for (actual, expected) in eclipj2000_acceleration.into_iter().zip(expected_eclipj2000) {
+            assert!((actual - expected).abs() <= 1.0e-21);
+        }
+    }
+
+    #[test]
     fn build_drag_accepts_typed_drag_config() {
         let perturbation = super::build_drag(
             DragPerturbationConfig {
-                drag: DragParameters {
+                drag: DragConfig {
                     cd: 2.2,
                     area_m2: AreaM2::new(2.0),
                     body_radius_km: BodyRadiusKm::new(6378.0),

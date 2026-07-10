@@ -2,23 +2,25 @@
 //!
 //! This module provides the foundational types for satellite coverage analysis
 //! including sensor field-of-view specifications, ground station definitions,
-//! and output types for access windows, footprints, and swath strips.
+//! and output types for access passes, footprints, and swath strips.
 //!
 //! # Submodules
 //!
+//! - [`batch`] — Bounded raw footprint-series batching (not coverage-grid evaluation).
 //! - [`footprint`] — Sensor footprint geometry (cone-sphere, ray-sphere, swath).
-//! - [`grid`] — Coverage grid evaluation with revisit metrics.
+//! - [`grid`] — Validated coverage-grid specifications and result values.
 //! - [`groundtrack`] — Spacecraft ground track (lat/lon/radius) computation.
 //! - [`sensor`] — Sensor/instrument specifications with FOV geometry and pointing.
 //! - [`station`] — Ground station specifications with geodetic positioning and elevation geometry.
 //! - [`terminator`] — Day/night terminator curve and subsolar point computation.
-//! - [`types`] — Output types for access windows, footprints, and swath strips.
+//! - [`types`] — Output types for access passes, footprints, and swath strips.
 
 pub mod batch;
 pub mod footprint;
 pub mod grid;
 pub mod groundtrack;
 pub mod request;
+pub mod sample_series;
 pub(crate) mod scan;
 pub mod sensor;
 pub mod service;
@@ -30,18 +32,17 @@ pub use batch::{
     CoverageItemResponse,
 };
 pub use footprint::{
-    FootprintConfig, compute_footprint, compute_footprint_series, compute_footprint_series_ecl,
+    FootprintConfig, FootprintSeriesRequest, compute_footprint, compute_footprint_series,
     compute_swath,
 };
-pub use grid::{
-    CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary, SatelliteEntry,
-    compute_coverage_grid, compute_coverage_grid_multi,
-};
+pub use grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary};
 pub use groundtrack::GroundTrack;
 pub(crate) use groundtrack::GroundTrackService;
 pub use request::{CoverageGridRequest, GroundTrackRequest};
+pub use sample_series::{CoverageSampleSeries, CoverageSampleShape};
 pub use sensor::{
-    FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
+    FovGeometry, IlluminationRequirement, LvlhToSensor, ObservationConstraints, PointingMode,
+    SensorSpec, SensorToLvlh, ValidatedSensorSpec,
 };
 pub use service::CoverageService;
 pub use station::{
@@ -52,4 +53,4 @@ pub use terminator::{
     MAX_TERMINATOR_CURVE_POINTS, MAX_TERMINATOR_TIMES, Terminator, TerminatorService,
     validate_curve_points,
 };
-pub use types::{AccessWindow, Footprint, FootprintSeries, SurfacePoint, SwathStrip};
+pub use types::{Footprint, FootprintSeries, GeodeticPoint, SwathStrip};

@@ -7,20 +7,18 @@
 //!
 //! Run with: `cargo run --example 05_perturbations`
 
-use leibniz_examples::{NullSpice, default_bodies};
+use leibniz_examples::{NullSpice, default_bodies, run_single_spacecraft};
 use native_core::{
     dynamics::{
         integrators::{IntegratorConfig, IntegratorMethod},
-        propagation::{
-            DiagnosticsOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
-            PropagationService,
-        },
+        propagation::{DiagnosticsOptions, NativeEventConfig, PropagationOptions},
     },
     mission::scenario::{
-        BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
+        BodyRegistryKey, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
     },
     mission::spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     runtime::context::Context,
+    simulation::LaneDynamicsSpec,
 };
 
 fn orbital_elements(state: &[f64], mu: f64) -> (f64, f64, f64) {
@@ -95,8 +93,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )?;
 
@@ -107,23 +105,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let req_kep = PropagationRequest::new(
+    let run_kep = run_single_spacecraft(
+        "keplerian",
         Spacecraft::new(physical.clone())?,
         initial_state.clone(),
         scenario_kep,
         options_kep,
+        LaneDynamicsSpec::scenario(),
+        ctx.clone(),
     )?;
-    let resp_kep = PropagationService::propagate(req_kep, ctx)?;
 
     // ── 3. J2-perturbed propagation ────────────────────────────────────
     let scenario_j2 = ScenarioSpec::new(
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
-            body: BodyId::new("earth")?,
+            body: BodyRegistryKey::new("earth")?,
             degree: 2,
         })],
     )?;
@@ -135,13 +135,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let req_j2 = PropagationRequest::new(
+    let run_j2 = run_single_spacecraft(
+        "j2",
         Spacecraft::new(physical)?,
         initial_state,
         scenario_j2,
         options_j2,
+        LaneDynamicsSpec::scenario(),
+        ctx,
     )?;
-    let resp_j2 = PropagationService::propagate(req_j2, ctx)?;
 
     // ── 4. Compare results ─────────────────────────────────────────────
     println!("--- Keplerian vs J2 comparison over 7 days ---\n");
@@ -151,8 +153,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("{}", "-".repeat(80));
 
-    let traj_kep = &resp_kep.trajectory;
-    let traj_j2 = &resp_j2.trajectory;
+    let traj_kep = run_kep.trajectory_analysis().trajectory("keplerian")?;
+    let traj_j2 = run_j2.trajectory_analysis().trajectory("j2")?;
 
     for day in 0..=7 {
         let idx = ((day as f64 / 7.0) * (n_points - 1) as f64) as usize;

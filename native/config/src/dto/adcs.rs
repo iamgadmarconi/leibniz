@@ -37,10 +37,122 @@ use native_core::{
     },
     simulation::{AdcsComponentConfig, AdcsSpacecraftConfig},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::error::CliError;
+
+macro_rules! bounded_adcs_vec {
+    ($deserialize:ident, $schema:ident, $item:ty, $maximum:expr) => {
+        fn $deserialize<'de, D>(deserializer: D) -> Result<Vec<$item>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            crate::dto::deserialize_bounded_vec::<_, _, { $maximum }>(deserializer)
+        }
+
+        #[cfg(feature = "schema")]
+        fn $schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+            crate::dto::bounded_vec_schema::<$item, { $maximum }>(generator)
+        }
+    };
+}
+
+bounded_adcs_vec!(
+    deserialize_guidance_entries,
+    schema_guidance_entries,
+    GuidanceEntryDto,
+    native_core::adcs::guidance::MAX_ADCS_GUIDANCE_ENTRIES
+);
+bounded_adcs_vec!(
+    deserialize_guidance_profile_times,
+    schema_guidance_profile_times,
+    f64,
+    native_core::adcs::guidance::MAX_ADCS_GUIDANCE_PROFILE_POINTS
+);
+bounded_adcs_vec!(
+    deserialize_guidance_profile_quaternions,
+    schema_guidance_profile_quaternions,
+    [f64; 4],
+    native_core::adcs::guidance::MAX_ADCS_GUIDANCE_PROFILE_POINTS
+);
+bounded_adcs_vec!(
+    deserialize_reaction_wheels,
+    schema_reaction_wheels,
+    ReactionWheelDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_cmgs,
+    schema_cmgs,
+    CmgDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_magnetorquers,
+    schema_magnetorquers,
+    MagnetorquerDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_gyros,
+    schema_gyros,
+    GyroDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_star_trackers,
+    schema_star_trackers,
+    StarTrackerDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_magnetometers,
+    schema_magnetometers,
+    MagnetometerDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_sun_sensors,
+    schema_sun_sensors,
+    SunSensorDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_rcs_tanks,
+    schema_rcs_tanks,
+    FuelTankDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_rcs_thrusters,
+    schema_rcs_thrusters,
+    RcsThrusterDto,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+bounded_adcs_vec!(
+    deserialize_rcs_tank_map,
+    schema_rcs_tank_map,
+    usize,
+    native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY
+);
+
+fn deserialize_item_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_string::<
+        _,
+        { native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES },
+    >(deserializer)
+}
+
+#[cfg(feature = "schema")]
+fn schema_item_name(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    crate::dto::bounded_string_schema::<
+        { native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES },
+    >(generator)
+}
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
@@ -233,6 +345,8 @@ pub struct FswConfigDto {
     /// Attitude estimator configuration.
     pub estimator: EstimatorDto,
     /// Guidance mode timeline entries (chronological).
+    #[serde(deserialize_with = "deserialize_guidance_entries")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_guidance_entries"))]
     pub guidance: Vec<GuidanceEntryDto>,
     /// Eigenaxis slew shaping applied on guidance mode transitions.
     #[serde(default)]
@@ -348,8 +462,18 @@ pub enum GuidanceModeDto {
     /// Interpolate a time-tagged reference quaternion track.
     QuaternionProfile {
         /// Knot times, seconds (strictly increasing).
+        #[serde(deserialize_with = "deserialize_guidance_profile_times")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema_guidance_profile_times")
+        )]
         times_s: Vec<f64>,
         /// Reference-to-inertial quaternion per knot, scalar-first.
+        #[serde(deserialize_with = "deserialize_guidance_profile_quaternions")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema_guidance_profile_quaternions")
+        )]
         q_ri: Vec<[f64; 4]>,
     },
     /// Rate-damping detumble reference (for the B-dot controller).
@@ -521,25 +645,32 @@ pub struct AttitudeSubsystemDto {
     /// Rigid-body mass properties.
     pub mass_properties: MassPropertiesDto,
     /// Reaction-wheel hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_reaction_wheels")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_reaction_wheels"))]
     pub reaction_wheels: Vec<ReactionWheelDto>,
     /// Control-moment-gyro hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_cmgs")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_cmgs"))]
     pub cmgs: Vec<CmgDto>,
     /// Magnetorquer hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_magnetorquers")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_magnetorquers"))]
     pub magnetorquers: Vec<MagnetorquerDto>,
     /// Rate-gyro hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_gyros")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_gyros"))]
     pub gyros: Vec<GyroDto>,
     /// Star-tracker hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_star_trackers")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_star_trackers"))]
     pub star_trackers: Vec<StarTrackerDto>,
     /// Magnetometer hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_magnetometers")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_magnetometers"))]
     pub magnetometers: Vec<MagnetometerDto>,
     /// Sun-sensor hardware specs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_sun_sensors")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_sun_sensors"))]
     pub sun_sensors: Vec<SunSensorDto>,
     /// Onboard orbit-knowledge channel.
     #[serde(default)]
@@ -566,6 +697,8 @@ pub struct MassPropertiesDto {
 #[serde(deny_unknown_fields)]
 pub struct ReactionWheelDto {
     /// Unique wheel name (RNG substreams derive from names).
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Body-frame spin axis (unit).
     pub spin_axis_b: [f64; 3],
@@ -583,6 +716,8 @@ pub struct ReactionWheelDto {
 #[serde(deny_unknown_fields)]
 pub struct CmgDto {
     /// Unique CMG name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Body-frame gimbal axis (unit).
     pub gimbal_axis_b: [f64; 3],
@@ -604,6 +739,8 @@ pub struct CmgDto {
 #[serde(deny_unknown_fields)]
 pub struct MagnetorquerDto {
     /// Unique magnetorquer name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Body-frame dipole axis (unit).
     pub axis_b: [f64; 3],
@@ -617,6 +754,8 @@ pub struct MagnetorquerDto {
 #[serde(deny_unknown_fields)]
 pub struct GyroDto {
     /// Unique gyro name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Sample rate, Hz.
     pub sample_rate_hz: f64,
@@ -637,6 +776,8 @@ pub struct GyroDto {
 #[serde(deny_unknown_fields)]
 pub struct StarTrackerDto {
     /// Unique star-tracker name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Sample rate, Hz.
     pub sample_rate_hz: f64,
@@ -660,6 +801,8 @@ pub struct StarTrackerDto {
 #[serde(deny_unknown_fields)]
 pub struct MagnetometerDto {
     /// Unique magnetometer name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Sample rate, Hz.
     pub sample_rate_hz: f64,
@@ -678,6 +821,8 @@ pub struct MagnetometerDto {
 #[serde(deny_unknown_fields)]
 pub struct SunSensorDto {
     /// Unique sun-sensor name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Sample rate, Hz.
     pub sample_rate_hz: f64,
@@ -711,10 +856,16 @@ pub enum OrbitKnowledgeDto {
 #[serde(deny_unknown_fields)]
 pub struct RcsSystemDto {
     /// Fuel tanks.
+    #[serde(deserialize_with = "deserialize_rcs_tanks")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rcs_tanks"))]
     pub tanks: Vec<FuelTankDto>,
     /// RCS thrusters.
+    #[serde(deserialize_with = "deserialize_rcs_thrusters")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rcs_thrusters"))]
     pub thrusters: Vec<RcsThrusterDto>,
     /// Tank index feeding each thruster (parallel to `thrusters`).
+    #[serde(deserialize_with = "deserialize_rcs_tank_map")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rcs_tank_map"))]
     pub thruster_tank_map: Vec<usize>,
 }
 
@@ -724,6 +875,8 @@ pub struct RcsSystemDto {
 #[serde(deny_unknown_fields)]
 pub struct FuelTankDto {
     /// Unique tank name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Fuel mass, kg.
     pub fuel_mass_kg: f64,
@@ -735,6 +888,8 @@ pub struct FuelTankDto {
 #[serde(deny_unknown_fields)]
 pub struct RcsThrusterDto {
     /// Unique thruster name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Body-frame mounting position, m.
     pub position_b_m: [f64; 3],
@@ -1264,14 +1419,14 @@ pub(crate) fn controller_into_core(
 /// (`rpo::rpo_spacecraft_config_from_dto`): everything on the FSW surface EXCEPT the
 /// guidance timeline (which is ADCS-only — RPO drives per-phase attitude
 /// modes off the phases).
-pub(crate) type FswCommonConfig = (
-    EstimatorConfig,
-    ControllerConfig,
-    WheelAllocatorConfig,
-    Option<SlewConfig>,
-    Option<CmgSteeringConfig>,
-    Option<MomentumManagerConfig>,
-);
+pub(crate) struct FswCommonConfig {
+    pub(crate) estimator: EstimatorConfig,
+    pub(crate) controller: ControllerConfig,
+    pub(crate) allocator: WheelAllocatorConfig,
+    pub(crate) slew: Option<SlewConfig>,
+    pub(crate) cmg_allocator: Option<CmgSteeringConfig>,
+    pub(crate) momentum_manager: Option<MomentumManagerConfig>,
+}
 
 /// Lower the FSW sub-DTOs shared by both simulation schemas into their
 /// validated core configs, pinning each failure under `base_path`
@@ -1326,14 +1481,14 @@ pub(crate) fn fsw_common_into_core(
             Some(config)
         }
     };
-    Ok((
+    Ok(FswCommonConfig {
         estimator,
         controller,
         allocator,
         slew,
-        cmg_steering,
+        cmg_allocator: cmg_steering,
         momentum_manager,
-    ))
+    })
 }
 
 /// Enforce the shared reaction-wheel / CMG `u8` count ceiling
@@ -1403,27 +1558,26 @@ pub fn adcs_spacecraft_config_from_dto(
 ) -> Result<AdcsSpacecraftConfig, CliError> {
     let environment = environment_into_core(&dto.environment, "/spec/environment")?;
     let guidance = guidance_into_core(&dto.fsw.guidance, "/spec/fsw/guidance")?;
-    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
-        fsw_common_into_core(
-            &dto.fsw.estimator,
-            &dto.fsw.controller,
-            dto.fsw.allocator.as_ref(),
-            dto.fsw.slew.as_ref(),
-            dto.fsw.cmg_steering.as_ref(),
-            dto.fsw.momentum_manager.as_ref(),
-            "/spec/fsw",
-        )?;
+    let common = fsw_common_into_core(
+        &dto.fsw.estimator,
+        &dto.fsw.controller,
+        dto.fsw.allocator.as_ref(),
+        dto.fsw.slew.as_ref(),
+        dto.fsw.cmg_steering.as_ref(),
+        dto.fsw.momentum_manager.as_ref(),
+        "/spec/fsw",
+    )?;
     Ok(AdcsSpacecraftConfig {
         control_dt_s: dto.fsw.control_dt_s,
         tick_count: dto.run.tick_count,
-        estimator,
+        estimator: common.estimator,
         environment,
         guidance,
-        controller,
-        allocator,
-        slew,
-        cmg_allocator,
-        momentum_manager,
+        controller: common.controller,
+        allocator: common.allocator,
+        slew: common.slew,
+        cmg_allocator: common.cmg_allocator,
+        momentum_manager: common.momentum_manager,
         seed: dto.run.seed,
     })
 }
@@ -1442,8 +1596,7 @@ pub fn adcs_component_config_from_dto(
 /// Lower a JSON value ADCS component spec into a spacecraft-derived core
 /// component config.
 pub fn adcs_component_config_from_value(spec: Value) -> Result<AdcsComponentConfig, CliError> {
-    let dto: EmbeddedAdcsComponentDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto: EmbeddedAdcsComponentDto = crate::error::deserialize_spec(spec)?;
     adcs_component_config_from_dto(dto)
 }
 

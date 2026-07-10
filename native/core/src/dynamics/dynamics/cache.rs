@@ -265,6 +265,36 @@ impl<T: Copy> TimeSampleCache<T> {
         value
     }
 
+    /// Return the exact-time cached value or compute one fallibly.
+    ///
+    /// Failed computations are never cached: callers may retry after an
+    /// external condition changes, and cache telemetry cannot make a failed
+    /// physical sample look successful.
+    pub fn get_or_try_update<E>(
+        &self,
+        t: f64,
+        compute: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        if let Ok(state) = self.state.read()
+            && let Some(cached) = *state
+            && cached.t == t
+        {
+            self.telemetry.record_hit();
+            return Ok(cached.value);
+        }
+
+        self.telemetry.record_miss();
+        let value = compute()?;
+        if let Ok(mut state) = self.state.write() {
+            let replaced = state.replace(CachedTimeValue { t, value }).is_some();
+            if replaced {
+                self.telemetry.record_eviction();
+            }
+            self.telemetry.set_entries(1);
+        }
+        Ok(value)
+    }
+
     pub fn policy(&self) -> CachePolicy {
         self.telemetry.policy()
     }
@@ -306,6 +336,42 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(cache.stats().hits, 1);
         assert_eq!(cache.stats().misses, 1);
+    }
+
+    #[test]
+    fn fallible_cache_does_not_store_failed_samples() {
+        let cache = TimeSampleCache::<usize>::new(CachePolicy::exact_time(
+            "cache.test.fallible",
+            CacheScope::Propagation,
+        ));
+        let calls = AtomicUsize::new(0);
+
+        let failed = cache.get_or_try_update(1.5, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err::<usize, _>("sample unavailable")
+        });
+        assert_eq!(failed, Err("sample unavailable"));
+        assert_eq!(cache.stats().entries, 0);
+
+        let recovered = cache
+            .get_or_try_update(1.5, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<usize, &str>(42)
+            })
+            .expect("failed sample must remain retryable");
+        let cached = cache
+            .get_or_try_update(1.5, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<usize, &str>(99)
+            })
+            .expect("successful retry should be cached");
+
+        assert_eq!(recovered, 42);
+        assert_eq!(cached, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().entries, 1);
     }
 
     #[test]

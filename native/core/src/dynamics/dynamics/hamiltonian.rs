@@ -5,7 +5,7 @@ use super::{
     state::HamiltonianState6,
 };
 use crate::{
-    math::polynomial::{IndexTables, Poly, PolynomialSystem},
+    math::polynomial::PolynomialSystem,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         state_layout::StateLayout,
@@ -43,7 +43,9 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<HamiltonianModel> {
             "hamiltonian descriptor received non-hamiltonian spec",
         ));
     };
-    HamiltonianModel::from_runtime_refs(jac_h, clmo)
+    Ok(HamiltonianModel {
+        system: PolynomialSystem::from_runtime_parts(jac_h.clone(), clmo.clone())?,
+    })
 }
 
 /// Typed dynamics implementation for canonical polynomial Hamiltonian systems.
@@ -57,93 +59,20 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<HamiltonianModel> {
 #[derive(Debug, Clone)]
 pub(crate) struct HamiltonianModel {
     system: PolynomialSystem,
-    label: String,
 }
 
 impl HamiltonianModel {
-    pub fn new(system: PolynomialSystem) -> Self {
-        Self::with_label(system, MODEL_NAME)
-    }
-
-    pub fn with_label(system: PolynomialSystem, label: impl Into<String>) -> Self {
-        Self {
-            system,
-            label: label.into(),
-        }
-    }
-
-    pub fn from_polynomial_system(system: PolynomialSystem) -> Self {
-        Self::new(system)
-    }
-
-    pub fn from_runtime_parts(
-        jac_h: Vec<Vec<Vec<f64>>>,
-        clmo: Vec<Vec<u32>>,
-    ) -> LeibnizResult<Self> {
-        Ok(Self::new(PolynomialSystem::from_runtime_parts(
-            jac_h, clmo,
-        )?))
-    }
-
-    /// Like [`from_runtime_parts`](Self::from_runtime_parts) but borrows the
-    /// data, cloning internally. Used by the model factory where the spec is
-    /// borrowed and cannot be consumed.
-    pub fn from_runtime_refs(jac_h: &[Vec<Vec<f64>>], clmo: &[Vec<u32>]) -> LeibnizResult<Self> {
-        Self::from_runtime_parts(jac_h.to_vec(), clmo.to_vec())
-    }
-
-    pub fn from_poly(poly_h: &Poly, tables: &IndexTables, imag_tol: f64) -> LeibnizResult<Self> {
-        let system = PolynomialSystem::from_poly(poly_h, tables, imag_tol)?;
-        Ok(Self::new(system))
-    }
-
-    pub const fn n_dof(&self) -> usize {
-        N_DOF
-    }
-
-    pub const fn state_dim(&self) -> usize {
-        STATE_DIM
-    }
-
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub fn as_polynomial_system(&self) -> &PolynomialSystem {
-        &self.system
-    }
-
     pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
-        ModelSpec::Hamiltonian {
-            jac_h: self.system.jac_h.clone(),
-            clmo: self.system.clmo.clone(),
-        }
-    }
-
-    pub fn into_polynomial_system(self) -> PolynomialSystem {
-        self.system
-    }
-
-    pub fn eval_gradient(&self, state: &[f64; STATE_DIM]) -> ([f64; N_DOF], [f64; N_DOF]) {
-        self.system.eval_gradient(state)
-    }
-
-    pub fn d_h_dq(&self, q: &[f64; N_DOF], p: &[f64; N_DOF]) -> [f64; N_DOF] {
-        let point = [q[0], q[1], q[2], p[0], p[1], p[2]];
-        self.system.eval_gradient(&point).0
-    }
-
-    pub fn d_h_dp(&self, q: &[f64; N_DOF], p: &[f64; N_DOF]) -> [f64; N_DOF] {
-        let point = [q[0], q[1], q[2], p[0], p[1], p[2]];
-        self.system.eval_gradient(&point).1
+        let (jac_h, clmo) = self.system.clone_runtime_parts();
+        ModelSpec::Hamiltonian { jac_h, clmo }
     }
 
     #[inline]
-    pub fn canonical_rhs(&self, state: &[f64; STATE_DIM]) -> [f64; STATE_DIM] {
-        let (dh_dq, dh_dp) = self.eval_gradient(state);
-        [
+    pub fn canonical_rhs(&self, state: &[f64; STATE_DIM]) -> LeibnizResult<[f64; STATE_DIM]> {
+        let (dh_dq, dh_dp) = self.system.eval_gradient(state)?;
+        Ok([
             dh_dp[0], dh_dp[1], dh_dp[2], -dh_dq[0], -dh_dq[1], -dh_dq[2],
-        ]
+        ])
     }
 }
 
@@ -157,7 +86,7 @@ impl TypedDynamics for HamiltonianModel {
     fn rhs_typed(&self, _t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
         let rhs = self.canonical_rhs(&[
             state.q[0], state.q[1], state.q[2], state.p[0], state.p[1], state.p[2],
-        ]);
+        ])?;
         dy[..STATE_DIM].copy_from_slice(&rhs);
         Ok(())
     }
@@ -200,7 +129,7 @@ impl DynamicsModel for HamiltonianModel {
                 "HamiltonianModel output buffer must have length >= 6",
             ));
         }
-        let rhs = self.canonical_rhs(state);
+        let rhs = self.canonical_rhs(state)?;
         dy[..STATE_DIM].copy_from_slice(&rhs);
         Ok(())
     }
@@ -219,9 +148,9 @@ impl AccelDiagnosticsProvider for HamiltonianModel {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::polynomial::{algebra::C64, ops};
+    use crate::math::polynomial::{IndexTables, algebra::C64, ops};
 
-    fn harmonic_oscillator_model() -> HamiltonianModel {
+    fn harmonic_oscillator_fixture() -> (HamiltonianModel, ModelSpec) {
         let tables = IndexTables::new(2);
         let q0 = ops::poly_variable(0, 2, &tables);
         let p0 = ops::poly_variable(3, 2, &tables);
@@ -232,28 +161,75 @@ mod tests {
         ops::add_inplace(&mut h, &q0_sq, C64::new(0.5, 0.0), Some(2));
         ops::add_inplace(&mut h, &p0_sq, C64::new(0.5, 0.0), Some(2));
 
-        HamiltonianModel::from_poly(&h, &tables, 1e-12).expect("hamiltonian model should build")
+        let system = PolynomialSystem::from_poly(&h, &tables, 1e-12)
+            .expect("harmonic oscillator coefficients should be valid");
+        let (jac_h, clmo) = system.into_runtime_parts();
+        let spec =
+            build_spec(jac_h, clmo).expect("harmonic oscillator runtime data should be valid");
+        let model =
+            from_spec(&spec).expect("hamiltonian model should build through the factory path");
+        (model, spec)
     }
 
     #[test]
-    fn evaluates_canonical_rhs() {
-        let model = harmonic_oscillator_model();
-        let rhs = model.canonical_rhs(&[1.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    fn hamiltonian_runtime_has_one_static_identity_and_preserves_rhs_bits() {
+        let (model, source_spec) = harmonic_oscillator_fixture();
+        assert_eq!(
+            <HamiltonianModel as TypedDynamics>::name(&model),
+            MODEL_NAME
+        );
+        assert_eq!(
+            <HamiltonianModel as DynamicsModel>::name(&model),
+            MODEL_NAME
+        );
 
-        assert!((rhs[0] - 2.0).abs() < 1e-12);
-        assert!((rhs[3] + 1.0).abs() < 1e-12);
-        assert!(rhs[1].abs() < 1e-12);
-        assert!(rhs[4].abs() < 1e-12);
-    }
+        let mut rhs = [f64::NAN; STATE_DIM];
+        <HamiltonianModel as DynamicsModel>::rhs(
+            &model,
+            0.0,
+            &[1.25, 0.0, 0.0, -2.5, 0.0, 0.0],
+            &mut rhs,
+        )
+        .expect("validated Hamiltonian runtime state should evaluate");
+        assert_eq!(
+            rhs.map(f64::to_bits),
+            [
+                (-2.5_f64).to_bits(),
+                0.0_f64.to_bits(),
+                0.0_f64.to_bits(),
+                (-1.25_f64).to_bits(),
+                (-0.0_f64).to_bits(),
+                (-0.0_f64).to_bits(),
+            ]
+        );
 
-    #[test]
-    fn exposes_backing_polynomial_system() {
-        let model = harmonic_oscillator_model();
-        let (dh_dq, dh_dp) = model
-            .as_polynomial_system()
-            .eval_gradient(&[0.5, 0.0, 0.0, -1.25, 0.0, 0.0]);
-
-        assert!((dh_dq[0] - 0.5).abs() < 1e-12);
-        assert!((dh_dp[0] + 1.25).abs() < 1e-12);
+        let ModelSpec::Hamiltonian {
+            jac_h: source_jac_h,
+            clmo: source_clmo,
+        } = source_spec
+        else {
+            panic!("Hamiltonian fixture must contain Hamiltonian runtime data");
+        };
+        let ModelSpec::Hamiltonian { jac_h, clmo } = model.inherent_model_spec() else {
+            panic!("Hamiltonian model must retain Hamiltonian runtime data");
+        };
+        assert_eq!(clmo, source_clmo);
+        let coefficient_bits = |coefficients: &[Vec<Vec<f64>>]| {
+            coefficients
+                .iter()
+                .map(|variable| {
+                    variable
+                        .iter()
+                        .map(|degree| {
+                            degree
+                                .iter()
+                                .map(|value| value.to_bits())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(coefficient_bits(&jac_h), coefficient_bits(&source_jac_h));
     }
 }

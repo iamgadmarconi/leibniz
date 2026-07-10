@@ -61,7 +61,7 @@ use std::f64::consts::PI;
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -82,13 +82,13 @@ use native_core::{
         bodies::{BodyRegistry, global_body_registry},
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
         },
-        scenario::BodyId,
+        scenario::BodyRegistryKey,
     },
     runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
 };
@@ -111,6 +111,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -118,7 +122,7 @@ impl SpiceBackend for IdentitySpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -332,8 +336,8 @@ fn crosslink_spec(tx_trajectory: Trajectory, rx_trajectory: Trajectory) -> LinkS
     }
 }
 
-fn earth_occluders() -> Vec<BodyId> {
-    vec![BodyId::new("earth").expect("earth id should build")]
+fn earth_occluders() -> Vec<BodyRegistryKey> {
+    vec![BodyRegistryKey::new("earth").expect("earth id should build")]
 }
 
 /// Crosslink contact search over the frozen span/step with a hugely
@@ -342,7 +346,7 @@ fn earth_occluders() -> Vec<BodyId> {
 fn crosslink_request(
     tx_trajectory: Trajectory,
     rx_trajectory: Trajectory,
-    occluders: Vec<BodyId>,
+    occluders: Vec<BodyRegistryKey>,
 ) -> CrosslinkContactRequest {
     CrosslinkContactRequest {
         link: crosslink_spec(tx_trajectory, rx_trajectory),
@@ -414,14 +418,14 @@ fn isl_request(
 
 fn simulate_with_identity_spice(request: IslDataFlowRequest) -> IslDataFlowResponse {
     let spice = IdentitySpice;
-    let bodies = BodyRegistry::new();
+    let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     IslDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 fn simulate_with_null_spice(request: IslDataFlowRequest) -> IslDataFlowResponse {
     let spice = NullSpice;
-    let bodies = BodyRegistry::new();
+    let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     IslDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
@@ -432,44 +436,44 @@ fn simulate_with_null_spice(request: IslDataFlowRequest) -> IslDataFlowResponse 
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN closure-gate rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 /// BIT-IDENTICAL window comparison (`to_bits` on every f64 field — the
 /// crosslink.rs oracle helper).
-fn assert_windows_bit_identical(got: &[AccessWindow], oracle: &[AccessWindow]) {
+fn assert_windows_bit_identical(got: &[AccessPass], oracle: &[AccessPass]) {
     assert_eq!(got.len(), oracle.len(), "window counts differ");
     for (i, (a, b)) in got.iter().zip(oracle.iter()).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start: {} vs {}",
-            a.start_epoch_et,
-            b.start_epoch_et
+            a.start_epoch_et(),
+            b.start_epoch_et()
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end: {} vs {}",
-            a.end_epoch_et,
-            b.end_epoch_et
+            a.end_epoch_et(),
+            b.end_epoch_et()
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch"
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range"
         );
     }
@@ -694,7 +698,7 @@ fn isl_windows_equal_direct_crosslink_compute_and_occlusion_bounds_transfer() {
     // Direct C5 oracle on IDENTICAL inputs (fresh identical Context).
     let direct = {
         let spice = IdentitySpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         CrosslinkContactService::compute(build_crosslink(), ctx)
             .expect("direct crosslink compute should run")
@@ -1126,8 +1130,8 @@ fn schedule_gates_a_to_b_while_windows_stay_raw() {
     // becomes exactly [60, 240].
     const SCHEDULE_SPAN: (f64, f64) = (60.0, 240.0);
     assert!(
-        SCHEDULE_SPAN.0 > raw_windows[0].start_epoch_et
-            && SCHEDULE_SPAN.1 < raw_windows[0].end_epoch_et,
+        SCHEDULE_SPAN.0 > raw_windows[0].start_epoch_et()
+            && SCHEDULE_SPAN.1 < raw_windows[0].end_epoch_et(),
         "fixture geometry: the schedule must clip window 0"
     );
     let mut gated_channel = build_channel();
@@ -1315,27 +1319,30 @@ fn validation_rejections_name_the_field() {
 
     // A ground-to-space (uplink) LinkSpec is rejected by the embedded
     // crosslink boundary, naming the actual direction.
-    let ground_terminal = GroundTerminalSpec::new(GroundStationSpec::new("gs", 0.0, 0.0))
-        .with_antennas(vec![
-            AntennaSpec::new(
-                "dish",
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0, 0.0],
-                GainPattern::Gaussian {
-                    peak_gain_dbi: 60.0,
-                    half_power_beamwidth_rad: 0.01,
-                },
-                Polarization::Rhcp,
-            )
-            .expect("ground antenna should build"),
-        ])
-        .expect("antennas should validate")
-        .with_transmitters(vec![
-            TransmitterSpec::new("gs-tx", 7.15e9, 100.0, 0.0, "dish")
-                .expect("ground transmitter should build"),
-        ])
-        .expect("transmitters should validate");
+    let ground_terminal = GroundTerminalSpec::new(
+        GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid"),
+    )
+    .with_antennas(vec![
+        AntennaSpec::new(
+            "dish",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            GainPattern::Gaussian {
+                peak_gain_dbi: 60.0,
+                half_power_beamwidth_rad: 0.01,
+            },
+            Polarization::Rhcp,
+        )
+        .expect("ground antenna should build"),
+    ])
+    .expect("antennas should validate")
+    .with_transmitters(vec![
+        TransmitterSpec::new("gs-tx", 7.15e9, 100.0, 0.0, "dish")
+            .expect("ground transmitter should build"),
+    ])
+    .expect("transmitters should validate");
     let mut ground_to_space = base_channel();
     ground_to_space.crosslink.link.tx = LinkEnd::GroundTerminal {
         terminal: ground_terminal,

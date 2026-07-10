@@ -16,9 +16,9 @@
 //! performs the named conversion `cp_offset_b_m - com_offset_b_m` before
 //! construction. Direct constructors receive the COM-relative lever arm.
 //!
-//! The force evaluation numerically mirrors `DragWithAtmosphereModel`
-//! (`dynamics/dynamics/perturbations/drag.rs`) but produces an SI force in
-//! newtons instead of a km/s^2 acceleration.
+//! Force and torque consume the same `AtmosphericRelativeFlow` abstraction;
+//! the cannonball force has one implementation and is converted to
+//! acceleration only by the translational drag path.
 //!
 //! # Frames note — providers shared with the drag force path
 //!
@@ -33,17 +33,15 @@
 //! `lon = atan2(r_y, r_x)` — so force and torque always sample the SAME
 //! atmosphere (M2 force/torque consistency invariant).
 
-use std::sync::Arc;
-
-use super::{BodyAttitudeSnapshot, TorqueModel};
+use super::{BodyAttitudeSnapshot, TorqueEvaluation, TorqueModel};
 use crate::{
     dynamics::dynamics::perturbations::{
-        PerturbationProviders, PerturbationStepContext, ephemeris::EphemerisProvider,
-        rotation::RotationProvider,
+        PerturbationProviders, PerturbationStepContext,
+        atmospheric_flow::AtmosphericRelativeFlowEvaluator,
     },
     environment::atmosphere::AtmosphereModel,
     math::numerics::{
-        math::{cross3, is_finite_vec3, norm3, scale3, sub3},
+        math::{cross3, is_finite_vec3},
         quaternion::quat_rotate_inv,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -58,15 +56,7 @@ pub(crate) struct AeroTorque {
     cd: f64,
     area_m2: f64,
     cp_offset_b_m: [f64; 3],
-    body_radius_km: f64,
-    omega_rad_s: [f64; 3],
-    atmosphere: Box<dyn AtmosphereModel>,
-    /// Atmosphere-body ephemeris (position re-centering); same provider the
-    /// drag force path uses for this body.
-    cb_provider: Option<Arc<EphemerisProvider>>,
-    /// Inertial -> body-fixed rotation (lat/lon for the atmosphere); same
-    /// provider the drag force path uses for this body.
-    rotation_provider: Option<Arc<RotationProvider>>,
+    flow: AtmosphericRelativeFlowEvaluator,
 }
 
 impl AeroTorque {
@@ -111,11 +101,12 @@ impl AeroTorque {
             cd,
             area_m2,
             cp_offset_b_m,
-            body_radius_km,
-            omega_rad_s,
-            atmosphere,
-            cb_provider: providers.ephemeris.clone(),
-            rotation_provider: providers.rotation.clone(),
+            flow: AtmosphericRelativeFlowEvaluator::from_providers(
+                body_radius_km,
+                omega_rad_s,
+                providers,
+                atmosphere,
+            )?,
         })
     }
 }
@@ -130,82 +121,44 @@ impl TorqueModel for AeroTorque {
         t: f64,
         snapshot: &BodyAttitudeSnapshot,
         step: &mut PerturbationStepContext,
-    ) -> [f64; 3] {
+    ) -> LeibnizResult<TorqueEvaluation> {
         let r = snapshot.position_i_km;
         let v = snapshot.velocity_i_km_s;
-        // Fail-soft contract: degenerate inputs -> zero torque, never panic.
-        if !is_finite_vec3(r) || !is_finite_vec3(v) {
-            return [0.0; 3];
-        }
-
-        // Re-center on the atmosphere body when its ephemeris is available
-        // (identical to drag.rs acceleration_impl; see the frames note).
-        let r_rel = if let Some(ref prov) = self.cb_provider {
-            sub3(r, prov.position_at_in_step(t, step))
-        } else {
-            r
-        };
-
-        let r_mag = norm3(r_rel);
-        if r_mag < 1.0 {
-            return [0.0; 3];
-        }
-        let h = r_mag - self.body_radius_km;
-        if h < 0.0 {
-            return [0.0; 3];
-        }
-
-        // Body-fixed lat/lon via the rotation provider when present, else
-        // the inertial-coordinate approximation (drag.rs fallback); see the
-        // module-level frames note.
-        let (lat, lon) = if let Some(rot) = &self.rotation_provider {
-            let fixed = rot.inertial_to_fixed_in_step(t, &r_rel, step);
-            (
-                fixed[2].atan2(norm3([fixed[0], fixed[1], 0.0])),
-                fixed[1].atan2(fixed[0]),
-            )
-        } else {
-            (
-                r_rel[2].atan2(norm3([r_rel[0], r_rel[1], 0.0])),
-                r_rel[1].atan2(r_rel[0]),
-            )
-        };
-        let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
-        if !rho.is_finite() || rho < 1.0e-30 {
-            return [0.0; 3];
-        }
-
-        // Corotating-atmosphere relative velocity in km/s (rad/s x km = km/s).
-        let v_rel_km_s = sub3(v, cross3(self.omega_rad_s, r_rel));
-        // NAMED CONVERSION POINT: km/s -> m/s so the cannonball force below
-        // comes out in newtons (kg/m^3 * m^2 * (m/s)^2 = N).
-        let v_rel_m_s = scale3(v_rel_km_s, 1.0e3);
-        let v_mag = norm3(v_rel_m_s);
-        if v_mag == 0.0 {
-            return [0.0; 3];
-        }
-        // Inertial-axes drag force in N, opposing the relative wind.
-        let f_i_n = scale3(v_rel_m_s, -0.5 * rho * self.cd * self.area_m2 * v_mag);
+        let flow = self.flow.sample(t, r, v, step)?;
+        let f_i_n = flow.drag_force_i_n(self.cd, self.area_m2)?;
         // Body-to-inertial quaternion: the inverse maps inertial -> body.
         let f_b_n = quat_rotate_inv(snapshot.q_bi, f_i_n);
         // meters x newtons = N*m.
         let tau = cross3(self.cp_offset_b_m, f_b_n);
-        if is_finite_vec3(tau) { tau } else { [0.0; 3] }
+        if !is_finite_vec3(tau) {
+            return Err(LeibnizError::runtime(
+                "aerodynamic torque evaluation produced non-finite components",
+            ));
+        }
+        Ok(TorqueEvaluation::new(tau).with_density_provenance(flow.density().provenance().clone()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
         dynamics::dynamics::{
             DynamicsState, TranslationalMassState7, TranslationalState6,
             perturbations::{
                 Perturbation,
-                drag::{DragParameters, DragWithAtmosphereModel},
+                drag::{DragConfig, DragWithAtmosphereModel},
+                ephemeris::EphemerisProvider,
+                rotation::RotationProvider,
             },
         },
-        math::numerics::quaternion::{QUAT_IDENTITY, Quat, quat_from_axis_angle},
+        environment::atmosphere::{AtmosphereError, DensitySample, DensitySource},
+        math::numerics::{
+            math::{norm3, scale3, sub3},
+            quaternion::{QUAT_IDENTITY, Quat, quat_from_axis_angle},
+        },
         runtime::units::{AreaM2, BodyRadiusKm},
     };
 
@@ -215,9 +168,40 @@ mod tests {
 
     struct FixedAtmosphere(f64);
 
+    struct FailingAtmosphere;
+
     impl AtmosphereModel for FixedAtmosphere {
-        fn density_kg_m3(&self, _t: f64, _altitude_km: f64, _lat_rad: f64, _lon_rad: f64) -> f64 {
-            self.0
+        fn source(&self) -> DensitySource {
+            DensitySource::Other("fixed-test")
+        }
+
+        fn density_sample(
+            &self,
+            _t: f64,
+            _altitude_km: f64,
+            _lat_rad: f64,
+            _lon_rad: f64,
+        ) -> Result<DensitySample, AtmosphereError> {
+            DensitySample::primary(self.0, self.source())
+        }
+    }
+
+    impl AtmosphereModel for FailingAtmosphere {
+        fn source(&self) -> DensitySource {
+            DensitySource::Other("failing-aero-test")
+        }
+
+        fn density_sample(
+            &self,
+            _t: f64,
+            _altitude_km: f64,
+            _lat_rad: f64,
+            _lon_rad: f64,
+        ) -> Result<DensitySample, AtmosphereError> {
+            Err(AtmosphereError::model_failure(
+                self.source(),
+                "aero density provider failed",
+            ))
         }
     }
 
@@ -227,8 +211,21 @@ mod tests {
     struct LatLonAtmosphere;
 
     impl AtmosphereModel for LatLonAtmosphere {
-        fn density_kg_m3(&self, _t: f64, _altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64 {
-            1.0e-12 * (1.5 + lon_rad.sin()) * (1.2 + 0.5 * lat_rad.sin())
+        fn source(&self) -> DensitySource {
+            DensitySource::Other("lat-lon-test")
+        }
+
+        fn density_sample(
+            &self,
+            _t: f64,
+            _altitude_km: f64,
+            lat_rad: f64,
+            lon_rad: f64,
+        ) -> Result<DensitySample, AtmosphereError> {
+            DensitySample::primary(
+                1.0e-12 * (1.5 + lon_rad.sin()) * (1.2 + 0.5 * lat_rad.sin()),
+                self.source(),
+            )
         }
     }
 
@@ -246,8 +243,15 @@ mod tests {
     }
 
     fn torque(model: &AeroTorque, snap: &BodyAttitudeSnapshot) -> [f64; 3] {
+        torque_at(model, 0.0, snap)
+    }
+
+    fn torque_at(model: &AeroTorque, t: f64, snap: &BodyAttitudeSnapshot) -> [f64; 3] {
         let mut step = PerturbationStepContext::default();
-        model.torque_b_nm(0.0, snap, &mut step)
+        model
+            .torque_b_nm(t, snap, &mut step)
+            .expect("aerodynamic torque should evaluate")
+            .torque_b_nm
     }
 
     fn aero(cp_offset_b_m: [f64; 3], omega_rad_s: [f64; 3], rho: f64) -> AeroTorque {
@@ -278,7 +282,7 @@ mod tests {
     fn aero_torque_matches_drag_force_times_cp_offset() {
         let cp = [0.4, -0.1, 0.25];
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(10.0),
                 body_radius_km: BodyRadiusKm::new(EARTH_RADIUS_KM),
@@ -286,7 +290,8 @@ mod tests {
             },
             &PerturbationProviders::default(),
             Box::new(FixedAtmosphere(RHO_400KM_KG_M3)),
-        );
+        )
+        .expect("drag model should build");
         let model = aero(cp, EARTH_OMEGA_RAD_S, RHO_400KM_KG_M3);
 
         let mass_kg = 500.0;
@@ -310,7 +315,8 @@ mod tests {
                 mass_kg,
             };
             let mut accel_km_s2 = [0.0; 3];
-            drag.acceleration_for_state(0.0, &state.encode(), &mut accel_km_s2);
+            drag.acceleration_for_state(0.0, &state.encode(), &mut accel_km_s2)
+                .expect("drag should evaluate");
             // Drag yields km/s^2; times mass (kg) times 1000 (m per km)
             // reconstructs the inertial force in newtons.
             let f_i_n = scale3(accel_km_s2, mass_kg * 1000.0);
@@ -339,21 +345,31 @@ mod tests {
     /// CP offset. Fails if the torque re-derives lat/lon from raw inertial
     /// coordinates or skips the ephemeris re-centering.
     #[test]
-    fn aero_torque_matches_drag_force_with_providers() {
+    fn drag_force_and_aero_torque_consume_identical_relative_flow() {
         use std::sync::Arc;
 
-        // Nontrivial constant inertial->fixed rotation (R3(0.7)) and a fixed
-        // central-body ephemeris offset from the propagation origin.
+        // Nontrivial constant inertial->fixed rotation (R3(0.7)) and a moving
+        // central-body ephemeris relative to the propagation origin.
         let (sin_t, cos_t) = 0.7_f64.sin_cos();
-        let rotation = Arc::new(RotationProvider::new_constant([
-            [cos_t, sin_t, 0.0],
-            [-sin_t, cos_t, 0.0],
-            [0.0, 0.0, 1.0],
-        ]));
+        let rotation = Arc::new(
+            RotationProvider::new_constant([
+                [cos_t, sin_t, 0.0],
+                [-sin_t, cos_t, 0.0],
+                [0.0, 0.0, 1.0],
+            ])
+            .expect("test rotation should be proper SO(3)"),
+        );
         let cb = Arc::new(
-            EphemerisProvider::new(
-                Arc::<[f64]>::from(vec![200.0, -300.0, 150.0]),
-                Arc::<[f64]>::from(vec![0.0]),
+            EphemerisProvider::new_with_state_samples(
+                Arc::<[f64]>::from(vec![
+                    200.0, -300.0, 150.0, // t = 0
+                    210.0, -280.0, 140.0, // t = 10; velocity = [1, 2, -1]
+                ]),
+                Arc::<[f64]>::from(vec![
+                    1.0, 2.0, -1.0, // t = 0
+                    1.0, 2.0, -1.0, // t = 10
+                ]),
+                Arc::<[f64]>::from(vec![0.0, 10.0]),
             )
             .expect("central-body provider should build"),
         );
@@ -365,7 +381,7 @@ mod tests {
 
         let cp = [0.4, -0.1, 0.25];
         let drag = DragWithAtmosphereModel::new(
-            DragParameters {
+            DragConfig {
                 cd: 2.2,
                 area_m2: AreaM2::new(10.0),
                 body_radius_km: BodyRadiusKm::new(EARTH_RADIUS_KM),
@@ -373,7 +389,8 @@ mod tests {
             },
             &providers,
             Box::new(LatLonAtmosphere),
-        );
+        )
+        .expect("drag model should build");
         let model = AeroTorque::new(
             2.2,
             10.0,
@@ -386,6 +403,7 @@ mod tests {
         .expect("aero torque with providers should build");
 
         let mass_kg = 500.0;
+        let t = 5.0;
         let position = [6800.0, 1700.0, 900.0];
         let velocity = [0.3, 7.4, 0.8];
         let q_bi = quat_from_axis_angle([0.2, -1.0, 0.4], 0.9).unwrap();
@@ -395,12 +413,13 @@ mod tests {
             mass_kg,
         };
         let mut accel_km_s2 = [0.0; 3];
-        drag.acceleration_for_state(0.0, &state.encode(), &mut accel_km_s2);
+        drag.acceleration_for_state(t, &state.encode(), &mut accel_km_s2)
+            .expect("drag should evaluate");
         // km/s^2 * kg * (m per km) reconstructs the inertial force in N.
         let f_i_n = scale3(accel_km_s2, mass_kg * 1000.0);
         let expected = cross3(cp, quat_rotate_inv(q_bi, f_i_n));
 
-        let tau = torque(&model, &snapshot(position, velocity, q_bi));
+        let tau = torque_at(&model, t, &snapshot(position, velocity, q_bi));
         for (axis, (&actual, &exp)) in tau.iter().zip(expected.iter()).enumerate() {
             assert!(
                 exp != 0.0,
@@ -421,7 +440,7 @@ mod tests {
             &PerturbationProviders::default(),
         )
         .expect("provider-free aero torque should build");
-        let tau_bare = torque(&bare, &snapshot(position, velocity, q_bi));
+        let tau_bare = torque_at(&bare, t, &snapshot(position, velocity, q_bi));
         assert!(
             tau.iter()
                 .zip(tau_bare.iter())
@@ -444,6 +463,78 @@ mod tests {
         // 0.5 * rho * cd * A * v^2 with v = 7670 m/s.
         let expected_nm = 0.5 * RHO_400KM_KG_M3 * 2.2 * 10.0 * 7670.0_f64 * 7670.0;
         assert_rel_close(tau_mag, expected_nm, 1.0e-3, "|tau| at 400 km");
+    }
+
+    #[test]
+    fn aero_torque_propagates_atmosphere_failure() {
+        let model = AeroTorque::new(
+            2.2,
+            10.0,
+            [1.0, 0.0, 0.0],
+            EARTH_RADIUS_KM,
+            [0.0; 3],
+            Box::new(FailingAtmosphere),
+            &PerturbationProviders::default(),
+        )
+        .expect("aero model should build");
+        let mut step = PerturbationStepContext::default();
+
+        let error = model
+            .torque_b_nm(
+                0.0,
+                &snapshot([6778.0, 0.0, 0.0], [0.0, 7.67, 0.0], QUAT_IDENTITY),
+                &mut step,
+            )
+            .expect_err("atmosphere failure must escape the aerodynamic torque path");
+
+        assert!(error.to_string().contains("aero density provider failed"));
+    }
+
+    #[test]
+    fn aero_torque_propagates_rotation_coverage_failure() {
+        let rotation = Arc::new(
+            RotationProvider::new_sampled(
+                Arc::from(vec![
+                    1.0, 0.0, 0.0, // t = 0 row 1
+                    0.0, 1.0, 0.0, // t = 0 row 2
+                    0.0, 0.0, 1.0, // t = 0 row 3
+                    1.0, 0.0, 0.0, // t = 1 row 1
+                    0.0, 1.0, 0.0, // t = 1 row 2
+                    0.0, 0.0, 1.0, // t = 1 row 3
+                ]),
+                Arc::from(vec![0.0, 1.0]),
+            )
+            .expect("sampled identity rotation should build"),
+        );
+        let providers = PerturbationProviders {
+            rotation: Some(rotation),
+            ..PerturbationProviders::default()
+        };
+        let model = AeroTorque::new(
+            2.2,
+            10.0,
+            [1.0, 0.0, 0.0],
+            EARTH_RADIUS_KM,
+            [0.0; 3],
+            Box::new(FixedAtmosphere(RHO_400KM_KG_M3)),
+            &providers,
+        )
+        .expect("aero model should build");
+        let mut step = PerturbationStepContext::default();
+
+        let error = model
+            .torque_b_nm(
+                2.0,
+                &snapshot([6_778.0, 0.0, 0.0], [0.0, 7.67, 0.0], QUAT_IDENTITY),
+                &mut step,
+            )
+            .expect_err("aero torque must reject a rotation query beyond prepared coverage");
+
+        assert!(
+            error
+                .to_string()
+                .contains("outside closed sampled interval")
+        );
     }
 
     /// The internal force direction (recovered from torques at two CP
@@ -474,14 +565,17 @@ mod tests {
     }
 
     #[test]
-    fn aero_torque_zero_below_surface_and_in_vacuum() {
-        // Altitude below the surface (r_mag < body radius).
+    fn aero_torque_rejects_invalid_geometry_but_vacuum_is_zero() {
+        // Altitude below the surface (r_mag < body radius) is invalid
+        // geometry, not a physical vacuum result.
         let model = aero([1.0, 0.0, 0.0], [0.0; 3], RHO_400KM_KG_M3);
-        let tau = torque(
-            &model,
-            &snapshot([6000.0, 0.0, 0.0], [0.0, 7.67, 0.0], QUAT_IDENTITY),
-        );
-        assert_eq!(tau, [0.0; 3]);
+        model
+            .torque_b_nm(
+                0.0,
+                &snapshot([6000.0, 0.0, 0.0], [0.0, 7.67, 0.0], QUAT_IDENTITY),
+                &mut PerturbationStepContext::default(),
+            )
+            .expect_err("inside-body aerodynamic geometry must fail explicitly");
 
         // Vacuum (zero density).
         let vacuum = aero([1.0, 0.0, 0.0], [0.0; 3], 0.0);
@@ -503,11 +597,13 @@ mod tests {
             &PerturbationProviders::default(),
         )
         .unwrap();
-        let tau = torque(
-            &point_body,
-            &snapshot([0.5, 0.2, 0.1], [0.0, 7.67, 0.0], QUAT_IDENTITY),
-        );
-        assert_eq!(tau, [0.0; 3]);
+        point_body
+            .torque_b_nm(
+                0.0,
+                &snapshot([0.5, 0.2, 0.1], [0.0, 7.67, 0.0], QUAT_IDENTITY),
+                &mut PerturbationStepContext::default(),
+            )
+            .expect_err("singular aerodynamic radius must fail explicitly");
     }
 
     #[test]
@@ -521,18 +617,20 @@ mod tests {
     }
 
     #[test]
-    fn aero_torque_fail_soft_non_finite() {
+    fn aero_torque_rejects_non_finite_state() {
         let model = aero([1.0, 0.0, 0.0], EARTH_OMEGA_RAD_S, RHO_400KM_KG_M3);
-        let tau = torque(
-            &model,
-            &snapshot([f64::NAN, 0.0, 0.0], [0.0, 7.67, 0.0], QUAT_IDENTITY),
-        );
-        assert_eq!(tau, [0.0; 3]);
-        let tau = torque(
-            &model,
-            &snapshot([6778.0, 0.0, 0.0], [0.0, f64::NAN, 0.0], QUAT_IDENTITY),
-        );
-        assert_eq!(tau, [0.0; 3]);
+        for invalid_snapshot in [
+            snapshot([f64::NAN, 0.0, 0.0], [0.0, 7.67, 0.0], QUAT_IDENTITY),
+            snapshot([6778.0, 0.0, 0.0], [0.0, f64::NAN, 0.0], QUAT_IDENTITY),
+        ] {
+            let mut step = PerturbationStepContext::default();
+            assert!(
+                model
+                    .torque_b_nm(0.0, &invalid_snapshot, &mut step)
+                    .is_err(),
+                "non-finite truth state must be an error, not fabricated zero torque",
+            );
+        }
     }
 
     #[test]

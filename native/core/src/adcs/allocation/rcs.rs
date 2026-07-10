@@ -21,7 +21,8 @@
 
 use super::{
     AllocationFeedback, AllocationResult, TorqueAllocator,
-    mtq::{MIN_UNIT_GRAMIAN_DET, gramian_det_and_inverse, pinv_rows},
+    math::{gramian_determinant_and_inverse, pseudoinverse_rows},
+    mtq::MIN_UNIT_GRAMIAN_DET,
 };
 use crate::{
     adcs::control::ControllerOutput,
@@ -91,7 +92,8 @@ impl RcsAllocator {
     /// NAMED CONVERSION POINT (the same COM reference-point conversion as
     /// `ActuatorSuite::evaluate` in `dynamics/attitude/actuators/mod.rs`):
     /// each thruster's full-throttle torque column is
-    /// `tau_j = torque_b(1.0) - cross(com_offset_b_m, force_b(1.0))`,
+    /// `tau_j = full_thrust_torque_b() -
+    /// cross(com_offset_b_m, full_thrust_force_b())`,
     /// moving the geometric-origin torque to the COM (positions m, forces
     /// N, torques N*m — all SI, no unit conversion).
     ///
@@ -129,8 +131,8 @@ impl RcsAllocator {
             .iter()
             .map(|thruster| {
                 sub3(
-                    thruster.torque_b(1.0),
-                    cross3(com_offset_b_m, thruster.force_b(1.0)),
+                    thruster.full_thrust_torque_b(),
+                    cross3(com_offset_b_m, thruster.full_thrust_force_b()),
                 )
             })
             .collect();
@@ -142,7 +144,7 @@ impl RcsAllocator {
             .iter()
             .filter_map(|column| normalize3(*column))
             .collect();
-        let (unit_det, _) = gramian_det_and_inverse(&normalized);
+        let (unit_det, _) = gramian_determinant_and_inverse(&normalized);
         if unit_det <= MIN_UNIT_GRAMIAN_DET || unit_det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "rcs allocator: the thruster torque columns do not span \
@@ -154,7 +156,7 @@ impl RcsAllocator {
         // Pseudoinverse over the DIMENSIONAL columns. The span guard above
         // implies a positive dimensional determinant; the explicit arm is
         // defensive (mirrors `invert3`'s unreachable NaN guard).
-        let (det, g_inv) = gramian_det_and_inverse(&columns_nm);
+        let (det, g_inv) = gramian_determinant_and_inverse(&columns_nm);
         if det <= 0.0 || det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "rcs allocator: dimensional torque-column gramian is \
@@ -162,7 +164,7 @@ impl RcsAllocator {
                  normalized span guard",
             )));
         }
-        let t_pinv = pinv_rows(&columns_nm, &g_inv);
+        let t_pinv = pseudoinverse_rows(&columns_nm, &g_inv);
 
         Ok(Self {
             columns_nm,
@@ -424,7 +426,7 @@ mod tests {
     #[test]
     fn com_offset_shifts_the_torque_columns() {
         // A single off-axis thruster with a COM offset: the column is
-        // torque_b(1.0) - cross(com, force_b(1.0)) — the same conversion
+        // full_thrust_torque_b() - cross(com, full_thrust_force_b()) — the same conversion
         // as ActuatorSuite::evaluate.
         let com = [0.2, -0.1, 0.3];
         let thrusters = vec![
@@ -434,7 +436,12 @@ mod tests {
         ];
         let expected: Vec<[f64; 3]> = thrusters
             .iter()
-            .map(|t| sub3(t.torque_b(1.0), cross3(com, t.force_b(1.0))))
+            .map(|t| {
+                sub3(
+                    t.full_thrust_torque_b(),
+                    cross3(com, t.full_thrust_force_b()),
+                )
+            })
             .collect();
         let rcs = propulsion(thrusters);
         let allocator = RcsAllocator::new(&rcs, com, config(0.0)).expect("allocator builds");

@@ -234,10 +234,10 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
         geometry.base_angle
     };
 
-    Ok(LambertSolution {
+    LambertSolution::try_new(
         v1,
         v2,
-        extremal_distances: minmax_distances(
+        minmax_distances(
             geometry.r1_vec,
             geometry.r1,
             geometry.r2_vec,
@@ -249,8 +249,8 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
             request.revolutions,
             request.mu,
         ),
-        solver: LambertSolverKind::LancasterBlanchard,
-    })
+        LambertSolverKind::LancasterBlanchard,
+    )
 }
 
 #[cfg(test)]
@@ -280,13 +280,13 @@ mod tests {
         let solution = solve(&request).expect("Lancaster-Blanchard solution should converge");
         let expected_v1 = [-5.992495020058077, 1.9253667141904018, 3.245638050488973];
         let expected_v2 = [-3.3124585029940894, -4.196619007811476, -0.3852890598361779];
-        for (actual, expected) in solution.v1.into_iter().zip(expected_v1) {
+        for (actual, expected) in solution.v1().into_iter().zip(expected_v1) {
             assert!(
                 (actual - expected).abs() < 1.0e-8,
                 "departure velocity drifted: got {actual}, expected {expected}"
             );
         }
-        for (actual, expected) in solution.v2.into_iter().zip(expected_v2) {
+        for (actual, expected) in solution.v2().into_iter().zip(expected_v2) {
             assert!(
                 (actual - expected).abs() < 1.0e-8,
                 "arrival velocity drifted: got {actual}, expected {expected}"
@@ -313,8 +313,8 @@ mod tests {
         })
         .expect("retrograde solution should converge");
         let plane_normal = cross3(base_request.r1, base_request.r2);
-        let prograde_h = cross3(base_request.r1, prograde_solution.v1);
-        let retrograde_h = cross3(base_request.r1, retrograde_solution.v1);
+        let prograde_h = cross3(base_request.r1, prograde_solution.v1());
+        let retrograde_h = cross3(base_request.r1, retrograde_solution.v1());
 
         assert!(
             dot3(prograde_h, plane_normal) > 0.0,

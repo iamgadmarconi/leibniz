@@ -158,8 +158,11 @@ impl FootprintSeriesResult {
 }
 
 impl FootprintSeriesResult {
-    pub(crate) fn from_core(s: FootprintSeries) -> Self {
-        Self {
+    pub(crate) fn from_core(
+        s: FootprintSeries,
+    ) -> native_core::runtime::errors::LeibnizResult<Self> {
+        s.validate_alignment()?;
+        Ok(Self {
             epochs: s.epochs,
             centers_lat_deg: s.centers_lat_deg,
             centers_lon_deg: s.centers_lon_deg,
@@ -167,7 +170,7 @@ impl FootprintSeriesResult {
             boundaries_lat_deg: s.boundaries_lat_deg,
             boundaries_lon_deg: s.boundaries_lon_deg,
             boundaries_ecl_km: s.boundaries_ecl_km,
-        }
+        })
     }
 }
 
@@ -449,14 +452,13 @@ impl CoverageGridResult {
 }
 
 // ---------------------------------------------------------------------------
-// Batch coverage
+// Batch footprint rendering
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CoverageBatchItemResult {
     pub(crate) footprint_series: FootprintSeriesResult,
-    pub(crate) grid: Option<CoverageGridResult>,
 }
 
 #[pymethods]
@@ -465,32 +467,24 @@ impl CoverageBatchItemResult {
     fn footprint_series(&self) -> FootprintSeriesResult {
         self.footprint_series.clone()
     }
-    #[getter]
-    fn grid(&self) -> Option<CoverageGridResult> {
-        self.grid.clone()
-    }
-
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("footprint_series", self.footprint_series.to_dict(py)?)?;
-        match &self.grid {
-            Some(g) => d.set_item("grid", g.to_dict(py)?)?,
-            None => d.set_item("grid", py.None())?,
-        }
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
-        format!("CoverageBatchItemResult(has_grid={})", self.grid.is_some())
+        "CoverageBatchItemResult(footprint_series=True)".to_string()
     }
 }
 
 impl CoverageBatchItemResult {
-    pub(crate) fn from_core(r: &CoverageItemResponse) -> Self {
-        Self {
-            footprint_series: FootprintSeriesResult::from_core(r.footprint_series.clone()),
-            grid: r.grid.as_ref().map(CoverageGridResult::from_core),
-        }
+    pub(crate) fn from_core(
+        r: &CoverageItemResponse,
+    ) -> native_core::runtime::errors::LeibnizResult<Self> {
+        Ok(Self {
+            footprint_series: FootprintSeriesResult::from_core(r.footprint_series.clone())?,
+        })
     }
 }
 
@@ -559,8 +553,37 @@ impl CoverageBatchResult {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use native_core::analysis::coverage::types::FootprintSeries;
+
+    use super::FootprintSeriesResult;
+
+    #[test]
+    fn python_footprint_series_serialization_rejects_ragged_optional_columns() {
+        let ragged = FootprintSeries {
+            epochs: vec![0.0, 1.0],
+            centers_lat_deg: vec![0.0, 0.0],
+            centers_lon_deg: vec![0.0, 0.0],
+            areas_km2: vec![1.0, 1.0],
+            boundaries_lat_deg: vec![vec![0.0], vec![0.0]],
+            boundaries_lon_deg: vec![vec![0.0], vec![0.0]],
+            boundaries_ecl_km: Some(vec![vec![[1.0, 0.0, 0.0]]]),
+            source_indices: vec![0, 1],
+        };
+
+        let error = FootprintSeriesResult::from_core(ragged)
+            .expect_err("ragged optional columns must not reach Python serialization")
+            .to_string();
+        assert!(error.contains("boundaries_ecl_km"));
+    }
+}
+
 impl CoverageBatchResult {
-    pub(crate) fn from_batch(results: &[CoreBatchItemResult], wall_time_ms: f64) -> Self {
+    pub(crate) fn from_batch(
+        results: &[CoreBatchItemResult],
+        wall_time_ms: f64,
+    ) -> native_core::runtime::errors::LeibnizResult<Self> {
         let mut typed_results = Vec::with_capacity(results.len());
         let mut errors = Vec::with_capacity(results.len());
         let mut success_count = 0usize;
@@ -569,7 +592,7 @@ impl CoverageBatchResult {
         for item in results {
             match item {
                 CoreBatchItemResult::Ok(resp) => {
-                    typed_results.push(Some(CoverageBatchItemResult::from_core(resp)));
+                    typed_results.push(Some(CoverageBatchItemResult::from_core(resp)?));
                     errors.push(None);
                     success_count += 1;
                 }
@@ -581,12 +604,12 @@ impl CoverageBatchResult {
             }
         }
 
-        Self {
+        Ok(Self {
             results: typed_results,
             errors,
             wall_time_ms,
             success_count,
             failure_count,
-        }
+        })
     }
 }

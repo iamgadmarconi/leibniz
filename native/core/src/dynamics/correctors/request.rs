@@ -1,6 +1,6 @@
 use super::types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec, LineSearchOptions};
 use crate::{
-    dynamics::{integrators::fixed_step::FixedStepMethod, propagation::validate_event_tolerances},
+    dynamics::integrators::fixed_step::FixedStepMethod,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         validation::{
@@ -30,47 +30,39 @@ impl CorrectionRequest {
                 Self::Cr3bpPeriodicOrbit(Cr3bpPeriodicOrbitCorrectionRequest { spec })
             }
         };
-        request.validate()?;
+        request.validate_for_dim(6)?;
         Ok(request)
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
+        self.validate_for_dim(6)
+    }
+
+    pub fn validate_for_dim(&self, state_dim: usize) -> LeibnizResult<()> {
         match self {
-            Self::Cr3bpPeriodicOrbit(request) => request.validate(),
+            Self::Cr3bpPeriodicOrbit(request) => request.validate_for_dim(state_dim),
         }
     }
 }
 
 impl Cr3bpPeriodicOrbitCorrectionRequest {
     pub fn validate(&self) -> LeibnizResult<()> {
+        self.validate_for_dim(6)
+    }
+
+    pub fn validate_for_dim(&self, state_dim: usize) -> LeibnizResult<()> {
+        if state_dim != 6 {
+            return Err(LeibnizError::dimension_mismatch(
+                "CR3BP correction state",
+                6,
+                state_dim,
+            ));
+        }
         let spec = &self.spec;
 
         require_in_open_interval(spec.mu, 0.0, 1.0, "cr3bp correction mu")?;
         require_all_finite(&spec.initial_state, "initial_state")?;
-        validate_event_tolerances(spec.event_search.xtol, spec.event_search.gtol)?;
-        require_positive_finite(spec.event_search.rtol, "event_search.rtol")?;
-        require_positive_finite(spec.event_search.atol, "event_search.atol")?;
-        if !spec.event_search.max_step.is_finite() && !spec.event_search.max_step.is_infinite() {
-            return Err(LeibnizError::validation(
-                "event_search.max_step must be finite or +inf",
-            ));
-        }
-        if spec.event_search.max_step <= 0.0 {
-            return Err(LeibnizError::validation(
-                "event_search.max_step must be > 0",
-            ));
-        }
-        require_positive_finite(spec.event_search.min_step, "event_search.min_step")?;
-        if spec.event_search.max_step < spec.event_search.min_step {
-            return Err(LeibnizError::validation(
-                "event_search.max_step must be >= event_search.min_step",
-            ));
-        }
-        if spec.event_search.max_steps == 0 {
-            return Err(LeibnizError::validation(
-                "event_search.max_steps must be > 0",
-            ));
-        }
+        spec.event_search.validate_for_dim(state_dim)?;
         if spec.convergence.max_attempts == 0
             || spec.convergence.max_attempts > MAX_CORRECTION_ATTEMPTS
         {
@@ -133,5 +125,24 @@ mod tests {
         let err = CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(spec))
             .expect_err("expected invalid mu to fail validation");
         assert!(err.to_string().contains("mu"));
+    }
+
+    #[test]
+    fn rejects_invalid_projection_and_initial_skip_before_correction() {
+        let mut invalid_projection =
+            Cr3bpPeriodicOrbitCorrectionSpec::halo(0.012, [0.85, 0.0, 0.01, 0.0, 0.0, 0.0]);
+        invalid_projection.event_search.projection = [0, 6];
+        assert!(
+            CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(invalid_projection,))
+                .is_err()
+        );
+
+        let mut invalid_offset =
+            Cr3bpPeriodicOrbitCorrectionSpec::halo(0.012, [0.85, 0.0, 0.01, 0.0, 0.0, 0.0]);
+        invalid_offset.event_search.t0_offset = f64::NAN;
+        assert!(
+            CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(invalid_offset,))
+                .is_err()
+        );
     }
 }

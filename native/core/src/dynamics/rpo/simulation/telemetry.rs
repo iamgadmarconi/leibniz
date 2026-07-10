@@ -5,7 +5,7 @@
 //! SoA telemetry contract mirroring `analysis/adcs/telemetry.rs`: parallel
 //! per-sample channels, one row per control tick plus the terminal sample.
 //!
-//! FROZEN conventions: target LVLH frame from `rsw_basis_from_rv`,
+//! FROZEN conventions: target LVLH frame from `LocalOrbitalBasis::rsw`,
 //! relative order `[x, y, z, vx, vy, vz]` in km and km/s; scalar-first
 //! Hamilton quaternions.
 //!
@@ -19,19 +19,22 @@
 //!   are declared.
 //! - `safety_margins_flat` is sample-major
 //!   (`[sample * condition_count + condition]`), mirroring the
-//!   torque-diagnostics flat layout; safety margins are POSITIVE-SAFE and
-//!   may legitimately be `+inf` (a fail-soft always-safe evaluation), so
-//!   validation rejects NaN but not infinities.
+//!   torque-diagnostics flat layout; every evaluated safety margin is finite.
+//!   A configured passive-abort screen with no remaining unlatched keep-out
+//!   zone is represented by `None` in its row, never by an infinity sentinel.
 //! - Budget exhaustion KEEPS the M9-frozen `Aborted`-with-reason mapping;
 //!   `KozViolation` is emitted for ANY Terminate-policy safety stop (see
 //!   [`RpoRunOutcome`]).
 
-use super::super::{
-    burns::BurnRecord,
-    docking::CaptureSummary,
-    events::SafetyEventRecord,
-    relative::{PortRelativeState, RelativeState},
-    sequencer::PhaseTransitionRecord,
+use super::{
+    super::{
+        burns::BurnRecord,
+        docking::CaptureSummary,
+        events::SafetyEventRecord,
+        relative::{PortRelativeState, RelativeState},
+        sequencer::PhaseTransitionRecord,
+    },
+    request::RpoTargetAttitudeProvenance,
 };
 use crate::{
     adcs::{NavTelemetry, SensorTelemetry},
@@ -91,9 +94,9 @@ pub struct RpoTelemetry {
     /// empty = absent).
     pub port_roll_error_rad: Vec<f64>,
     /// Passive-abort minimum CW-coast margin per sample, km,
-    /// POSITIVE-SAFE (M10; empty = absent — recorded only when the
-    /// passive-abort screen is configured).
-    pub passive_abort_margin: Vec<f64>,
+    /// POSITIVE-SAFE (M10; empty = screen absent). A `None` row means the
+    /// screen is configured but no unlatched keep-out zone remains.
+    pub passive_abort_margin: Vec<Option<f64>>,
     /// Frozen safety condition ids in margin-column order (M10; empty =
     /// absent — recorded only when safety conditions are declared).
     pub safety_condition_ids: Vec<String>,
@@ -202,12 +205,10 @@ impl RpoTelemetry {
                 self.passive_abort_margin.len(),
             )));
         }
-        // POSITIVE-SAFE margins may legitimately be +inf (fail-soft
-        // always-safe evaluation); reject only NaN.
         for (index, value) in self.passive_abort_margin.iter().enumerate() {
-            if value.is_nan() {
+            if value.is_some_and(|margin| !margin.is_finite()) {
                 return Err(LeibnizError::validation(format!(
-                    "rpo telemetry: passive_abort_margin[{index}] is NaN",
+                    "rpo telemetry: passive_abort_margin[{index}] must be finite when present",
                 )));
             }
         }
@@ -230,9 +231,9 @@ impl RpoTelemetry {
             )));
         }
         for (index, value) in self.safety_margins_flat.iter().enumerate() {
-            if value.is_nan() {
+            if !value.is_finite() {
                 return Err(LeibnizError::validation(format!(
-                    "rpo telemetry: safety_margins_flat[{index}] is NaN",
+                    "rpo telemetry: safety_margins_flat[{index}] is not finite ({value})",
                 )));
             }
         }
@@ -257,12 +258,21 @@ impl RpoTelemetry {
 /// margins (safety conditions declared). The service must pass each
 /// consistently — `Some` on every sample or `None` on every sample —
 /// which `finish` enforces through [`RpoTelemetry::validate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PassiveAbortMarginSample {
+    /// The screen evaluated at least one unlatched keep-out zone.
+    Evaluated(f64),
+    /// The screen is configured but every keep-out zone is latched.
+    NoActiveKeepOutZone,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RpoSampleExtras<'a> {
     /// TRUTH port-to-port relative state at the sample (SI meters / rad).
     pub(crate) port: Option<&'a PortRelativeState>,
-    /// Passive-abort minimum CW-coast margin, km, positive-safe.
-    pub(crate) passive_abort_margin: Option<f64>,
+    /// Passive-abort screen row. `None` means the screen is not configured;
+    /// `NoActiveKeepOutZone` preserves the configured-but-inactive state.
+    pub(crate) passive_abort_margin: Option<PassiveAbortMarginSample>,
     /// Positive-safe per-condition margins, index-aligned with the frozen
     /// condition-id order.
     pub(crate) safety_margins: Option<&'a [f64]>,
@@ -342,8 +352,11 @@ impl RpoTelemetryRecorder {
             self.inner.port_misalignment_rad.push(port.misalignment_rad);
             self.inner.port_roll_error_rad.push(port.roll_error_rad);
         }
-        if let Some(margin) = extras.passive_abort_margin {
-            self.inner.passive_abort_margin.push(margin);
+        if let Some(sample) = extras.passive_abort_margin {
+            self.inner.passive_abort_margin.push(match sample {
+                PassiveAbortMarginSample::Evaluated(margin) => Some(margin),
+                PassiveAbortMarginSample::NoActiveKeepOutZone => None,
+            });
         }
         if let Some(margins) = extras.safety_margins {
             self.inner.safety_margins_flat.extend_from_slice(margins);
@@ -406,6 +419,9 @@ pub enum RpoRunOutcome {
 /// not an authoritative state channel.
 #[derive(Debug, Clone)]
 pub struct RpoComponentRunResponse {
+    /// Provenance of the target attitude and angular rate consumed by this
+    /// run.
+    pub target_attitude_provenance: RpoTargetAttitudeProvenance,
     /// Recorded RPO relative-motion telemetry (derived nav telemetry, K6).
     pub telemetry: RpoTelemetry,
     /// Chaser FSW telemetry (frozen SoA contract, `analysis/adcs`).
@@ -436,4 +452,46 @@ pub struct RpoComponentRunResponse {
     pub t_final_s: f64,
     /// Master determinism seed the run used.
     pub seed: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one_safety_sample() -> RpoTelemetry {
+        RpoTelemetry {
+            times_s: vec![0.0],
+            rel_position_lvlh_km: vec![[1.0, 0.0, 0.0]],
+            rel_velocity_lvlh_km_s: vec![[0.0; 3]],
+            range_km: vec![1.0],
+            range_rate_km_s: vec![0.0],
+            active_phase: vec![0],
+            target_r_i_km: vec![[7_000.0, 0.0, 0.0]],
+            target_v_i_km_s: vec![[0.0, 7.5, 0.0]],
+            chaser_r_i_km: vec![[7_001.0, 0.0, 0.0]],
+            chaser_v_i_km_s: vec![[0.0, 7.5, 0.0]],
+            passive_abort_margin: vec![Some(0.5)],
+            safety_condition_ids: vec!["koz[0]".to_string()],
+            safety_margins_flat: vec![0.5],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn safety_telemetry_accepts_explicit_inactive_screen_but_rejects_nonfinite_margins() {
+        let mut telemetry = one_safety_sample();
+        telemetry.validate().expect("finite safety telemetry");
+
+        telemetry.passive_abort_margin[0] = None;
+        telemetry
+            .validate()
+            .expect("configured screen with no active KOZ is explicit absence");
+
+        telemetry.passive_abort_margin[0] = Some(f64::INFINITY);
+        assert!(telemetry.validate().is_err());
+
+        telemetry.passive_abort_margin[0] = Some(0.5);
+        telemetry.safety_margins_flat[0] = f64::NEG_INFINITY;
+        assert!(telemetry.validate().is_err());
+    }
 }

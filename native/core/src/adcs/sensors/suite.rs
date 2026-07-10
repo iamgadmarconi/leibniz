@@ -28,7 +28,8 @@ use super::{
 };
 use crate::{
     mission::attitude::{
-        GyroSpec, MagnetometerSpec, OrbitKnowledgeSpec, StarTrackerSpec, SunSensorSpec,
+        GyroSpec, MAX_ATTITUDE_SENSOR_CHANNELS, MagnetometerSpec, OrbitKnowledgeSpec,
+        StarTrackerSpec, SunSensorSpec,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -50,6 +51,17 @@ pub struct SensorSuiteSpec {
 }
 
 impl SensorSuiteSpec {
+    /// Aggregate number of declared sensor channels across every category.
+    pub fn sensor_count(&self) -> LeibnizResult<usize> {
+        self.gyros
+            .len()
+            .checked_add(self.star_trackers.len())
+            .and_then(|value| value.checked_add(self.magnetometers.len()))
+            .and_then(|value| value.checked_add(self.sun_sensors.len()))
+            .and_then(|value| value.checked_add(usize::from(self.orbit.is_some())))
+            .ok_or_else(|| LeibnizError::validation("sensor-suite count arithmetic overflowed"))
+    }
+
     /// True iff the suite declares no sensors at all (the M4-equivalent
     /// empty suite).
     pub fn is_empty(&self) -> bool {
@@ -65,6 +77,12 @@ impl SensorSuiteSpec {
     /// sensor names are unique across all categories (trimmed; the fixed
     /// `orbit_knowledge` name participates).
     pub fn validate(&self) -> LeibnizResult<()> {
+        let sensor_count = self.sensor_count()?;
+        if sensor_count > MAX_ATTITUDE_SENSOR_CHANNELS {
+            return Err(LeibnizError::validation(format!(
+                "sensor suite has {sensor_count} channels, exceeding ceiling {MAX_ATTITUDE_SENSOR_CHANNELS}"
+            )));
+        }
         for gyro in &self.gyros {
             gyro.validate()?;
         }

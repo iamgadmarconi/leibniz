@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elevation = 5.0; // deg minimum elevation
     let inclination = 86.4; // deg (near-polar)
 
-    let result = size_walker(altitude, elevation, inclination, r_eq);
+    let result = size_walker(altitude, elevation, inclination, r_eq)?;
     println!(
         "Orbit: {:.0} km altitude, {:.1}° inclination",
         altitude, inclination
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // GPS-like altitude comparison
-    let result_gps = size_walker(20200.0, 5.0, 55.0, r_eq);
+    let result_gps = size_walker(20200.0, 5.0, 55.0, r_eq)?;
     println!("\nGPS-like ({:.0} km, {:.1}° inc):", 20200.0, 55.0);
     println!(
         "  T={}, P={}, S={}",
@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 5. Repeat ground track orbit (Landsat-like) ────────────────────
     println!("\n=== Repeat Ground Track Orbit ===\n");
 
-    let rgt = rgt_sma_j2(233, 16, 98.2, mu, j2, r_eq, omega_earth, 0.0);
+    let rgt = rgt_sma_j2(233, 16, 98.2, mu, j2, r_eq, omega_earth, 0.0)?;
     println!("Landsat-7 (233 rev / 16 days, i=98.2°):");
     println!("  Converged:         {}", rgt.converged);
     println!("  SMA:               {:.2} km", rgt.sma_km);
@@ -157,7 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Nodal period:      {:.2} s", rgt.nodal_period_s);
 
     // Subcycle table
-    let subcycles = bezout_subcycles(233, 16);
+    let subcycles = bezout_subcycles(233, 16)?;
     println!("\n  Subcycle table (first 5 of {}):", subcycles.len());
     for entry in subcycles.iter().take(5) {
         println!(
@@ -179,16 +179,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         r_eq,
         omega_earth,
         0.0,
-    );
+    )?;
     println!(
         "RGT params: R={}, D={}, K={}, K'={}",
         cgt.rgt.r, cgt.rgt.d, cgt.rgt.k, cgt.rgt.k_prime
     );
     println!("Ground track spacing: {:.4}°", cgt.ground_track_spacing_deg);
-    println!(
-        "Single-sat revisit:   {:.1} days",
-        cgt.single_sat_revisit_days
-    );
+    match cgt.single_sat_revisit_days {
+        Some(days) => println!("Single-sat revisit:   {days:.1} days"),
+        None => println!("Single-sat revisit:   unavailable for this track geometry"),
+    }
     if let Some(scaling) = &cgt.constellation_scaling {
         println!("To achieve ≤2-day MRT: {} satellites", scaling.n_sat);
         println!(

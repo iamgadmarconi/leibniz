@@ -1,18 +1,81 @@
-use super::resolution::{
-    EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
-    ResolvedPerturbationSpec,
+use super::{
+    resolution::{
+        EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
+        ResolvedPerturbationSpec, ResolvedProviderWorld, SPICE_PROVIDER_SAMPLES,
+    },
+    world::ProviderWorldSpec,
 };
 use crate::{
     dynamics::dynamics::{perturbations::config::PerturbationConfig, providers::ProviderQuery},
-    mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    mission::scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec, ScenarioWorkBudget},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
-fn validate_resolved_body_metadata(
-    env: &ResolvedEnvironment,
-    body_id: &BodyId,
-    label: &str,
+pub(crate) fn validate_provider_world_work(spec: &ProviderWorldSpec) -> LeibnizResult<usize> {
+    let requirements = spec.requirements();
+    ScenarioWorkBudget.validate_declaration(requirements.metadata_bodies().len(), 0, 0)?;
+
+    if !requirements.vector_bodies().is_empty() && spec.central_body_id().is_none() {
+        return Err(LeibnizError::validation(
+            "provider world vector requirements need a central body",
+        ));
+    }
+
+    let needs_epoch = !requirements.rotation_bodies().is_empty()
+        || requirements
+            .vector_bodies()
+            .iter()
+            .any(|body_id| Some(body_id) != spec.central_body_id());
+    if needs_epoch && spec.epoch_et().is_none() {
+        return Err(LeibnizError::validation(
+            "provider world epoch_et is required for non-central vectors or rotations",
+        ));
+    }
+
+    ScenarioWorkBudget.validate_body_sample_work([
+        (
+            requirements.vector_bodies().len(),
+            SPICE_PROVIDER_SAMPLES,
+            1,
+        ),
+        (
+            requirements.rotation_bodies().len(),
+            SPICE_PROVIDER_SAMPLES,
+            1,
+        ),
+    ])
+}
+
+pub(super) fn validate_complete_provider_world(
+    spec: &ProviderWorldSpec,
+    env: &ResolvedProviderWorld,
 ) -> LeibnizResult<()> {
+    for body_id in spec.requirements().metadata_bodies() {
+        validate_resolved_body_metadata(env, body_id, "provider world metadata body")?;
+    }
+    for body_id in spec.requirements().vector_bodies() {
+        validate_addressable_body(env, body_id, "provider world vector body")?;
+    }
+    for body_id in spec.requirements().rotation_bodies() {
+        validate_resolved_body_metadata(env, body_id, "provider world rotation body")?;
+        if env.rotation_provider(body_id).is_none() {
+            return Err(LeibnizError::validation(format!(
+                "provider world rotation body '{}' is missing a resolved rotation provider",
+                body_id.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_resolved_body_metadata<E>(
+    env: &E,
+    body_id: &BodyRegistryKey,
+    label: &str,
+) -> LeibnizResult<()>
+where
+    E: super::ProviderWorldQuery + ?Sized,
+{
     if env.resolved_body(body_id).is_none() {
         return Err(LeibnizError::validation(format!(
             "{label} '{}' is missing resolved body metadata",
@@ -22,11 +85,14 @@ fn validate_resolved_body_metadata(
     Ok(())
 }
 
-fn validate_addressable_body(
-    env: &ResolvedEnvironment,
-    body_id: &BodyId,
+fn validate_addressable_body<E>(
+    env: &E,
+    body_id: &BodyRegistryKey,
     label: &str,
-) -> LeibnizResult<()> {
+) -> LeibnizResult<()>
+where
+    E: super::ProviderWorldQuery + ?Sized,
+{
     validate_resolved_body_metadata(env, body_id, label)?;
     if env.body_provider(body_id).is_none() {
         return Err(LeibnizError::validation(format!(
@@ -72,12 +138,15 @@ pub(crate) fn validate_requirements(
     requirements: &EnvironmentResolutionRequirements,
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<()> {
+    for body_id in requirements.metadata_bodies() {
+        validate_resolved_body_metadata(env, body_id, "environment metadata body")?;
+    }
     for body_id in requirements.vector_bodies() {
         validate_addressable_body(env, body_id, "environment resolution body")?;
     }
 
     for body_id in requirements.rotation_bodies() {
-        validate_addressable_body(env, body_id, "environment rotation body")?;
+        validate_resolved_body_metadata(env, body_id, "environment rotation body")?;
         if env.rotation_provider(body_id).is_none() {
             return Err(LeibnizError::validation(format!(
                 "environment rotation body '{}' is missing a resolved rotation provider",
@@ -94,22 +163,7 @@ pub(crate) fn validate_dynamics(
     _scenario: &ScenarioSpec,
 ) -> LeibnizResult<()> {
     match dynamics {
-        ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
-            if !mass_ratio.is_finite() || *mass_ratio <= 0.0 || *mass_ratio >= 1.0 {
-                return Err(LeibnizError::validation(format!(
-                    "CR3BP mass-ratio must be in (0, 1), got {mass_ratio}"
-                )));
-            }
-            Ok(())
-        }
-        ResolvedDynamicsData::TwoBody { mu } => {
-            if !mu.is_finite() || *mu <= 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "two-body mu must be positive and finite, got {mu}"
-                )));
-            }
-            Ok(())
-        }
+        ResolvedDynamicsData::Cr3bp { .. } | ResolvedDynamicsData::TwoBody { .. } => Ok(()),
         ResolvedDynamicsData::NBody(data) => {
             if !data.central_mu.is_finite() || data.central_mu <= 0.0 {
                 return Err(LeibnizError::validation(format!(
@@ -117,9 +171,9 @@ pub(crate) fn validate_dynamics(
                     data.central_mu
                 )));
             }
-            Ok(())
+            data.validate_reference_frame()
         }
-        ResolvedDynamicsData::None => Ok(()),
+        ResolvedDynamicsData::Hamiltonian { .. } => Ok(()),
     }
 }
 
@@ -162,13 +216,16 @@ where
                     body.as_str()
                 )));
             }
-            PerturbationConfig::Drag { body, .. }
+            PerturbationConfig::ZonalHarmonics { body, .. }
+            | PerturbationConfig::Drag { body, .. }
             | PerturbationConfig::SphericalHarmonics { body, .. }
                 if env.rotation_provider(body).is_none() =>
             {
-                return Err(LeibnizError::validation(
-                    "perturbations require a resolved body rotation provider",
-                ));
+                return Err(LeibnizError::validation(format!(
+                    "perturbation for body '{}' requires a resolved \
+                     scenario-to-body-fixed rotation provider",
+                    body.as_str()
+                )));
             }
             PerturbationConfig::Srp { occulting_body, .. }
                 if env.body_provider(occulting_body).is_none() =>
@@ -193,6 +250,13 @@ pub(crate) fn validate_perturbations(
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {
                 validate_addressable_body(env, spec.body_id(), "gravity perturbation body")?;
+                if env.rotation_provider(spec.body_id()).is_none() {
+                    return Err(LeibnizError::validation(format!(
+                        "gravity perturbation body '{}' is missing a resolved \
+                         scenario-to-body-fixed rotation provider",
+                        spec.body_id().as_str()
+                    )));
+                }
             }
             ResolvedPerturbationSpec::Drag(spec) => {
                 validate_addressable_body(env, spec.body_id(), "drag perturbation body")?;
@@ -205,7 +269,8 @@ pub(crate) fn validate_perturbations(
             }
             ResolvedPerturbationSpec::Srp(spec) => {
                 validate_addressable_body(env, spec.body_id(), "srp occulting body")?;
-                let sun = BodyId::new("sun").expect("static body ids should always be valid");
+                let sun =
+                    BodyRegistryKey::new("sun").expect("static body ids should always be valid");
                 validate_addressable_body(env, &sun, "srp sun body")?;
             }
         }
@@ -224,9 +289,14 @@ mod tests {
             srp::EclipseModel,
         },
         environment::bodies::{BodyRegistry, CelestialBody},
-        mission::scenario::BodyId,
-        runtime::units::{AreaM2, BodyRadiusKm},
+        mission::scenario::BodyRegistryKey,
+        runtime::units::{AreaM2, BodyRadiusKm, Cr3bpMassRatio, GravitationalParameterKm3S2},
     };
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
 
     fn earth_body() -> CelestialBody {
         BodyRegistry::default_solar_system()
@@ -249,7 +319,7 @@ mod tests {
     }
 
     impl ProviderQuery for MockProviderEnv {
-        fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+        fn body_provider(&self, id: &BodyRegistryKey) -> Option<&Arc<EphemerisProvider>> {
             if id.as_str() == "earth" {
                 Some(&self.earth)
             } else {
@@ -257,19 +327,7 @@ mod tests {
             }
         }
 
-        fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
-            if name.eq_ignore_ascii_case("earth") {
-                Some(&self.earth)
-            } else {
-                None
-            }
-        }
-
-        fn rotation_provider(&self, _id: &BodyId) -> Option<&Arc<RotationProvider>> {
-            None
-        }
-
-        fn rotation_provider_by_name(&self, _name: &str) -> Option<&Arc<RotationProvider>> {
+        fn rotation_provider(&self, _id: &BodyRegistryKey) -> Option<&Arc<RotationProvider>> {
             None
         }
 
@@ -280,15 +338,11 @@ mod tests {
         fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
             Some(&self.earth)
         }
-
-        fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
-            None
-        }
     }
 
     fn srp_config() -> PerturbationConfig {
         PerturbationConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id"),
             cr: 1.2,
             area_m2: AreaM2::new(12.0),
             occulting_body_radius_km: BodyRadiusKm::new(6378.137),
@@ -302,8 +356,8 @@ mod tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id")),
-            vec![BodyId::new("earth").expect("body id")],
+            Some(BodyRegistryKey::new("earth").expect("body id")),
+            vec![BodyRegistryKey::new("earth").expect("body id")],
             vec![],
         )
         .expect("test scenario")
@@ -314,7 +368,9 @@ mod tests {
     fn validate_body_order_accepts_resolved_body_order() {
         let scenario = two_body_scenario();
         let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(398600.4418),
+            },
             Some(earth_body()),
             vec![],
             None,
@@ -331,17 +387,19 @@ mod tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id")),
+            Some(BodyRegistryKey::new("earth").expect("body id")),
             vec![
-                BodyId::new("earth").expect("body id"),
-                BodyId::new("moon").expect("body id"),
+                BodyRegistryKey::new("earth").expect("body id"),
+                BodyRegistryKey::new("moon").expect("body id"),
             ],
             vec![],
         )
         .expect("test scenario")
         .into_inner();
         let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(398600.4418),
+            },
             Some(earth_body()),
             vec![],
             None,
@@ -355,10 +413,12 @@ mod tests {
 
     #[test]
     fn validate_requirements_rejects_missing_rotation_provider() {
-        let earth = BodyId::new("earth").expect("body id");
+        let earth = BodyRegistryKey::new("earth").expect("body id");
         let requirements = EnvironmentResolutionRequirements::default().with_rotation_body(&earth);
         let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(398600.4418),
+            },
             Some(earth_body()),
             vec![],
             None,
@@ -375,33 +435,31 @@ mod tests {
     }
 
     #[test]
-    fn validate_dynamics_rejects_invalid_cr3bp_mass_ratio() {
-        let scenario = two_body_scenario();
-        let dynamics = ResolvedDynamicsData::Cr3bp {
-            mass_ratio: -0.1,
-            scaling: None,
-        };
-        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    fn resolved_dynamics_cannot_represent_invalid_cr3bp_mass_ratio() {
+        assert!(Cr3bpMassRatio::new(-0.1).is_err());
     }
 
     #[test]
     fn validate_dynamics_accepts_valid_two_body() {
         let scenario = two_body_scenario();
-        let dynamics = ResolvedDynamicsData::TwoBody { mu: 398600.4418 };
+        let dynamics = ResolvedDynamicsData::TwoBody {
+            mu: grav(398600.4418),
+        };
         assert!(validate_dynamics(&dynamics, &scenario).is_ok());
     }
 
     #[test]
-    fn validate_dynamics_rejects_zero_mu() {
-        let scenario = two_body_scenario();
-        let dynamics = ResolvedDynamicsData::TwoBody { mu: 0.0 };
-        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    fn resolved_dynamics_cannot_represent_zero_gravitational_parameter() {
+        assert!(GravitationalParameterKm3S2::new(0.0).is_err());
     }
 
     #[test]
-    fn validate_dynamics_passes_none_variant() {
+    fn validate_dynamics_accepts_valid_hamiltonian() {
         let scenario = two_body_scenario();
-        let dynamics = ResolvedDynamicsData::None;
+        let dynamics = ResolvedDynamicsData::Hamiltonian {
+            jac_h: Vec::new(),
+            clmo: Vec::new(),
+        };
         assert!(validate_dynamics(&dynamics, &scenario).is_ok());
     }
 
@@ -409,7 +467,9 @@ mod tests {
     fn validate_perturbations_accepts_empty_list() {
         let perturbations: &[ResolvedPerturbationSpec] = &[];
         let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(398600.4418),
+            },
             None,
             vec![],
             None,
@@ -445,16 +505,18 @@ mod tests {
     fn validate_dynamics_rejects_nbody_zero_central_mu() {
         let scenario = two_body_scenario();
         let dynamics = ResolvedDynamicsData::NBody(crate::dynamics::dynamics::NBodyEphemerisData {
+            reference_frame: crate::environment::frames::Frame::body_j2000("earth"),
             central_mu: 0.0,
             third_body_mus: vec![],
             third_body_positions_flat: [].into_iter().collect(),
             sample_times_rel: [0.0, 60.0].into_iter().collect(),
             n_third_bodies: 0,
             all_positions_flat: vec![],
+            all_velocities_flat: vec![],
             all_n_bodies: 1,
             body_ids: vec!["earth".into()],
             body_radii: vec![6378.137],
-            soi_radii: vec![],
+            soi_radii: vec![Some(924645.0)],
             sun_body_index: None,
             central_body_index: Some(0),
         });
@@ -465,16 +527,18 @@ mod tests {
     fn validate_dynamics_accepts_valid_nbody() {
         let scenario = two_body_scenario();
         let dynamics = ResolvedDynamicsData::NBody(crate::dynamics::dynamics::NBodyEphemerisData {
+            reference_frame: crate::environment::frames::Frame::body_j2000("earth"),
             central_mu: 398600.4418,
             third_body_mus: vec![4902.800066],
             third_body_positions_flat: vec![0.0; 6].into_iter().collect(),
             sample_times_rel: [0.0, 60.0].into_iter().collect(),
             n_third_bodies: 1,
             all_positions_flat: vec![0.0; 12],
+            all_velocities_flat: vec![0.0; 12],
             all_n_bodies: 2,
             body_ids: vec!["earth".into(), "moon".into()],
             body_radii: vec![6378.137, 1737.4],
-            soi_radii: vec![],
+            soi_radii: vec![Some(924645.0), Some(66100.0)],
             sun_body_index: None,
             central_body_index: Some(0),
         });
@@ -482,13 +546,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_dynamics_rejects_cr3bp_mass_ratio_one() {
-        let scenario = two_body_scenario();
-        let dynamics = ResolvedDynamicsData::Cr3bp {
-            mass_ratio: 1.0,
-            scaling: None,
-        };
-        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    fn resolved_dynamics_cannot_represent_cr3bp_mass_ratio_one() {
+        assert!(Cr3bpMassRatio::new(1.0).is_err());
     }
 
     #[test]
@@ -496,7 +555,9 @@ mod tests {
         let scenario = two_body_scenario();
         let requirements = EnvironmentResolutionRequirements::default();
         let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(398600.4418),
+            },
             Some(earth_body()),
             vec![],
             None,

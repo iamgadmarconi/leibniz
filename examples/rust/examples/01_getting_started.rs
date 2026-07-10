@@ -10,20 +10,18 @@
 
 use std::f64::consts::PI;
 
-use leibniz_examples::{NullSpice, default_bodies};
+use leibniz_examples::{NullSpice, default_bodies, run_single_spacecraft};
 use native_core::{
     dynamics::{
         integrators::{IntegratorConfig, IntegratorMethod},
-        propagation::{
-            DiagnosticsOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
-            PropagationService,
-        },
+        propagation::{DiagnosticsOptions, NativeEventConfig, PropagationOptions},
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::context::Context,
+    simulation::LaneDynamicsSpec,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,8 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )?;
 
@@ -93,10 +91,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let request = PropagationRequest::new(spacecraft, state, scenario, options)?;
-    let response = PropagationService::propagate(request, ctx)?;
-
-    let traj = &response.trajectory;
+    let run = run_single_spacecraft(
+        "spacecraft",
+        spacecraft,
+        state,
+        scenario,
+        options,
+        LaneDynamicsSpec::scenario(),
+        ctx,
+    )?;
+    let traj = run.trajectory_analysis().trajectory("spacecraft")?;
     println!("Trajectory: {} points, dim={}", traj.n_points(), traj.dim());
 
     // ── 5. Inspect first and last states ───────────────────────────────

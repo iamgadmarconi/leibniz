@@ -6,4 +6,5 @@ pub mod frames;
 pub mod gravity;
 pub mod magnetics;
 pub mod rf;
+pub(crate) mod source_snapshot;
 pub mod spice;

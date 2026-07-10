@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
 use native_core::{
-    analysis::access::{
-        self, AccessConstraint, AccessEndpointSpec, AccessService, ElevationConstraint,
-        OcclusionConstraint, ScenarioAccessRequest, StateProvider,
+    analysis::{
+        access::{
+            self, AccessConstraint, AccessEndpointSpec, AccessService, ConstraintWork,
+            ElevationConstraint, OcclusionConstraint, ScenarioAccessRequest, StateProvider,
+        },
+        budget::{AnalysisBudget, SampleGrid},
     },
-    environment::frames::Frame,
-    mission::scenario::BodyId,
+    mission::scenario::BodyRegistryKey,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
@@ -30,7 +32,10 @@ use crate::{
 /// Compute access windows between an observer and a target.
 #[pyfunction]
 #[pyo3(signature = (observer, target, constraints, time_span, ctx, *, sample_step_s=30.0, config=None))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn compute_access_windows(
     py: Python<'_>,
     observer: &PyStateProvider,
@@ -44,12 +49,32 @@ fn compute_access_windows(
     if constraints.is_empty() {
         return Err(PyValueError::new_err("at least one constraint is required"));
     }
+    let budget = AnalysisBudget::default();
+    let sample_grid =
+        SampleGrid::with_budget(time_span, sample_step_s, budget).map_err(to_py_err)?;
+    let constraint_work = ConstraintWork::sum(
+        constraints
+            .iter()
+            .map(|constraint| constraint.inner.as_ref() as &dyn AccessConstraint),
+    )
+    .map_err(to_py_err)?;
+    budget
+        .checked_total_work(&[
+            ("samples", sample_grid.sample_count()),
+            (
+                "constraint leaf evaluations",
+                constraint_work.leaf_evaluations(),
+            ),
+        ])
+        .map_err(to_py_err)?;
 
     let obs = Arc::clone(&observer.inner);
     let tgt = Arc::clone(&target.inner);
     let constraint_arcs: Vec<Arc<dyn AccessConstraint>> =
         constraints.iter().map(|c| Arc::clone(&c.inner)).collect();
-    let cfg = config.map(|c| c.inner).unwrap_or_default();
+    let cfg = config
+        .map(|c| c.inner.as_config().clone())
+        .unwrap_or_default();
     let ctx = ctx.get();
 
     let windows = py
@@ -81,7 +106,10 @@ fn compute_access_windows(
 /// a `ValueError`.
 #[pyfunction]
 #[pyo3(signature = (scenario, trajectory, stations, ctx, *, time_span=None, sample_step_s=30.0, config=None))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn compute_scenario_access_windows(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,
@@ -96,11 +124,25 @@ fn compute_scenario_access_windows(
         return Ok(Vec::new());
     }
 
+    let request_time_span = match time_span {
+        Some(span) => span,
+        None => absolute_time_span(&trajectory.inner)?,
+    };
+    let budget = AnalysisBudget::default();
+    let sample_grid =
+        SampleGrid::with_budget(request_time_span, sample_step_s, budget).map_err(to_py_err)?;
+    budget
+        .checked_total_work(&[
+            ("samples", sample_grid.sample_count()),
+            ("stations", stations.len()),
+        ])
+        .map_err(to_py_err)?;
+
     // All stations must reference the same parent body — there is no longer a
     // top-level `reference_body` override to paper over mismatches.
-    let mut unique_bodies: Vec<String> = Vec::new();
+    let mut unique_bodies: Vec<BodyRegistryKey> = Vec::new();
     for station in &stations {
-        let name = station.spec.body_name.clone();
+        let name = station.spec.body_name().clone();
         if !unique_bodies.iter().any(|existing| existing == &name) {
             unique_bodies.push(name);
         }
@@ -114,33 +156,36 @@ fn compute_scenario_access_windows(
 
     let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
-    let request_time_span = match time_span {
-        Some(span) => span,
-        None => absolute_time_span(&trajectory)?,
-    };
-    let config = config.map(|value| value.inner).unwrap_or_default();
+    let config = config
+        .map(|value| value.inner.as_config().clone())
+        .unwrap_or_default();
     let ctx = ctx.get();
 
     let window_sets = py
         .detach(move || {
             let mut results = Vec::with_capacity(stations.len());
             for station in stations {
-                let body = BodyId::new(station.spec.body_name.clone())?;
+                let body = station.spec.body_name().clone();
                 let request = ScenarioAccessRequest {
                     scenario: scenario.clone(),
                     observer: AccessEndpointSpec::Trajectory(trajectory.clone()),
                     target: AccessEndpointSpec::SurfacePoint {
                         body,
-                        lat_deg: station.spec.lat_rad.to_degrees(),
-                        lon_deg: station.spec.lon_rad.to_degrees(),
-                        alt_km: station.spec.alt_km,
+                        lat_deg: station.spec.lat_rad().to_degrees(),
+                        lon_deg: station.spec.lon_rad().to_degrees(),
+                        alt_km: station.spec.alt_km(),
                     },
                     time_span: request_time_span,
                     sample_step_s,
                     config: config.clone(),
                 };
-                let elevation = ElevationConstraint::new(&station.spec);
-                results.push(AccessService::compute(&request, &[&elevation], ctx)?);
+                let elevation =
+                    ElevationConstraint::new(&station.spec, StateProvider::frame(&trajectory))?;
+                results.push(AccessService::compute(
+                    &request,
+                    &[&elevation],
+                    ctx.clone(),
+                )?);
             }
             Ok::<_, native_core::runtime::errors::LeibnizError>(results)
         })
@@ -165,7 +210,10 @@ fn compute_scenario_access_windows(
 /// The observer is ``trajectory_a``; the target is ``trajectory_b``.
 #[pyfunction]
 #[pyo3(signature = (scenario, trajectory_a, trajectory_b, ctx, *, occluder_bodies=None, time_span=None, sample_step_s=30.0, config=None))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn compute_inter_satellite_access(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,
@@ -177,41 +225,57 @@ fn compute_inter_satellite_access(
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
 ) -> PyResult<Vec<PyAccessWindow>> {
+    let request_time_span = match time_span {
+        Some(span) => span,
+        None => absolute_time_span(&trajectory_a.inner)?,
+    };
+    let budget = AnalysisBudget::default();
+    let sample_grid =
+        SampleGrid::with_budget(request_time_span, sample_step_s, budget).map_err(to_py_err)?;
+    let selected_occluder_count = occluder_bodies
+        .as_ref()
+        .map_or(scenario.body_names.len(), Vec::len);
+    let constraint_work = ConstraintWork::for_selected_occluders(selected_occluder_count);
+    budget
+        .checked_total_work(&[
+            ("samples", sample_grid.sample_count()),
+            (
+                "selected occluder evaluations",
+                constraint_work.leaf_evaluations(),
+            ),
+        ])
+        .map_err(to_py_err)?;
+
     let scenario = scenario.clone_ref().to_core()?;
     let trajectory_a_core = trajectory_a.inner.clone();
     let trajectory_b_core = trajectory_b.inner.clone();
 
     // Default occluders: every body in the scenario.
-    let occluder_body_ids: Vec<BodyId> = match occluder_bodies {
+    let occluder_body_ids: Vec<BodyRegistryKey> = match occluder_bodies {
         Some(names) => names
             .into_iter()
-            .map(|name| BodyId::new(name).map_err(|err| PyValueError::new_err(err.to_string())))
+            .map(|name| {
+                BodyRegistryKey::new(name).map_err(|err| PyValueError::new_err(err.to_string()))
+            })
             .collect::<PyResult<Vec<_>>>()?,
         None => scenario.body_ids().to_vec(),
     };
 
     // Time span: default to the observer trajectory's absolute time bounds.
-    let request_time_span = match time_span {
-        Some(span) => span,
-        None => absolute_time_span(&trajectory_a_core)?,
-    };
-
     // Build OcclusionConstraint. An empty list yields a trivially-satisfied
-    // constraint (g = -INFINITY) — this still satisfies the "at least one
+    // constraint (g = a finite always-satisfied sentinel) — this still satisfies the "at least one
     // constraint" requirement of compute_access while imposing no occlusion.
-    // Source frame defaults to the scenario's central body in J2000 (the common
-    // LEO/GEO convention where states are body-centered J2000). If there is no
-    // central body, fall back to earth.
-    let source_body = scenario
-        .central_body()
-        .map(|body| body.as_str().to_string())
-        .unwrap_or_else(|| "earth".to_string());
-    let occlusion_constraint = OcclusionConstraint::new(&occluder_body_ids)
-        .map_err(|err| PyValueError::new_err(err.to_string()))?
-        .with_source_frame(Frame::body_j2000(&source_body));
-
-    let config = config.map(|value| value.inner).unwrap_or_default();
+    // The observer provider is the canonical access coordinate system; derive
+    // the occlusion source from that exact provider contract, never from a
+    // guessed scenario body.
+    let source_frame = StateProvider::frame(&trajectory_a_core);
+    let config = config
+        .map(|value| value.inner.as_config().clone())
+        .unwrap_or_default();
     let ctx = ctx.get();
+    let occlusion_constraint =
+        OcclusionConstraint::new_in(&occluder_body_ids, source_frame, 0.0, &ctx)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
     let windows = py
         .detach(move || {
@@ -238,7 +302,10 @@ fn compute_inter_satellite_access(
 /// is applied automatically; pass additional constraints via ``constraints``.
 #[pyfunction]
 #[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, ctx, *, grid=None, constraints=None, sample_step_s=30.0))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn compute_coverage_grid(
     py: Python<'_>,
     providers: Vec<PyRef<'_, PyStateProvider>>,
@@ -261,6 +328,34 @@ fn compute_coverage_grid(
     if providers.is_empty() {
         return Err(PyValueError::new_err("at least one asset is required"));
     }
+    let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
+    let budget = AnalysisBudget::default();
+    let dimensions = grid_spec
+        .dimensions_with_budget(budget)
+        .map_err(to_py_err)?;
+    let sample_grid =
+        SampleGrid::with_budget(time_span, sample_step_s, budget).map_err(to_py_err)?;
+    let supplied_work = ConstraintWork::sum(
+        constraints
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|constraint| constraint.inner.as_ref() as &dyn AccessConstraint),
+    )
+    .map_err(to_py_err)?;
+    let constraint_work =
+        ConstraintWork::for_coverage(sensors.iter().map(|sensor| &sensor.spec), supplied_work)
+            .map_err(to_py_err)?;
+    budget
+        .checked_total_work(&[
+            ("samples", sample_grid.sample_count()),
+            ("cells", dimensions.n_cells()),
+            (
+                "constraint leaf evaluations per cell",
+                constraint_work.leaf_evaluations(),
+            ),
+        ])
+        .map_err(to_py_err)?;
 
     let assets: Vec<(Box<dyn StateProvider>, _)> = providers
         .iter()
@@ -277,8 +372,8 @@ fn compute_coverage_grid(
         .map(|c| -> Box<dyn AccessConstraint> { Box::new(ArcConstraint(Arc::clone(&c.inner))) })
         .collect();
 
-    let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
-    let body_name = body_name.to_owned();
+    let body_name = BodyRegistryKey::new(body_name)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let ctx = ctx.get();
 
     let result = py
@@ -305,4 +400,90 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_inter_satellite_access, m)?)?;
     m.add_function(wrap_pyfunction!(compute_coverage_grid, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    fn function_body<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        let start = source.find(start).expect("function start must exist");
+        let end = source[start..]
+            .find(end)
+            .map(|offset| start + offset)
+            .expect("function delimiter must exist");
+        &source[start..end]
+    }
+
+    #[test]
+    fn access_binding_budgets_recursive_constraint_work_before_arc_clones() {
+        let source = include_str!("access.rs");
+        let body = function_body(
+            source,
+            "fn compute_access_windows(",
+            "fn compute_scenario_access_windows(",
+        );
+        let recursive_work = body
+            .find("ConstraintWork::sum")
+            .expect("access binding must inspect recursive constraint work");
+        let budget = body
+            .find(".checked_total_work")
+            .expect("access binding must enforce aggregate work");
+        let provider_clone = body
+            .find("Arc::clone(&observer.inner)")
+            .expect("observer provider clone must remain visible");
+        let constraint_clone = body
+            .find("Arc::clone(&c.inner)")
+            .expect("constraint clone must remain visible");
+
+        assert!(recursive_work < budget);
+        assert!(budget < provider_clone && budget < constraint_clone);
+    }
+
+    #[test]
+    fn inter_satellite_binding_budgets_every_occluder_before_transport_clones() {
+        let source = include_str!("access.rs");
+        let body = function_body(
+            source,
+            "fn compute_inter_satellite_access(",
+            "fn compute_coverage_grid(",
+        );
+        let selected_work = body
+            .find("ConstraintWork::for_selected_occluders")
+            .expect("inter-satellite binding must count selected occluders");
+        let budget = body
+            .find(".checked_total_work")
+            .expect("inter-satellite binding must enforce aggregate work");
+        let scenario_clone = body
+            .find("scenario.clone_ref().to_core()")
+            .expect("scenario transport clone must remain visible");
+        let trajectory_clone = body
+            .find("trajectory_a.inner.clone()")
+            .expect("trajectory clone must remain visible");
+
+        assert!(selected_work < budget);
+        assert!(budget < scenario_clone && budget < trajectory_clone);
+    }
+
+    #[test]
+    fn coverage_binding_budgets_sensor_and_supplied_leaves_before_provider_work() {
+        let source = include_str!("access.rs");
+        let body = function_body(source, "fn compute_coverage_grid(", "pub fn register(");
+        let supplied_work = body
+            .find("ConstraintWork::sum")
+            .expect("coverage binding must inspect supplied constraints recursively");
+        let coverage_work = body
+            .find("ConstraintWork::for_coverage")
+            .expect("coverage binding must include validated sensor constraints");
+        let budget = body
+            .find(".checked_total_work")
+            .expect("coverage binding must enforce aggregate work");
+        let provider_work = body
+            .find("let assets:")
+            .expect("provider construction must remain visible");
+        let constraint_clones = body
+            .find("let constraint_boxes:")
+            .expect("constraint cloning must remain visible");
+
+        assert!(supplied_work < coverage_work && coverage_work < budget);
+        assert!(budget < provider_work && budget < constraint_clones);
+    }
 }

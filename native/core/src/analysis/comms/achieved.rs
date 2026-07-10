@@ -1,7 +1,7 @@
 //! Achieved-vs-geometric contact report (C9): pair the attitude-driven
 //! (achieved) contact windows against the ideal-pointing (geometric)
 //! windows and quantify the pointing-induced loss. This is pure interval
-//! algebra over [`AccessWindow`]s — analysis never imports from the comms
+//! algebra over [`AccessPass`] values — analysis never imports from the comms
 //! domain (layering: comms depends on analysis, never the reverse).
 //!
 //! FROZEN conventions: time is TDB `et` seconds past J2000; achieved
@@ -16,7 +16,10 @@
 //! achieved total over a zero geometric total unreachable through
 //! [`achieved_vs_geometric`], but the rule is frozen for robustness).
 
-use crate::analysis::access::AccessWindow;
+use crate::analysis::{
+    access::AccessPass,
+    interval::{EphemerisInterval, coalesce_intervals},
+};
 
 /// Classification of one geometric contact window against its achieved
 /// counterparts.
@@ -35,13 +38,11 @@ pub enum PairStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContactWindowPair {
     /// The ideal-pointing (geometric) window.
-    pub geometric: AccessWindow,
-    /// Achieved windows overlapping the geometric window, in time order,
-    /// CLIPPED to it. Clipped fragments keep the achieved parent's tca
-    /// fields (the documented stale-tca precedent — not meaningful for
-    /// the clipped interval) with `duration_s` recomputed and
-    /// `max_elevation_rad` / `observer_id` / `target_id` cleared.
-    pub achieved: Vec<AccessWindow>,
+    pub geometric: AccessPass,
+    /// Achieved passes overlapping the geometric pass, in time order,
+    /// CLIPPED to it. Clipping invalidates characterization and labels, so
+    /// every fragment is represented as an interval-only pass.
+    pub achieved: Vec<AccessPass>,
     /// Total achieved duration inside the geometric window, seconds.
     pub achieved_duration_s: f64,
     /// Geometric duration NOT covered by achieved windows, seconds.
@@ -59,7 +60,7 @@ pub struct AchievedContactReport {
     /// achieved contact entirely outside the geometric envelope, possible
     /// with side-lobed `Tabulated` patterns whose off-axis lobes close a
     /// link the ideal-pointing search never opens.
-    pub unmatched_achieved: Vec<AccessWindow>,
+    pub unmatched_achieved: Vec<AccessPass>,
     /// Intervals `(start_et_s, end_et_s)` of geometric contact lost to
     /// pointing, in time order — the set difference geometric minus
     /// achieved, length strictly greater than the edge tolerance only
@@ -79,38 +80,14 @@ pub struct AchievedContactReport {
     pub efficiency: f64,
 }
 
-/// Sort a window list by `start_epoch_et` via `f64::total_cmp`, then
-/// coalesce OVERLAPPING windows within the one list into their union
-/// (defensive: `ContactService` output is already sorted and disjoint,
-/// but callers may hand-build lists — an input list represents the SET
-/// of accessible instants, so an overlap within it must not be counted
-/// twice). Touching endpoints stay separate. A coalesced window keeps
-/// the FIRST (earliest-start) parent's tca fields (the documented
-/// stale-tca precedent) with its `duration_s` recomputed; disjoint
-/// inputs pass through bit-identically.
-///
-/// DELIBERATE DUPLICATION: this mirrors the semantics of the private
-/// `sorted_disjoint_by_start` in `comms/intervals.rs` — re-implemented
-/// here because the layering rule is binding (analysis never imports
-/// from the comms domain; comms depends on analysis, never the reverse).
-fn sorted_disjoint_by_start(windows: &[AccessWindow]) -> Vec<AccessWindow> {
-    let mut sorted = windows.to_vec();
-    sorted.sort_by(|x, y| x.start_epoch_et.total_cmp(&y.start_epoch_et));
-    let mut out: Vec<AccessWindow> = Vec::with_capacity(sorted.len());
-    for window in sorted {
-        match out.last_mut() {
-            // Strict overlap with the previous window: extend its end
-            // (a contained window extends nothing) — union semantics.
-            Some(last) if window.start_epoch_et < last.end_epoch_et => {
-                if window.end_epoch_et > last.end_epoch_et {
-                    last.end_epoch_et = window.end_epoch_et;
-                    last.duration_s = last.end_epoch_et - last.start_epoch_et;
-                }
-            }
-            _ => out.push(window),
-        }
-    }
-    out
+/// Coalesce one pass set through neutral interval algebra. Characterization
+/// is cleared because a merged interval has no valid inherited TCA/range.
+fn coalesced_interval_passes(passes: &[AccessPass]) -> Vec<AccessPass> {
+    let intervals = passes.iter().map(AccessPass::interval).collect::<Vec<_>>();
+    coalesce_intervals(&intervals)
+        .into_iter()
+        .map(AccessPass::interval_only)
+        .collect()
 }
 
 /// The FROZEN efficiency rule (see the module doc): the plain ratio, with
@@ -136,8 +113,7 @@ fn efficiency_of(geometric_total_s: f64, achieved_total_s: f64) -> f64 {
 /// Pure function, never panics (fail-soft): both inputs are defensively
 /// sorted and coalesced first; a non-finite or negative `edge_tol_s` is
 /// clamped to `0.0`. Durations are exact interval arithmetic
-/// (`end - start`) throughout, never trusting the input `duration_s`
-/// fields. Per geometric window: the achieved overlaps are clipped to it
+/// (`end - start`) throughout. Per geometric pass: the achieved overlaps are clipped to it
 /// (strictly positive length only, a two-pointer sweep over the sorted
 /// disjoint lists), `achieved_duration_s` sums the clipped lengths,
 /// `lost_duration_s = max(0, geometric length - achieved_duration_s)`,
@@ -153,10 +129,10 @@ fn efficiency_of(geometric_total_s: f64, achieved_total_s: f64) -> f64 {
 /// sum (jitter included), so a window whose many sub-tolerance fragments
 /// sum past the tolerance can be `Degraded` while listing only its
 /// above-tolerance fragments. Time is TDB `et` seconds past J2000 (the
-/// [`AccessWindow`] convention).
+/// [`AccessPass`] convention).
 pub fn achieved_vs_geometric(
-    geometric: &[AccessWindow],
-    achieved: &[AccessWindow],
+    geometric: &[AccessPass],
+    achieved: &[AccessPass],
     edge_tol_s: f64,
 ) -> AchievedContactReport {
     // Fail-soft tolerance clamp: negative/non-finite means "exact".
@@ -165,8 +141,8 @@ pub fn achieved_vs_geometric(
     } else {
         0.0
     };
-    let geometric = sorted_disjoint_by_start(geometric);
-    let achieved = sorted_disjoint_by_start(achieved);
+    let geometric = coalesced_interval_passes(geometric);
+    let achieved = coalesced_interval_passes(achieved);
 
     let mut pairs = Vec::with_capacity(geometric.len());
     let mut lost_intervals: Vec<(f64, f64)> = Vec::new();
@@ -179,24 +155,24 @@ pub fn achieved_vs_geometric(
     // overlap it or any later one.
     let mut first_candidate = 0usize;
     for g in &geometric {
-        let g_len_s = g.end_epoch_et - g.start_epoch_et;
+        let g_len_s = g.duration_s();
         geometric_total_s += g_len_s;
 
         while first_candidate < achieved.len()
-            && achieved[first_candidate].end_epoch_et <= g.start_epoch_et
+            && achieved[first_candidate].end_epoch_et() <= g.start_epoch_et()
         {
             first_candidate += 1;
         }
 
-        let mut fragments: Vec<AccessWindow> = Vec::new();
+        let mut fragments: Vec<AccessPass> = Vec::new();
         let mut achieved_duration_s = 0.0;
         // Subtraction cursor for the lost fragments of this window.
-        let mut cursor = g.start_epoch_et;
+        let mut cursor = g.start_epoch_et();
         let mut j = first_candidate;
-        while j < achieved.len() && achieved[j].start_epoch_et < g.end_epoch_et {
+        while j < achieved.len() && achieved[j].start_epoch_et() < g.end_epoch_et() {
             let a = &achieved[j];
-            let start = a.start_epoch_et.max(g.start_epoch_et);
-            let end = a.end_epoch_et.min(g.end_epoch_et);
+            let start = a.start_epoch_et().max(g.start_epoch_et());
+            let end = a.end_epoch_et().min(g.end_epoch_et());
             // Strictly positive clipped length only (touching endpoints
             // and zero-length geometric windows produce nothing).
             if end - start > 0.0 {
@@ -209,21 +185,15 @@ pub fn achieved_vs_geometric(
                     lost_intervals.push((cursor, start));
                 }
                 cursor = cursor.max(end);
-                fragments.push(AccessWindow {
-                    start_epoch_et: start,
-                    end_epoch_et: end,
-                    duration_s: end - start,
-                    tca_epoch_et: a.tca_epoch_et,
-                    tca_range_km: a.tca_range_km,
-                    max_elevation_rad: None,
-                    observer_id: None,
-                    target_id: None,
-                });
+                fragments.push(AccessPass::interval_only(
+                    EphemerisInterval::new(start, end)
+                        .expect("positive clipped overlap must form an interval"),
+                ));
             }
             j += 1;
         }
-        if g.end_epoch_et - cursor > edge_tol_s {
-            lost_intervals.push((cursor, g.end_epoch_et));
+        if g.end_epoch_et() - cursor > edge_tol_s {
+            lost_intervals.push((cursor, g.end_epoch_et()));
         }
 
         achieved_total_s += achieved_duration_s;
@@ -244,7 +214,7 @@ pub fn achieved_vs_geometric(
         });
     }
 
-    let unmatched_achieved: Vec<AccessWindow> = achieved
+    let unmatched_achieved: Vec<AccessPass> = achieved
         .iter()
         .zip(&matched)
         .filter(|&(_, &was_matched)| !was_matched)
@@ -266,23 +236,25 @@ pub fn achieved_vs_geometric(
 mod tests {
     use super::*;
 
-    fn window(start: f64, end: f64) -> AccessWindow {
-        AccessWindow {
-            start_epoch_et: start,
-            end_epoch_et: end,
-            duration_s: end - start,
-            tca_epoch_et: 0.5 * (start + end),
-            tca_range_km: 1000.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        }
+    fn window(start: f64, end: f64) -> AccessPass {
+        AccessPass::new(
+            crate::analysis::interval::EphemerisInterval::new(start, end).unwrap(),
+            Some(
+                crate::analysis::access::AccessCharacterization::new(
+                    0.5 * (start + end),
+                    1000.0,
+                    None,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
     }
 
-    fn edges(windows: &[AccessWindow]) -> Vec<(f64, f64)> {
+    fn edges(windows: &[AccessPass]) -> Vec<(f64, f64)> {
         windows
             .iter()
-            .map(|w| (w.start_epoch_et, w.end_epoch_et))
+            .map(|w| (w.start_epoch_et(), w.end_epoch_et()))
             .collect()
     }
 
@@ -312,20 +284,20 @@ mod tests {
         // only 100 s).
         let p0 = &report.pairs[0];
         assert_eq!(
-            (p0.geometric.start_epoch_et, p0.geometric.end_epoch_et),
+            (p0.geometric.start_epoch_et(), p0.geometric.end_epoch_et()),
             (0.0, 100.0)
         );
         assert_eq!(edges(&p0.achieved), vec![(0.0, 100.0)]);
-        assert_eq!(p0.achieved[0].duration_s, 100.0);
+        assert_eq!(p0.achieved[0].duration_s(), 100.0);
         assert_eq!(p0.achieved_duration_s, 100.0);
         assert_eq!(p0.lost_duration_s, 0.0);
         assert_eq!(p0.status, PairStatus::Achieved);
-        // Clipped fragments keep the achieved parent's tca fields (the
-        // documented stale-tca precedent) and clear the labels.
-        assert_eq!(p0.achieved[0].tca_epoch_et.to_bits(), 45.0_f64.to_bits());
-        assert_eq!(p0.achieved[0].max_elevation_rad, None);
-        assert_eq!(p0.achieved[0].observer_id, None);
-        assert_eq!(p0.achieved[0].target_id, None);
+        // Clipping invalidates characterization instead of preserving a TCA
+        // that may lie outside the resulting interval.
+        assert_eq!(p0.achieved[0].tca_epoch_et(), None);
+        assert_eq!(p0.achieved[0].max_elevation_rad(), None);
+        assert_eq!(p0.achieved[0].observer_id(), None);
+        assert_eq!(p0.achieved[0].target_id(), None);
 
         // Pair 1: partial overlap.
         let p1 = &report.pairs[1];
@@ -496,16 +468,6 @@ mod tests {
         assert_eq!(report.efficiency.to_bits(), 1.0_f64.to_bits());
         // The achieved windows overlap nothing: all unmatched.
         assert_eq!(edges(&report.unmatched_achieved), vec![(0.0, 60.0)]);
-
-        // 0/0 with a zero-length geometric window (clipped overlaps are
-        // strictly positive only, so nothing is achieved).
-        let degenerate = vec![window(50.0, 50.0)];
-        let report = achieved_vs_geometric(&degenerate, &achieved, 0.0);
-        assert_eq!(report.geometric_total_s, 0.0);
-        assert_eq!(report.achieved_total_s, 0.0);
-        assert_eq!(report.efficiency.to_bits(), 1.0_f64.to_bits());
-        assert_eq!(report.pairs[0].status, PairStatus::Achieved);
-        assert!(report.lost_intervals.is_empty());
 
         // FROZEN x/0 rule on the frozen helper directly (see the doc).
         assert_eq!(efficiency_of(0.0, 3.5), f64::INFINITY);

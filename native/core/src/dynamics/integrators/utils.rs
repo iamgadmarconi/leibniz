@@ -208,7 +208,12 @@ pub fn hermite_refine_in_step(
         alpha_tol,
         128,
     )?
-    .unwrap_or(1.0);
+    .ok_or_else(|| {
+        LeibnizError::integration(format!(
+            "Hermite event refinement failed to converge inside bracket [{t0}, {}]",
+            t0 + h
+        ))
+    })?;
 
     hermite_eval_dense(y0, f0, y1, f1, alpha, h, y_buf);
     Ok(t0 + alpha * h)

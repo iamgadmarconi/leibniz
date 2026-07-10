@@ -10,7 +10,7 @@ use super::{
     profile::{Detumble, QuaternionProfile},
 };
 use crate::{
-    environment::frames::rsw_basis_from_rv,
+    environment::frames::LocalOrbitalBasis,
     math::numerics::{
         math::{cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, scale3, transpose3},
         quaternion::{
@@ -118,7 +118,10 @@ pub struct LvlhHold;
 
 impl LvlhHold {
     /// New LVLH hold.
-    #[allow(clippy::new_without_default)] // Package-owned internals; construction stays explicit.
+    #[allow(
+        clippy::new_without_default,
+        reason = "This package-owned mode keeps construction explicit instead of implying a public default policy."
+    )]
     pub fn new() -> Self {
         Self
     }
@@ -133,10 +136,9 @@ impl AttitudeGuidance for LvlhHold {
         let r = ctx.orbit_r_i_km;
         let v = ctx.orbit_v_i_km_s;
 
-        // Guard degenerate geometry FIRST: `rsw_basis_from_rv` silently
-        // returns identity rows on degenerate input, and guidance must not
-        // silently hold identity attitude (mirrors the ReferenceOrbit
-        // rejection philosophy).
+        // Retain domain-scale guards so the error states the guidance policy;
+        // validated basis construction below independently enforces the frame
+        // invariant.
         if !is_finite_vec3(r) || !is_finite_vec3(v) {
             return Err(LeibnizError::validation(
                 "LVLH guidance requires finite orbit position and velocity",
@@ -156,7 +158,7 @@ impl AttitudeGuidance for LvlhHold {
 
         // Rows of `basis` are [R_hat, S_hat, W_hat] in inertial axes; the
         // columns of C_BI are the desired body axes in inertial axes.
-        let basis = rsw_basis_from_rv(r, v);
+        let basis = LocalOrbitalBasis::rsw(r, v)?.rows();
         let c_bi = transpose3(basis);
         let q_ri = quat_canonicalize(quat_from_dcm(c_bi)?);
 
@@ -297,6 +299,14 @@ pub enum GuidanceModeConfig {
 }
 
 impl GuidanceModeConfig {
+    /// Number of variable-size guidance profile points retained by this mode.
+    pub const fn profile_point_count(&self) -> usize {
+        match self {
+            Self::QuaternionProfile { times_s, .. } => times_s.len(),
+            _ => 0,
+        }
+    }
+
     /// Structural validation of the mode configuration; the M6 variants
     /// delegate to their constructors' validation.
     pub fn validate(&self) -> LeibnizResult<()> {
@@ -522,7 +532,7 @@ mod tests {
             "q_ri must be unit within 1e-12"
         );
 
-        let basis = rsw_basis_from_rv(r_km, v_km_s);
+        let basis = LocalOrbitalBasis::rsw(r_km, v_km_s).unwrap().rows();
         let expected_c_bi = transpose3(basis);
         let actual_c_bi = quat_to_dcm(reference.q_ri);
         for row in 0..3 {

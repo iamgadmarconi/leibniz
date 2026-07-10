@@ -37,11 +37,11 @@ use cmg::CmgRuntime;
 use crate::{
     dynamics::{
         attitude::{commands::ActuatorCommands, torques::BodyAttitudeSnapshot},
-        dynamics::providers::EnvironmentQuery,
+        dynamics::providers::ProviderWorldQuery,
     },
     environment::magnetics::{MagneticFieldConfig, MagneticFieldModel, build_magnetic_field},
     math::numerics::{
-        math::{add3, cross3, is_finite_vec3, scale3, sub3},
+        math::{add3, cross3, scale3, sub3},
         quaternion::quat_rotate_inv,
     },
     mission::{
@@ -194,12 +194,14 @@ impl std::fmt::Debug for ActuatorSuite {
 
 impl ActuatorSuite {
     /// Build the runtime suite from a spec, the TOTAL spacecraft mass
-    /// properties (wheel rotors included), and an optional resolved
-    /// environment (checked against the Earth-only magnetic-field models).
+    /// properties (wheel rotors included), and the resolved provider-world
+    /// facet used to check Earth-only magnetic-field models. Unified
+    /// propagation supplies that facet for magnetic-field actuation; direct
+    /// provider-free construction remains available only as a local fallback.
     pub(crate) fn build(
         spec: &ActuatorSuiteSpec,
         mass_properties: &MassProperties,
-        environment: Option<&dyn EnvironmentQuery>,
+        environment: Option<&dyn ProviderWorldQuery>,
     ) -> LeibnizResult<Self> {
         spec.validate()?;
         let field = match &spec.magnetic_field {
@@ -353,7 +355,7 @@ impl ActuatorSuite {
     /// (gimbal-motion torque `-sum_j h_rj deltadot_j t_j` + internal
     /// momentum `sum_j h_rj s_j`, which contributes even with `commands ==
     /// None`), (3) magnetorquers (field sampled at `snapshot.position_i_km`,
-    /// fail-soft on a non-finite field), (4) RCS (torque about the COM;
+    /// with invalid field geometry propagated as an error), (4) RCS (torque about the COM;
     /// force and mass flow reported — the coupled rigid-body RHS integrates
     /// them into the translational and mass states, attitude-only stays
     /// torque-only).
@@ -453,18 +455,14 @@ impl ActuatorSuite {
                     commands.mtq_dipoles_a_m2[j].clamp(-mtq.max_dipole_a_m2, mtq.max_dipole_a_m2);
                 m_b_a_m2 = add3(m_b_a_m2, scale3(mtq.axis_b, dipole));
             }
-            let b_i_t = field.b_field_i_t(t, snapshot.position_i_km);
-            // Fail-soft (mirrors torques/magnetic.rs): a non-finite field
-            // sample skips the MTQ contribution rather than poisoning dy.
-            if is_finite_vec3(b_i_t) {
-                // Body-to-inertial quaternion, so the inverse rotation maps
-                // the inertial field into body axes.
-                let b_b_t = quat_rotate_inv(snapshot.q_bi, b_i_t);
-                // UNITS NOTE — named no-conversion point (mirrors
-                // torques/magnetic.rs): A*m^2 (dipole) cross tesla (field)
-                // is exactly N*m; there is deliberately NO unit conversion.
-                evaluation.torque_b_nm = add3(evaluation.torque_b_nm, cross3(m_b_a_m2, b_b_t));
-            }
+            let b_i_t = field.b_field_i_t(t, snapshot.position_i_km)?;
+            // Body-to-inertial quaternion, so the inverse rotation maps
+            // the inertial field into body axes.
+            let b_b_t = quat_rotate_inv(snapshot.q_bi, b_i_t);
+            // UNITS NOTE — named no-conversion point (mirrors
+            // torques/magnetic.rs): A*m^2 (dipole) cross tesla (field)
+            // is exactly N*m; there is deliberately NO unit conversion.
+            evaluation.torque_b_nm = add3(evaluation.torque_b_nm, cross3(m_b_a_m2, b_b_t));
         }
 
         // (4) RCS: thruster positions are meters in body axes about the
@@ -616,7 +614,10 @@ mod tests {
 
     fn environment_for(body: &str, mu: f64) -> ResolvedEnvironment {
         ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu },
+            ResolvedDynamicsData::TwoBody {
+                mu: crate::runtime::units::GravitationalParameterKm3S2::new(mu)
+                    .expect("test gravitational parameter should be valid"),
+            },
             Some(celestial(body)),
             Vec::new(),
             None,
@@ -672,7 +673,7 @@ mod tests {
         let err = match ActuatorSuite::build(
             &mtq_and_field,
             &props,
-            Some(&moon_environment as &dyn EnvironmentQuery),
+            Some(&moon_environment as &dyn ProviderWorldQuery),
         ) {
             Ok(_) => panic!("MTQ suite over a moon-centered base must be rejected"),
             Err(err) => err,
@@ -694,7 +695,7 @@ mod tests {
             ActuatorSuite::build(
                 &mtq_and_field,
                 &props,
-                Some(&earth_environment as &dyn EnvironmentQuery),
+                Some(&earth_environment as &dyn ProviderWorldQuery),
             )
             .is_ok(),
             "earth-centered base must accept the MTQ suite",
@@ -792,7 +793,12 @@ mod tests {
         for (dipole, axis) in dipoles.iter().zip(axes) {
             m_b = add3(m_b, scale3(axis, dipole.clamp(-max_dipole, max_dipole)));
         }
-        let b_b_t = quat_rotate_inv(q, field.b_field_i_t(t, r_i_km));
+        let b_b_t = quat_rotate_inv(
+            q,
+            field
+                .b_field_i_t(t, r_i_km)
+                .expect("valid magnetic-field evaluation"),
+        );
         let expected = cross3(m_b, b_b_t);
         assert_eq!(eval.torque_b_nm, expected, "hand cross product must match");
 
@@ -815,6 +821,14 @@ mod tests {
             dot3(tau, b_b_t).abs() <= bound,
             "|tau . B_B| = {:e} > {bound:e}",
             dot3(tau, b_b_t).abs(),
+        );
+
+        let invalid = snapshot([f64::NAN, 0.0, 0.0], q);
+        assert!(
+            suite
+                .evaluate(t, &invalid, Some(&cmd), &[], &[], &mut [], &mut [],)
+                .is_err(),
+            "MTQ evaluation must propagate invalid magnetic-field geometry",
         );
     }
 
@@ -913,7 +927,8 @@ mod tests {
         let props = mass_properties([0.0; 3]);
         let suite = ActuatorSuite::build(&spec, &props, None).expect("suite should build");
         let mut expected = [[0.0; 3]; 3];
-        for (axis, rotor_inertia) in wheel_axes.iter().zip(rotor_inertias) {
+        for (wheel, rotor_inertia) in spec.reaction_wheels.iter().zip(rotor_inertias) {
+            let axis = wheel.spin_axis_b();
             for (row, expected_row) in expected.iter_mut().enumerate() {
                 for (col, entry) in expected_row.iter_mut().enumerate() {
                     *entry += rotor_inertia * axis[row] * axis[col];
@@ -923,7 +938,7 @@ mod tests {
         assert_eq!(
             suite.delta_inertia_b_kg_m2(),
             expected,
-            "delta inertia must be the exact hand-built outer-product sum",
+            "delta inertia must be the exact canonical-axis outer-product sum",
         );
 
         // Command length validation: 2 wheels, no MTQs, 2-thruster RCS.

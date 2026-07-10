@@ -45,11 +45,19 @@ cargo test -p leibniz-config -p leibniz-cli
 
 This includes a round-trip integration test
 (`native/config/tests/roundtrip_examples.rs`) that asserts, for **every**
-operation the catalog marks `implemented = true`, that its `example` envelope
-deserializes into an `OperationEnvelope` and its `spec` passes `validate`. A
-companion test asserts that operations marked `implemented = false` report
-`unsupported` from `validate` rather than silently succeeding, keeping the
-catalog flags honest.
+operation the catalog marks `availability = "available"`, that its `example` envelope
+deserializes into an `OperationEnvelope` and its `spec` passes explicitly
+structural validation. The CLI's `validate` command defaults to executable
+validation: it builds the same runtime, applies the envelope environment, and
+runs deterministic request preparation/compilation without integration,
+solving, or optimization. Each catalog row declares
+`executable_validation = "supported" | "unsupported"`; the supported handler
+is owned by that same row rather than inferred from its operation name.
+Executable validation is currently supported for `simulate` and the
+implemented transfer operations. Use `validate --level structural` for the
+context-free shape/domain check of other operations. A companion test asserts
+that operations marked `availability = "unavailable"` report `unsupported`
+rather than silently succeeding, keeping the catalog flags honest.
 
 ## The operation envelope
 
@@ -66,7 +74,8 @@ Every run — whether via `run` or a domain subcommand — is an
 }
 ```
 
-- `schema_version` — envelope version, currently `"1"`.
+- `schema_version` — strict envelope version; only `"1"` is supported and
+  unknown versions are rejected during parsing.
 - `operation` — one of the names in `leibniz operations`.
 - `spec` — the operation-specific payload; deserialized into that operation's
   mirror DTO only when the operation runs.
@@ -80,6 +89,7 @@ The domain subcommands (`simulate`, `transfer`, `cr3bp`, …) read a bare
 **spec** file and construct the envelope for you with the right `operation`
 name. The `run` subcommand reads a **full envelope**. A top-level
 `environment` key inside a bare spec file is lifted onto the envelope.
+Unknown fields on the top-level envelope and its `output` object are rejected.
 
 ### Custom bodies and extra kernels
 
@@ -134,6 +144,15 @@ Successful results carry `"ok": true` plus the result payload, e.g.:
 Streaming operations (porkchop grids, ground tracks, family continuation, …)
 emit newline-delimited JSON rows when `--format ndjson` is selected.
 
+Continuation JSON and every continuation NDJSON row use the stable termination
+tags `target_reached`, `member_budget_exhausted`, or `corrector_failure`.
+Accepted continuation members use `convergence: "corrector_converged"`; the
+reported correction delta and residual norm are telemetry, not another
+convergence test. A successful `correct` result uses that same convergence
+tag, and `cr3bp-orbit-family` preserves the continuation contract. Its native
+Python result exposes `member_convergence` aligned one-for-one with the returned
+trajectories.
+
 ### Error output
 
 Any failure prints this envelope to stdout and exits with `exit_code`:
@@ -161,9 +180,9 @@ These let an agent explore the surface with no prior knowledge:
 
 | Command | Purpose |
 | --- | --- |
-| `leibniz operations` | Print the full operation catalog (array of `{operation, domain, summary, needs_spice, implemented}`). |
+| `leibniz operations` | Print the full operation catalog (array of `{operation, domain, summary, availability, backend_requirement, output_policy, executable_validation}`). |
 | `leibniz example <operation>` | Print a canonical, runnable envelope for an operation. |
-| `leibniz validate <file\|->` | Run the full lowering/validation chain on an envelope **without** invoking the solver; prints `{"ok":true,"valid":true}` on success. |
+| `leibniz validate <file\|->` | Run the catalog-declared executable preparation chain on an envelope **without** invoking the solver; prints `{"ok":true,"valid":true}` on success. Use `--level structural` when the row declares executable validation unsupported. |
 | `leibniz schema [operation]` | Print the JSON Schema (draft 2020-12) for an operation spec, or the envelope schema if omitted. Requires the `schema` feature. |
 
 A typical agent loop is: `operations` → `example <op>` → edit the spec →
@@ -204,7 +223,7 @@ Available on every subcommand:
 - **Analytic (`NullSpice`, default).** Identity frames and zero ephemeris.
   Sufficient for two-body, CR3BP, Hamiltonian dynamics, and anything needing
   only body physical constants from the registry. Operations that genuinely
-  need real ephemerides/frames (`needs_spice = true`) are rejected with a
+  require real ephemerides/frames (`backend_requirement = "full_spice"`) are rejected with a
   `validation`/`config` error under this backend rather than producing wrong
   results.
 - **Full native SPICE.** Enabled with `--cspice <dll>`. Kernels resolve from
@@ -227,38 +246,38 @@ Mirrors `native/bindings/src/support/py_errors.rs`:
 
 ## Operations implemented in v1
 
-`leibniz operations` is the authoritative source; the `implemented` flag is
-honest (true only when the operation actually runs and produces a result given
-an appropriate backend).
+`leibniz operations` is the authoritative source. `availability` is enforced
+before handlers run; `backend_requirement` distinguishes `analytic_or_full`,
+`full_spice`, and `input_dependent`; `output_policy` is `canonical_only` for v1.
 
-**Implemented (`implemented = true`):**
+**Available (`availability = "available"`):**
 
-| Operation | Domain | Needs SPICE |
+| Operation | Domain | Backend requirement |
 | --- | --- | --- |
-| `simulate` | simulation | no |
-| `transfer-lambert` | transfer | no |
-| `transfer-porkchop` | transfer | yes |
-| `transfer-mga-enumeration` | transfer | no |
-| `transfer-flyby` | transfer | yes |
-| `transfer-tisserand` | transfer | yes |
-| `cr3bp-libration-points` | cr3bp | no |
-| `cr3bp-initial-condition` | cr3bp | no |
-| `cr3bp-orbit-family` | cr3bp | no |
-| `cr3bp-manifold` | cr3bp | no |
-| `cr3bp-center-manifold` | cr3bp | no |
-| `cr3bp-center-manifold-map` | cr3bp | no |
-| `cr3bp-center-manifold-lift` | cr3bp | no |
-| `cr3bp-state-geometry` | cr3bp | no |
-| `cr3bp-heteroclinic` | cr3bp | no |
-| `continuation` | continuation | no |
-| `correct` | correction | no |
-| `access` | access | yes |
-| `coverage-grid` | coverage | yes |
-| `ground-track` | coverage | yes |
-| `plan` | planning | no |
-| `list-recipes` | planning | no |
+| `simulate` | simulation | input-dependent |
+| `transfer-lambert` | transfer | analytic or full |
+| `transfer-porkchop` | transfer | full SPICE |
+| `transfer-mga-enumeration` | transfer | analytic or full |
+| `transfer-flyby` | transfer | full SPICE |
+| `transfer-tisserand` | transfer | full SPICE |
+| `cr3bp-libration-points` | cr3bp | analytic or full |
+| `cr3bp-initial-condition` | cr3bp | analytic or full |
+| `cr3bp-orbit-family` | cr3bp | analytic or full |
+| `cr3bp-manifold` | cr3bp | analytic or full |
+| `cr3bp-center-manifold` | cr3bp | analytic or full |
+| `cr3bp-center-manifold-map` | cr3bp | analytic or full |
+| `cr3bp-center-manifold-lift` | cr3bp | analytic or full |
+| `cr3bp-state-geometry` | cr3bp | analytic or full |
+| `cr3bp-heteroclinic` | cr3bp | analytic or full |
+| `continuation` | continuation | analytic or full |
+| `correct` | correction | analytic or full |
+| `access` | access | full SPICE |
+| `coverage-grid` | coverage | full SPICE |
+| `ground-track` | coverage | full SPICE |
+| `plan` | planning | input-dependent |
+| `list-recipes` | planning | input-dependent |
 
-**Not yet implemented in v1 (`implemented = false`)** — these are enumerable in
+**Unavailable in v1 (`availability = "unavailable"`)** — these are enumerable in
 the catalog and return a structured `unsupported` error from `run`/`validate`:
 
 | Operation | Domain | Reason |

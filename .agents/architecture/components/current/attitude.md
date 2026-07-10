@@ -306,12 +306,12 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
 | `RigidBodyDynamics` | `native/core/src/dynamics/attitude/rigid_body.rs:88` | Decorator over the translational stack: delegates the translational prefix, adds `q̇ = ½ q ⊗ (0, ω)` and the Euler equations; the actuator-free path is the bit-exact M1 EOM `ω̇ = J⁻¹(τ − ω×Jω)`, the M3 actuated path adds internal wheel momentum, the M6 path adds CMG gimbal states and coupled RCS (see the M3/M6 sections) |
 | `RigidBodyDynamics::coupled` / `attitude_only` | `native/core/src/dynamics/attitude/rigid_body.rs:203` / `:265` | Mode constructors; enforce base layout/frame/units and layout/suite wheel- and CMG-count agreement; M3 adds `actuators` and `commands` parameters; M6 `coupled` adds the coupled-RCS-requires-`has_mass` rule |
 | `RigidBodyDynamics::rhs` | `native/core/src/dynamics/attitude/rigid_body.rs:346` | RHS: delegate translational block, quaternion kinematics on raw q, additive torques, Euler equations (M1 path `:382`-`:416`, M3/M6 actuated path `:418`-`:524` incl. the M6 RCS coupling block `:476`-`:501`) |
-| `TorqueDiagnosticsProvider` impl | `native/core/src/dynamics/attitude/rigid_body.rs:545` | Declares/samples `torque.{term_id}.{index}` channels; fail-soft like accel diagnostics |
-| `compose_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:142` | Wraps a composed translational stack in coupled rigid-body dynamics (frozen inside/outside ordering); M2 threads an `Option<&dyn EnvironmentQuery>` through to the torque registry; M3 adds the optional `Arc<dyn ActuatorCommandSource>`; since M6 a thin boxing wrapper over `build_coupled_rigid_body` |
+| `TorqueDiagnosticsProvider` impl | `native/core/src/dynamics/attitude/rigid_body.rs` | Returns fallible owned `torque.{term_id}.{index}` term batches; any state, orbit, environment, or component failure aborts the batch |
+| `compose_rigid_body` | `native/core/src/dynamics/attitude/composition.rs:142` | Wraps a composed translational stack in coupled rigid-body dynamics (frozen inside/outside ordering); M2 threads an `Option<&dyn ProviderWorldQuery>` through to the torque registry; M3 adds the optional `Arc<dyn ActuatorCommandSource>`; since M6 a thin boxing wrapper over `build_coupled_rigid_body` |
 | `build_attitude_only` | `native/core/src/dynamics/attitude/composition.rs:192` | Builds attitude-only dynamics from spec + reference orbit (no translational base); M2 threads the same optional environment; M3 adds the optional command source |
-| `build_torque_models` | `native/core/src/dynamics/attitude/torques/build.rs:32` | Configs + `MassProperties` + `Option<&dyn EnvironmentQuery>` → boxed torque models; duplicates allowed (index-disambiguated channels); environment required only by `Srp` |
+| `build_torque_models` | `native/core/src/dynamics/attitude/torques/build.rs` | Configs + `MassProperties` + the resolved provider-world facet → boxed torque models; duplicates allowed (index-disambiguated channels). Unified execution supplies exact providers for Aero, Magnetic, and Srp; only direct internal fallback construction may omit them |
 | `GravityGradientTorque` | `native/core/src/dynamics/attitude/torques/gravity_gradient.rs:36` | `τ = 3μ/r³ (û_B × J û_B)` evaluated in the unnormalized `3μ/r⁵ (r_B × J r_B)` form (preserves exact cancellation) |
-| `TorqueDiagnosticsProvider` / `collect_torque_diagnostics` | `native/core/src/dynamics/attitude/torques/diagnostics.rs:29` / `:42` | Trajectory-sampled torque diagnostics: deduplicated term ids, even decimation with endpoints, additive duplicate samples |
+| `TorqueDiagnosticsProvider` / `collect_torque_diagnostics` | `native/core/src/dynamics/attitude/torques/diagnostics.rs` | Fallible atomic torque diagnostics with even endpoint-preserving decimation and exact unique declared/emitted term alignment; an explicit propagation request carries the result through the typed Simulation Run diagnostics channel |
 | `DynamicsRequest.rigid_body` / `with_rigid_body` / `validate_rigid_body` | `native/core/src/dynamics/dynamics/request.rs:75` / `:106` / `:121` | Request plumbing: layout must match spec; no maneuver forces; attitude-only forbids perturbations; coupled requires inertial dimensional bases; M3 adds `attitude_commands` (`:84`, `with_attitude_commands` `:113`) requiring a spec with an actuator suite |
 | `prepare_dynamics` (rigid-body arms) | `native/core/src/dynamics/dynamics/service.rs:159`-`:207` | Attitude-only short-circuits to `build_attitude_only`; coupled builds base at `Translational6/Mass7`, composes perturbations inside, wraps rigid body outside; M2 passes `environment.as_deref()` into both composition entry points; M3 forwards `attitude_commands` into both |
 
@@ -365,11 +365,14 @@ alongside the M1 gravity-gradient (`"gravity_gradient"`). The magnetic field
 evaluates through the new `environment/magnetics/` single home and SRP
 shadowing through the new `environment/eclipse/` single home (both documented
 in [environment.md](environment.md)). `build_torque_models` gains a third
-parameter — `Option<&dyn EnvironmentQuery>` — threaded from `prepare_dynamics`
-through `compose_rigid_body` / `build_attitude_only`; it is required only by
-`Srp` configs (sun ephemeris via `PerturbationProviders::from_providers`);
-every other model builds with `None` and a missing environment surfaces as a
-clear validation error at preparation time (no panic).
+parameter — `Option<&dyn ProviderWorldQuery>` — threaded from `prepare_dynamics`
+through `compose_rigid_body` / `build_attitude_only`. In unified execution this
+is the Provider World derived from the complete rigid-body Environment Demand:
+Magnetic consumes central-body metadata, Aero consumes its named body's vector
+and rotation providers, and Srp consumes Sun and occulting-body vectors. Srp
+hard-fails without its providers; the optional Rust parameter exists for
+provider-free specs and explicit direct-construction fallbacks, not to make
+runtime provider demand optional.
 
 ### FROZEN Conventions Touched
 
@@ -395,10 +398,11 @@ clear validation error at preparation time (no panic).
 - **Registry**: the `build_torque_models` match has NO wildcard arm (a new
   `TorqueModelConfig` variant forces a new arm at compile time); duplicate
   configs are allowed; diagnostics channels stay `torque.{term_id}.{index}`.
-- **Fail-soft contract**: torque models never panic and return `[0.0; 3]` on
-  degenerate inputs — non-finite position/velocity/attitude/field,
-  sub-surface altitude, density below `1e-30 kg/m³`, sun distance below 1 km,
-  and shadow fraction below `1e-10` all produce exact zeros.
+- **Aerodynamic evaluation contract**: aero torque consumes the same fallible
+  `AtmosphericRelativeFlow` sample as translational drag. Non-finite state,
+  provider failure, sub-surface altitude, and singular radius are errors;
+  physical vacuum, zero relative flow, and zero CP lever arm remain exact zero
+  torque. Other torque models retain their own documented zero/error policy.
 - **Single homes**: magnetic field in `environment/magnetics/`, eclipse
   geometry in `environment/eclipse/` (shared bit-identically with the SRP
   force perturbation — the plan M2 mandate that force and torque paths use
@@ -427,8 +431,8 @@ clear validation error at preparation time (no panic).
 | Type | Location | Description |
 |------|----------|-------------|
 | `TorqueModelConfig::Magnetic` | `native/core/src/dynamics/attitude/torques/config.rs:21` | `residual_dipole_b_a_m2` (A·m², body axes) + `MagneticFieldConfig` (delegated validation) |
-| `TorqueModelConfig::Aero` | `native/core/src/dynamics/attitude/torques/config.rs:25` | atmosphere-bearing `BodyId` (names the ephemeris/rotation providers shared with the drag force path), `cd`, `area_m2` (m²), `cp_offset_b_m` (m, body axes, from the body-frame origin), `body_radius_km` (km), `omega_rad_s` (rad/s, atmosphere corotation), `AtmosphereConfig` |
-| `TorqueModelConfig::Srp` | `native/core/src/dynamics/attitude/torques/config.rs:38` | occulting `BodyId`, `cr`, `area_m2` (m²), `cp_offset_b_m` (m, from the body-frame origin), occulting-body/sun radii (km, zero disables shadowing), `EclipseModel` |
+| `TorqueModelConfig::Aero` | `native/core/src/dynamics/attitude/torques/config.rs` | atmosphere-bearing `BodyRegistryKey` (names the ephemeris/rotation providers shared with the drag force path), `cd`, `area_m2` (m²), `cp_offset_b_m` (m, body axes, from the body-frame origin), `body_radius_km` (km), `omega_rad_s` (rad/s, atmosphere corotation), `AtmosphereConfig` |
+| `TorqueModelConfig::Srp` | `native/core/src/dynamics/attitude/torques/config.rs` | occulting `BodyRegistryKey`, `cr`, `area_m2` (m²), `cp_offset_b_m` (m, from the body-frame origin), occulting-body/sun radii (km, zero disables shadowing), `EclipseModel` |
 
 ### Public API
 
@@ -440,11 +444,11 @@ clear validation error at preparation time (no panic).
 
 | Item | Location | Description |
 |------|----------|-------------|
-| `build_torque_models` (M2 signature) | `native/core/src/dynamics/attitude/torques/build.rs:32` | `(configs, mass_properties, environment: Option<&dyn EnvironmentQuery>)`; environment required by `Srp` (missing → validation error naming the resolved environment) and, when present, threads the `Aero` body's ephemeris/rotation providers and rejects `Magnetic` on a known non-Earth central body; converts Aero/SRP CP offsets to COM-relative lever arms (`cp_offset_b_m − com_offset_b_m`, named conversion point); NO wildcard match arm |
+| `build_torque_models` (M2 signature) | `native/core/src/dynamics/attitude/torques/build.rs` | `(configs, mass_properties, environment: Option<&dyn ProviderWorldQuery>)`; unified runtime supplies the derived Provider World for `Aero`, `Magnetic`, and `Srp`; `Srp` rejects absence, `Aero` consumes its body's ephemeris/rotation providers, and `Magnetic` rejects a known non-Earth central body; converts Aero/SRP CP offsets to COM-relative lever arms (`cp_offset_b_m − com_offset_b_m`, named conversion point); NO wildcard match arm |
 | `MagneticTorque` | `native/core/src/dynamics/attitude/torques/magnetic.rs:33` | `τ_B = m_res × B_B` with `B_B = quat_rotate_inv(q_bi, B_I)`; field model boxed from `environment/magnetics`; final finite guard fail-softs a non-finite quaternion to zeros |
-| `AeroTorque` | `native/core/src/dynamics/attitude/torques/aero.rs:57` | `τ_B = lever × C_BIᵀ F_I` (lever arm about the COM) with the cannonball drag force on the corotating relative wind (`v − ω × r_rel`); carries the drag path's optional ephemeris (position re-centering) and rotation (body-fixed lat/lon) providers, with the same provider-free fallbacks as drag |
+| `AeroTorque` | `native/core/src/dynamics/attitude/torques/aero.rs` | `τ_B = lever × C_BIᵀ F_I` (lever arm about the COM) with the cannonball drag force on the corotating relative wind (`v − ω × r_rel`); unified execution supplies the same named-body ephemeris and rotation providers as drag, while direct local construction retains the same explicit provider-free fallback as drag |
 | `SrpTorque` | `native/core/src/dynamics/attitude/torques/srp.rs:46` | `τ_B = lever × C_BIᵀ F_I` (lever arm about the COM), anti-sunward inverse-square cannonball force scaled by the shared `environment/eclipse` shadow fraction; sun (and optional occulting-body) positions from prepare-time `EphemerisProvider`s |
-| `compose_rigid_body` / `build_attitude_only` (environment threading) | `native/core/src/dynamics/attitude/composition.rs:142` / `:192` | Third parameter `Option<&dyn EnvironmentQuery>` forwarded to `build_torque_models` |
+| `compose_rigid_body` / `build_attitude_only` (environment threading) | `native/core/src/dynamics/attitude/composition.rs:142` / `:192` | Third parameter `Option<&dyn ProviderWorldQuery>` forwarded to `build_torque_models` |
 | `prepare_dynamics` (environment threading) | `native/core/src/dynamics/dynamics/service.rs:159`-`:207` | Passes `environment.as_deref()` into both composition entry points (attitude-only and coupled arms) |
 
 ### Validation Rules (M2 additions)
@@ -471,9 +475,10 @@ clear validation error at preparation time (no panic).
 - `Magnetic` build rejects a known non-Earth propagation central body: the
   in-tree field models are Earth-hardcoded, so `build_torque_models` errors
   when the resolved environment's `central_body_id()` differs from `earth`
-  (`native/core/src/dynamics/attitude/torques/build.rs:56`); environment-free
-  builds cannot check and stay permissive (documented frame note in
-  `magnetic.rs`)
+  (`native/core/src/dynamics/attitude/torques/build.rs`). Unified execution
+  derives the central-body metadata requirement and supplies it through the
+  Provider World; only direct internal fallback construction can omit the
+  check (documented frame note in `magnetic.rs`)
 - Reference-point conversion (named): Aero/SRP CP offsets are defined from
   the body-frame origin in the mission home, while the Euler equations are
   written about the COM; `build_torque_models` hands the models the lever arm
@@ -595,8 +600,8 @@ actuator-free path remains the bit-exact M1 EOM
 - `native/core/src/dynamics/propagation/request.rs` /
   `native/core/src/dynamics/propagation/service.rs` — service surface
   (documented in [propagation.md](propagation.md))
-- `native/core/tests/attitude_actuators_m3.rs` — public-API B-dot
-  chain-vs-replay + ZOH contract integration tests;
+- `native/core/src/dynamics/propagation/tests_actuators_m3.rs` — in-module
+  B-dot chain-vs-replay + ZOH contract tests;
   `native/core/tests/rigid_body_layout_audit.rs` — public-API accept/reject
   audit incl. the wheel-schedule round trip
 
@@ -658,8 +663,10 @@ actuator-free path remains the bit-exact M1 EOM
   (`native/core/src/dynamics/attitude/rigid_body.rs:188`-`:198`)
 - Earth-only MTQ field guard: `ActuatorSuite::build` rejects a known
   non-Earth propagation central body (the in-tree field models are
-  Earth-hardcoded); environment-free builds stay permissive
-  (`native/core/src/dynamics/attitude/actuators/mod.rs:209`-`:224`)
+  Earth-hardcoded). Unified execution includes magnetic-field actuation in its
+  Environment Demand and supplies central-body metadata through the Provider
+  World; only direct internal fallback construction can omit the check
+  (`native/core/src/dynamics/attitude/actuators/mod.rs`)
 - Command length validation: `ActuatorCommands::validate` (finite entries,
   throttles in `[0, 1]`, `native/core/src/dynamics/attitude/commands.rs:85`),
   uniform per-device counts across schedule ticks
@@ -687,9 +694,9 @@ actuator-free path remains the bit-exact M1 EOM
 - RCS reuses `PropulsionSystem` / `ThrusterSpec`:
   [spacecraft.md](spacecraft.md)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, section
-  "Actuators and ZOH Command Segmentation (M3) Native Cases"; public-API
-  integration tests `native/core/tests/attitude_actuators_m3.rs` and
-  `native/core/tests/rigid_body_layout_audit.rs`
+  "Actuators and ZOH Command Segmentation (M3) Native Cases"; in-module
+  propagation tests `native/core/src/dynamics/propagation/tests_actuators_m3.rs`
+  and public-API integration tests `native/core/tests/rigid_body_layout_audit.rs`
 
 ## Closed-Loop Command Seams (M4)
 
@@ -911,7 +918,7 @@ torques are external and change it.
   "Closed-Loop ADCS with Perfect Navigation (M4) Native Cases", and
   "Full ADCS + CMG + Coupled 6DOF (M6) Native Cases"; public-API
   audit/integration tests: `native/core/tests/rigid_body_layout_audit.rs`,
-  `native/core/tests/attitude_actuators_m3.rs`,
+  `native/core/src/dynamics/propagation/tests_actuators_m3.rs`,
   `native/core/tests/adcs_closed_loop_m4.rs`,
   `native/core/tests/attitude_cmg_rcs_m6.rs`,
   `native/core/tests/adcs_closed_loop_m6.rs`

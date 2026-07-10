@@ -4,7 +4,10 @@ use crate::{
     dynamics::dynamics::{
         Cr3bpScaling, TypedDynamicsAdapter, cr3bp, hamiltonian, n_body, two_body,
     },
-    runtime::{errors::LeibnizResult, units::GravParam},
+    runtime::{
+        errors::LeibnizResult,
+        units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,17 +71,17 @@ impl ModelInputKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ModelSpec {
     TwoBody {
-        mu: GravParam,
+        mu: GravitationalParameterKm3S2,
     },
     Cr3bp {
-        mu: GravParam,
+        mu: Cr3bpMassRatio,
         scaling: Option<Cr3bpScaling>,
     },
     Cr3bpVariational {
-        mu: GravParam,
+        mu: Cr3bpMassRatio,
     },
     NBody {
         central_mu: f64,
@@ -177,9 +180,19 @@ mod tests {
 
     use super::{ModelFactory, ModelId, ModelInputKind, ModelSpec};
     use crate::{
+        dynamics::dynamics::registered_model_spec,
         math::polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
-        runtime::units::GravParam,
+        runtime::units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
     };
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
+    fn ratio(value: f64) -> Cr3bpMassRatio {
+        Cr3bpMassRatio::new(value).expect("test CR3BP mass ratio should be valid")
+    }
 
     #[test]
     fn descriptors_cover_only_first_class_public_model_families() {
@@ -211,33 +224,28 @@ mod tests {
 
     #[test]
     fn builds_all_constructible_model_specs() {
+        let (jac_h, clmo) = harmonic_oscillator_system().into_runtime_parts();
         let specs = [
             (
                 ModelSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
+                    mu: grav(398600.4418),
                 },
                 6,
             ),
             (
                 ModelSpec::Cr3bp {
-                    mu: GravParam::new(0.0121505856),
+                    mu: ratio(0.0121505856),
                     scaling: None,
                 },
                 6,
             ),
             (
                 ModelSpec::Cr3bpVariational {
-                    mu: GravParam::new(0.0121505856),
+                    mu: ratio(0.0121505856),
                 },
                 42,
             ),
-            (
-                ModelSpec::Hamiltonian {
-                    jac_h: harmonic_oscillator_system().jac_h,
-                    clmo: harmonic_oscillator_system().clmo,
-                },
-                6,
-            ),
+            (ModelSpec::Hamiltonian { jac_h, clmo }, 6),
         ];
         for (spec, expected_dim) in specs {
             let model = ModelFactory::build(&spec).expect("model should build");
@@ -247,33 +255,28 @@ mod tests {
 
     #[test]
     fn build_sync_supports_first_class_and_internal_model_specs() {
+        let (jac_h, clmo) = harmonic_oscillator_system().into_runtime_parts();
         let specs = [
             (
                 ModelSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
+                    mu: grav(398600.4418),
                 },
                 6,
             ),
             (
                 ModelSpec::Cr3bp {
-                    mu: GravParam::new(0.0121505856),
+                    mu: ratio(0.0121505856),
                     scaling: None,
                 },
                 6,
             ),
             (
                 ModelSpec::Cr3bpVariational {
-                    mu: GravParam::new(0.0121505856),
+                    mu: ratio(0.0121505856),
                 },
                 42,
             ),
-            (
-                ModelSpec::Hamiltonian {
-                    jac_h: harmonic_oscillator_system().jac_h,
-                    clmo: harmonic_oscillator_system().clmo,
-                },
-                6,
-            ),
+            (ModelSpec::Hamiltonian { jac_h, clmo }, 6),
         ];
 
         for (spec, expected_dim) in specs {
@@ -292,6 +295,17 @@ mod tests {
         })
         .expect("n-body spec should build");
         assert_eq!(model.dim(), 6);
+    }
+
+    #[test]
+    fn factory_built_adapter_preserves_registered_model_identity() {
+        let spec = ModelSpec::TwoBody {
+            mu: grav(398600.4418),
+        };
+        let model = ModelFactory::build_sync(&spec).expect("registered model should build");
+        let registered = registered_model_spec(model.as_ref())
+            .expect("factory adapter should retain its first-class model identity");
+        assert!(matches!(registered, ModelSpec::TwoBody { .. }));
     }
 
     fn harmonic_oscillator_system() -> PolynomialSystem {

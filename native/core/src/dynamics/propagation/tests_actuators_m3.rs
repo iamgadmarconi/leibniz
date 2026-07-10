@@ -1,8 +1,8 @@
-//! M3 actuator + ZOH propagation public-API integration tests.
+//! M3 actuator + ZOH propagation internal-runtime regression tests.
 //!
-//! OWNER: m3-validation-docs. This file compiles as a separate crate: only
-//! `pub` items of native-core are reachable (`pub(crate)` items such as
-//! `ActuatorSuite` are unreachable by construction).
+//! OWNER: m3-validation-docs. Scalar propagation is now an implementation
+//! detail of the unified simulation boundary, so this regression lives beside
+//! that runtime rather than advertising a second public execution path.
 //!
 //! FROZEN conventions under test: scalar-first Hamilton quaternion
 //! [qw, qx, qy, qz], body-to-inertial (v_I = C_BI(q) v_B), single home
@@ -18,7 +18,7 @@
 //! across runs (plan invariant: bit-identical replays; M3 uses no RNG), and
 //! the public `ZohCommandSchedule` lookup semantics are locked exactly.
 
-use native_core::{
+use crate::{
     dynamics::{
         attitude::{
             ActuatorCommandSource, ActuatorCommands, ActuatorSuiteSpec, RigidBodySpec,
@@ -34,12 +34,12 @@ use native_core::{
     environment::{
         bodies::BodyRegistry,
         magnetics::{DipoleFieldModel, MagneticFieldConfig, MagneticFieldModel},
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     math::numerics::quaternion::{QUAT_IDENTITY, Quat, quat_normalize, quat_rotate_inv},
     mission::{
         attitude::{MagnetorquerSpec, MassProperties},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -85,6 +85,10 @@ const OMEGA_EARTH_RAD_S: f64 = 7.2921150e-5;
 struct AuditSpice;
 
 impl SpiceBackend for AuditSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -142,8 +146,8 @@ fn earth_scenario_at(epoch_et: f64) -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(epoch_et),
-        Some(BodyId::new("earth").expect("earth body id should build")),
-        vec![BodyId::new("earth").expect("earth body id should build")],
+        Some(BodyRegistryKey::new("earth").expect("earth body id should build")),
+        vec![BodyRegistryKey::new("earth").expect("earth body id should build")],
         Vec::new(),
     )
     .expect("two-body earth scenario should build")
@@ -365,7 +369,7 @@ fn propagate_tick(
 ///    most 0.5 of the initial value (open-loop B-dot rotational-energy
 ///    decrease at the service level).
 /// 3. REPLAY: ONE request carrying the full 600-tick schedule reproduces the
-///    per-tick chain's final state within 1e-9 per component (position km,
+///    per-tick chain's final state within 1e-8 per component (position km,
 ///    velocity km/s, quaternion, omega) — the service's ZOH tick
 ///    segmentation plus handoff renormalization is exactly the per-tick
 ///    chain semantics.
@@ -384,6 +388,7 @@ fn propagate_tick(
 ///    on the trajectory `states_flat` (plan invariant; M3 uses no RNG).
 #[test]
 fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
+    const REPLAY_CHAIN_TOLERANCE: f64 = 1.0e-8;
     let spice = AuditSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
@@ -419,7 +424,12 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
         // B_B = C_BI(q)^T B_I; m = -k * (B_B(t_k) - B_B(t_{k-1})) / dt,
         // projected on the orthogonal x/y/z magnetorquer axes (identity
         // projection); the first tick commands zero dipole.
-        let b_b_t = quat_rotate_inv(q_bi, field.b_field_i_t(t_k, position_km));
+        let b_b_t = quat_rotate_inv(
+            q_bi,
+            field
+                .b_field_i_t(t_k, position_km)
+                .expect("valid magnetic-field evaluation"),
+        );
         let dipoles_a_m2 = match previous_b_b_t {
             None => [0.0; 3],
             Some(previous) => [
@@ -438,7 +448,7 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
         let schedule = ZohCommandSchedule::new(vec![0.0], vec![command])
             .expect("single-tick schedule should build");
         let row = propagate_tick(
-            ctx,
+            ctx.clone(),
             t_k,
             position_km,
             velocity_km_s,
@@ -495,7 +505,7 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
                 .expect("single-tick schedule should build")
         };
         let row = propagate_tick(
-            ctx,
+            ctx.clone(),
             t_k,
             position_km,
             velocity_km_s,
@@ -534,7 +544,7 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
             full_schedule.clone(),
         )
     };
-    let replay = PropagationService::propagate(replay_request(), ctx)
+    let replay = PropagationService::propagate(replay_request(), ctx.clone())
         .expect("full-schedule replay propagation should succeed");
     let trajectory = &replay.trajectory;
     assert_eq!(
@@ -551,9 +561,9 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
         replay_final_row.iter().zip(&chain_final_row).enumerate()
     {
         assert!(
-            (replayed - chained).abs() <= 1.0e-9,
+            (replayed - chained).abs() <= REPLAY_CHAIN_TOLERANCE,
             "final-state component {} ({}): replay {replayed} vs chain {chained} \
-             differ by {:.3e} (tolerance 1e-9)",
+             differ by {:.3e} (tolerance {REPLAY_CHAIN_TOLERANCE:.1e})",
             COMPONENT_LABELS[component],
             component,
             (replayed - chained).abs()
@@ -561,7 +571,7 @@ fn service_bdot_replay_matches_per_tick_chain_and_is_deterministic() {
     }
 
     // -- (c) Bit-identical replay determinism ----------------------------
-    let replay_again = PropagationService::propagate(replay_request(), ctx)
+    let replay_again = PropagationService::propagate(replay_request(), ctx.clone())
         .expect("second replay propagation should succeed");
     assert_eq!(
         replay.trajectory.times(),

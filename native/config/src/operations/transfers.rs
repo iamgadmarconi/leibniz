@@ -16,11 +16,13 @@
 use native_core::{
     dynamics::transfers::{
         LambertRequest, LambertService, LambertSolution, LambertSpec, MultiRevBranch,
-        TransferOutcome, TransferPath, TransferResult, TransferService, TransferSpec,
+        PreparedTransfer, TransferOutcome, TransferPath, TransferResult, TransferService,
+        TransferSpec,
         flyby::types::FlybyResult,
         lambert::porkchop::LambertPorkchopSolution,
         tisserand::types::{TisserandContour, TisserandGrid},
     },
+    environment::bodies::BodyRegistryKey,
     runtime::context::Context,
 };
 use serde::Serialize;
@@ -31,8 +33,8 @@ use crate::{
         FlybyDto, LambertDto, MgaEnumerationDto, MultiRevBranchDto, PorkchopDto, TisserandDto,
         TransferDto, TransferPathDto,
     },
-    error::CliError,
-    registry::{Backend, OperationOutput},
+    error::{CliError, deserialize_spec},
+    registry::{Backend, OperationOutput, OutputProjection},
 };
 
 // ── Enum lowering ──────────────────────────────────────────────────────────
@@ -71,46 +73,65 @@ fn lambert_request_from_dto(dto: LambertDto) -> Result<LambertRequest, CliError>
     .map_err(|e| CliError::from(e).at("/spec"))
 }
 
-fn porkchop_spec_from_dto(dto: PorkchopDto) -> TransferSpec {
-    TransferSpec::lambert_porkchop_body_lookup(
-        dto.departure_body,
-        dto.arrival_body,
+fn body_key(value: String, path: &str) -> Result<BodyRegistryKey, CliError> {
+    BodyRegistryKey::new(value).map_err(|error| CliError::from(error).at(path))
+}
+
+fn optional_body_key(
+    value: Option<String>,
+    path: &str,
+) -> Result<Option<BodyRegistryKey>, CliError> {
+    value.map(|value| body_key(value, path)).transpose()
+}
+
+fn body_keys(values: Vec<String>, path: &str) -> Result<Vec<BodyRegistryKey>, CliError> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| body_key(value, &format!("{path}/{index}")))
+        .collect()
+}
+
+fn porkchop_spec_from_dto(dto: PorkchopDto) -> Result<TransferSpec, CliError> {
+    Ok(TransferSpec::lambert_porkchop_body_lookup(
+        body_key(dto.departure_body, "/spec/departure_body")?,
+        body_key(dto.arrival_body, "/spec/arrival_body")?,
         dto.departure_epochs_et,
         dto.arrival_epochs_et,
-        dto.central_body,
+        optional_body_key(dto.central_body, "/spec/central_body")?,
         dto.revolutions,
         dto.prograde,
         path_into_core(dto.path),
         branch_into_core(dto.branch),
-    )
+    ))
 }
 
-fn flyby_spec_from_dto(dto: FlybyDto) -> TransferSpec {
-    TransferSpec::flyby_body_lookup(
-        dto.body,
+fn flyby_spec_from_dto(dto: FlybyDto) -> Result<TransferSpec, CliError> {
+    Ok(TransferSpec::flyby_body_lookup(
+        body_key(dto.body, "/spec/body")?,
         dto.v_inf_in_kms,
         dto.periapsis_radius_km,
         dto.beta_rad,
-    )
+    ))
 }
 
-fn tisserand_spec_from_dto(dto: TisserandDto) -> TransferSpec {
-    TransferSpec::tisserand_body_lookup(
-        dto.body_names,
+fn tisserand_spec_from_dto(dto: TisserandDto) -> Result<TransferSpec, CliError> {
+    Ok(TransferSpec::tisserand_body_lookup(
+        body_keys(dto.body_names, "/spec/body_names")?,
         dto.v_inf_range_kms,
         dto.n_vinf,
         dto.n_points,
-    )
+    ))
 }
 
-fn mga_enumeration_spec_from_dto(dto: MgaEnumerationDto) -> TransferSpec {
-    TransferSpec::mga_sequence_enumeration(
-        dto.departure_body,
-        dto.arrival_body,
-        dto.flyby_candidates,
+fn mga_enumeration_spec_from_dto(dto: MgaEnumerationDto) -> Result<TransferSpec, CliError> {
+    Ok(TransferSpec::mga_sequence_enumeration(
+        body_key(dto.departure_body, "/spec/departure_body")?,
+        body_key(dto.arrival_body, "/spec/arrival_body")?,
+        body_keys(dto.flyby_candidates, "/spec/flyby_candidates")?,
         dto.max_flybys,
         dto.allow_resonant,
-    )
+    ))
 }
 
 // ── Output mirror DTOs ─────────────────────────────────────────────────────
@@ -130,10 +151,10 @@ pub struct LambertSolutionDto {
 
 fn lambert_solution_dto(solution: &LambertSolution) -> LambertSolutionDto {
     LambertSolutionDto {
-        v1_kms: solution.v1,
-        v2_kms: solution.v2,
-        extremal_distances_km: solution.extremal_distances,
-        solver: solution.solver.as_str(),
+        v1_kms: solution.v1(),
+        v2_kms: solution.v2(),
+        extremal_distances_km: solution.extremal_distances(),
+        solver: solution.solver().as_str(),
     }
 }
 
@@ -191,54 +212,58 @@ pub struct PorkchopDtoOut {
 /// row `{departure_index, arrival_index, departure_et, arrival_et, c3, v_inf, tof_days}`.
 fn build_porkchop_output(
     solution: &LambertPorkchopSolution,
-    central_body: String,
+    central_body: &str,
     mu: f64,
+    projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
-    let n_dep = solution.n_departures;
-    let mut rows = Vec::new();
-    for arr_idx in 0..solution.n_arrivals {
-        for dep_idx in 0..n_dep {
-            let flat = arr_idx * n_dep + dep_idx;
-            let c3 = solution.c3_departure_grid[flat];
-            if !c3.is_finite() {
-                continue;
+    match projection {
+        OutputProjection::CanonicalJson => {
+            let best = solution.best_cell();
+            let out = PorkchopDtoOut {
+                central_body: central_body.to_string(),
+                mu_km3_s2: mu,
+                n_departures: solution.n_departures(),
+                n_arrivals: solution.n_arrivals(),
+                feasible_count: solution.feasible_count(),
+                departures_et: solution.departures().to_vec(),
+                arrivals_et: solution.arrivals().to_vec(),
+                best_departure_index: best.map(|cell| cell.dep_idx),
+                best_arrival_index: best.map(|cell| cell.arr_idx),
+                best_c3_departure: best.map(|cell| cell.c3_departure),
+                best_v_inf_arrival: best.map(|cell| cell.v_inf_arrival),
+                best_tof_days: best.map(|cell| cell.tof_days),
+                best_departure_epoch_et: solution.best_departure_epoch(),
+                best_arrival_epoch_et: solution.best_arrival_epoch(),
+            };
+            let json = serde_json::to_value(out).map_err(CliError::from)?;
+            let mut top = json!({ "ok": true, "operation": "transfer-porkchop" });
+            merge(&mut top, json);
+            Ok(OperationOutput::single(top))
+        }
+        OutputProjection::NdjsonRows => {
+            let n_dep = solution.n_departures();
+            let mut rows = Vec::with_capacity(solution.feasible_count());
+            for arr_idx in 0..solution.n_arrivals() {
+                for dep_idx in 0..n_dep {
+                    let flat = arr_idx * n_dep + dep_idx;
+                    let c3 = solution.c3_departure_grid()[flat];
+                    if !c3.is_finite() {
+                        continue;
+                    }
+                    rows.push(json!({
+                        "departure_index": dep_idx,
+                        "arrival_index": arr_idx,
+                        "departure_et": solution.departures()[dep_idx],
+                        "arrival_et": solution.arrivals()[arr_idx],
+                        "c3_departure": c3,
+                        "v_inf_arrival": solution.v_inf_arrival_grid()[flat],
+                        "tof_days": solution.tof_days_grid()[flat],
+                    }));
+                }
             }
-            rows.push(json!({
-                "departure_index": dep_idx,
-                "arrival_index": arr_idx,
-                "departure_et": solution.departures[dep_idx],
-                "arrival_et": solution.arrivals[arr_idx],
-                "c3_departure": c3,
-                "v_inf_arrival": solution.v_inf_arrival_grid[flat],
-                "tof_days": solution.tof_days_grid[flat],
-            }));
+            Ok(OperationOutput::row_stream(true, rows))
         }
     }
-
-    let out = PorkchopDtoOut {
-        central_body,
-        mu_km3_s2: mu,
-        n_departures: solution.n_departures,
-        n_arrivals: solution.n_arrivals,
-        feasible_count: solution.feasible_count,
-        departures_et: solution.departures.clone(),
-        arrivals_et: solution.arrivals.clone(),
-        best_departure_index: solution.best_departure_index,
-        best_arrival_index: solution.best_arrival_index,
-        best_c3_departure: solution.best_c3_departure,
-        best_v_inf_arrival: solution.best_v_inf_arrival,
-        best_tof_days: solution.best_tof_days,
-        best_departure_epoch_et: solution.best_departure_epoch,
-        best_arrival_epoch_et: solution.best_arrival_epoch,
-    };
-
-    let json = serde_json::to_value(&out).map_err(CliError::from)?;
-    let mut top = json!({ "ok": true, "operation": "transfer-porkchop" });
-    merge(&mut top, json);
-    Ok(OperationOutput {
-        json: top,
-        rows: Some(rows),
-    })
 }
 
 /// Mirror of [`FlybyResult`] plus the body radius.
@@ -281,69 +306,78 @@ fn build_flyby_output(
 
 /// Build the `transfer-tisserand` output. Each contour of each body becomes a
 /// row `{body_id, v_inf, r_p_au, r_a_au}`.
-fn build_tisserand_output(grids: &[TisserandGrid]) -> Result<OperationOutput, CliError> {
-    let mut rows = Vec::new();
-    let grids_json: Vec<Value> = grids
-        .iter()
-        .map(|grid| {
-            let contours: Vec<Value> = grid
-                .contour_lines
-                .iter()
-                .map(|contour: &TisserandContour| {
-                    let row = json!({
-                        "body_id": grid.body_id,
-                        "v_inf": contour.v_inf,
-                        "r_p_au": contour.r_p_au,
-                        "r_a_au": contour.r_a_au,
-                    });
-                    rows.push(row.clone());
-                    row
-                })
-                .collect();
-            json!({
-                "body_id": grid.body_id,
+fn build_tisserand_output(
+    grids: &[TisserandGrid],
+    projection: OutputProjection,
+) -> OperationOutput {
+    match projection {
+        OutputProjection::CanonicalJson => OperationOutput::single(json!({
+            "ok": true,
+            "operation": "transfer-tisserand",
+            "grids": grids.iter().map(|grid| json!({
+                "body_id": grid.body_id.as_str(),
                 "v_inf_values": grid.v_inf_values,
-                "contour_lines": contours,
-            })
-        })
-        .collect();
-
-    let json = json!({
-        "ok": true,
-        "operation": "transfer-tisserand",
-        "grids": grids_json,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
+                "contour_lines": grid.contour_lines.iter().map(|contour: &TisserandContour| json!({
+                    "body_id": grid.body_id.as_str(),
+                    "v_inf": contour.v_inf,
+                    "r_p_au": contour.r_p_au,
+                    "r_a_au": contour.r_a_au,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })),
+        OutputProjection::NdjsonRows => OperationOutput::row_stream(
+            true,
+            grids
+                .iter()
+                .flat_map(|grid| {
+                    grid.contour_lines.iter().map(|contour| {
+                        json!({
+                            "body_id": grid.body_id.as_str(),
+                            "v_inf": contour.v_inf,
+                            "r_p_au": contour.r_p_au,
+                            "r_a_au": contour.r_a_au,
+                        })
+                    })
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// Build the `transfer-mga-enumeration` output. Each enumerated sequence
 /// becomes a row `{index, sequence}`.
 fn build_mga_enumeration_output(
     result: &native_core::dynamics::transfers::MgaSequenceEnumerationTransferResult,
-) -> Result<OperationOutput, CliError> {
-    let rows: Vec<Value> = result
-        .sequences
-        .iter()
-        .enumerate()
-        .map(|(i, seq)| json!({ "index": i, "sequence": seq }))
-        .collect();
-    let json = json!({
-        "ok": true,
-        "operation": "transfer-mga-enumeration",
-        "departure_body": result.departure_body,
-        "arrival_body": result.arrival_body,
-        "flyby_candidates": result.flyby_candidates,
-        "max_flybys": result.max_flybys,
-        "allow_resonant": result.allow_resonant,
-        "count": result.count,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
+    projection: OutputProjection,
+) -> OperationOutput {
+    match projection {
+        OutputProjection::CanonicalJson => OperationOutput::single(json!({
+            "ok": true,
+            "operation": "transfer-mga-enumeration",
+            "departure_body": result.departure_body.as_str(),
+            "arrival_body": result.arrival_body.as_str(),
+            "flyby_candidates": result
+                .flyby_candidates
+                .iter()
+                .map(BodyRegistryKey::as_str)
+                .collect::<Vec<_>>(),
+            "max_flybys": result.max_flybys,
+            "allow_resonant": result.allow_resonant,
+            "count": result.count,
+        })),
+        OutputProjection::NdjsonRows => OperationOutput::row_stream(
+            true,
+            result
+                .sequences
+                .iter()
+                .enumerate()
+                .map(|(i, sequence)| json!({
+                    "index": i,
+                    "sequence": sequence.iter().map(BodyRegistryKey::as_str).collect::<Vec<_>>(),
+                }))
+                .collect(),
+        ),
+    }
 }
 
 /// Merge the fields of `extra` (a JSON object) into `into` (a JSON object).
@@ -357,27 +391,52 @@ fn merge(into: &mut Value, extra: Value) {
 
 // ── Shared TransferService run path ────────────────────────────────────────
 
-/// Prepare and run a [`TransferSpec`] through the core service, then shape the
-/// resulting [`TransferResult`] into an [`OperationOutput`].
-fn run_transfer_service(spec: TransferSpec, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
-    let request =
-        native_core::dynamics::transfers::TransferRequest::from_spec_with_context(spec, ctx)
-            .map_err(|e| CliError::from(e).at("/spec"))?;
-    let prepared = TransferService::prepare_with_context(request, ctx).map_err(CliError::from)?;
-    let result = TransferService::run(prepared).map_err(CliError::from)?;
-    transfer_result_into_output(result)
+/// Resolve and compile a transfer request without executing its computation.
+fn prepare_transfer_service(
+    spec: TransferSpec,
+    ctx: Context<'_>,
+) -> Result<PreparedTransfer, CliError> {
+    let request = native_core::dynamics::transfers::TransferRequest::from_spec_with_context(
+        spec,
+        ctx.clone(),
+    )
+    .map_err(|e| CliError::from(e).at("/spec"))?;
+    TransferService::prepare_with_context(request, ctx)
+        .map_err(|error| CliError::from(error).at("/spec"))
 }
 
-fn transfer_result_into_output(result: TransferResult) -> Result<OperationOutput, CliError> {
+/// Prepare and run a [`TransferSpec`] through the core service, then shape the
+/// resulting [`TransferResult`] into an [`OperationOutput`].
+fn run_transfer_service(
+    spec: TransferSpec,
+    ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    let prepared = prepare_transfer_service(spec, ctx)?;
+    let result = TransferService::run(prepared).map_err(CliError::from)?;
+    transfer_result_into_output(result, projection)
+}
+
+fn transfer_result_into_output(
+    result: TransferResult,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     match result.outcome() {
-        TransferOutcome::LambertPorkchopBodyLookup(payload) => {
-            build_porkchop_output(&payload.solution, payload.central_body.clone(), payload.mu)
-        }
+        TransferOutcome::LambertPorkchopBodyLookup(payload) => build_porkchop_output(
+            &payload.solution,
+            payload.central_body.as_str(),
+            payload.mu,
+            projection,
+        ),
         TransferOutcome::FlybyBodyLookup(payload) => {
             build_flyby_output(&payload.result, payload.body_radius_km)
         }
-        TransferOutcome::TisserandBodyLookup(grids) => build_tisserand_output(grids),
-        TransferOutcome::MgaSequenceEnumeration(payload) => build_mga_enumeration_output(payload),
+        TransferOutcome::TisserandBodyLookup(grids) => {
+            Ok(build_tisserand_output(grids, projection))
+        }
+        TransferOutcome::MgaSequenceEnumeration(payload) => {
+            Ok(build_mga_enumeration_output(payload, projection))
+        }
         // The remaining outcomes are produced only by strategies this build does
         // not expose yet (named-body Lambert variants, MGA named-sequence /
         // propagation, manifold connections). Reaching them indicates a routing
@@ -404,24 +463,16 @@ fn outcome_name(outcome: &TransferOutcome) -> &'static str {
     }
 }
 
-// ── Backend guard ──────────────────────────────────────────────────────────
-
-/// Operations that need a real SPICE backend (cross-body ephemerides). These
-/// reject the analytic backend up front with an actionable message.
-fn needs_full_backend(operation: &str) -> bool {
-    matches!(
-        operation,
-        "transfer-porkchop" | "transfer-flyby" | "transfer-tisserand"
-    )
-}
-
-fn backend_gap_error(operation: &str) -> CliError {
-    CliError::config(format!(
-        "operation '{operation}' resolves body ephemerides and requires a real SPICE backend; \
-         the analytic backend cannot supply this. Pass --cspice <cspice-dll> together with \
-         --kernels-dir (or set LEIBNIZ_KERNELS / LEIBNIZ_DATA)"
-    ))
-    .at("/spec")
+fn dto_from_value(operation: &str, spec: Value) -> Result<TransferDto, CliError> {
+    let dto: TransferDto = deserialize_spec(spec)?;
+    if dto.operation() != operation {
+        return Err(CliError::validation(format!(
+            "transfer spec type '{}' does not match operation '{operation}'",
+            dto.operation()
+        ))
+        .at("/spec/type"));
+    }
+    Ok(dto)
 }
 
 // ── Dispatch entry points ──────────────────────────────────────────────────
@@ -433,25 +484,29 @@ pub fn run(
     operation: &str,
     spec: Value,
     ctx: Context<'_>,
-    backend: Backend,
+    _backend: Backend,
 ) -> Result<OperationOutput, CliError> {
-    let dto: TransferDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    run_with_projection(
+        operation,
+        spec,
+        ctx,
+        _backend,
+        OutputProjection::CanonicalJson,
+    )
+}
 
+/// Run a transfer while constructing only the selected transport output.
+pub(crate) fn run_with_projection(
+    operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    _backend: Backend,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     // Guard: the spec discriminant must match the routed operation name so a
     // `leibniz transfer` invocation with a `type` that disagrees with an
     // explicit operation cannot silently run the wrong strategy.
-    if dto.operation() != operation {
-        return Err(CliError::validation(format!(
-            "transfer spec type '{}' does not match operation '{operation}'",
-            dto.operation()
-        ))
-        .at("/spec/type"));
-    }
-
-    if needs_full_backend(operation) && !backend.is_full() {
-        return Err(backend_gap_error(operation));
-    }
+    let dto = dto_from_value(operation, spec)?;
 
     match dto {
         TransferDto::Lambert(lambert) => {
@@ -460,37 +515,70 @@ pub fn run(
             build_lambert_output(solution)
         }
         TransferDto::Porkchop(porkchop) => {
-            run_transfer_service(porkchop_spec_from_dto(porkchop), ctx)
+            run_transfer_service(porkchop_spec_from_dto(porkchop)?, ctx, projection)
         }
-        TransferDto::Flyby(flyby) => run_transfer_service(flyby_spec_from_dto(flyby), ctx),
+        TransferDto::Flyby(flyby) => {
+            run_transfer_service(flyby_spec_from_dto(flyby)?, ctx, projection)
+        }
         TransferDto::Tisserand(tisserand) => {
-            run_transfer_service(tisserand_spec_from_dto(tisserand), ctx)
+            run_transfer_service(tisserand_spec_from_dto(tisserand)?, ctx, projection)
         }
         TransferDto::MgaEnumeration(mga) => {
-            run_transfer_service(mga_enumeration_spec_from_dto(mga), ctx)
+            run_transfer_service(mga_enumeration_spec_from_dto(mga)?, ctx, projection)
         }
     }
 }
 
-/// Validate a transfer spec by running the cheap part of the lowering chain.
+/// Validate only the serialized and domain structure of a transfer request.
 ///
-/// For Lambert this exercises the full `LambertRequest::from_spec` validation.
-/// For the named-body strategies, structural validation is bound up with
-/// ephemeris resolution inside `prepare_with_context` (which needs a live
-/// `Context`), so validation here is limited to deserialization plus the
-/// operation/spec discriminant check.
-pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
-    let dto: TransferDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    if dto.operation() != operation {
-        return Err(CliError::validation(format!(
-            "transfer spec type '{}' does not match operation '{operation}'",
-            dto.operation()
-        ))
-        .at("/spec/type"));
+/// Named-body environment resolution is intentionally excluded at this level.
+pub fn validate_structural(operation: &str, spec: Value) -> Result<(), CliError> {
+    let dto = dto_from_value(operation, spec)?;
+    match dto {
+        TransferDto::Lambert(lambert) => {
+            lambert_request_from_dto(lambert)?;
+        }
+        TransferDto::Porkchop(porkchop) => {
+            porkchop_spec_from_dto(porkchop)?;
+        }
+        TransferDto::Flyby(flyby) => {
+            flyby_spec_from_dto(flyby)?;
+        }
+        TransferDto::Tisserand(tisserand) => {
+            tisserand_spec_from_dto(tisserand)?;
+        }
+        TransferDto::MgaEnumeration(mga) => {
+            mga_enumeration_spec_from_dto(mga)?;
+        }
     }
-    if let TransferDto::Lambert(lambert) = dto {
-        lambert_request_from_dto(lambert)?;
+    Ok(())
+}
+
+/// Validate a transfer through the same request preparation and runtime
+/// capabilities as [`run`], without solving, optimizing, or integrating it.
+pub fn validate(
+    operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    _backend: Backend,
+) -> Result<(), CliError> {
+    let dto = dto_from_value(operation, spec)?;
+    match dto {
+        TransferDto::Lambert(lambert) => {
+            lambert_request_from_dto(lambert)?;
+        }
+        TransferDto::Porkchop(porkchop) => {
+            prepare_transfer_service(porkchop_spec_from_dto(porkchop)?, ctx)?;
+        }
+        TransferDto::Flyby(flyby) => {
+            prepare_transfer_service(flyby_spec_from_dto(flyby)?, ctx)?;
+        }
+        TransferDto::Tisserand(tisserand) => {
+            prepare_transfer_service(tisserand_spec_from_dto(tisserand)?, ctx)?;
+        }
+        TransferDto::MgaEnumeration(mga) => {
+            prepare_transfer_service(mga_enumeration_spec_from_dto(mga)?, ctx)?;
+        }
     }
     Ok(())
 }
@@ -498,12 +586,11 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
 /// Mark MGA named-sequence / propagation and manifold transfers as
 /// structurally unsupported in this build.
 ///
-/// TODO: the MGA named-sequence request mirrors a very large surface (nested
-/// DE/SQP/MBH algorithm options, per-leg and per-flyby bounds matrices, custom
-/// targets) and MGA solution propagation takes a full optimizer-produced
-/// `MgaTransferSolution` (embedded `SpacecraftState`s) that is not realistically
-/// hand-authorable as JSON. Manifold connections belong to the CR3BP domain.
-/// Wire faithful DTOs for these once the surface is pinned down.
+/// This is an intentional support boundary: the MGA named-sequence request
+/// mirrors a large nested optimizer surface, MGA propagation consumes an
+/// optimizer-produced `MgaTransferSolution` rather than hand-authored JSON,
+/// and manifold connections belong to the CR3BP domain. Each operation must
+/// remain unavailable until it has a faithful, versioned transport contract.
 pub fn unsupported(operation: &str) -> CliError {
     let note = match operation {
         "transfer-mga-named" => {
@@ -614,7 +701,67 @@ fn mga_enumeration_example() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use native_core::{
+        dynamics::transfers::TransferStrategySpec,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::errors::LeibnizResult,
+    };
+
     use super::*;
+
+    fn combine_projection_outputs(
+        mut canonical: OperationOutput,
+        rows: OperationOutput,
+    ) -> OperationOutput {
+        assert!(canonical.rows.is_none());
+        canonical.rows = rows.rows;
+        canonical
+    }
+
+    struct NullSpice;
+
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut identity = [[0.0; 6]; 6];
+            for (index, row) in identity.iter_mut().enumerate() {
+                row[index] = 1.0;
+            }
+            Ok(identity)
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
 
     fn lambert_spec() -> Value {
         lambert_example()["spec"].clone()
@@ -646,7 +793,7 @@ mod tests {
         let solution = LambertService::solve(request).expect("reference Lambert should converge");
         // Reference departure velocity from the core service tests.
         let expected_v1 = [-5.992495020058077, 1.9253667141904018, 3.245638050488973];
-        for (a, e) in solution.v1.into_iter().zip(expected_v1) {
+        for (a, e) in solution.v1().into_iter().zip(expected_v1) {
             assert!((a - e).abs() < 1.0e-9, "v1 drifted: {a} vs {e}");
         }
     }
@@ -664,14 +811,16 @@ mod tests {
 
     #[test]
     fn validate_accepts_lambert_example() {
-        validate("transfer-lambert", lambert_spec()).expect("example lambert should validate");
+        validate_structural("transfer-lambert", lambert_spec())
+            .expect("example lambert should validate");
     }
 
     #[test]
     fn validate_rejects_zero_tof_lambert() {
         let mut spec = lambert_spec();
         spec["tof_s"] = json!(0.0);
-        let err = validate("transfer-lambert", spec).expect_err("zero tof must be rejected");
+        let err =
+            validate_structural("transfer-lambert", spec).expect_err("zero tof must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
     }
 
@@ -679,10 +828,87 @@ mod tests {
     fn validate_rejects_type_operation_mismatch() {
         // A porkchop spec routed as transfer-lambert must be rejected.
         let spec = porkchop_example()["spec"].clone();
-        let err =
-            validate("transfer-lambert", spec).expect_err("type/operation mismatch must fail");
+        let err = validate_structural("transfer-lambert", spec)
+            .expect_err("type/operation mismatch must fail");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/type"));
+    }
+
+    #[test]
+    fn named_transfer_identity_canonicalizes_at_config_boundary() {
+        let mut spec = porkchop_example()["spec"].clone();
+        spec["departure_body"] = json!("  EARTH ");
+        spec["arrival_body"] = json!(" Mars ");
+        spec["central_body"] = json!(" SUN ");
+        let dto: TransferDto =
+            serde_json::from_value(spec).expect("porkchop spec should deserialize");
+        let TransferDto::Porkchop(dto) = dto else {
+            panic!("expected porkchop DTO");
+        };
+        let core = porkchop_spec_from_dto(dto).expect("body identities should canonicalize");
+        let TransferStrategySpec::LambertPorkchopBodyLookup {
+            departure_body,
+            arrival_body,
+            central_body,
+            ..
+        } = core.strategy
+        else {
+            panic!("expected porkchop strategy");
+        };
+
+        assert_eq!(departure_body.as_str(), "earth");
+        assert_eq!(arrival_body.as_str(), "mars");
+        assert_eq!(
+            central_body.as_ref().map(BodyRegistryKey::as_str),
+            Some("sun")
+        );
+    }
+
+    #[test]
+    fn named_transfer_rejects_empty_identity_at_config_boundary() {
+        let mut spec = flyby_example()["spec"].clone();
+        spec["body"] = json!(" \t ");
+        let error = validate_structural("transfer-flyby", spec)
+            .expect_err("empty body identity must fail during config validation");
+
+        assert_eq!(error.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(error.path.as_deref(), Some("/spec/body"));
+    }
+
+    #[test]
+    fn executable_validate_and_run_share_named_body_preparation_rejection() {
+        let mut spec = flyby_example()["spec"].clone();
+        spec["body"] = json!("body-missing-from-registry");
+        validate_structural("transfer-flyby", spec.clone())
+            .expect("structural validation cannot resolve the runtime body catalog");
+
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let validate_error = crate::registry::validate(
+            "transfer-flyby",
+            spec.clone(),
+            Context::new(&spice, &bodies),
+            Backend::Full,
+            &crate::OutputOptions::default(),
+        )
+        .expect_err("executable validation must perform named-body preparation");
+        let run_error = run(
+            "transfer-flyby",
+            spec,
+            Context::new(&spice, &bodies),
+            Backend::Full,
+        )
+        .expect_err("run must reject the same unresolved body during preparation");
+
+        assert_eq!(validate_error.kind, run_error.kind);
+        assert_eq!(validate_error.path, run_error.path);
+        assert_eq!(validate_error.message, run_error.message);
+        assert_eq!(validate_error.path.as_deref(), Some("/spec"));
+        assert!(
+            validate_error
+                .message
+                .contains("body-missing-from-registry")
+        );
     }
 
     #[test]
@@ -703,25 +929,30 @@ mod tests {
 
     #[test]
     fn porkchop_output_emits_one_row_per_feasible_cell() {
-        // 2 departures x 1 arrival; one cell NaN (infeasible) -> one row.
-        let solution = LambertPorkchopSolution {
-            c3_departure_grid: vec![12.5, f64::NAN],
-            v_inf_arrival_grid: vec![3.0, f64::NAN],
-            tof_days_grid: vec![100.0, f64::NAN],
-            n_departures: 2,
-            n_arrivals: 1,
-            feasible_count: 1,
-            best_departure_index: Some(0),
-            best_arrival_index: Some(0),
-            best_c3_departure: Some(12.5),
-            best_v_inf_arrival: Some(3.0),
-            best_tof_days: Some(100.0),
-            departures: vec![0.0, 8.64e6],
-            arrivals: vec![1.5e7],
-            best_departure_epoch: Some(0.0),
-            best_arrival_epoch: Some(1.5e7),
-        };
-        let out = build_porkchop_output(&solution, "sun".to_string(), 1.327e11).expect("build");
+        // 2 departures x 1 arrival; the second cell has negative TOF and is infeasible.
+        let solution = native_core::dynamics::transfers::lambert::porkchop::solve_porkchop(
+            native_core::dynamics::transfers::LambertPorkchopRequest {
+                departure_states: vec![
+                    [5_000.0, 10_000.0, 2_100.0, 0.0, 0.0, 0.0],
+                    [5_000.0, 10_000.0, 2_100.0, 0.0, 0.0, 0.0],
+                ],
+                arrival_states: vec![[-14_600.0, 2_500.0, 7_000.0, 0.0, 0.0, 0.0]],
+                departures: vec![0.0, 7_200.0],
+                arrivals: vec![3_600.0],
+                mu: 398_600.441_8,
+                revolutions: 0,
+                prograde: true,
+                path: TransferPath::ShortWay,
+                branch: MultiRevBranch::Right,
+            },
+        )
+        .expect("porkchop grid should solve");
+        let out = combine_projection_outputs(
+            build_porkchop_output(&solution, "sun", 1.327e11, OutputProjection::CanonicalJson)
+                .expect("canonical output"),
+            build_porkchop_output(&solution, "sun", 1.327e11, OutputProjection::NdjsonRows)
+                .expect("row output"),
+        );
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "transfer-porkchop");
         assert_eq!(out.json["central_body"], "sun");
@@ -729,7 +960,7 @@ mod tests {
         let rows = out.rows.expect("porkchop emits rows");
         assert_eq!(rows.len(), 1, "only the finite cell becomes a row");
         assert_eq!(rows[0]["departure_index"], 0);
-        assert_eq!(rows[0]["c3_departure"], 12.5);
+        assert!(rows[0]["c3_departure"].as_f64().is_some_and(f64::is_finite));
     }
 
     #[test]
@@ -754,7 +985,7 @@ mod tests {
     #[test]
     fn tisserand_output_flattens_contours_to_rows() {
         let grids = vec![TisserandGrid {
-            body_id: "earth".to_string(),
+            body_id: BodyRegistryKey::from_static("earth"),
             v_inf_values: vec![2.0, 4.0],
             contour_lines: vec![
                 TisserandContour {
@@ -769,7 +1000,10 @@ mod tests {
                 },
             ],
         }];
-        let out = build_tisserand_output(&grids).expect("build");
+        let out = combine_projection_outputs(
+            build_tisserand_output(&grids, OutputProjection::CanonicalJson),
+            build_tisserand_output(&grids, OutputProjection::NdjsonRows),
+        );
         assert_eq!(out.json["operation"], "transfer-tisserand");
         let rows = out.rows.expect("tisserand emits rows");
         assert_eq!(rows.len(), 2, "one row per contour");

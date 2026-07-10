@@ -26,8 +26,6 @@ where
             body_mu,
             body_radius,
             j_coeffs,
-            pole_ra,
-            pole_dec,
         } => {
             let providers = PerturbationProviders::from_providers(env, &body);
             gravity::build_zonal(
@@ -36,8 +34,6 @@ where
                     body_mu,
                     body_radius,
                     j_coeffs,
-                    pole_ra,
-                    pole_dec,
                 },
                 &providers,
             )
@@ -47,8 +43,7 @@ where
             body_mu,
             body_radius,
             coeff_path,
-            degree,
-            order,
+            truncation,
         } => {
             let providers = PerturbationProviders::from_providers(env, &body);
             gravity_spherical_harmonic::build_spherical_harmonics(
@@ -57,8 +52,7 @@ where
                     body_mu,
                     body_radius,
                     coeff_path,
-                    degree,
-                    order,
+                    truncation,
                 },
                 &providers,
             )
@@ -115,9 +109,14 @@ mod tests {
             providers::{ProviderQuery, ResolvedDynamicsData, ResolvedEnvironment},
         },
         environment::bodies::{BodyRegistry, CelestialBody},
-        mission::scenario::BodyId,
-        runtime::units::{AreaM2, BodyRadiusKm},
+        mission::scenario::BodyRegistryKey,
+        runtime::units::{AreaM2, BodyRadiusKm, GravitationalParameterKm3S2},
     };
+
+    fn earth_mu() -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(398600.4418)
+            .expect("Earth gravitational parameter should be valid")
+    }
 
     fn earth_body() -> CelestialBody {
         BodyRegistry::default_solar_system()
@@ -142,7 +141,7 @@ mod tests {
     }
 
     impl ProviderQuery for MockProviderEnv {
-        fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+        fn body_provider(&self, id: &BodyRegistryKey) -> Option<&Arc<EphemerisProvider>> {
             if id.as_str() == "earth" {
                 Some(&self.earth)
             } else {
@@ -150,19 +149,7 @@ mod tests {
             }
         }
 
-        fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
-            if name.eq_ignore_ascii_case("earth") {
-                Some(&self.earth)
-            } else {
-                None
-            }
-        }
-
-        fn rotation_provider(&self, _id: &BodyId) -> Option<&Arc<RotationProvider>> {
-            None
-        }
-
-        fn rotation_provider_by_name(&self, _name: &str) -> Option<&Arc<RotationProvider>> {
+        fn rotation_provider(&self, _id: &BodyRegistryKey) -> Option<&Arc<RotationProvider>> {
             None
         }
 
@@ -173,15 +160,11 @@ mod tests {
         fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
             Some(&self.earth)
         }
-
-        fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
-            None
-        }
     }
 
     fn srp_config() -> PerturbationConfig {
         PerturbationConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id should build"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id should build"),
             cr: 1.2,
             area_m2: AreaM2::new(12.0),
             occulting_body_radius_km: BodyRadiusKm::new(6378.137),
@@ -190,9 +173,18 @@ mod tests {
         }
     }
 
+    fn zonal_config() -> PerturbationConfig {
+        PerturbationConfig::ZonalHarmonics {
+            body: BodyRegistryKey::new("earth").expect("body id should build"),
+            body_mu: earth_mu(),
+            body_radius: BodyRadiusKm::new(6378.137),
+            j_coeffs: vec![1.08262668e-3],
+        }
+    }
+
     fn resolved_environment_with_sun_and_earth() -> ResolvedEnvironment {
         ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            ResolvedDynamicsData::TwoBody { mu: earth_mu() },
             Some(earth_body()),
             Vec::new(),
             Some(zero_provider()),
@@ -227,7 +219,7 @@ mod tests {
         let err = match build_many(
             &[srp_config()],
             &ResolvedEnvironment::new(
-                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                ResolvedDynamicsData::TwoBody { mu: earth_mu() },
                 Some(earth_body()),
                 Vec::new(),
                 None,
@@ -240,6 +232,29 @@ mod tests {
         };
 
         assert!(err.to_string().contains("sun ephemeris"));
+    }
+
+    #[test]
+    fn build_many_rejects_zonal_gravity_without_scenario_rotation() {
+        let error = build_many(
+            &[zonal_config()],
+            &ResolvedEnvironment::new(
+                ResolvedDynamicsData::TwoBody { mu: earth_mu() },
+                Some(earth_body()),
+                Vec::new(),
+                None,
+                Some(zero_provider()),
+                None,
+            ),
+        )
+        .err()
+        .expect("missing scenario-to-body-fixed rotation must fail zonal construction");
+
+        assert!(
+            error
+                .to_string()
+                .contains("scenario-to-body-fixed rotation provider")
+        );
     }
 
     #[test]

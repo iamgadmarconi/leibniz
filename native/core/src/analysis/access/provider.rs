@@ -1,15 +1,20 @@
 //! [`StateProvider`] trait and implementations.
 //!
 //! The trait is implemented directly on existing domain types (`Trajectory`,
-//! `GroundStationSpec`, `CelestialBody`) — no wrapper structs.  `SurfacePoint`
+//! `GroundStationSpec`, `CelestialBody`) — no wrapper structs. `BodySurfacePoint`
 //! is the only new type, representing an arbitrary point on a body's surface.
 
 use crate::{
-    analysis::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical},
+    analysis::coverage::station::{
+        BodyFixedLocation, GroundStationSpec, geodetic_to_ecef_spherical,
+    },
     dynamics::trajectory::Trajectory,
     environment::{
-        bodies::CelestialBody,
-        frames::{FrameAxes, InertialAxes, orientation::axes_rotation_to_j2000},
+        bodies::{BodyRegistryKey, CelestialBody, IntoBodyRegistryKey},
+        frames::{
+            Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes,
+            orientation::axes_rotation_to_j2000,
+        },
     },
     runtime::{
         context::Context,
@@ -28,13 +33,14 @@ use crate::{
 /// `StateProvider`s, making the computation fully type-agnostic.
 ///
 /// Implementors: `Trajectory`, `GroundStationSpec`, `CelestialBody`,
-/// `SurfacePoint`.
+/// `BodySurfacePoint`.
 ///
-/// # Frame convention
+/// # Coordinate-system contract
 ///
-/// All positions are in J2000 equatorial coordinates.  The access computation
-/// context determines the observer origin; providers that are body-fixed
-/// (ground stations, surface points) transform through SPICE at query time.
+/// [`frame`](Self::frame) identifies both the translational origin and axes of
+/// every state returned by [`state_at`](Self::state_at). Access callers must
+/// transform both endpoints into one explicit coordinate system before
+/// differencing them; neither origin nor axes may be inferred from context.
 pub trait StateProvider: Send + Sync {
     /// State vector `[x, y, z, vx, vy, vz]` in km, km/s at the given epoch
     /// (ET seconds past J2000).
@@ -46,6 +52,10 @@ pub trait StateProvider: Send + Sync {
         Ok([s[0], s[1], s[2]])
     }
 
+    /// Exact coordinate system of the state returned by
+    /// [`state_at`](Self::state_at).
+    fn frame(&self) -> Frame;
+
     /// Time bounds `(start_et, end_et)` for which this provider is valid.
     ///
     /// Ephemeris-backed providers (celestial bodies, ground stations) return
@@ -54,39 +64,178 @@ pub trait StateProvider: Send + Sync {
     fn time_bounds(&self) -> (f64, f64);
 }
 
+/// Provider view that routes all state conversion through the authoritative
+/// [`FrameTransformService`] before access geometry consumes the state.
+pub(crate) struct AlignedStateProvider<'a> {
+    role: String,
+    provider: &'a dyn StateProvider,
+    source_frame: Frame,
+    target_frame: Frame,
+}
+
+impl<'a> AlignedStateProvider<'a> {
+    /// Align `provider` to `target_frame`, rejecting coordinate systems that
+    /// cannot be transformed without undeclared authority.
+    pub(crate) fn new(
+        role: impl Into<String>,
+        provider: &'a dyn StateProvider,
+        target_frame: Frame,
+    ) -> LeibnizResult<Self> {
+        let role = role.into();
+        let source_frame = provider.frame();
+        for (side, frame) in [("source", &source_frame), ("target", &target_frame)] {
+            if matches!(frame.axes, FrameAxes::Unknown | FrameAxes::LocalOrbital(_)) {
+                return Err(LeibnizError::validation(format!(
+                    "access {role} {side} frame '{frame}' does not declare exact reusable axes"
+                )));
+            }
+            if source_frame != target_frame && matches!(frame.origin, FrameOrigin::Opaque(_)) {
+                return Err(LeibnizError::validation(format!(
+                    "access {role} {side} frame '{frame}' has an opaque origin and cannot be transformed to '{target_frame}'"
+                )));
+            }
+        }
+        Ok(Self {
+            role,
+            provider,
+            source_frame,
+            target_frame,
+        })
+    }
+}
+
+impl StateProvider for AlignedStateProvider<'_> {
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        let state = self.provider.state_at(epoch_et, ctx).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "access {} state provider failed at epoch {epoch_et}: {error}",
+                self.role
+            ))
+        })?;
+        require_finite_provider_state(&self.role, epoch_et, &state)?;
+        if self.source_frame == self.target_frame {
+            return Ok(state);
+        }
+        let transform = FrameTransformService::new(ctx).compute(
+            &self.source_frame,
+            &self.target_frame,
+            epoch_et,
+            None,
+        )?;
+        let aligned = transform.apply(&state);
+        require_finite_provider_state(&self.role, epoch_et, &aligned)?;
+        Ok(aligned)
+    }
+
+    fn frame(&self) -> Frame {
+        self.target_frame.clone()
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        self.provider.time_bounds()
+    }
+}
+
+/// Reject a requested interval outside a provider's declared validity before
+/// any state query can reach interpolation or endpoint clamping.
+pub(crate) fn validate_provider_time_span(
+    role: &str,
+    provider: &dyn StateProvider,
+    requested: (f64, f64),
+) -> LeibnizResult<()> {
+    let (lower, upper) = provider.time_bounds();
+    let malformed = lower.is_nan()
+        || upper.is_nan()
+        || lower == f64::INFINITY
+        || upper == f64::NEG_INFINITY
+        || lower > upper;
+    if malformed {
+        return Err(LeibnizError::validation(format!(
+            "access {role} state provider returned invalid time bounds ({lower}, {upper})"
+        )));
+    }
+    if requested.0 < lower || requested.1 > upper {
+        return Err(LeibnizError::validation(format!(
+            "access time span ({}, {}) must be contained in {role} provider bounds ({lower}, {upper}); out-of-range state evaluation or endpoint clamping is forbidden",
+            requested.0, requested.1
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_finite_provider_state(
+    role: &str,
+    epoch_et: f64,
+    state: &[f64; 6],
+) -> LeibnizResult<()> {
+    if let Some((index, value)) = state
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(LeibnizError::runtime(format!(
+            "access {role} state provider returned non-finite component {index} ({value}) at epoch {epoch_et}"
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
-// SurfacePoint — the only NEW type
+// BodySurfacePoint — the only NEW type
 // ---------------------------------------------------------------------------
 
 /// Arbitrary point on the surface of a celestial body.
 ///
-/// Unlike `coverage::types::SurfacePoint` (a simple lat/lon pair for footprint
-/// geometry), this struct carries the body identity needed to compute an
-/// inertial state via SPICE rotation.
-#[derive(Debug, Clone)]
-pub struct SurfacePoint {
-    pub lat_rad: f64,
-    pub lon_rad: f64,
-    pub alt_km: f64,
-    pub body_name: String,
-    pub body_radius_km: f64,
+/// Footprint geometry uses the distinct `coverage::types::GeodeticPoint`;
+/// this state provider carries body identity so it can resolve an inertial
+/// state through the supplied runtime context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodySurfacePoint {
+    location: BodyFixedLocation,
 }
 
-impl SurfacePoint {
+impl BodySurfacePoint {
+    /// Create a validated point fixed to a body's reference sphere.
+    ///
+    /// # Errors
+    ///
+    /// Applies the same latitude, longitude, altitude, body-identity, and
+    /// radius invariants as [`GroundStationSpec`].
     pub fn new(
         lat_deg: f64,
         lon_deg: f64,
         alt_km: f64,
-        body_name: impl Into<String>,
+        body_name: impl IntoBodyRegistryKey,
         body_radius_km: f64,
-    ) -> Self {
-        Self {
-            lat_rad: lat_deg.to_radians(),
-            lon_rad: lon_deg.to_radians(),
-            alt_km,
-            body_name: body_name.into(),
-            body_radius_km,
-        }
+    ) -> LeibnizResult<Self> {
+        Ok(Self {
+            location: BodyFixedLocation::new(lat_deg, lon_deg, alt_km, body_name, body_radius_km)?,
+        })
+    }
+
+    pub fn lat_rad(&self) -> f64 {
+        self.location.lat_rad()
+    }
+
+    pub fn lon_rad(&self) -> f64 {
+        self.location.lon_rad()
+    }
+
+    pub fn alt_km(&self) -> f64 {
+        self.location.alt_km()
+    }
+
+    pub fn body_name(&self) -> &BodyRegistryKey {
+        self.location.body_name()
+    }
+
+    pub fn body_radius_km(&self) -> f64 {
+        self.location.body_radius_km()
+    }
+
+    pub fn frame(&self) -> Frame {
+        self.location.frame()
     }
 }
 
@@ -104,7 +253,7 @@ fn body_fixed_point_state(
     lat_rad: f64,
     lon_rad: f64,
     alt_km: f64,
-    body_name: &str,
+    body_name: &BodyRegistryKey,
     body_radius_km: f64,
     epoch_et: f64,
     ctx: &Context<'_>,
@@ -112,7 +261,7 @@ fn body_fixed_point_state(
     let ecef = geodetic_to_ecef_spherical(lat_rad, lon_rad, alt_km, body_radius_km);
 
     let transform = axes_rotation_to_j2000(
-        &FrameAxes::BodyFixed(body_name.to_string()),
+        &FrameAxes::BodyFixed(body_name.clone()),
         epoch_et,
         ctx,
         None,
@@ -163,6 +312,13 @@ impl StateProvider for Trajectory {
         )
     }
 
+    fn frame(&self) -> Frame {
+        Frame::new(
+            Trajectory::frame(self).origin.clone(),
+            FrameAxes::Inertial(InertialAxes::J2000),
+        )
+    }
+
     fn time_bounds(&self) -> (f64, f64) {
         let t = self.times();
         match self.metadata().epoch_et {
@@ -179,14 +335,18 @@ impl StateProvider for Trajectory {
 impl StateProvider for GroundStationSpec {
     fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         body_fixed_point_state(
-            self.lat_rad,
-            self.lon_rad,
-            self.alt_km,
-            &self.body_name,
-            self.body_radius_km,
+            self.lat_rad(),
+            self.lon_rad(),
+            self.alt_km(),
+            self.body_name(),
+            self.body_radius_km(),
             epoch_et,
             ctx,
         )
+    }
+
+    fn frame(&self) -> Frame {
+        GroundStationSpec::frame(self)
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -207,26 +367,34 @@ impl StateProvider for CelestialBody {
         CelestialBody::state_at(self, epoch_et, sun, "J2000", ctx)
     }
 
+    fn frame(&self) -> Frame {
+        Frame::sun_j2000()
+    }
+
     fn time_bounds(&self) -> (f64, f64) {
         (f64::NEG_INFINITY, f64::INFINITY)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Impl: SurfacePoint
+// Impl: BodySurfacePoint
 // ---------------------------------------------------------------------------
 
-impl StateProvider for SurfacePoint {
+impl StateProvider for BodySurfacePoint {
     fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         body_fixed_point_state(
-            self.lat_rad,
-            self.lon_rad,
-            self.alt_km,
-            &self.body_name,
-            self.body_radius_km,
+            self.lat_rad(),
+            self.lon_rad(),
+            self.alt_km(),
+            self.body_name(),
+            self.body_radius_km(),
             epoch_et,
             ctx,
         )
+    }
+
+    fn frame(&self) -> Frame {
+        BodySurfacePoint::frame(self)
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -257,6 +425,12 @@ mod tests {
     /// Stub SPICE backend for tests that don't exercise ephemeris queries.
     struct NullSpice;
     impl SpiceBackend for NullSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -276,6 +450,12 @@ mod tests {
 
     struct EclipticToJ2000Spice;
     impl SpiceBackend for EclipticToJ2000Spice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -449,6 +629,7 @@ mod tests {
         let s = StateProvider::state_at(&traj, 0.0, &ctx).unwrap();
 
         assert_eq!(s, [0.0, 1000.0, 0.0, -7.5, 0.0, 0.0]);
+        assert_eq!(StateProvider::frame(&traj), Frame::body_j2000("earth"));
     }
 
     #[test]
@@ -575,21 +756,22 @@ mod tests {
         assert!(p[2].abs() < 1e-10);
     }
 
-    // --- SurfacePoint construction ---
+    // --- BodySurfacePoint construction ---
 
     #[test]
     fn surface_point_new_converts_degrees() {
-        let sp = SurfacePoint::new(45.0, 90.0, 0.0, "earth", 6378.137);
-        assert!((sp.lat_rad - 45.0_f64.to_radians()).abs() < 1e-12);
-        assert!((sp.lon_rad - 90.0_f64.to_radians()).abs() < 1e-12);
-        assert_eq!(sp.body_name, "earth");
+        let sp = BodySurfacePoint::new(45.0, 90.0, 0.0, "earth", 6378.137)
+            .expect("surface point should build");
+        assert!((sp.lat_rad() - 45.0_f64.to_radians()).abs() < 1e-12);
+        assert!((sp.lon_rad() - 90.0_f64.to_radians()).abs() < 1e-12);
+        assert_eq!(sp.body_name().as_str(), "earth");
     }
 
     // --- GroundStationSpec time_bounds ---
 
     #[test]
     fn ground_station_time_bounds_infinite() {
-        let gs = GroundStationSpec::new("test", 35.0, -117.0);
+        let gs = GroundStationSpec::new("test", 35.0, -117.0, 0.0, 5.0, "earth", 6378.137).unwrap();
         let (t0, t1) = StateProvider::time_bounds(&gs);
         assert!(t0.is_infinite() && t0 < 0.0);
         assert!(t1.is_infinite() && t1 > 0.0);
@@ -613,11 +795,12 @@ mod tests {
         assert!(t1.is_infinite() && t1 > 0.0);
     }
 
-    // --- SurfacePoint time_bounds ---
+    // --- BodySurfacePoint time_bounds ---
 
     #[test]
     fn surface_point_time_bounds_infinite() {
-        let sp = SurfacePoint::new(0.0, 0.0, 0.0, "earth", 6378.137);
+        let sp = BodySurfacePoint::new(0.0, 0.0, 0.0, "earth", 6378.137)
+            .expect("surface point should build");
         let (t0, t1) = sp.time_bounds();
         assert!(t0.is_infinite() && t0 < 0.0);
         assert!(t1.is_infinite() && t1 > 0.0);
@@ -658,6 +841,6 @@ mod tests {
 
     #[test]
     fn surface_point_is_send_sync() {
-        _assert_send_sync::<SurfacePoint>();
+        _assert_send_sync::<BodySurfacePoint>();
     }
 }

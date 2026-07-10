@@ -60,6 +60,7 @@ impl RigidBodyState {
     }
 
     /// Encode into a freshly allocated flat state vector of `layout.dim()`.
+    #[cfg(test)]
     pub(crate) fn encode(&self, layout: RigidBodyLayout) -> LeibnizResult<Vec<f64>> {
         let mut out = vec![0.0; layout.dim()];
         self.encode_into(layout, &mut out)?;
@@ -67,6 +68,7 @@ impl RigidBodyState {
     }
 
     /// Encode into a caller-provided slice of exactly `layout.dim()` values.
+    #[cfg(test)]
     pub(crate) fn encode_into(
         &self,
         layout: RigidBodyLayout,

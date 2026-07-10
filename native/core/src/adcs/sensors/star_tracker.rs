@@ -116,12 +116,12 @@ impl AttitudeSensor for StarTrackerSensor {
         truth: &AttitudeTruth,
         env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement> {
+    ) -> LeibnizResult<Option<Measurement>> {
         // Dropout checks, FROZEN order, zero draws each.
         //
         // (a) Rate limit: tracking loses lock above the max slew rate.
         if norm3(truth.omega_b_rad_s) > self.max_rate_rad_s {
-            return None;
+            return Ok(None);
         }
 
         // True sensor-to-inertial attitude and inertial boresight (sensor
@@ -134,7 +134,7 @@ impl AttitudeSensor for StarTrackerSensor {
             && let Some(sun_i) = env.sun_direction_i(truth.t_s)
             && unit_angle_rad(boresight_i, sun_i) < self.sun_exclusion_rad
         {
-            return None;
+            return Ok(None);
         }
 
         // (c) Earth exclusion: central body at the inertial origin
@@ -143,12 +143,12 @@ impl AttitudeSensor for StarTrackerSensor {
             && let Some(earth_i) = normalize3(scale3(truth.position_i_km, -1.0))
             && unit_angle_rad(boresight_i, earth_i) < self.earth_exclusion_rad
         {
-            return None;
+            return Ok(None);
         }
 
         // (d) Non-finite truth quaternion or position.
         if truth.q_bi.iter().any(|c| !c.is_finite()) || !is_finite_vec3(truth.position_i_km) {
-            return None;
+            return Ok(None);
         }
 
         // EXACTLY 3 Gaussian draws: rotation vector in SENSOR axes
@@ -162,9 +162,13 @@ impl AttitudeSensor for StarTrackerSensor {
         let dq = if angle < MIN_ROTATION_VECTOR_RAD {
             QUAT_IDENTITY
         } else {
-            // Unit axis + finite angle: cannot fail; `.ok()?` keeps the
-            // fail-soft (never panic) contract regardless.
-            quat_from_axis_angle(normalize3(v)?, angle).ok()?
+            let Some(axis) = normalize3(v) else {
+                return Ok(None);
+            };
+            let Ok(delta) = quat_from_axis_angle(axis, angle) else {
+                return Ok(None);
+            };
+            delta
         };
 
         // Apply the noise in the sensor frame, then map back to the body
@@ -173,14 +177,14 @@ impl AttitudeSensor for StarTrackerSensor {
         let q_meas_si = quat_mul(q_true_si, dq);
         let q_meas_bi = quat_mul(q_meas_si, quat_conj(self.q_bs));
 
-        Some(Measurement {
+        Ok(Some(Measurement {
             t_s: truth.t_s,
             sensor: self.name.clone(),
             kind: MeasurementKind::StarTrackerQuaternion {
                 q_bi: q_meas_bi,
                 r_att_rad2: self.r_att_rad2,
             },
-        })
+        }))
     }
 }
 
@@ -227,6 +231,7 @@ mod tests {
         let mut replay = rng.clone();
         let measurement = sensor
             .sample(&truth, &NullAocsEnvironment, &mut rng)
+            .expect("sampling should succeed")
             .expect("sample");
 
         // Replay the frozen draw order: cross, cross, roll.
@@ -265,6 +270,7 @@ mod tests {
         assert!(
             sensor
                 .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .expect("sampling should succeed")
                 .is_none()
         );
 
@@ -273,6 +279,7 @@ mod tests {
         assert!(
             sensor
                 .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .expect("sampling should succeed")
                 .is_none()
         );
 

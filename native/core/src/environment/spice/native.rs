@@ -7,7 +7,8 @@ use std::{
 
 use super::ffi::CSpiceLibrary;
 use crate::{
-    environment::spice::SpiceBackend,
+    dynamics::dynamics::sampled::SampledSeries,
+    environment::spice::{SpiceBackend, SpiceCapabilities, offset_to_heliocentric_batch},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -45,7 +46,7 @@ const STATION_KERNEL_FILES: &[&str] = &[
 
 struct NativeSpiceInner {
     lib: CSpiceLibrary,
-    loaded_kernels: HashSet<String>,
+    loaded_kernels: HashSet<PathBuf>,
 }
 
 pub struct NativeSpiceBackend {
@@ -89,15 +90,40 @@ impl NativeSpiceBackend {
         ))
     }
 
-    /// Load a single kernel file by absolute path.
-    pub fn furnsh(&self, path: &str) -> LeibnizResult<()> {
-        let mut inner = self.lock_inner()?;
-        if inner.loaded_kernels.contains(path) {
+    /// Resolve every kernel alias to one filesystem identity before the
+    /// loaded-kernel registry is consulted or updated.
+    fn canonical_kernel_path(path: &Path) -> LeibnizResult<PathBuf> {
+        std::fs::canonicalize(path).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "failed to canonicalize SPICE kernel path '{}': {error}",
+                path.display()
+            ))
+        })
+    }
+
+    /// The single kernel loading path: canonicalize, deduplicate, call CSPICE,
+    /// and record the canonical key only after a successful load.
+    fn load_kernel_locked(inner: &mut NativeSpiceInner, path: &Path) -> LeibnizResult<()> {
+        let canonical_path = Self::canonical_kernel_path(path)?;
+        if inner.loaded_kernels.contains(&canonical_path) {
             return Ok(());
         }
-        inner.lib.furnsh(path)?;
-        inner.loaded_kernels.insert(path.to_string());
+        let path_str = canonical_path.to_str().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "canonical SPICE kernel path '{}' is not valid UTF-8",
+                canonical_path.display()
+            ))
+        })?;
+        inner.lib.furnsh(path_str)?;
+        inner.loaded_kernels.insert(canonical_path);
         Ok(())
+    }
+
+    /// Load one kernel file. Relative, absolute, and symlink aliases share one
+    /// canonical registry key and cannot trigger duplicate CSPICE loads.
+    pub fn furnsh(&self, path: &str) -> LeibnizResult<()> {
+        let mut inner = self.lock_inner()?;
+        Self::load_kernel_locked(&mut inner, Path::new(path))
     }
 
     /// Convert UTC time string to ephemeris time (ET / TDB seconds past J2000).
@@ -161,6 +187,11 @@ impl NativeSpiceBackend {
     /// `input_frame`.  If `input_frame != output_frame`, states are rotated
     /// via `sxform` before the translational offset.  The SPICE position
     /// lookup uses `output_frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid sampled input, a malformed/non-finite
+    /// SPICE response, a failed frame transform, or non-finite offset output.
     pub fn offset_to_heliocentric(
         &self,
         states: &[[f64; 6]],
@@ -169,45 +200,7 @@ impl NativeSpiceBackend {
         input_frame: &str,
         output_frame: &str,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
-        if states.len() != times.len() {
-            return Err(LeibnizError::validation(format!(
-                "offset_to_heliocentric: states.len() ({}) != times.len() ({})",
-                states.len(),
-                times.len()
-            )));
-        }
-        // Rotation matrix (identity when frames match)
-        let needs_rotation = input_frame != output_frame;
-        let rot = if needs_rotation && !times.is_empty() {
-            Some(self.sxform(input_frame, output_frame, times[0])?)
-        } else {
-            None
-        };
-
-        let cb_states = self.spkezr_batch(central_body, times, output_frame, "NONE", "10")?;
-        let mut out = Vec::with_capacity(states.len());
-        for (st, cb) in states.iter().zip(cb_states.iter()) {
-            let s = if let Some(ref m) = rot {
-                let mut r = [0.0f64; 6];
-                for i in 0..6 {
-                    for j in 0..6 {
-                        r[i] += m[i][j] * st[j];
-                    }
-                }
-                r
-            } else {
-                *st
-            };
-            out.push([
-                s[0] + cb[0],
-                s[1] + cb[1],
-                s[2] + cb[2],
-                s[3] + cb[3],
-                s[4] + cb[4],
-                s[5] + cb[5],
-            ]);
-        }
-        Ok(out)
+        offset_to_heliocentric_batch(self, states, times, central_body, input_frame, output_frame)
     }
 
     /// Rotate state vectors from one SPICE frame to another.
@@ -259,6 +252,11 @@ impl NativeSpiceBackend {
     /// The system barycenter is at `(1-mu)*primary + mu*secondary`.
     /// Computes both bodies' SPICE states, derives the barycenter, and
     /// adds it to each trajectory state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid mass ratio or sampled input, malformed
+    /// or non-finite primary/secondary ephemerides, or non-finite output.
     pub fn offset_cr3bp_to_heliocentric(
         &self,
         states: &[[f64; 6]],
@@ -268,27 +266,53 @@ impl NativeSpiceBackend {
         mu: f64,
         frame: &str,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
+        if !mu.is_finite() || !(0.0..=1.0).contains(&mu) {
+            return Err(LeibnizError::validation(
+                "CR3BP mass ratio must be finite and lie in [0, 1]",
+            ));
+        }
+        let input = SampledSeries::new(
+            times.to_vec(),
+            states.to_vec(),
+            "CR3BP heliocentric offset input",
+        )?;
         let mu1 = 1.0 - mu;
-        let p_states = self.spkezr_batch(primary, times, frame, "NONE", "10")?;
-        let s_states = self.spkezr_batch(secondary, times, frame, "NONE", "10")?;
-        let mut out = Vec::with_capacity(states.len());
-        for i in 0..states.len() {
+        let p_states = SampledSeries::new(
+            input.times().to_vec(),
+            self.spkezr_batch(primary, input.times(), frame, "NONE", "10")?,
+            "primary SPICE ephemeris",
+        )?;
+        let s_states = SampledSeries::new(
+            input.times().to_vec(),
+            self.spkezr_batch(secondary, input.times(), frame, "NONE", "10")?,
+            "secondary SPICE ephemeris",
+        )?;
+        let mut out = Vec::with_capacity(input.len());
+        for i in 0..input.len() {
+            let state = input.samples().get(i).ok_or_else(|| {
+                LeibnizError::runtime("validated CR3BP offset input lost a sample")
+            })?;
+            let primary_state = p_states.samples().get(i).ok_or_else(|| {
+                LeibnizError::runtime("validated primary SPICE ephemeris lost a sample")
+            })?;
+            let secondary_state = s_states.samples().get(i).ok_or_else(|| {
+                LeibnizError::runtime("validated secondary SPICE ephemeris lost a sample")
+            })?;
             let bary = [
-                mu1 * p_states[i][0] + mu * s_states[i][0],
-                mu1 * p_states[i][1] + mu * s_states[i][1],
-                mu1 * p_states[i][2] + mu * s_states[i][2],
-                mu1 * p_states[i][3] + mu * s_states[i][3],
-                mu1 * p_states[i][4] + mu * s_states[i][4],
-                mu1 * p_states[i][5] + mu * s_states[i][5],
+                mu1 * primary_state[0] + mu * secondary_state[0],
+                mu1 * primary_state[1] + mu * secondary_state[1],
+                mu1 * primary_state[2] + mu * secondary_state[2],
+                mu1 * primary_state[3] + mu * secondary_state[3],
+                mu1 * primary_state[4] + mu * secondary_state[4],
+                mu1 * primary_state[5] + mu * secondary_state[5],
             ];
-            out.push([
-                states[i][0] + bary[0],
-                states[i][1] + bary[1],
-                states[i][2] + bary[2],
-                states[i][3] + bary[3],
-                states[i][4] + bary[4],
-                states[i][5] + bary[5],
-            ]);
+            let offset_state = std::array::from_fn(|component| state[component] + bary[component]);
+            if offset_state.iter().any(|value| !value.is_finite()) {
+                return Err(LeibnizError::runtime(format!(
+                    "heliocentric CR3BP offset produced a non-finite state at sample {i}"
+                )));
+            }
+            out.push(offset_state);
         }
         Ok(out)
     }
@@ -329,6 +353,10 @@ impl NativeSpiceBackend {
 }
 
 impl SpiceBackend for NativeSpiceBackend {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::ALL
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         let kernel_dir = Self::resolve_kernel_dir()?;
         let mut inner = self.lock_inner()?;
@@ -338,13 +366,7 @@ impl SpiceBackend for NativeSpiceBackend {
             .chain(COMET_KERNEL_FILES.iter())
             .chain(STATION_KERNEL_FILES.iter());
         for &filename in all_kernels {
-            if inner.loaded_kernels.contains(filename) {
-                continue;
-            }
-            let path = kernel_dir.join(filename);
-            let path_str = path.to_string_lossy().to_string();
-            inner.lib.furnsh(&path_str)?;
-            inner.loaded_kernels.insert(filename.to_string());
+            Self::load_kernel_locked(&mut inner, &kernel_dir.join(filename))?;
         }
         Ok(())
     }
@@ -415,6 +437,24 @@ impl SpiceBackend for NativeSpiceBackend {
         Ok(results)
     }
 
+    fn sxform_batch(
+        &self,
+        from_frame: &str,
+        to_frame: &str,
+        ets: &[f64],
+    ) -> LeibnizResult<Vec<[[f64; 6]; 6]>> {
+        let c_from = CString::new(from_frame)
+            .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        let c_to = CString::new(to_frame)
+            .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        let inner = self.lock_inner()?;
+        let mut results = Vec::with_capacity(ets.len());
+        for &et in ets {
+            results.push(unsafe { inner.lib.sxform_raw(c_from.as_ptr(), c_to.as_ptr(), et)? });
+        }
+        Ok(results)
+    }
+
     fn furnsh(&self, path: &str) -> LeibnizResult<()> {
         NativeSpiceBackend::furnsh(self, path)
     }
@@ -451,4 +491,75 @@ pub fn global_native_spice() -> LeibnizResult<&'static NativeSpiceBackend> {
             "Native SPICE backend not initialized. Call init_spice_backend() first.".into(),
         )
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::NativeSpiceBackend;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempKernel {
+        root: std::path::PathBuf,
+        absolute: std::path::PathBuf,
+        alias: std::path::PathBuf,
+    }
+
+    impl TempKernel {
+        fn new() -> Self {
+            let cwd = std::env::current_dir().expect("test current directory should resolve");
+            let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let root = cwd
+                .join("target")
+                .join(format!("d05-kernel-path-{}-{unique}", std::process::id()));
+            std::fs::create_dir_all(&root).expect("temporary kernel directory should build");
+            let absolute = root.join("kernel.bsp");
+            std::fs::write(&absolute, b"test kernel identity")
+                .expect("temporary kernel file should build");
+            let alias = root.join("kernel-alias.bsp");
+            std::os::unix::fs::symlink(&absolute, &alias)
+                .expect("temporary kernel symlink should build");
+            Self {
+                root,
+                absolute,
+                alias,
+            }
+        }
+    }
+
+    impl Drop for TempKernel {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn canonical_kernel_registry_deduplicates_relative_absolute_and_symlink_paths() {
+        let fixture = TempKernel::new();
+        let cwd = std::env::current_dir().expect("test current directory should resolve");
+        let relative = fixture
+            .absolute
+            .strip_prefix(&cwd)
+            .expect("fixture should live beneath the test current directory");
+
+        let relative_key = NativeSpiceBackend::canonical_kernel_path(relative)
+            .expect("relative kernel path should canonicalize");
+        let absolute_key = NativeSpiceBackend::canonical_kernel_path(&fixture.absolute)
+            .expect("absolute kernel path should canonicalize");
+        let symlink_key = NativeSpiceBackend::canonical_kernel_path(&fixture.alias)
+            .expect("symlink kernel path should canonicalize");
+
+        assert_eq!(relative_key, absolute_key);
+        assert_eq!(symlink_key, absolute_key);
+        let mut loaded_kernels = HashSet::new();
+        assert!(loaded_kernels.insert(relative_key));
+        assert!(!loaded_kernels.insert(absolute_key));
+        assert!(!loaded_kernels.insert(symlink_key));
+        assert_eq!(loaded_kernels.len(), 1);
+    }
 }

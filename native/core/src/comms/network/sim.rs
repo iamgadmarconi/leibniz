@@ -50,7 +50,7 @@
 //!   never silent clamps; engine errors propagate loudly.
 
 use crate::{
-    analysis::access::AccessWindow,
+    analysis::access::AccessPass,
     comms::{
         contacts::{ContactRequest, ContactService},
         intervals::schedule_gate_windows,
@@ -305,7 +305,7 @@ fn validate_channel_request(
 pub struct DirectedChannelReport {
     /// RAW RF-feasible contact windows (the schedule gate surfaces only
     /// through `closed` — the C6/C8 convention).
-    pub windows: Vec<AccessWindow>,
+    pub windows: Vec<AccessPass>,
     /// Per-sample link margin, dB (FROZEN sign: achieved - required).
     pub margin_db: Vec<f64>,
     /// Per-sample drain-eligibility gate (window membership, both
@@ -370,7 +370,7 @@ pub struct NetworkDataFlowResponse {
 struct PreparedDirection {
     /// RAW RF-feasible windows (report windows; `pass_count` counts
     /// them — the schedule gate never rewrites them).
-    windows: Vec<AccessWindow>,
+    windows: Vec<AccessPass>,
     /// Per-sample link margin on the sim grid.
     margin_db: Vec<f64>,
     /// The lowered directed channel (capacity + drain-eligibility
@@ -444,8 +444,8 @@ fn prepare_direction(
     // `None` leaves the gate as the RAW response windows, the
     // schedule-free bit-identical path; report windows stay RAW: the
     // gate surfaces only through `closed`).
-    let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref());
-    let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&result.windows);
+    let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref())?;
+    let gate_windows: &[AccessPass] = schedule_gate.as_deref().unwrap_or(&result.windows);
 
     // (4b) The directed channel: capacity from the existing C1-C4
     //      link-budget/modem chain (the FROZEN capacity single home —
@@ -528,7 +528,7 @@ impl NetworkDataFlowService {
     /// 3. defensive series-length grid check (the C6 step-4 contract);
     /// 4. per direction: gate windows = RAW windows, or their
     ///    single-home `intersect_windows` intersection with the
-    ///    schedule-lifted `AccessWindow`s (RAW windows on the a-side);
+    ///    schedule-lifted `AccessPass`s (RAW windows on the a-side);
     ///    build the [`DirectedChannel`](super::channel::DirectedChannel)
     ///    via `channel_from_contact`;
     /// 5. march [`TwoNodeFlowSim`](super::flow::TwoNodeFlowSim) ONCE
@@ -597,7 +597,7 @@ impl NetworkDataFlowService {
                         spacecraft.clone(),
                         ground.clone(),
                         "downlink",
-                        ctx,
+                        ctx.clone(),
                     )
                 })
                 .transpose()?;
@@ -609,7 +609,7 @@ impl NetworkDataFlowService {
                         ground.clone(),
                         spacecraft.clone(),
                         "uplink",
-                        ctx,
+                        ctx.clone(),
                     )
                 })
                 .transpose()?;
@@ -743,7 +743,8 @@ mod tests {
 
     /// Ground terminal with BOTH a transmit and a receive chain.
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(

@@ -1,13 +1,49 @@
 //! Mirror DTOs for [`native_core::mission::scenario`] types.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
-use crate::dto::cr3bp::Cr3bpSystemDto;
+use crate::dto::{cr3bp::Cr3bpSystemDto, deserialize_bounded_vec};
+
+fn deserialize_body_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::mission::scenario::MAX_SCENARIO_BODY_IDS }>(
+        deserializer,
+    )
+}
+
+fn deserialize_perturbations<'de, D>(deserializer: D) -> Result<Vec<PerturbationSpecDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::mission::scenario::MAX_SCENARIO_PERTURBATIONS }>(
+        deserializer,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_body_ids(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        String,
+        { native_core::mission::scenario::MAX_SCENARIO_BODY_IDS },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_perturbations(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        PerturbationSpecDto,
+        { native_core::mission::scenario::MAX_SCENARIO_PERTURBATIONS },
+    >(generator)
+}
 
 /// Mirror of [`native_core::mission::scenario::ScenarioSpec`].
 ///
 /// The dynamics model is selected by the internally tagged `dynamics.type`
-/// field. Bodies are plain strings (canonicalized by `BodyId::new`); the
+/// field. Bodies are plain strings (canonicalized by `BodyRegistryKey::new`); the
 /// central body and perturbations are validated by the core constructor.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -24,10 +60,12 @@ pub struct ScenarioSpecDto {
     #[serde(default)]
     pub central_body: Option<String>,
     /// All body identifiers referenced by the scenario.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_body_ids")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_body_ids"))]
     pub body_ids: Vec<String>,
     /// Optional perturbation declarations.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_perturbations")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_perturbations"))]
     pub perturbations: Vec<PerturbationSpecDto>,
 }
 
@@ -90,4 +128,77 @@ pub enum PerturbationSpecDto {
         /// Eclipse model id (`"conical"` or `"cylindrical"`).
         eclipse_model: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scenario_value(body_count: usize, perturbation_count: usize) -> serde_json::Value {
+        serde_json::json!({
+            "dynamics": {"type": "two_body"},
+            "frame": "J2000",
+            "central_body": "earth",
+            "body_ids": (0..body_count)
+                .map(|index| format!("body_{index}"))
+                .collect::<Vec<_>>(),
+            "perturbations": (0..perturbation_count)
+                .map(|_| serde_json::json!({
+                    "type": "zonal_gravity",
+                    "body": "earth",
+                    "degree": 2
+                }))
+                .collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn scenario_vectors_accept_exact_limits_and_reject_limit_plus_one() {
+        serde_json::from_value::<ScenarioSpecDto>(scenario_value(
+            native_core::mission::scenario::MAX_SCENARIO_BODY_IDS,
+            native_core::mission::scenario::MAX_SCENARIO_PERTURBATIONS,
+        ))
+        .expect("exact scenario vector ceilings should deserialize");
+
+        let body_error = serde_json::from_value::<ScenarioSpecDto>(scenario_value(
+            native_core::mission::scenario::MAX_SCENARIO_BODY_IDS + 1,
+            0,
+        ))
+        .expect_err("body_ids limit + 1 must fail during serde");
+        assert!(
+            body_error
+                .to_string()
+                .contains("sequence length exceeds ceiling")
+        );
+
+        let perturbation_error = serde_json::from_value::<ScenarioSpecDto>(scenario_value(
+            0,
+            native_core::mission::scenario::MAX_SCENARIO_PERTURBATIONS + 1,
+        ))
+        .expect_err("perturbations limit + 1 must fail during serde");
+        assert!(
+            perturbation_error
+                .to_string()
+                .contains("sequence length exceeds ceiling")
+        );
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn scenario_vector_schema_uses_canonical_core_ceilings() {
+        let schema = serde_json::to_value(schemars::schema_for!(ScenarioSpecDto))
+            .expect("scenario schema should serialize");
+        let properties = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("scenario schema should expose object properties");
+        assert_eq!(
+            properties["body_ids"]["maxItems"],
+            native_core::mission::scenario::MAX_SCENARIO_BODY_IDS
+        );
+        assert_eq!(
+            properties["perturbations"]["maxItems"],
+            native_core::mission::scenario::MAX_SCENARIO_PERTURBATIONS
+        );
+    }
 }

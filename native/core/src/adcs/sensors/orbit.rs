@@ -67,7 +67,7 @@ impl AttitudeSensor for OrbitKnowledgeSensor {
         truth: &AttitudeTruth,
         _env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement> {
+    ) -> LeibnizResult<Option<Measurement>> {
         let (r_i_km, v_i_km_s) = match &self.spec {
             // Truth passthrough: zero draws.
             OrbitKnowledgeSpec::Truth => (truth.position_i_km, truth.velocity_i_km_s),
@@ -89,11 +89,11 @@ impl AttitudeSensor for OrbitKnowledgeSensor {
             }
         };
 
-        Some(Measurement {
+        Ok(Some(Measurement {
             t_s: truth.t_s,
             sensor: ORBIT_KNOWLEDGE_SENSOR_NAME.to_string(),
             kind: MeasurementKind::OrbitState { r_i_km, v_i_km_s },
-        })
+        }))
     }
 }
 
@@ -123,6 +123,7 @@ mod tests {
         let mut rng = SeededRng::substream(3, "adcs.sensors.orbit_knowledge");
         let measurement = sensor
             .sample(&truth, &NullAocsEnvironment, &mut rng)
+            .expect("sampling should succeed")
             .expect("sample");
         match measurement.kind {
             MeasurementKind::OrbitState { r_i_km, v_i_km_s } => {
@@ -151,6 +152,7 @@ mod tests {
         let mut replay = rng.clone();
         let measurement = sensor
             .sample(&truth, &NullAocsEnvironment, &mut rng)
+            .expect("sampling should succeed")
             .expect("sample");
 
         let mut expected_r = truth.position_i_km;

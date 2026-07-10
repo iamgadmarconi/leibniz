@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import numpy as np
 import leibniz._native as _native
@@ -16,6 +17,74 @@ class CoverageGridConfig:
     lat_bounds: tuple[float, float] = (-90.0, 90.0)
     lon_bounds: tuple[float, float] = (-180.0, 180.0)
     resolution_deg: float = 1.0
+
+
+def _validate_sample_count(label: str, values) -> None:
+    """Reject unbounded raw arrays before NumPy can copy/materialize them."""
+    count = len(values)
+    if count == 0:
+        raise ValueError(f"{label} must contain at least one sample")
+    limit = int(_native.MAX_ANALYSIS_SAMPLES)
+    if count > limit:
+        raise ValueError(
+            f"{label} sample count {count} exceeds the supported limit of {limit}"
+        )
+
+
+def _validate_aligned_coverage_samples(
+    positions_bf,
+    velocities_bf,
+    times,
+    frame_basis=None,
+    body_center_ecl=None,
+) -> None:
+    """Validate sample cardinality before any contiguous NumPy conversion."""
+    _validate_sample_count("positions_bf", positions_bf)
+    expected = len(positions_bf)
+    for label, values in (("velocities_bf", velocities_bf), ("times", times)):
+        _validate_sample_count(label, values)
+        if len(values) != expected:
+            raise ValueError(
+                f"{label} length {len(values)} does not match positions_bf length {expected}"
+            )
+
+    if (frame_basis is None) != (body_center_ecl is None):
+        raise ValueError("frame_basis and body_center_ecl must be supplied together")
+    for label, values in (
+        ("frame_basis", frame_basis),
+        ("body_center_ecl", body_center_ecl),
+    ):
+        if values is not None:
+            _validate_sample_count(label, values)
+            if len(values) != expected:
+                raise ValueError(
+                    f"{label} length {len(values)} does not match positions_bf length {expected}"
+                )
+
+    if not np.isfinite(times).all():
+        raise ValueError("times must contain only finite values")
+    if expected > 1 and not np.all(np.diff(times) > 0.0):
+        raise ValueError("times must be strictly increasing")
+
+
+def _validate_explicit_sample_grid(
+    time_span: tuple[float, float] | None,
+    sample_step_s: float,
+) -> None:
+    """Preflight an explicit timeline before converting other Python inputs."""
+    if not math.isfinite(sample_step_s) or sample_step_s <= 0.0:
+        raise ValueError("sample_step_s must be finite and greater than zero")
+    if time_span is None:
+        return
+    start_s, end_s = time_span
+    if not math.isfinite(start_s) or not math.isfinite(end_s) or end_s <= start_s:
+        raise ValueError("time_span must contain finite values with end after start")
+    count = math.ceil((end_s - start_s) / sample_step_s) + 1
+    limit = int(_native.MAX_ANALYSIS_SAMPLES)
+    if count > limit:
+        raise ValueError(
+            f"analysis sample count {count} exceeds the supported limit of {limit}"
+        )
 
 
 class CoverageAnalyzer:
@@ -68,6 +137,7 @@ class CoverageAnalyzer:
         Returns:
             List of access window lists, one per station.
         """
+        _validate_explicit_sample_grid(time_span, sample_step_s)
         return _native.compute_scenario_access_windows(
             scenario.to_native_spec(),
             trajectory,
@@ -109,6 +179,7 @@ class CoverageAnalyzer:
         Returns:
             List of access windows.
         """
+        _validate_explicit_sample_grid(time_span, sample_step_s)
         return _native.compute_inter_satellite_access(
             scenario.to_native_spec(),
             trajectory_a,
@@ -150,12 +221,15 @@ class CoverageAnalyzer:
         """
         from leibniz._native import CoverageGrid
 
-        cfg = grid or CoverageGridConfig()
+        cfg = CoverageGridConfig() if grid is None else grid
+        if not isinstance(cfg, CoverageGridConfig):
+            raise TypeError("grid must be a CoverageGridConfig or None")
         native_grid = CoverageGrid(
             lat_bounds=list(cfg.lat_bounds),
             lon_bounds=list(cfg.lon_bounds),
             resolution_deg=cfg.resolution_deg,
         )
+        _validate_explicit_sample_grid(time_span, sample_step_s)
 
         return _native.compute_scenario_coverage_grid(
             scenario.to_native_spec(),
@@ -177,10 +251,10 @@ class CoverageAnalyzer:
     ) -> np.ndarray:
         from leibniz._native import compute_elevation_series
 
+        _validate_sample_count("positions_bf", positions_bf)
         return compute_elevation_series(
             station=station.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
-            body_radius_km=self._required_body_radius_km(),
         )
 
     def footprint_raw(
@@ -212,6 +286,7 @@ class CoverageAnalyzer:
     ):
         from leibniz._native import compute_swath
 
+        _validate_aligned_coverage_samples(positions_bf, velocities_bf, times)
         return compute_swath(
             sensor=instrument.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
@@ -234,16 +309,29 @@ class CoverageAnalyzer:
     ):
         from leibniz._native import compute_footprint_series
 
+        _validate_aligned_coverage_samples(
+            positions_bf,
+            velocities_bf,
+            times,
+            frame_basis,
+            body_center_ecl,
+        )
+        if stride <= 0:
+            raise ValueError("stride must be greater than zero")
         return compute_footprint_series(
             sensor=instrument.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
             velocities=np.ascontiguousarray(velocities_bf, dtype=np.float64),
             times=np.asarray(times, dtype=np.float64),
             body_radius_km=self._required_body_radius_km(),
-            stride=max(1, stride),
+            stride=stride,
             n_boundary=n_boundary,
-            frame_basis=np.ascontiguousarray(frame_basis, dtype=np.float64) if frame_basis is not None else None,
-            body_center_ecl=np.ascontiguousarray(body_center_ecl, dtype=np.float64) if body_center_ecl is not None else None,
+            frame_basis=np.ascontiguousarray(frame_basis, dtype=np.float64)
+            if frame_basis is not None
+            else None,
+            body_center_ecl=np.ascontiguousarray(body_center_ecl, dtype=np.float64)
+            if body_center_ecl is not None
+            else None,
         )
 
     def _required_body_radius_km(self) -> float:

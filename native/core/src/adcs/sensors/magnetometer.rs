@@ -75,16 +75,19 @@ impl AttitudeSensor for MagnetometerSensor {
         truth: &AttitudeTruth,
         env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement> {
+    ) -> LeibnizResult<Option<Measurement>> {
         // Dropout checks, FROZEN order, zero draws each.
         //
-        // No field model configured: fail soft (request validation should
-        // have prevented this pairing).
-        let b_i = env.b_field_i_t(truth.t_s, truth.position_i_km)?;
+        // No field model configured is a physical dropout (request validation
+        // should have prevented this pairing). A configured field evaluation
+        // failure remains an error.
+        let Some(b_i) = env.b_field_i_t(truth.t_s, truth.position_i_km)? else {
+            return Ok(None);
+        };
 
         // Non-finite truth quaternion or position.
         if truth.q_bi.iter().any(|c| !c.is_finite()) || !is_finite_vec3(truth.position_i_km) {
-            return None;
+            return Ok(None);
         }
 
         // EXACTLY 3 Gaussian draws, one per body axis.
@@ -103,7 +106,7 @@ impl AttitudeSensor for MagnetometerSensor {
             noise,
         );
 
-        Some(Measurement {
+        Ok(Some(Measurement {
             t_s: truth.t_s,
             sensor: self.name.clone(),
             kind: MeasurementKind::MagnetometerField {
@@ -112,7 +115,7 @@ impl AttitudeSensor for MagnetometerSensor {
                 b_ref_i_t: b_i,
                 sigma_t: self.sigma_t,
             },
-        })
+        }))
     }
 }
 
@@ -129,12 +132,12 @@ mod tests {
             None
         }
 
-        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
-            1.0
+        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<f64> {
+            Ok(1.0)
         }
 
-        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-            self.b_field_i_t
+        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+            Ok(self.b_field_i_t)
         }
     }
 
@@ -164,7 +167,10 @@ mod tests {
         let truth = truth();
         let mut rng = SeededRng::substream(31, "adcs.sensors.mag");
         let mut replay = rng.clone();
-        let measurement = sensor.sample(&truth, &env, &mut rng).expect("sample");
+        let measurement = sensor
+            .sample(&truth, &env, &mut rng)
+            .expect("sampling should succeed")
+            .expect("sample");
 
         let noise = [
             replay.gaussian_scaled(5.0e-8),
@@ -209,9 +215,38 @@ mod tests {
         let mut truth = truth();
         truth.q_bi = [f64::NAN, 0.0, 0.0, 0.0];
         let mut rng = SeededRng::substream(8, "adcs.sensors.mag");
-        assert!(sensor.sample(&truth, &env, &mut rng).is_none());
+        assert!(
+            sensor
+                .sample(&truth, &env, &mut rng)
+                .expect("sampling should succeed")
+                .is_none()
+        );
 
         let mut fresh = SeededRng::substream(8, "adcs.sensors.mag");
         assert_eq!(rng.uniform().to_bits(), fresh.uniform().to_bits());
+    }
+
+    #[test]
+    fn configured_field_failure_propagates_instead_of_becoming_a_dropout() {
+        let spec = MagnetometerSpec::new("mag", 2.0, 5.0e-8, [0.0; 3], None).expect("spec");
+        let mut sensor = MagnetometerSensor::new(&spec).expect("sensor");
+        let environment = crate::adcs::sensors::build_aocs_environment(
+            &crate::adcs::sensors::AocsEnvironmentSpec {
+                magnetic_field: Some(crate::environment::magnetics::MagneticFieldConfig::Dipole {
+                    epoch_decimal_year: 2025.0,
+                    gmst0_rad: 0.0,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("environment builds");
+        let mut invalid_truth = truth();
+        invalid_truth.position_i_km = [f64::NAN, 0.0, 0.0];
+        let mut rng = SeededRng::substream(9, "adcs.sensors.mag");
+
+        let error = sensor
+            .sample(&invalid_truth, environment.as_ref(), &mut rng)
+            .expect_err("invalid field geometry must remain an error");
+        assert!(error.to_string().contains("magnetic-field"), "{error}");
     }
 }

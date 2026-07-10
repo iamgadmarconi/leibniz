@@ -11,12 +11,13 @@
 //! per field, consuming `with_*` builders that re-validate.
 
 use crate::{
-    comms::link::pattern::GainPattern,
+    comms::{input_budget::CommsInputBudget, link::pattern::GainPattern},
     math::numerics::math::{dot3, is_finite_vec3},
-    mission::attitude::{
-        validate_finite_non_negative, validate_finite_positive, validate_name, validate_unit_vector,
+    mission::attitude::validate_name,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_non_negative_finite, require_positive_finite, require_unit_vec3},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Maximum allowed |boresight_b . reference_b| for the antenna frame.
@@ -61,6 +62,8 @@ impl AntennaSpec {
         pattern: GainPattern,
         polarization: Polarization,
     ) -> LeibnizResult<Self> {
+        let boresight_b = require_unit_vec3(boresight_b, "antenna boresight_b")?;
+        let reference_b = require_unit_vec3(reference_b, "antenna reference_b")?;
         let spec = Self {
             name: name.into(),
             position_b,
@@ -69,21 +72,29 @@ impl AntennaSpec {
             pattern,
             polarization,
         };
-        spec.validate()?;
+        spec.validate_with_axes(boresight_b, reference_b)?;
         Ok(spec)
     }
 
     /// Validate name, antenna-frame geometry, and gain pattern.
     pub fn validate(&self) -> LeibnizResult<()> {
+        let boresight_b = require_unit_vec3(self.boresight_b, "antenna boresight_b")?;
+        let reference_b = require_unit_vec3(self.reference_b, "antenna reference_b")?;
+        self.validate_with_axes(boresight_b, reference_b)
+    }
+
+    fn validate_with_axes(
+        &self,
+        boresight_b: [f64; 3],
+        reference_b: [f64; 3],
+    ) -> LeibnizResult<()> {
         validate_name(&self.name, "antenna")?;
         if !is_finite_vec3(self.position_b) {
             return Err(LeibnizError::validation(
                 "antenna position_b components must be finite",
             ));
         }
-        validate_unit_vector(self.boresight_b, "antenna boresight_b")?;
-        validate_unit_vector(self.reference_b, "antenna reference_b")?;
-        if dot3(self.boresight_b, self.reference_b).abs() > ANTENNA_FRAME_ORTHOGONALITY_TOLERANCE {
+        if dot3(boresight_b, reference_b).abs() > ANTENNA_FRAME_ORTHOGONALITY_TOLERANCE {
             return Err(LeibnizError::validation(
                 "antenna reference_b must be orthogonal to boresight_b",
             ));
@@ -158,9 +169,9 @@ impl TransmitterSpec {
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "transmitter")?;
         validate_name(&self.antenna, "transmitter antenna reference")?;
-        validate_finite_positive(self.frequency_hz, "transmitter frequency_hz")?;
-        validate_finite_positive(self.rf_power_w, "transmitter rf_power_w")?;
-        validate_finite_non_negative(self.line_loss_db, "transmitter line_loss_db")?;
+        require_positive_finite(self.frequency_hz, "transmitter frequency_hz")?;
+        require_positive_finite(self.rf_power_w, "transmitter rf_power_w")?;
+        require_non_negative_finite(self.line_loss_db, "transmitter line_loss_db")?;
         Ok(())
     }
 
@@ -211,7 +222,7 @@ impl ReceiverNoise {
     pub fn validate(&self) -> LeibnizResult<()> {
         match *self {
             Self::SystemNoiseTemperature { temp_k } => {
-                validate_finite_positive(temp_k, "receiver noise temp_k")
+                require_positive_finite(temp_k, "receiver noise temp_k")
             }
             Self::GOverT { g_over_t_db_k } => {
                 if !g_over_t_db_k.is_finite() {
@@ -257,7 +268,7 @@ impl ReceiverSpec {
         validate_name(&self.name, "receiver")?;
         validate_name(&self.antenna, "receiver antenna reference")?;
         self.noise.validate()?;
-        validate_finite_non_negative(self.line_loss_db, "receiver line_loss_db")?;
+        require_non_negative_finite(self.line_loss_db, "receiver line_loss_db")?;
         Ok(())
     }
 
@@ -456,6 +467,7 @@ pub(crate) fn validate_rf_chain(
     transmitters: &[TransmitterSpec],
     receivers: &[ReceiverSpec],
 ) -> LeibnizResult<()> {
+    validate_rf_chain_budget(antennas, transmitters, receivers, &[])?;
     for antenna in antennas {
         antenna.validate()?;
     }
@@ -483,6 +495,23 @@ pub(crate) fn validate_rf_chain(
         validate_antenna_reference(antennas, receiver.antenna(), "receiver", receiver.name())?;
     }
     Ok(())
+}
+
+fn validate_rf_chain_budget(
+    antennas: &[AntennaSpec],
+    transmitters: &[TransmitterSpec],
+    receivers: &[ReceiverSpec],
+    transponders: &[TransponderSpec],
+) -> LeibnizResult<()> {
+    CommsInputBudget.validate_rf_chain_shape(
+        antennas.len(),
+        transmitters.len(),
+        receivers.len(),
+        transponders.len(),
+        antennas
+            .iter()
+            .map(|antenna| antenna.pattern().retained_point_count()),
+    )
 }
 
 /// Cross-validate the transponder list against a subsystem's antennas:
@@ -600,6 +629,12 @@ impl CommsSubsystem {
     /// name uniqueness, and resolution of both antenna references).
     /// Called by `Spacecraft::validate`.
     pub fn validate(&self) -> LeibnizResult<()> {
+        validate_rf_chain_budget(
+            &self.antennas,
+            &self.transmitters,
+            &self.receivers,
+            &self.transponders,
+        )?;
         validate_rf_chain(&self.antennas, &self.transmitters, &self.receivers)?;
         validate_transponders(&self.antennas, &self.transponders)
     }
@@ -692,6 +727,26 @@ mod tests {
         assert_eq!(antenna.reference_b(), [1.0, 0.0, 0.0]);
         assert_eq!(antenna.pattern(), &gaussian(42.0, 0.02));
         assert_eq!(antenna.polarization(), Polarization::Rhcp);
+    }
+
+    #[test]
+    fn antenna_stores_canonical_unit_axes() {
+        let boresight_input = [1.0 + 5.0e-10, 0.0, 0.0];
+        let reference_input = [0.0, 1.0 - 5.0e-10, 0.0];
+        let antenna = AntennaSpec::new(
+            "canonical",
+            [0.0, 0.0, 0.0],
+            boresight_input,
+            reference_input,
+            gaussian(20.0, 0.05),
+            Polarization::Linear,
+        )
+        .expect("near-unit orthogonal axes should canonicalize");
+
+        assert_eq!(antenna.boresight_b(), [1.0, 0.0, 0.0]);
+        assert_eq!(antenna.reference_b(), [0.0, 1.0, 0.0]);
+        assert_ne!(antenna.boresight_b(), boresight_input);
+        assert_ne!(antenna.reference_b(), reference_input);
     }
 
     #[test]
@@ -1002,6 +1057,38 @@ mod tests {
             err.contains("transponder 'x'") && err.contains("missing-tx"),
             "error '{err}' should name the transponder and the missing antenna"
         );
+    }
+
+    #[test]
+    fn subsystem_vector_and_aggregate_budgets_precede_quadratic_name_scans() {
+        let at_limit = CommsSubsystem {
+            antennas: vec![hga(); crate::comms::MAX_RF_COMPONENTS_PER_KIND],
+            ..CommsSubsystem::default()
+        };
+        let error = at_limit
+            .validate()
+            .expect_err("duplicate names at the count limit should reach semantic validation");
+        assert!(error.to_string().contains("duplicate antenna"));
+
+        let above_limit = CommsSubsystem {
+            antennas: vec![hga(); crate::comms::MAX_RF_COMPONENTS_PER_KIND + 1],
+            ..CommsSubsystem::default()
+        };
+        let error = above_limit
+            .validate()
+            .expect_err("antenna limit + 1 must fail before duplicate scanning");
+        assert!(error.to_string().contains("RF antenna count"));
+
+        let aggregate_above_limit = CommsSubsystem {
+            antennas: vec![hga(); 65],
+            transmitters: vec![tx("tx", "hga"); 64],
+            receivers: vec![rx("rx", "hga"); 64],
+            transponders: vec![xpond("xp", "hga", "hga"); 64],
+        };
+        let error = aggregate_above_limit
+            .validate()
+            .expect_err("aggregate component limit + 1 must fail before duplicate scanning");
+        assert!(error.to_string().contains("RF total component count"));
     }
 
     #[test]

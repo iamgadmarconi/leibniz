@@ -7,22 +7,25 @@
 //! Frame type definitions live in [`crate::environment::frames`]; this module re-exports
 //! them as part of the public trajectory API.
 
+use std::sync::Arc;
+
+mod interpolation;
 pub mod quantities;
-pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
+use interpolation::{InterpolationOutputKind, InterpolationPlan};
+pub use quantities::{
+    PreparedTrajectoryQuantities, TrajectoryQuantities, TrajectoryQuantitiesService,
+};
 
 use crate::{
     dynamics::dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     environment::{
         coordinates::cr3bp::{dimensionalize_synodic_trajectory, dimensionalize_trajectory},
         frames::{
-            Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes, LocalOrbitalType,
-            finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv,
+            Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes, LocalOrbitalBasis,
+            LocalOrbitalType, finite_difference_rotation_rate,
         },
     },
     math::numerics::{
-        interpolation::{
-            hermite_resample_matrix, hermite_resample_matrix_with_derivatives, resample_matrix,
-        },
         math::{add3, mul_mat3_vec3},
         quaternion::quat_normalize,
     },
@@ -33,6 +36,68 @@ use crate::{
         rigid_body_layout::RigidBodyLayout,
     },
 };
+
+/// Maximum number of requested points in one trajectory resampling operation.
+pub const MAX_TRAJECTORY_SAMPLE_POINTS: usize = crate::dynamics::propagation::MAX_T_EVAL_POINTS;
+/// Maximum state scalars produced by one trajectory resampling operation.
+pub const MAX_TRAJECTORY_OUTPUT_SCALARS: usize = 100_000_000;
+
+/// Allocation-free validation of a trajectory resampling output shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrajectorySampleBudget {
+    output_scalars: usize,
+}
+
+impl TrajectorySampleBudget {
+    /// Validate target cardinality and checked target-by-state-dimension work.
+    pub fn new(target_count: usize, state_dim: usize) -> LeibnizResult<Self> {
+        Self::validate("target", "output", target_count, state_dim)
+    }
+
+    /// Validate a stored trajectory history before its buffers are copied.
+    pub fn for_history(sample_count: usize, state_dim: usize) -> LeibnizResult<Self> {
+        Self::validate("history", "state", sample_count, state_dim)
+    }
+
+    fn validate(
+        sample_label: &str,
+        scalar_label: &str,
+        sample_count: usize,
+        state_dim: usize,
+    ) -> LeibnizResult<Self> {
+        if sample_count == 0 {
+            return Err(LeibnizError::validation(format!(
+                "trajectory {sample_label} sample count must be greater than zero"
+            )));
+        }
+        if sample_count > MAX_TRAJECTORY_SAMPLE_POINTS {
+            return Err(LeibnizError::validation(format!(
+                "trajectory {sample_label} sample count {sample_count} exceeds the supported limit of {MAX_TRAJECTORY_SAMPLE_POINTS}"
+            )));
+        }
+        if state_dim == 0 {
+            return Err(LeibnizError::validation(
+                "trajectory state dimension must be greater than zero",
+            ));
+        }
+        let output_scalars = sample_count.checked_mul(state_dim).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "trajectory {scalar_label} scalar arithmetic overflow for {sample_count} samples and state dimension {state_dim}"
+            ))
+        })?;
+        if output_scalars > MAX_TRAJECTORY_OUTPUT_SCALARS {
+            return Err(LeibnizError::validation(format!(
+                "trajectory {scalar_label} scalar work {output_scalars} exceeds the supported limit of {MAX_TRAJECTORY_OUTPUT_SCALARS}"
+            )));
+        }
+        Ok(Self { output_scalars })
+    }
+
+    /// Number of output state scalars implied by the validated shape.
+    pub const fn output_scalars(self) -> usize {
+        self.output_scalars
+    }
+}
 
 /// Non-frame metadata from the propagation.
 #[derive(Clone, Debug)]
@@ -77,9 +142,9 @@ impl TrajectoryMetadata {
 /// following the Origin + Axes separation pattern.
 #[derive(Clone, Debug)]
 pub struct Trajectory {
-    times: Vec<f64>,
-    states_flat: Vec<f64>,
-    derivatives_flat: Option<Vec<f64>>,
+    times: Arc<[f64]>,
+    states_flat: Arc<[f64]>,
+    derivatives_flat: Option<Arc<[f64]>>,
     dim: usize,
     frame: Frame,
     units: UnitSystem,
@@ -92,9 +157,10 @@ impl Trajectory {
     ///
     /// # Errors
     ///
-    /// Returns [`LeibnizError`] if the history is empty, times are not
-    /// strictly increasing, the fixed layout and `dim` disagree, or the state
-    /// / derivative buffers do not match `times.len() * dim`.
+    /// Returns [`LeibnizError`] if the history is empty, any sampled value is
+    /// non-finite, times are not strictly increasing, the fixed layout and
+    /// `dim` disagree, or the state / derivative buffers do not match
+    /// `times.len() * dim`.
     pub fn new(
         times: Vec<f64>,
         states_flat: Vec<f64>,
@@ -149,16 +215,16 @@ impl Trajectory {
     ) -> LeibnizResult<Self> {
         Self::validate_construction(
             &times,
-            states_flat.len(),
+            &states_flat,
             dim,
             metadata.state_layout,
-            derivatives_flat.as_ref().map(Vec::len),
+            derivatives_flat.as_deref(),
             allow_internal_arbitrary_layout,
         )?;
         Ok(Self {
-            times,
-            states_flat,
-            derivatives_flat,
+            times: Arc::from(times),
+            states_flat: Arc::from(states_flat),
+            derivatives_flat: derivatives_flat.map(Arc::from),
             dim,
             frame,
             units,
@@ -169,6 +235,34 @@ impl Trajectory {
     /// Propagation-relative time values.
     pub fn times(&self) -> &[f64] {
         &self.times
+    }
+
+    /// Absolute trajectory time span in ET seconds when an epoch anchor is
+    /// present, or the raw sample span for relative/nondimensional histories.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trajectory has no samples, its epoch anchor is
+    /// non-finite, or adding the anchor would produce a non-finite bound.
+    pub fn absolute_time_span(&self) -> LeibnizResult<(f64, f64)> {
+        let (first, last) = self.time_span()?;
+        let epoch = match self.metadata.epoch_et {
+            Some(epoch) if epoch.is_finite() => epoch,
+            Some(_) => {
+                return Err(LeibnizError::validation(
+                    "trajectory metadata epoch_et must be finite",
+                ));
+            }
+            None => 0.0,
+        };
+        let start = epoch + first;
+        let end = epoch + last;
+        if !start.is_finite() || !end.is_finite() {
+            return Err(LeibnizError::validation(
+                "trajectory absolute time span must be finite",
+            ));
+        }
+        Ok((start, end))
     }
 
     /// Flat state buffer: `[n_points * dim]` elements in row-major order.
@@ -325,7 +419,10 @@ impl Trajectory {
         )
     }
 
-    /// Consume the trajectory and return its owned parts.
+    /// Consume the trajectory and materialize owned buffers.
+    ///
+    /// The immutable buffers may still be shared by clones, so this conversion
+    /// copies their elements into caller-owned vectors.
     pub fn into_parts(
         self,
     ) -> (
@@ -337,8 +434,8 @@ impl Trajectory {
         TrajectoryMetadata,
     ) {
         (
-            self.times,
-            self.states_flat,
+            self.times.to_vec(),
+            self.states_flat.to_vec(),
             self.dim,
             self.frame,
             self.units,
@@ -381,14 +478,14 @@ impl Trajectory {
     pub fn with_states(self, new_states_flat: Vec<f64>) -> LeibnizResult<Self> {
         Self::validate_construction(
             &self.times,
-            new_states_flat.len(),
+            &new_states_flat,
             self.dim,
             self.metadata.state_layout,
             None,
             true,
         )?;
         Ok(Self {
-            states_flat: new_states_flat,
+            states_flat: Arc::from(new_states_flat),
             derivatives_flat: None,
             times: self.times,
             dim: self.dim,
@@ -407,14 +504,14 @@ impl Trajectory {
     pub fn with_derivatives(self, derivatives_flat: Option<Vec<f64>>) -> LeibnizResult<Self> {
         Self::validate_construction(
             &self.times,
-            self.states_flat.len(),
+            &self.states_flat,
             self.dim,
             self.metadata.state_layout,
-            derivatives_flat.as_ref().map(Vec::len),
+            derivatives_flat.as_deref(),
             true,
         )?;
         Ok(Self {
-            derivatives_flat,
+            derivatives_flat: derivatives_flat.map(Arc::from),
             times: self.times,
             states_flat: self.states_flat,
             dim: self.dim,
@@ -541,7 +638,7 @@ impl Trajectory {
             scaling.l_star,
             velocity_km_s,
             scaling.t_star,
-        );
+        )?;
 
         let new_flat = match masses.as_deref() {
             Some(masses) => states6_with_mass_to_flat(&dim_states, masses),
@@ -610,7 +707,7 @@ impl Trajectory {
             scaling.l_star,
             velocity_km_s,
             scaling.t_star,
-        );
+        )?;
 
         let new_flat = match masses.as_deref() {
             Some(masses) => states6_with_mass_to_flat(&dim_states, masses),
@@ -718,7 +815,7 @@ impl Trajectory {
         };
 
         Trajectory::new_internal(
-            self.times.clone(),
+            self.times.to_vec(),
             new_flat,
             output_dim,
             target.clone(),
@@ -776,11 +873,11 @@ impl Trajectory {
             self.metadata.state_layout,
         )?;
 
-        let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
+        let basis_fn: fn([f64; 3], [f64; 3]) -> LeibnizResult<LocalOrbitalBasis> = match lot {
             LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-                rsw_basis_from_rv
+                LocalOrbitalBasis::rsw
             }
-            LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
+            LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => LocalOrbitalBasis::vnb,
         };
 
         // Resolve the basis-defining trajectory. When a reference is provided,
@@ -859,9 +956,9 @@ impl Trajectory {
                     .map(|s| {
                         let r = [s[0], s[1], s[2]];
                         let v = [s[3], s[4], s[5]];
-                        basis_fn(r, v)
+                        Ok(basis_fn(r, v)?.rows())
                     })
-                    .collect();
+                    .collect::<LeibnizResult<Vec<_>>>()?;
                 let zeros = vec![[0.0_f64; 6]; self_target.len()];
                 (bases, zeros)
             }
@@ -872,14 +969,14 @@ impl Trajectory {
                     .map(|s| {
                         let r = [s[0], s[1], s[2]];
                         let v = [s[3], s[4], s[5]];
-                        basis_fn(r, v)
+                        Ok(basis_fn(r, v)?.rows())
                     })
-                    .collect();
+                    .collect::<LeibnizResult<Vec<_>>>()?;
                 (bases, ref_target)
             }
         };
 
-        let basis_rates = finite_difference_rotation_rate(&bases, &abs_times);
+        let basis_rates = finite_difference_rotation_rate(&bases, &abs_times)?;
 
         // Apply: r' = R * (r_self - r_origin), v' = R_dot * (...) + R * (v_self - v_origin)
         let transformed: Vec<[f64; 6]> = self_target
@@ -916,7 +1013,7 @@ impl Trajectory {
         };
 
         Trajectory::new_internal(
-            self.times.clone(),
+            self.times.to_vec(),
             new_flat,
             output_dim,
             target.clone(),
@@ -969,7 +1066,7 @@ impl Trajectory {
     // Interpolation
     // ------------------------------------------------------------------
 
-    /// Interpolate the trajectory at arbitrary target times.
+    /// Interpolate the trajectory at ordered target times.
     ///
     /// Uses Hermite interpolation when derivative data is available on this
     /// trajectory, otherwise falls back to linear interpolation.
@@ -1002,23 +1099,20 @@ impl Trajectory {
     ///
     /// # Errors
     ///
-    /// Returns [`LeibnizError`] if `target_times` is empty.
+    /// Returns [`LeibnizError`] if `target_times` is empty, non-finite, or not
+    /// strictly increasing, or if the complete interpolation shape exceeds
+    /// the trajectory work budget.
     pub fn sample_at(&self, target_times: &[f64]) -> LeibnizResult<Trajectory> {
-        if target_times.is_empty() {
-            return Err(LeibnizError::validation("target_times must be non-empty"));
-        }
-
-        let mut new_flat = if let Some(ref derivs) = self.derivatives_flat {
-            hermite_resample_matrix(
-                &self.times,
-                &self.states_flat,
-                derivs,
-                self.dim,
-                target_times,
-            )
-        } else {
-            resample_matrix(&self.times, &self.states_flat, self.dim, target_times)
-        };
+        let interpolated = InterpolationPlan::prepare(
+            &self.times,
+            &self.states_flat,
+            self.derivatives_flat.as_deref(),
+            self.dim,
+            target_times,
+            InterpolationOutputKind::StatesOnly,
+        )?
+        .execute()?;
+        let mut new_flat = interpolated.states_flat;
 
         if let StateLayout::RigidBody(layout) = self.metadata.state_layout {
             Self::renormalize_rigid_body_quaternion_blocks(&mut new_flat, self.dim, layout)?;
@@ -1035,7 +1129,7 @@ impl Trajectory {
         )
     }
 
-    /// Interpolate the trajectory at arbitrary target times, carrying the
+    /// Interpolate the trajectory at ordered target times, carrying the
     /// interpolant's first time derivative on the result when this trajectory
     /// has derivative data.
     ///
@@ -1069,27 +1163,49 @@ impl Trajectory {
         let Some(ref derivs) = self.derivatives_flat else {
             return self.sample_at(target_times);
         };
-        if target_times.is_empty() {
-            return Err(LeibnizError::validation("target_times must be non-empty"));
-        }
-
-        let (new_flat, new_derivs) = hermite_resample_matrix_with_derivatives(
+        let interpolated = InterpolationPlan::prepare(
             &self.times,
             &self.states_flat,
-            derivs,
+            Some(derivs),
             self.dim,
             target_times,
-        );
+            InterpolationOutputKind::StatesAndDerivatives,
+        )?
+        .execute()?;
+        let new_derivs = interpolated.derivatives_flat.ok_or_else(|| {
+            LeibnizError::runtime(
+                "prepared derivative-carrying interpolation omitted derivative output",
+            )
+        })?;
 
         Trajectory::new_internal(
             target_times.to_vec(),
-            new_flat,
+            interpolated.states_flat,
             self.dim,
             self.frame.clone(),
             self.units,
             self.metadata.clone(),
             Some(new_derivs),
         )
+    }
+}
+
+#[cfg(test)]
+mod sample_budget_tests {
+    use super::*;
+
+    #[test]
+    fn trajectory_sample_budget_checks_max_plus_one_and_multiplication_overflow() {
+        assert!(TrajectorySampleBudget::new(MAX_TRAJECTORY_SAMPLE_POINTS, 1).is_ok());
+        assert!(TrajectorySampleBudget::new(MAX_TRAJECTORY_SAMPLE_POINTS + 1, 1).is_err());
+        assert!(TrajectorySampleBudget::new(2, usize::MAX).is_err());
+        assert!(
+            TrajectorySampleBudget::new(
+                MAX_TRAJECTORY_SAMPLE_POINTS,
+                MAX_TRAJECTORY_OUTPUT_SCALARS / MAX_TRAJECTORY_SAMPLE_POINTS + 1,
+            )
+            .is_err()
+        );
     }
 }
 
@@ -1100,10 +1216,10 @@ impl Trajectory {
 impl Trajectory {
     fn validate_construction(
         times: &[f64],
-        states_len: usize,
+        states_flat: &[f64],
         dim: usize,
         state_layout: StateLayout,
-        derivatives_len: Option<usize>,
+        derivatives_flat: Option<&[f64]>,
         allow_internal_arbitrary_layout: bool,
     ) -> LeibnizResult<()> {
         if times.is_empty() {
@@ -1112,10 +1228,23 @@ impl Trajectory {
             ));
         }
 
-        if times.windows(2).any(|pair| pair[1] <= pair[0]) {
+        if times.iter().any(|time| !time.is_finite()) {
             return Err(LeibnizError::validation(
-                "trajectory times must be strictly increasing",
+                "trajectory times must contain only finite values",
             ));
+        }
+
+        if let Some((index, pair)) = times
+            .windows(2)
+            .enumerate()
+            .find(|(_, pair)| pair[1] <= pair[0])
+        {
+            return Err(LeibnizError::validation(format!(
+                "trajectory times must be strictly increasing; indices {index} and {} contain {} then {}",
+                index + 1,
+                pair[0],
+                pair[1],
+            )));
         }
 
         if dim == 0 {
@@ -1139,32 +1268,49 @@ impl Trajectory {
             )));
         }
 
-        let expected_len = times.len().checked_mul(dim).ok_or_else(|| {
-            LeibnizError::validation(format!(
-                "trajectory shape overflow for {} points and dim {}",
-                times.len(),
-                dim
-            ))
-        })?;
-        if states_len != expected_len {
+        let expected_len = TrajectorySampleBudget::for_history(times.len(), dim)?.output_scalars();
+        if states_flat.len() != expected_len {
             return Err(LeibnizError::validation(format!(
                 "states_flat length {} does not match times.len() ({}) * dim ({}) = {}",
-                states_len,
+                states_flat.len(),
                 times.len(),
                 dim,
                 expected_len,
             )));
         }
+        if states_flat.iter().any(|value| !value.is_finite()) {
+            return Err(LeibnizError::validation(
+                "states_flat must contain only finite values",
+            ));
+        }
 
-        if let Some(derivatives_len) = derivatives_len
-            && derivatives_len != expected_len
+        if let Some(derivatives_flat) = derivatives_flat
+            && derivatives_flat.len() != expected_len
         {
             return Err(LeibnizError::validation(format!(
                 "derivatives_flat length {} does not match times.len() ({}) * dim ({}) = {}",
-                derivatives_len,
+                derivatives_flat.len(),
                 times.len(),
                 dim,
                 expected_len,
+            )));
+        }
+        if derivatives_flat.is_some_and(|values| values.iter().any(|value| !value.is_finite())) {
+            return Err(LeibnizError::validation(
+                "derivatives_flat must contain only finite values",
+            ));
+        }
+
+        let stored_values = times
+            .len()
+            .checked_add(expected_len)
+            .and_then(|count| count.checked_add(derivatives_flat.map_or(0, <[f64]>::len)))
+            .ok_or_else(|| {
+                LeibnizError::validation("trajectory storage-count arithmetic overflow")
+            })?;
+        if stored_values > MAX_TRAJECTORY_OUTPUT_SCALARS {
+            return Err(LeibnizError::validation(format!(
+                "trajectory storage requires {stored_values} values, exceeding the supported limit of {MAX_TRAJECTORY_OUTPUT_SCALARS}"
             )));
         }
 
@@ -1186,17 +1332,16 @@ impl Trajectory {
         }
 
         let target = [t];
-        let mut flat_state = if let Some(derivatives) = self.derivatives_flat() {
-            hermite_resample_matrix(
-                &self.times,
-                &self.states_flat,
-                derivatives,
-                self.dim,
-                &target,
-            )
-        } else {
-            resample_matrix(&self.times, &self.states_flat, self.dim, &target)
-        };
+        let mut flat_state = InterpolationPlan::prepare(
+            &self.times,
+            &self.states_flat,
+            self.derivatives_flat(),
+            self.dim,
+            &target,
+            InterpolationOutputKind::StatesOnly,
+        )?
+        .execute()?
+        .states_flat;
 
         if flat_state.len() != self.dim {
             return Err(LeibnizError::validation(format!(
@@ -1506,6 +1651,21 @@ mod tests {
         assert_eq!(traj.dim(), 6);
         assert_eq!(traj.times().len(), 3);
         assert_eq!(traj.states_flat().len(), 18);
+    }
+
+    #[test]
+    fn clone_shares_all_immutable_history_buffers() {
+        let trajectory = sample_trajectory()
+            .with_derivatives(Some(vec![0.0; 18]))
+            .expect("derivatives should match the trajectory shape");
+        let cloned = trajectory.clone();
+
+        assert!(Arc::ptr_eq(&trajectory.times, &cloned.times));
+        assert!(Arc::ptr_eq(&trajectory.states_flat, &cloned.states_flat));
+        assert!(Arc::ptr_eq(
+            trajectory.derivatives_flat.as_ref().expect("derivatives"),
+            cloned.derivatives_flat.as_ref().expect("derivatives"),
+        ));
     }
 
     #[test]
@@ -2395,7 +2555,8 @@ mod tests {
 
         for i in 0..=n_knots {
             let t = i as f64 * dt_knot;
-            let (r, v) = propagate_keplerian_elements(a, e_ecc, inc, raan, aop, ma0, t, mu);
+            let (r, v) =
+                propagate_keplerian_elements(a, e_ecc, inc, raan, aop, ma0, t, mu).unwrap();
             times.push(t);
             states_flat.extend_from_slice(&r);
             states_flat.extend_from_slice(&v);
@@ -2432,7 +2593,7 @@ mod tests {
 
         for (idx, &t) in sample_times.iter().enumerate() {
             let (r_exact, v_exact) =
-                propagate_keplerian_elements(a, e_ecc, inc, raan, aop, ma0, t, mu);
+                propagate_keplerian_elements(a, e_ecc, inc, raan, aop, ma0, t, mu).unwrap();
             let s = result.state_at_index(idx).unwrap();
 
             let pos_err = ((s[0] - r_exact[0]).powi(2)
@@ -2531,6 +2692,12 @@ mod tests {
     struct MockSpice;
 
     impl SpiceBackend for MockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -3225,7 +3392,7 @@ mod tests {
 
     #[test]
     fn transform_to_rtn_matches_lvlh() {
-        // RTN and LVLH use the same basis (rsw_basis_from_rv).
+        // RTN and LVLH use the same fallible `LocalOrbitalBasis::rsw` basis.
         let (mock, bodies) = mock_ctx();
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(50);

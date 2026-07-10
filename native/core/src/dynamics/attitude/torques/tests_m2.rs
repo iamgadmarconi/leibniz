@@ -1,6 +1,6 @@
 //! M2 cross-model integration tests: registry construction with a resolved
 //! environment, attitude-only and coupled propagation over the M2 torque
-//! stack through `prepare_dynamics`, fail-soft environment plumbing, and the
+//! stack through `prepare_dynamics`, fallible environment plumbing, and the
 //! deterministic-replay (bit-identical rebuild) invariant.
 
 use std::sync::Arc;
@@ -18,7 +18,9 @@ use crate::{
             DynamicsRequest, ModelFactory, ModelSpec, PropagationDynamics,
             perturbations::{PerturbationStepContext, ephemeris::EphemerisProvider, srp::AU_KM},
             prepare_dynamics,
-            providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
+            providers::{
+                EnvironmentQuery, ProviderWorldQuery, ResolvedDynamicsData, ResolvedEnvironment,
+            },
         },
     },
     environment::{
@@ -28,12 +30,12 @@ use crate::{
         magnetics::{MagneticFieldConfig, build_magnetic_field},
     },
     math::numerics::quaternion::{Quat, quat_from_axis_angle, quat_norm, quat_normalize},
-    mission::{attitude::MassProperties, scenario::BodyId},
+    mission::{attitude::MassProperties, scenario::BodyRegistryKey},
     runtime::{
         errors::LeibnizError,
         rigid_body_layout::RigidBodyLayout,
         state_layout::StateLayout,
-        units::{AreaM2, BodyRadiusKm, GravParam},
+        units::{AreaM2, BodyRadiusKm, GravitationalParameterKm3S2},
         validation::Validatable,
     },
 };
@@ -65,7 +67,8 @@ fn circular_kepler() -> ReferenceOrbit {
 
 fn two_body_spec() -> ModelSpec {
     ModelSpec::TwoBody {
-        mu: GravParam::new(MU_EARTH_KM3_S2),
+        mu: GravitationalParameterKm3S2::new(MU_EARTH_KM3_S2)
+            .expect("Earth gravitational parameter should be valid"),
     }
 }
 
@@ -76,13 +79,13 @@ fn earth_body() -> CelestialBody {
         .clone()
 }
 
-/// Fixed sun: single ephemeris sample at [1 AU, 0, 0] km (mirrors the
-/// fixed-sun helpers in the srp.rs test modules).
+/// Fixed sun with explicit state samples covering the replay interval.
 fn fixed_sun_provider() -> Arc<EphemerisProvider> {
     Arc::new(
-        EphemerisProvider::new(
-            Arc::<[f64]>::from(vec![AU_KM, 0.0, 0.0]),
-            Arc::<[f64]>::from(vec![0.0]),
+        EphemerisProvider::new_with_state_samples(
+            Arc::<[f64]>::from(vec![AU_KM, 0.0, 0.0, AU_KM, 0.0, 0.0]),
+            Arc::<[f64]>::from(vec![0.0; 6]),
+            Arc::<[f64]>::from(vec![0.0, 600.0]),
         )
         .expect("sun provider should build"),
     )
@@ -95,7 +98,8 @@ fn fixed_sun_provider() -> Arc<EphemerisProvider> {
 fn sun_environment() -> ResolvedEnvironment {
     ResolvedEnvironment::new(
         ResolvedDynamicsData::TwoBody {
-            mu: MU_EARTH_KM3_S2,
+            mu: GravitationalParameterKm3S2::new(MU_EARTH_KM3_S2)
+                .expect("Earth gravitational parameter should be valid"),
         },
         Some(earth_body()),
         Vec::new(),
@@ -129,7 +133,7 @@ fn magnetic_config() -> TorqueModelConfig {
 
 fn aero_config() -> TorqueModelConfig {
     TorqueModelConfig::Aero {
-        body: BodyId::new("earth").expect("body id should build"),
+        body: BodyRegistryKey::new("earth").expect("body id should build"),
         cd: 2.2,
         area_m2: AreaM2::new(10.0),
         cp_offset_b_m: [0.4, -0.1, 0.25],
@@ -141,7 +145,7 @@ fn aero_config() -> TorqueModelConfig {
 
 fn srp_config() -> TorqueModelConfig {
     TorqueModelConfig::Srp {
-        occulting_body: BodyId::new("earth").expect("body id should build"),
+        occulting_body: BodyRegistryKey::new("earth").expect("body id should build"),
         cr: 1.2,
         area_m2: AreaM2::new(2.0),
         cp_offset_b_m: [0.3, -0.2, 0.5],
@@ -220,7 +224,7 @@ fn build_constructs_all_four_torque_models_with_environment() {
     let models = build_torque_models(
         &configs,
         &props,
-        Some(&environment as &dyn EnvironmentQuery),
+        Some(&environment as &dyn ProviderWorldQuery),
     )
     .expect("all four M2 torque models should build");
     let term_ids: Vec<&str> = models.iter().map(|model| model.term_id()).collect();
@@ -262,12 +266,13 @@ fn attitude_only_magnetic_torque_reports_diagnostics() {
         );
     }
 
-    let diagnostics = collect_torque_diagnostics(&model, &times, &states_flat, 7, times.len());
-    assert_eq!(diagnostics.term_ids, vec!["torque.magnetic.0".to_string()]);
-    assert_eq!(diagnostics.sample_times.len(), times.len());
+    let diagnostics = collect_torque_diagnostics(&model, &times, &states_flat, 7, times.len())
+        .expect("torque diagnostics should collect");
+    assert_eq!(diagnostics.term_ids(), &["torque.magnetic.0".to_string()]);
+    assert_eq!(diagnostics.sample_times().len(), times.len());
     assert!(
         diagnostics
-            .values_flat
+            .values_flat()
             .iter()
             .all(|value| value.is_finite()),
         "every torque diagnostics sample must be finite",
@@ -289,13 +294,16 @@ fn attitude_only_magnetic_torque_reports_diagnostics() {
         omega_b_rad_s: [y0[4], y0[5], y0[6]],
     };
     let mut step = PerturbationStepContext::default();
-    let expected = direct.torque_b_nm(0.0, &snapshot, &mut step);
+    let expected = direct
+        .torque_b_nm(0.0, &snapshot, &mut step)
+        .expect("direct torque should evaluate")
+        .torque_b_nm;
     assert!(
         expected.iter().any(|&component| component != 0.0),
         "test geometry must produce a nonzero magnetic torque",
     );
     for (k, &reference) in expected.iter().enumerate() {
-        let actual = diagnostics.values_flat[k];
+        let actual = diagnostics.values_flat()[k];
         let err = (actual - reference).abs();
         assert!(
             err <= 1.0e-12 * reference.abs().max(1.0e-30),
@@ -326,6 +334,7 @@ fn coupled_rigid_body_with_all_m2_torques_prepares_through_service() {
         Vec::new(),
         Vec::new(),
         StateLayout::RigidBody(rigid_layout(true)),
+        Some(crate::environment::frames::InertialAxes::J2000),
     )
     .with_rigid_body(spec);
     let validated = Validatable::validate(request).expect("rigid-body request should validate");
@@ -364,14 +373,15 @@ fn coupled_rigid_body_with_all_m2_torques_prepares_through_service() {
     let built = build_torque_models(
         &torques,
         &props,
-        Some(&environment as &dyn EnvironmentQuery),
+        Some(&environment as &dyn ProviderWorldQuery),
     )
     .expect("torque models should build");
     let base = ModelFactory::build(&two_body_spec()).expect("two-body base should build");
     let concrete = RigidBodyDynamics::coupled(base, &props, rigid_layout(true), built, None, None)
         .expect("coupled model should build");
-    let mut channels = Vec::new();
-    concrete.declare_torque_terms(&mut channels);
+    let channels = concrete
+        .declared_torque_terms()
+        .expect("torque diagnostic terms should declare");
     assert_eq!(
         channels,
         vec![
@@ -400,6 +410,7 @@ fn attitude_only_srp_without_environment_fails_cleanly() {
         Vec::new(),
         Vec::new(),
         StateLayout::RigidBody(rigid_layout(false)),
+        Some(crate::environment::frames::InertialAxes::J2000),
     )
     .with_rigid_body(spec);
     // The config is structurally valid; the missing environment surfaces at
@@ -436,7 +447,7 @@ fn torque_stack_is_bit_identical_across_rebuilds() {
         build_torque_models(
             &configs,
             &props,
-            Some(&environment as &dyn EnvironmentQuery),
+            Some(&environment as &dyn ProviderWorldQuery),
         )
         .expect("torque stack should build")
     };
@@ -479,8 +490,14 @@ fn torque_stack_is_bit_identical_across_rebuilds() {
         for (model_index, (model_a, model_b)) in stack_a.iter().zip(stack_b.iter()).enumerate() {
             let mut step_a = PerturbationStepContext::default();
             let mut step_b = PerturbationStepContext::default();
-            let tau_a = model_a.torque_b_nm(*t, snapshot, &mut step_a);
-            let tau_b = model_b.torque_b_nm(*t, snapshot, &mut step_b);
+            let tau_a = model_a
+                .torque_b_nm(*t, snapshot, &mut step_a)
+                .expect("first torque stack should evaluate")
+                .torque_b_nm;
+            let tau_b = model_b
+                .torque_b_nm(*t, snapshot, &mut step_b)
+                .expect("second torque stack should evaluate")
+                .torque_b_nm;
             for k in 0..3 {
                 assert_eq!(
                     tau_a[k].to_bits(),

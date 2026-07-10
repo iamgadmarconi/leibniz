@@ -20,8 +20,8 @@ use native_core::{
             request::ContinuationRequest,
             service::ContinuationService,
             types::{
-                ContinuationPoint, ContinuationPointDiagnostics, ContinuationResult,
-                ContinuationSpec,
+                ContinuationPoint, ContinuationPointConvergence, ContinuationPointDiagnostics,
+                ContinuationResult, ContinuationSpec,
             },
         },
         correctors::{
@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 
 use crate::{
     dto::dynamics::{ContinuationDto, CorrectionDto},
-    error::CliError,
-    registry::OperationOutput,
+    error::{CliError, deserialize_spec},
+    registry::{OperationOutput, OutputProjection},
 };
 
 // ── DTO -> core request ──────────────────────────────────────────────────────
@@ -104,11 +104,10 @@ fn correction_result_dto(result: &CorrectionResult) -> CorrectionResultDto {
 
 fn build_correction_output(result: &CorrectionResult) -> Result<OperationOutput, CliError> {
     let dto = correction_result_dto(result);
-    let converged = result.residual_norm.is_finite();
     let json = json!({
         "ok": true,
         "operation": "correct",
-        "converged": converged,
+        "convergence": ContinuationPointConvergence::CorrectorConverged.stable_tag(),
         "result": serde_json::to_value(&dto).map_err(CliError::from)?,
     });
     Ok(OperationOutput::single(json))
@@ -163,8 +162,8 @@ struct ContinuationPointDto {
     corrector_residual_norm: f64,
     /// Corrector iterations at this member.
     iterations: usize,
-    /// Whether the corrector converged for this member.
-    converged: bool,
+    /// Stable convergence outcome carried from the successful corrector.
+    convergence: &'static str,
     /// Optional per-member diagnostics (monodromy / stability).
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<ContinuationPointDiagnosticsDto>,
@@ -181,54 +180,55 @@ fn continuation_point_dto(point: &ContinuationPoint) -> ContinuationPointDto {
         correction_delta_norm: point.correction_delta_norm,
         corrector_residual_norm: point.corrector_residual_norm,
         iterations: point.iterations,
-        converged: point.is_converged(),
+        convergence: point.convergence().stable_tag(),
         diagnostics: point.diagnostics.as_ref().map(diagnostics_dto),
     }
 }
 
-fn build_continuation_output(result: &ContinuationResult) -> Result<OperationOutput, CliError> {
-    let points: Vec<ContinuationPointDto> =
-        result.points.iter().map(continuation_point_dto).collect();
-
-    // One ndjson row per accepted family member — the natural array result.
-    // The compact row carries the member index, its parameter values, period,
-    // and convergence flag; the full corrected states live in the JSON object.
-    let rows: Vec<Value> = points
-        .iter()
-        .enumerate()
-        .map(|(index, p)| {
-            json!({
-                "index": index,
-                "parameter_values": p.parameter_values,
-                "full_period": p.full_period,
-                "converged": p.converged,
-                "iterations": p.iterations,
-            })
-        })
-        .collect();
-
-    let members_json: Vec<Value> = points
-        .iter()
-        .map(|p| serde_json::to_value(p).map_err(CliError::from))
-        .collect::<Result<_, _>>()?;
-
-    let json = json!({
-        "ok": true,
-        "operation": "continuation",
-        "converged": result.is_converged(),
-        "accepted_count": result.accepted_count,
-        "rejected_count": result.rejected_count,
-        "iterations": result.iterations,
-        "success_rate": result.success_rate,
-        "final_step": result.final_step,
-        "terminated_by_failure": result.terminated_by_failure,
-        "member_count": members_json.len(),
-        "members": members_json,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
+fn build_continuation_output(
+    result: &ContinuationResult,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    match projection {
+        OutputProjection::CanonicalJson => {
+            let members: Vec<Value> = result
+                .points
+                .iter()
+                .map(continuation_point_dto)
+                .map(|point| serde_json::to_value(point).map_err(CliError::from))
+                .collect::<Result<_, _>>()?;
+            Ok(OperationOutput::single(json!({
+                "ok": true,
+                "operation": "continuation",
+                "termination": result.termination().stable_tag(),
+                "accepted_count": result.accepted_count,
+                "rejected_count": result.rejected_count,
+                "iterations": result.iterations,
+                "success_rate": result.success_rate,
+                "final_step": result.final_step,
+                "member_count": members.len(),
+                "members": members,
+            })))
+        }
+        OutputProjection::NdjsonRows => Ok(OperationOutput::row_stream(
+            true,
+            result
+                .points
+                .iter()
+                .enumerate()
+                .map(|(index, point)| {
+                    json!({
+                        "index": index,
+                        "parameter_values": point.parameter_values,
+                        "full_period": point.full_period,
+                        "convergence": point.convergence().stable_tag(),
+                        "termination": result.termination().stable_tag(),
+                        "iterations": point.iterations,
+                    })
+                })
+                .collect(),
+        )),
+    }
 }
 
 // ── Dispatch entry points ────────────────────────────────────────────────────
@@ -236,23 +236,30 @@ fn build_continuation_output(result: &ContinuationResult) -> Result<OperationOut
 /// Deserialize, lower, run, and shape a dynamics-analysis operation (`correct`
 /// or `continuation`). Both are fully analytic and take no runtime context.
 pub fn run(operation: &str, spec: Value) -> Result<OperationOutput, CliError> {
+    run_with_projection(operation, spec, OutputProjection::CanonicalJson)
+}
+
+/// Run a dynamics operation while constructing only the selected output.
+pub(crate) fn run_with_projection(
+    operation: &str,
+    spec: Value,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     match operation {
         "correct" => {
-            let dto: CorrectionDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+            let dto: CorrectionDto = deserialize_spec(spec)?;
             let request = correction_request_from_dto(dto)?;
             let result = CorrectionService::run(request).map_err(CliError::from)?;
             build_correction_output(&result)
         }
         "continuation" => {
-            let dto: ContinuationDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+            let dto: ContinuationDto = deserialize_spec(spec)?;
             let request = continuation_request_from_dto(dto)?;
             let validated = request
                 .validate()
                 .map_err(|e| CliError::from(e).at("/spec"))?;
             let result = ContinuationService::run(validated).map_err(CliError::from)?;
-            build_continuation_output(&result)
+            build_continuation_output(&result, projection)
         }
         other => Err(unsupported(other)),
     }
@@ -265,13 +272,11 @@ pub fn run(operation: &str, spec: Value) -> Result<OperationOutput, CliError> {
 pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
     match operation {
         "correct" => {
-            let dto: CorrectionDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+            let dto: CorrectionDto = deserialize_spec(spec)?;
             correction_request_from_dto(dto).map(|_| ())
         }
         "continuation" => {
-            let dto: ContinuationDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+            let dto: ContinuationDto = deserialize_spec(spec)?;
             continuation_request_from_dto(dto).map(|_| ())
         }
         other => Err(unsupported(other)),
@@ -348,6 +353,16 @@ fn continuation_example() -> Value {
 mod tests {
     use super::*;
 
+    fn continuation_outputs(result: &ContinuationResult) -> OperationOutput {
+        let mut canonical = build_continuation_output(result, OutputProjection::CanonicalJson)
+            .expect("canonical output");
+        let rows =
+            build_continuation_output(result, OutputProjection::NdjsonRows).expect("row output");
+        assert!(canonical.rows.is_none());
+        canonical.rows = rows.rows;
+        canonical
+    }
+
     fn correct_spec_value() -> Value {
         correct_example()["spec"].clone()
     }
@@ -368,6 +383,11 @@ mod tests {
         ));
         // mu resolved from the earth_moon system.
         assert!((request.spec.mu - 0.0121505856).abs() < 1.0e-6);
+        assert_eq!(
+            request.spec.event_search.t0_offset,
+            native_core::dynamics::poincare::singlehit::SingleHitSearchSpec::default().t0_offset,
+            "omitted config options must preserve the core event-search branch",
+        );
     }
 
     #[test]
@@ -430,6 +450,8 @@ mod tests {
         let out = build_correction_output(&result).expect("build output");
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "correct");
+        assert_eq!(out.json["convergence"], "corrector_converged");
+        assert!(out.json.get("converged").is_none());
         assert!(out.json["result"]["full_period"].as_f64().unwrap() > 0.0);
         assert_eq!(
             out.json["result"]["corrected_state"]
@@ -448,7 +470,7 @@ mod tests {
         let request = continuation_request_from_dto(dto).expect("lower");
         let validated = request.validate().expect("validate");
         let result = ContinuationService::run(validated).expect("continuation service");
-        let out = build_continuation_output(&result).expect("build output");
+        let out = continuation_outputs(&result);
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "continuation");
         let rows = out.rows.expect("continuation emits member rows");
@@ -458,6 +480,9 @@ mod tests {
         );
         assert!(!rows.is_empty(), "continuation should produce members");
         assert!(rows[0]["parameter_values"].is_array());
+        assert_eq!(rows[0]["convergence"], "corrector_converged");
+        assert_eq!(rows[0]["termination"], result.termination().stable_tag());
+        assert!(rows[0].get("converged").is_none());
         assert_eq!(
             out.json["members"][0]["corrected_state"]
                 .as_array()
@@ -465,6 +490,29 @@ mod tests {
                 .len(),
             6
         );
+        assert_eq!(out.json["members"][0]["convergence"], "corrector_converged");
+        assert!(out.json["members"][0].get("converged").is_none());
+        assert_eq!(out.json["termination"], result.termination().stable_tag());
+        assert!(out.json.get("converged").is_none());
+        assert!(out.json.get("terminated_by_failure").is_none());
+    }
+
+    #[test]
+    fn continuation_output_uses_stable_termination_vocabulary() {
+        let dto: ContinuationDto =
+            serde_json::from_value(continuation_spec_value()).expect("deserialize");
+        let request = continuation_request_from_dto(dto).expect("lower");
+        let result = ContinuationService::run(request.validate().expect("validate"))
+            .expect("continuation service");
+        let output = continuation_outputs(&result);
+        assert_eq!(
+            output.json["termination"],
+            result.termination().stable_tag()
+        );
+        for row in output.rows.expect("continuation rows") {
+            assert_eq!(row["termination"], result.termination().stable_tag());
+            assert_eq!(row["convergence"], "corrector_converged");
+        }
     }
 
     #[test]

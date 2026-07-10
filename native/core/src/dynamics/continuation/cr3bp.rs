@@ -6,14 +6,16 @@ use super::{
         seed_secant_tangent,
     },
     request::Cr3bpPeriodicOrbitContinuationRequest,
-    types::{ContinuationPoint, ContinuationPredictor, ContinuationResult},
+    types::{
+        ContinuationPoint, ContinuationPredictor, ContinuationResult, ContinuationTermination,
+    },
 };
 use crate::{
     dynamics::correctors::{
         cr3bp_operator::Cr3bpPeriodicOrbitOperator, request::CorrectionRequest,
         service::CorrectionService, types::CorrectionResult,
     },
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub(crate) fn trace_periodic_orbit_family(
@@ -55,8 +57,8 @@ enum ContinuationPhase {
         proposal: StepProposal,
         outcome: Result<CorrectionResult, ()>,
     },
-    /// Continuation complete (target reached, budget exhausted, or failure).
-    Done,
+    /// Continuation complete with its authoritative termination outcome.
+    Done(ContinuationTermination),
 }
 
 fn run_backend_loop<Corrector, Builder>(
@@ -74,7 +76,6 @@ where
     let mut step = request.step.clone();
     let mut rejected_count = 0usize;
     let mut iterations = 0usize;
-    let mut terminated_by_failure = false;
     let mut attempt = 0usize;
     let mut secant_support = match request.spec.predictor {
         ContinuationPredictor::Secant => {
@@ -118,11 +119,11 @@ where
     };
 
     let mut phase = ContinuationPhase::Predict;
-    loop {
+    let termination = loop {
         phase = match phase {
             ContinuationPhase::Predict => {
                 if points.len() >= request.spec.max_members {
-                    ContinuationPhase::Done
+                    ContinuationPhase::Done(ContinuationTermination::MemberBudgetExhausted)
                 } else {
                     attempt = 0;
                     let proposal = make_proposal(&family, &step, &secant_support)?;
@@ -168,7 +169,7 @@ where
                         &request.target_max,
                     );
                     if target_reached {
-                        ContinuationPhase::Done
+                        ContinuationPhase::Done(ContinuationTermination::TargetReached)
                     } else {
                         ContinuationPhase::Predict
                     }
@@ -183,8 +184,7 @@ where
                         request.spec.step_max,
                     );
                     if attempt > request.spec.max_retries_per_step {
-                        terminated_by_failure = true;
-                        ContinuationPhase::Done
+                        ContinuationPhase::Done(ContinuationTermination::CorrectorFailure)
                     } else {
                         // Retry: re-predict with the shrunk step from the same family point.
                         let proposal = make_proposal(&family, &step, &secant_support)?;
@@ -193,21 +193,11 @@ where
                 }
             },
 
-            ContinuationPhase::Done => break,
+            ContinuationPhase::Done(termination) => break termination,
         };
-    }
+    };
 
-    let accepted_count = points.len();
-    let denominator = (accepted_count + rejected_count).max(1) as f64;
-    Ok(ContinuationResult {
-        points,
-        accepted_count,
-        rejected_count,
-        iterations,
-        success_rate: accepted_count as f64 / denominator,
-        final_step: step,
-        terminated_by_failure,
-    })
+    ContinuationResult::new(points, rejected_count, iterations, step, termination)
 }
 
 fn build_point(
@@ -215,29 +205,31 @@ fn build_point(
     correction: &CorrectionResult,
     correction_delta_norm: f64,
 ) -> LeibnizResult<ContinuationPoint> {
-    let mut state = [0.0_f64; 6];
-    state.copy_from_slice(&correction.corrected_state);
+    let state: [f64; 6] = correction
+        .corrected_state
+        .as_slice()
+        .try_into()
+        .map_err(|_| {
+            LeibnizError::dimension_mismatch(
+                "continuation corrected state",
+                6,
+                correction.corrected_state.len(),
+            )
+        })?;
     let parameter_values = request.parameter_values(&correction.corrected_state)?;
-    let full_period = 2.0 * correction.half_period;
     let diagnostics = compute_cr3bp_diagnostics(
         &state,
-        full_period,
+        2.0 * correction.half_period,
         request.spec.seed.mu,
         request.spec.diagnostics,
     )?;
 
-    Ok(ContinuationPoint {
-        corrected_state: correction.corrected_state.clone(),
-        event_state: correction.event_state.clone(),
-        event_time: correction.event_time,
-        half_period: correction.half_period,
-        full_period,
+    ContinuationPoint::from_converged_correction(
+        correction,
         parameter_values,
         correction_delta_norm,
-        corrector_residual_norm: correction.residual_norm,
-        iterations: correction.iterations,
         diagnostics,
-    })
+    )
 }
 
 fn outside_target_bounds(values: &[f64], target_min: &[f64], target_max: &[f64]) -> bool {
@@ -269,7 +261,7 @@ impl<'a> Cr3bpPalcProblem<'a> {
     fn new(request: &'a Cr3bpPeriodicOrbitContinuationRequest) -> LeibnizResult<Self> {
         Ok(Self {
             request,
-            shared: Cr3bpPeriodicOrbitOperator::new(&request.seed_request),
+            shared: Cr3bpPeriodicOrbitOperator::new(&request.seed_request)?,
             active_indices: request.palc_active_indices()?,
             // Validate and cache the pseudo-arclength options once at construction so
             // the (infallible) `palc_options` trait method and the Jacobian hot path
@@ -434,18 +426,12 @@ mod tests {
         correction: &CorrectionResult,
         correction_delta_norm: f64,
     ) -> LeibnizResult<ContinuationPoint> {
-        Ok(ContinuationPoint {
-            corrected_state: correction.corrected_state.clone(),
-            event_state: correction.event_state.clone(),
-            event_time: correction.event_time,
-            half_period: correction.half_period,
-            full_period: 2.0 * correction.half_period,
-            parameter_values: request.parameter_values(&correction.corrected_state)?,
+        ContinuationPoint::from_converged_correction(
+            correction,
+            request.parameter_values(&correction.corrected_state)?,
             correction_delta_norm,
-            corrector_residual_norm: correction.residual_norm,
-            iterations: correction.iterations,
-            diagnostics: None,
-        })
+            None,
+        )
     }
 
     fn test_request(
@@ -488,7 +474,58 @@ mod tests {
         assert_eq!(result.accepted_count, 4);
         assert_eq!(result.rejected_count, 0);
         assert!((result.points.last().unwrap().parameter_values[0] - 0.3).abs() < 1.0e-12);
-        assert!(!result.terminated_by_failure);
+        assert_eq!(result.termination(), ContinuationTermination::TargetReached);
+    }
+
+    #[test]
+    fn point_builder_rejects_wrong_state_dimension_before_diagnostics() {
+        let request = test_request(ContinuationPredictor::Natural, [0.0, 1.0], 0.1, 2, 1);
+        let mut correction = mock_result(0.0);
+        correction.corrected_state.pop();
+
+        let error = build_point(&request, &correction, 0.0)
+            .expect_err("malformed corrector state must return a typed error");
+        assert!(matches!(
+            error,
+            LeibnizError::DimensionMismatch {
+                expected: 6,
+                actual: 5,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn backend_loop_reports_member_budget_when_target_is_not_reached() {
+        let request = test_request(ContinuationPredictor::Natural, [0.0, 10.0], 0.1, 2, 3);
+        let result = run_backend_loop(
+            &request,
+            mock_result(0.0),
+            |prediction| Ok(mock_result(prediction[0])),
+            |correction, delta| mock_point(&request, correction, delta),
+        )
+        .expect("continuation loop should stop at its accepted-member budget");
+
+        assert_eq!(result.accepted_count, 2);
+        assert_eq!(
+            result.termination(),
+            ContinuationTermination::MemberBudgetExhausted
+        );
+    }
+
+    #[test]
+    fn backend_loop_target_crossing_wins_on_last_budgeted_member() {
+        let request = test_request(ContinuationPredictor::Natural, [0.0, 0.05], 0.1, 2, 3);
+        let result = run_backend_loop(
+            &request,
+            mock_result(0.0),
+            |prediction| Ok(mock_result(prediction[0])),
+            |correction, delta| mock_point(&request, correction, delta),
+        )
+        .expect("continuation loop should preserve target-crossing precedence");
+
+        assert_eq!(result.accepted_count, 2);
+        assert_eq!(result.termination(), ContinuationTermination::TargetReached);
     }
 
     #[test]
@@ -526,7 +563,10 @@ mod tests {
 
         assert_eq!(result.accepted_count, 1);
         assert_eq!(result.rejected_count, 2);
-        assert!(result.terminated_by_failure);
+        assert_eq!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 
     #[test]
@@ -554,7 +594,10 @@ mod tests {
         let result = ContinuationService::run(validated).expect("lyapunov continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 
     #[test]
@@ -578,7 +621,10 @@ mod tests {
         let result = ContinuationService::run(validated).expect("halo continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 
     #[test]
@@ -617,7 +663,10 @@ mod tests {
         .expect("halo jacobi continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 
     #[test]
@@ -642,7 +691,10 @@ mod tests {
             ContinuationService::run(validated).expect("halo PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 
     #[test]
@@ -672,7 +724,10 @@ mod tests {
         .expect("lyapunov PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 
     #[test]
@@ -712,6 +767,9 @@ mod tests {
         .expect("jacobi PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 }

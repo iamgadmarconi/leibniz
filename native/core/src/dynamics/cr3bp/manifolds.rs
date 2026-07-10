@@ -1,6 +1,7 @@
 use std::f64::consts::PI;
 
 use super::{
+    budget::{Cr3bpWorkBudget, ManifoldGridPlan},
     equilibria::Cr3bpLibrationPointId,
     families::{
         CorrectedInitialCondition, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
@@ -15,14 +16,14 @@ use crate::{
             cr3bp::{Cr3bp, Cr3bpVariational},
         },
         integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod},
-        propagation::{self, EventOptions},
+        propagation::EventOptions,
         trajectory::{Trajectory, TrajectoryMetadata},
         transfers::manifold::TrajectoryTimeDirection,
     },
     environment::frames::{Frame, FrameAxes, FrameOrigin},
     math::{
         linalg,
-        numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
+        numerics::math::{add_scaled6, mul_mat6_vec6},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -57,11 +58,12 @@ impl Cr3bpManifoldDirection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cr3bpManifoldIntegrator {
     /// Fixed-step Runge-Kutta; the concrete order is taken from
-    /// [`Cr3bpManifoldRequest::order`] (4/6, otherwise 8).
+    /// [`Cr3bpManifoldRequest::order`] and must be exactly 4, 6, or 8.
     Fixed,
     /// Adaptive DOP853.
     Adaptive,
-    /// Symplectic family (resolves to DOP853 in the current core build).
+    /// Symplectic family. Generic CR3BP RHS propagation cannot execute this
+    /// polynomial-Hamiltonian-only algorithm, so requests are rejected.
     Symplectic,
 }
 
@@ -92,14 +94,17 @@ pub struct Cr3bpManifoldResult {
     pub trajectories: Vec<Trajectory>,
     pub success_rate: f64,
     pub time_direction: TrajectoryTimeDirection,
+    /// Exact algorithm executed for every variational and branch propagation.
+    pub integrator: IntegratorMethod,
 }
 
 pub(crate) fn generate_manifold(
     request: Cr3bpManifoldRequest,
 ) -> LeibnizResult<Cr3bpManifoldResult> {
-    validate_request(&request)?;
+    let grid_plan = preflight_manifold_request(&request)?;
+    let integrator = integrator_config(&request)?;
     let corrected = corrected_initial_condition(OrbitFamilySeedRequest {
-        mu: request.system.mu,
+        mu: request.system.mu.raw(),
         family: request.family,
         libration_point: request.libration_point,
         amplitude_x: request.amplitude_x,
@@ -108,23 +113,33 @@ pub(crate) fn generate_manifold(
         zenith: request.zenith,
         target_jacobi: request.target_jacobi,
     })?;
-    let fractions = sample_fractions(request.step);
-    let orbit_times: Vec<f64> = fractions
-        .iter()
-        .map(|fraction| fraction * corrected.period_nd)
-        .collect();
+    let fractions = sample_fractions(grid_plan, request.step)?;
+    let mut orbit_times = Vec::new();
+    orbit_times
+        .try_reserve_exact(fractions.len())
+        .map_err(|error| {
+            LeibnizError::runtime(format!(
+                "failed to reserve {} validated CR3BP variational samples: {error}",
+                fractions.len()
+            ))
+        })?;
+    orbit_times.extend(
+        fractions
+            .iter()
+            .map(|fraction| fraction * corrected.period_nd),
+    );
     let variational_samples = propagate_variational_samples(
-        request.system.mu,
+        request.system.mu.raw(),
         corrected.initial_state,
         &orbit_times,
         request.stable,
-        &request,
+        integrator,
     )?;
     let monodromy = final_monodromy(&variational_samples)?;
     let eigenvector =
         select_manifold_eigenvector(monodromy, request.stable, request.eigenvector_index)?;
     let branch_duration = request.integration_fraction * 2.0 * PI;
-    let branch_times = sample_times(branch_duration, request.dt);
+    let branch_times = sample_times(grid_plan, branch_duration)?;
     let time_direction = if request.stable {
         TrajectoryTimeDirection::Backward
     } else {
@@ -132,21 +147,33 @@ pub(crate) fn generate_manifold(
     };
 
     let mut trajectories = Vec::new();
+    trajectories
+        .try_reserve_exact(grid_plan.fraction_count())
+        .map_err(|error| {
+            LeibnizError::runtime(format!(
+                "failed to reserve {} validated CR3BP manifold branches: {error}",
+                grid_plan.fraction_count()
+            ))
+        })?;
     for sample in &variational_samples {
         let state = physical_state(sample)?;
         let stm = sample_stm(sample)?;
-        let transported = normalize6(mul_mat6_vec6(&stm, &eigenvector));
+        let transported = normalize_manifold_direction(
+            "STM-transported manifold direction",
+            mul_mat6_vec6(&stm, &eigenvector),
+        )?;
         let perturbed = add_scaled6(
             state,
             &transported,
             request.direction.sign() * request.displacement,
         );
         let trajectory = propagate_branch(
-            request.system.mu,
+            request.system.mu.raw(),
+            &request.system,
             perturbed,
             &branch_times,
             request.stable,
-            &request,
+            integrator,
         )?;
         trajectories.push(trajectory);
     }
@@ -161,7 +188,45 @@ pub(crate) fn generate_manifold(
         trajectories,
         success_rate,
         time_direction,
+        integrator: integrator.method,
     })
+}
+
+pub(crate) fn preflight_manifold_request(
+    request: &Cr3bpManifoldRequest,
+) -> LeibnizResult<ManifoldGridPlan> {
+    validate_request(request)?;
+    // Resolve the algorithm during preflight as well, so a two-sided search
+    // cannot execute its first branch before discovering that the second
+    // requested an unsupported algorithm.
+    let integrator = integrator_config(request)?;
+    let branch_duration = request.integration_fraction * 2.0 * PI;
+    if !branch_duration.is_finite() || branch_duration <= 0.0 {
+        return Err(LeibnizError::validation(
+            "manifold branch duration must be finite and positive",
+        ));
+    }
+    let plan = Cr3bpWorkBudget::default().preflight_manifold(
+        request.step,
+        branch_duration,
+        request.dt,
+        request.propagation_steps,
+    )?;
+    if matches!(
+        integrator.method,
+        IntegratorMethod::Rk4 | IntegratorMethod::Rk6 | IntegratorMethod::Rk8
+    ) {
+        let required_steps = plan
+            .branch_interval_count()
+            .max(plan.fraction_count().saturating_sub(1));
+        if required_steps > request.propagation_steps {
+            return Err(LeibnizError::validation(format!(
+                "fixed CR3BP manifold grid requires {required_steps} integration steps, exceeding propagation_steps={}",
+                request.propagation_steps
+            )));
+        }
+    }
+    Ok(plan)
 }
 
 fn validate_request(request: &Cr3bpManifoldRequest) -> LeibnizResult<()> {
@@ -192,43 +257,92 @@ fn validate_request(request: &Cr3bpManifoldRequest) -> LeibnizResult<()> {
     Ok(())
 }
 
-fn sample_fractions(step: f64) -> Vec<f64> {
+fn sample_fractions(plan: ManifoldGridPlan, step: f64) -> LeibnizResult<Vec<f64>> {
+    let count = plan.fraction_count();
     let mut fractions = Vec::new();
-    let mut value = 0.0;
-    while value < 1.0 - 1.0e-12 {
+    fractions.try_reserve_exact(count).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "failed to reserve {count} validated CR3BP manifold seed fractions: {error}"
+        ))
+    })?;
+    for index in 0..count {
+        let value = index as f64 * step;
+        if !value.is_finite() || value < 0.0 || value >= 1.0 {
+            return Err(LeibnizError::validation(format!(
+                "CR3BP manifold seed-fraction grid produced invalid value {value} at index {index}"
+            )));
+        }
+        if fractions.last().is_some_and(|previous| value <= *previous) {
+            return Err(LeibnizError::validation(format!(
+                "CR3BP manifold seed-fraction grid does not progress at index {index}"
+            )));
+        }
         fractions.push(value);
-        value += step;
     }
-    if fractions.is_empty() {
-        fractions.push(0.0);
-    }
-    fractions
+    Ok(fractions)
 }
 
-fn sample_times(tf: f64, dt: f64) -> Vec<f64> {
-    let n = (tf / dt).ceil().max(1.0) as usize;
-    (0..=n).map(|i| tf * i as f64 / n as f64).collect()
+fn sample_times(plan: ManifoldGridPlan, duration: f64) -> LeibnizResult<Vec<f64>> {
+    let intervals = plan.branch_interval_count();
+    let count = plan.branch_sample_count();
+    let mut times = Vec::new();
+    times.try_reserve_exact(count).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "failed to reserve {count} validated CR3BP manifold branch samples: {error}"
+        ))
+    })?;
+    for index in 0..count {
+        let time = if index == intervals {
+            duration
+        } else {
+            duration * (index as f64 / intervals as f64)
+        };
+        if !time.is_finite() || times.last().is_some_and(|previous| time <= *previous) {
+            return Err(LeibnizError::validation(format!(
+                "CR3BP manifold branch grid does not progress at index {index}"
+            )));
+        }
+        times.push(time);
+    }
+    Ok(times)
 }
 
-fn integrator_config(request: &Cr3bpManifoldRequest) -> IntegratorConfig {
+fn integrator_config(request: &Cr3bpManifoldRequest) -> LeibnizResult<IntegratorConfig> {
     let method = match request.method {
         Cr3bpManifoldIntegrator::Fixed => match request.order {
             4 => IntegratorMethod::Rk4,
             6 => IntegratorMethod::Rk6,
-            _ => IntegratorMethod::Rk8,
+            8 => IntegratorMethod::Rk8,
+            order => {
+                return Err(LeibnizError::validation(format!(
+                    "fixed CR3BP manifold integration supports only orders 4, 6, and 8, got {order}"
+                )));
+            }
         },
-        Cr3bpManifoldIntegrator::Adaptive => IntegratorMethod::Dop853,
-        Cr3bpManifoldIntegrator::Symplectic => IntegratorMethod::Dop853,
+        Cr3bpManifoldIntegrator::Adaptive => {
+            if request.order != 8 {
+                return Err(LeibnizError::validation(format!(
+                    "adaptive CR3BP manifold integration is DOP853 and requires order 8, got {}",
+                    request.order
+                )));
+            }
+            IntegratorMethod::Dop853
+        }
+        Cr3bpManifoldIntegrator::Symplectic => {
+            return Err(LeibnizError::validation(
+                "symplectic CR3BP manifold integration is unsupported because the registered symplectic algorithm requires a prepared polynomial Hamiltonian",
+            ));
+        }
     };
-    IntegratorConfig {
+    Ok(IntegratorConfig {
         method,
         order: request.order,
         rtol: 1.0e-10,
         atol: 1.0e-10,
-        max_step: request.dt.max(1.0e-6),
-        min_step: 1.0e-12,
-        max_steps: propagation::MAX_INTEGRATOR_STEPS.min(1_000_000),
-    }
+        max_step: request.dt,
+        min_step: request.dt.min(1.0e-12),
+        max_steps: request.propagation_steps,
+    })
 }
 
 fn propagate_variational_samples(
@@ -236,14 +350,16 @@ fn propagate_variational_samples(
     initial_state: [f64; 6],
     t_eval: &[f64],
     reversed_time: bool,
-    request: &Cr3bpManifoldRequest,
+    integrator: IntegratorConfig,
 ) -> LeibnizResult<Vec<[f64; 42]>> {
     let y0 = Cr3bpVariational::initial_state(&initial_state).to_vec();
     if reversed_time {
-        let model = TimeReversal::new(Cr3bpVariational::new(mu));
+        let model = TimeReversal::new(Cr3bpVariational::new(
+            crate::runtime::units::Cr3bpMassRatio::new(mu)?,
+        ));
         let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
         let result = crate::dynamics::integrators::dispatch(
-            integrator_config(request),
+            integrator,
             &mut rhs,
             &y0,
             t_eval,
@@ -256,7 +372,7 @@ fn propagate_variational_samples(
         let prepared = crate::dynamics::dynamics::cr3bp::prepare_variational_runtime(mu)?;
         let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
         let result = crate::dynamics::integrators::dispatch(
-            integrator_config(request),
+            integrator,
             &mut rhs,
             &y0,
             t_eval,
@@ -270,16 +386,20 @@ fn propagate_variational_samples(
 
 fn propagate_branch(
     mu: f64,
+    system: &Cr3bpDynamicSystem,
     y0: [f64; 6],
     t_eval: &[f64],
     reversed_time: bool,
-    request: &Cr3bpManifoldRequest,
+    integrator: IntegratorConfig,
 ) -> LeibnizResult<Trajectory> {
     if reversed_time {
-        let model = TimeReversal::new(Cr3bp::new(mu, None));
+        let model = TimeReversal::new(Cr3bp::new(
+            crate::runtime::units::Cr3bpMassRatio::new(mu)?,
+            None,
+        )?);
         let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
         let result = crate::dynamics::integrators::dispatch(
-            integrator_config(request),
+            integrator,
             &mut rhs,
             &y0,
             t_eval,
@@ -287,12 +407,12 @@ fn propagate_branch(
             None,
             &EventOptions::default(),
         )?;
-        build_cr3bp_trajectory(result, &model, &request.system)
+        build_cr3bp_trajectory(result, &model, system)
     } else {
         let prepared = crate::dynamics::dynamics::cr3bp::prepare_runtime(mu, None)?;
         let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
         let result = crate::dynamics::integrators::dispatch(
-            integrator_config(request),
+            integrator,
             &mut rhs,
             &y0,
             t_eval,
@@ -300,7 +420,7 @@ fn propagate_branch(
             None,
             &EventOptions::default(),
         )?;
-        build_cr3bp_trajectory(result, prepared.model.as_ref(), &request.system)
+        build_cr3bp_trajectory(result, prepared.model.as_ref(), system)
     }
 }
 
@@ -312,12 +432,12 @@ fn build_cr3bp_trajectory(
     let context = model.context();
     let frame = Frame::new(
         FrameOrigin::SystemBarycenter {
-            primary: system.primary.to_string(),
-            secondary: system.secondary.to_string(),
+            primary: system.primary.clone(),
+            secondary: system.secondary.clone(),
         },
         FrameAxes::Synodic {
-            primary: system.primary.to_string(),
-            secondary: system.secondary.to_string(),
+            primary: system.primary.clone(),
+            secondary: system.secondary.clone(),
         },
     );
     Trajectory::new(
@@ -367,23 +487,31 @@ fn select_manifold_eigenvector(
     stable: bool,
     index_1_based: usize,
 ) -> LeibnizResult<[f64; 6]> {
-    let eig = linalg::eigenvalue_decomposition(&monodromy, 1.0e-6, true);
+    let eig = linalg::eigenvalue_decomposition(&monodromy, 1.0e-6, true)?;
     let indices = if stable {
-        eig.stable_idx
+        &eig.stable_idx
     } else {
-        eig.unstable_idx
+        &eig.unstable_idx
     };
     let mut real_indices = Vec::new();
-    for idx in indices {
+    for &idx in indices {
         let column = &eig.eigenvectors[idx * 6..(idx + 1) * 6];
-        if column.iter().all(|value| value.im.abs() < 1.0e-8) {
+        if column
+            .iter()
+            .all(|value| value.re.is_finite() && value.im.is_finite() && value.im.abs() < 1.0e-8)
+        {
             real_indices.push(idx);
         }
     }
     let chosen = *real_indices
         .get(index_1_based - 1)
-        .or_else(|| real_indices.first())
-        .ok_or_else(|| LeibnizError::Runtime("no real manifold eigenvector available".into()))?;
+        .ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "requested {} manifold eigenvector {index_1_based} is unavailable; {} finite real vectors exist",
+                if stable { "stable" } else { "unstable" },
+                real_indices.len()
+            ))
+        })?;
     let mut out = [0.0; 6];
     for (row, value) in eig.eigenvectors[chosen * 6..(chosen + 1) * 6]
         .iter()
@@ -391,7 +519,32 @@ fn select_manifold_eigenvector(
     {
         out[row] = value.re;
     }
-    Ok(normalize6(out))
+    normalize_manifold_direction("selected manifold eigenvector", out)
+}
+
+fn normalize_manifold_direction(label: &str, mut direction: [f64; 6]) -> LeibnizResult<[f64; 6]> {
+    if direction.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::runtime(format!(
+            "{label} contains a non-finite component"
+        )));
+    }
+    let magnitude = direction
+        .iter()
+        .fold(0.0_f64, |norm, value| norm.hypot(*value));
+    if !magnitude.is_finite() || magnitude <= 1.0e-14 {
+        return Err(LeibnizError::runtime(format!(
+            "{label} has zero or degenerate magnitude"
+        )));
+    }
+    for value in &mut direction {
+        *value /= magnitude;
+    }
+    if direction.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::runtime(format!(
+            "{label} normalization produced a non-finite component"
+        )));
+    }
+    Ok(direction)
 }
 
 fn unpack_states<const N: usize>(flat: &[f64]) -> LeibnizResult<Vec<[f64; N]>> {
@@ -417,14 +570,24 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::{cr3bp::Cr3bpDynamicSystem, dynamics::context::UnitSystem},
-        runtime::state_layout::StateLayout,
+        runtime::{state_layout::StateLayout, units::GravitationalParameterKm3S2},
     };
 
-    #[test]
-    fn manifold_generation_returns_canonical_trajectory_history() {
-        let result = generate_manifold(Cr3bpManifoldRequest {
-            system: Cr3bpDynamicSystem::new("earth", "moon", 398600.435507, 4902.800066, 384400.0)
-                .expect("dynamic system should build"),
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
+    fn sample_request() -> Cr3bpManifoldRequest {
+        Cr3bpManifoldRequest {
+            system: Cr3bpDynamicSystem::new(
+                "earth".into(),
+                "moon".into(),
+                grav(398600.435507),
+                grav(4902.800066),
+                384400.0,
+            )
+            .expect("dynamic system should build"),
             family: Cr3bpPeriodicOrbitFamily::Lyapunov,
             libration_point: Cr3bpLibrationPointId::L1,
             amplitude_x: Some(0.01),
@@ -441,8 +604,79 @@ mod tests {
             method: Cr3bpManifoldIntegrator::Adaptive,
             order: 8,
             propagation_steps: 200,
-        })
-        .unwrap();
+        }
+    }
+
+    #[test]
+    fn manifold_integrator_selection_never_substitutes_algorithms() {
+        let mut request = sample_request();
+        for (order, expected) in [
+            (4, IntegratorMethod::Rk4),
+            (6, IntegratorMethod::Rk6),
+            (8, IntegratorMethod::Rk8),
+        ] {
+            request.method = Cr3bpManifoldIntegrator::Fixed;
+            request.order = order;
+            assert_eq!(integrator_config(&request).unwrap().method, expected);
+        }
+
+        request.order = 5;
+        let error = integrator_config(&request)
+            .expect_err("unsupported fixed orders must not be replaced with RK8");
+        assert!(error.to_string().contains("orders 4, 6, and 8"));
+
+        request.method = Cr3bpManifoldIntegrator::Adaptive;
+        request.order = 8;
+        assert_eq!(
+            integrator_config(&request).unwrap().method,
+            IntegratorMethod::Dop853
+        );
+        request.order = 6;
+        let error = integrator_config(&request)
+            .expect_err("adaptive requests must not report a caller-selected false order");
+        assert!(error.to_string().contains("requires order 8"));
+
+        request.method = Cr3bpManifoldIntegrator::Symplectic;
+        request.order = 8;
+        let error =
+            integrator_config(&request).expect_err("symplectic must not silently execute DOP853");
+        assert!(error.to_string().contains("symplectic"));
+    }
+
+    #[test]
+    fn manifold_rejects_unavailable_or_degenerate_eigenvector_without_first_or_zero_fallback() {
+        let mut monodromy = [0.0; 36];
+        for (index, value) in [4.0, 3.0, 2.0, 1.0, -1.0, 0.5].into_iter().enumerate() {
+            monodromy[index * 6 + index] = value;
+        }
+        let unavailable = select_manifold_eigenvector(monodromy, true, 2)
+            .expect_err("requesting a second stable vector must not select the first");
+        assert!(unavailable.to_string().contains("is unavailable"));
+
+        let zero = normalize_manifold_direction("test manifold direction", [0.0; 6]);
+        assert!(zero.is_err(), "zero direction must not remain unperturbed");
+
+        let mut nonfinite = [0.0; 6];
+        nonfinite[2] = f64::NAN;
+        assert!(
+            normalize_manifold_direction("test manifold direction", nonfinite).is_err(),
+            "non-finite direction must not enter STM transport"
+        );
+    }
+
+    #[test]
+    fn manifold_rejects_degenerate_direction_after_stm_transport() {
+        let transported = mul_mat6_vec6(&[0.0; 36], &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        assert!(
+            normalize_manifold_direction("STM-transported manifold direction", transported)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manifold_generation_returns_canonical_trajectory_history() {
+        let result = generate_manifold(sample_request()).unwrap();
         assert!(!result.trajectories.is_empty());
         let trajectory = &result.trajectories[0];
         assert_eq!(trajectory.units(), UnitSystem::Nondimensional);
@@ -452,5 +686,6 @@ mod tests {
         );
         assert!(trajectory.frame().is_synodic());
         assert!(trajectory.n_points() >= 2);
+        assert_eq!(result.integrator, IntegratorMethod::Dop853);
     }
 }

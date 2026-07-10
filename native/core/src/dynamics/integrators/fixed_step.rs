@@ -52,6 +52,19 @@ pub fn propagate_fixed(
         FixedStepMethod::Rk6 => 7,
         FixedStepMethod::Rk8 => 13,
     };
+    super::budget::IntegrationWorkBudget.validate_shape(
+        y0.len(),
+        1,
+        options.steps,
+        max_stages,
+        false,
+        false,
+    )?;
+    if y0.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::validation(
+            "fixed-step initial state must contain only finite values",
+        ));
+    }
     let mut state = y0.to_vec();
     let mut k_flat = vec![0.0; max_stages * dim];
     let mut y_stage = vec![0.0; dim];

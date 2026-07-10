@@ -1,16 +1,25 @@
+#![allow(dead_code)]
+
 use native_core::{
-    adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
+    adcs::{
+        AocsComponentRunResponse, AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig,
+        EstimatorConfig, ModeTimeline, MomentumManagerConfig, SensorSuiteSpec, SlewConfig,
+        WheelAllocatorConfig,
+    },
     dynamics::{
+        attitude::RigidBodySpec,
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
-        rpo::{RpoComponentRunRequest, RpoComponentRunResponse},
+        rpo::{
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
+            RpoComponentRunResponse, RpoDockingConfig, RpoPhaseSpec, RpoTargetConfig, SafetyConfig,
+        },
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
     math::numerics::math::{add3, cross3, norm3, normalize3, scale3, transpose_mul_mat3_vec3},
     mission::{
         attitude::AttitudeSubsystem,
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -19,10 +28,79 @@ use native_core::{
     },
     simulation::{
         AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsSpec, RpoComponentConfig,
-        RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationKernel, SimulationRun, SimulationSpec, SpacecraftComponentSpec,
+        RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, Simulation,
+        SimulationRun, SimulationSpec, SpacecraftComponentSpec,
     },
 };
+
+/// Integration-test fixture matching the former direct ADCS component request.
+/// Production execution is always lowered through [`AdcsSpacecraftConfig`].
+#[derive(Debug, Clone)]
+pub struct AocsComponentRunRequest {
+    pub rigid_body: RigidBodySpec,
+    pub t_start_s: f64,
+    pub control_dt_s: f64,
+    pub tick_count: usize,
+    pub estimator: EstimatorConfig,
+    pub sensors: SensorSuiteSpec,
+    pub environment: AocsEnvironmentSpec,
+    pub guidance: ModeTimeline,
+    pub controller: ControllerConfig,
+    pub allocator: WheelAllocatorConfig,
+    pub slew: Option<SlewConfig>,
+    pub cmg_allocator: Option<CmgSteeringConfig>,
+    pub momentum_manager: Option<MomentumManagerConfig>,
+    pub seed: u64,
+}
+
+impl AocsComponentRunRequest {
+    /// Exercise the production unified-simulation preparation boundary.
+    pub fn validate(self) -> LeibnizResult<()> {
+        let truth = AdcsHarnessTruth {
+            q0_bi: [1.0, 0.0, 0.0, 0.0],
+            omega0_b_rad_s: [0.0; 3],
+            wheel_momenta0_nms: vec![0.0; self.rigid_body.layout.wheel_count()],
+            integrator: default_truth_integrator(),
+            dynamics: None,
+            translational: None,
+            mass0_kg: None,
+        };
+        validate_adcs_component(self, truth)
+    }
+}
+
+/// Integration-test fixture matching the former direct RPO component request.
+/// Production execution is always lowered through [`RpoSpacecraftConfig`].
+#[derive(Debug, Clone)]
+pub struct RpoComponentRunRequest {
+    pub target: RpoTargetConfig,
+    pub chaser: RpoChaserConfig,
+    pub phases: Vec<RpoPhaseSpec>,
+    pub abort: RpoAbortPolicy,
+    pub navigation: RelativeNavConfig,
+    pub safety: SafetyConfig,
+    pub docking: Option<RpoDockingConfig>,
+    pub burn_model: RpoBurnModelConfig,
+    pub t_start_s: f64,
+    pub control_dt_s: f64,
+    pub tick_count: usize,
+    pub seed: u64,
+}
+
+impl RpoComponentRunRequest {
+    /// Exercise the production unified-simulation preparation boundary.
+    pub fn validate(self) -> LeibnizResult<()> {
+        let layout = self.chaser.rigid_body.layout;
+        let truth = RpoHarnessTruth {
+            q0_bi: [1.0, 0.0, 0.0, 0.0],
+            omega0_b_rad_s: [0.0; 3],
+            wheel_momenta0_nms: vec![0.0; layout.wheel_count()],
+            mass0_kg: layout.has_mass().then_some(1.0),
+            integrator: default_truth_integrator(),
+        };
+        validate_rpo_component(self, truth)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct HarnessSpice;
@@ -72,8 +150,8 @@ fn scenario(
         DynamicsSpec::TwoBody,
         "J2000",
         Some(t_start_s),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )
 }
@@ -84,6 +162,7 @@ fn lane_object(
     spacecraft: Spacecraft,
     initial_state: SpacecraftState,
     components: Vec<SpacecraftComponentSpec>,
+    dynamics: LaneDynamicsSpec,
 ) -> LeibnizResult<SimulatedSpacecraft> {
     let _ = t_start_s;
     SimulatedSpacecraft::new(
@@ -91,6 +170,7 @@ fn lane_object(
         spacecraft,
         initial_state,
         components,
+        dynamics,
     )
 }
 
@@ -230,7 +310,9 @@ pub fn default_truth_integrator() -> IntegratorConfig {
         atol: 1.0e-12,
         max_step: 1.0e6,
         min_step: 1.0e-12,
-        max_steps: 1_000_000,
+        // The longest two-lane RPO fixture remains below the aggregate
+        // force-stage ceiling while retaining ample adaptive-step headroom.
+        max_steps: 90_000,
     }
 }
 
@@ -350,14 +432,11 @@ fn target_object_from_rpo_request(
         request.target.r0_km,
         request.target.v0_km_s,
     )?;
-    SimulatedSpacecraft::new(
-        SimulatedObjectId::new("rpo-target")?,
+    SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new(request.target.object_id.clone())?,
         spacecraft,
         state,
-        vec![SpacecraftComponentSpec::trajectory(
-            "trajectory",
-            ManeuverPlan::default(),
-        )?],
+        LaneDynamicsSpec::scenario(),
     )
 }
 
@@ -370,9 +449,9 @@ fn rpo_component_config_from_request(
     // guidance, and safety policy only.
     Ok(RpoSpacecraftConfig {
         target: RpoTargetSource::Object {
-            object_id: SimulatedObjectId::new("rpo-target")?,
+            object_id: SimulatedObjectId::new(request.target.object_id.clone())?,
             mu_km3_s2: request.target.mu_km3_s2,
-            attitude: Some(request.target.attitude.clone()),
+            attitude: request.target.attitude_override.clone(),
             docking_port_name: request
                 .target
                 .port
@@ -450,19 +529,50 @@ pub fn run_adcs_component_with_run(
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
-    )?
-    .with_dynamics(dynamics)?;
+        dynamics,
+    )?;
     let spec = SimulationSpec::new(scenario(t_start_s)?, vec![object], options)?;
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let run = SimulationKernel::run(spec, ctx, None)?;
+    let run = Simulation::run(spec, ctx, None)?;
     let response = run
         .spacecraft_by_id("adcs")
-        .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
+        .and_then(|object| object.adcs_component("adcs"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))?;
     Ok((run, response))
+}
+
+fn validate_adcs_component(
+    request: AocsComponentRunRequest,
+    truth: AdcsHarnessTruth,
+) -> LeibnizResult<()> {
+    let t_start_s = request.t_start_s;
+    let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
+    let options = options(t_start_s, t_end_s, truth.integrator)?;
+    let spacecraft = spacecraft_from_adcs_request(&request, truth.mass0_kg)?;
+    let initial_state = initial_state_from_adcs_request(&request, &truth)?;
+    let orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+        LeibnizError::validation(
+            "ADCS validation fixture requires reference_orbit for attitude-only truth",
+        )
+    })?;
+    let dynamics =
+        adcs_dynamics_with_truth_models(&request, LaneDynamicsSpec::reference_orbit(orbit));
+    let component_config = adcs_component_config_from_request(&request)?;
+    let object = lane_object(
+        "adcs",
+        t_start_s,
+        spacecraft,
+        initial_state,
+        vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
+        dynamics,
+    )?;
+    let spec = SimulationSpec::new(scenario(t_start_s)?, vec![object], options)?;
+    let spice = HarnessSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    Simulation::validate(spec, Context::new(&spice, &bodies))
 }
 
 /// Run one ADCS component lane and return only the cloned ADCS payload (see
@@ -533,15 +643,41 @@ pub fn run_rpo_component(
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::rpo("rpo", component_config)?],
-    )?
-    .with_dynamics(dynamics)?;
+        dynamics,
+    )?;
     let spec = SimulationSpec::new(scenario(t_start_s)?, vec![target, object], options)?;
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let run = SimulationKernel::run(spec, ctx, None)?;
+    let run = Simulation::run(spec, ctx, None)?;
     run.spacecraft_by_id("rpo")
-        .and_then(|object| object.component_payload::<RpoComponentRunResponse>("rpo"))
+        .and_then(|object| object.rpo_component("rpo"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("RPO component produced no output"))
+}
+
+fn validate_rpo_component(
+    request: RpoComponentRunRequest,
+    truth: RpoHarnessTruth,
+) -> LeibnizResult<()> {
+    let t_start_s = request.t_start_s;
+    let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
+    let options = options(t_start_s, t_end_s, truth.integrator)?;
+    let target = target_object_from_rpo_request(&request)?;
+    let spacecraft = spacecraft_from_rpo_chaser(&request, truth.mass0_kg)?;
+    let initial_state = chaser_initial_state_from_rpo_request(&request, &truth)?;
+    let dynamics = rpo_dynamics_with_truth_models(&request);
+    let component_config = rpo_component_config_from_request(&request)?;
+    let object = lane_object(
+        "rpo",
+        t_start_s,
+        spacecraft,
+        initial_state,
+        vec![SpacecraftComponentSpec::rpo("rpo", component_config)?],
+        dynamics,
+    )?;
+    let spec = SimulationSpec::new(scenario(t_start_s)?, vec![target, object], options)?;
+    let spice = HarnessSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    Simulation::validate(spec, Context::new(&spice, &bodies))
 }

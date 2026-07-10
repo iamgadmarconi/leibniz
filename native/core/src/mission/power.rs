@@ -18,10 +18,11 @@
 //! one getter per field.
 
 use crate::{
-    mission::attitude::{
-        validate_finite_non_negative, validate_finite_positive, validate_name, validate_unit_vector,
+    mission::attitude::validate_name,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_non_negative_finite, require_positive_finite, require_unit_vec3},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Validate a dimensionless fraction in the half-open interval (0, 1]:
@@ -68,6 +69,14 @@ impl SolarArraySpec {
         cell_efficiency: f64,
         pointing: SolarArrayPointing,
     ) -> LeibnizResult<Self> {
+        let pointing = match pointing {
+            SolarArrayPointing::SunTracking => SolarArrayPointing::SunTracking,
+            SolarArrayPointing::BodyFixedLvlh { normal_lvlh } => {
+                SolarArrayPointing::BodyFixedLvlh {
+                    normal_lvlh: require_unit_vec3(normal_lvlh, "solar array normal_lvlh")?,
+                }
+            }
+        };
         let spec = Self {
             area_m2,
             cell_efficiency,
@@ -83,12 +92,12 @@ impl SolarArraySpec {
     /// finite in (0, 1]; a [`SolarArrayPointing::BodyFixedLvlh`] normal
     /// must be a finite non-zero unit vector (1e-9 tolerance).
     pub fn validate(&self) -> LeibnizResult<()> {
-        validate_finite_positive(self.area_m2, "solar array area_m2")?;
+        require_positive_finite(self.area_m2, "solar array area_m2")?;
         validate_fraction_in_unit_interval(self.cell_efficiency, "solar array cell_efficiency")?;
         match self.pointing {
             SolarArrayPointing::SunTracking => {}
             SolarArrayPointing::BodyFixedLvlh { normal_lvlh } => {
-                validate_unit_vector(normal_lvlh, "solar array normal_lvlh")?;
+                require_unit_vec3(normal_lvlh, "solar array normal_lvlh")?;
             }
         }
         Ok(())
@@ -145,7 +154,7 @@ impl BatterySpec {
     /// fractions in (0, 1] (a limit of exactly `1.0` means the whole
     /// capacity is usable, floor `0.0`).
     pub fn validate(&self) -> LeibnizResult<()> {
-        validate_finite_positive(self.capacity_wh, "battery capacity_wh")?;
+        require_positive_finite(self.capacity_wh, "battery capacity_wh")?;
         validate_fraction_in_unit_interval(
             self.depth_of_discharge_limit,
             "battery depth_of_discharge_limit",
@@ -216,11 +225,11 @@ impl LoadSpec {
     /// non-negative load; duplicate transmitter names are rejected
     /// (mirroring the `CommsSubsystem` duplicate-name rule).
     pub fn validate(&self) -> LeibnizResult<()> {
-        validate_finite_non_negative(self.base_load_w, "load base_load_w")?;
+        require_non_negative_finite(self.base_load_w, "load base_load_w")?;
         let mut seen: Vec<&str> = Vec::new();
         for (name, load_w) in &self.transmit_loads_w {
             validate_name(name, "transmit load transmitter")?;
-            validate_finite_non_negative(*load_w, &format!("transmit_loads_w entry '{name}'"))?;
+            require_non_negative_finite(*load_w, &format!("transmit_loads_w entry '{name}'"))?;
             if seen.contains(&name.as_str()) {
                 return Err(LeibnizError::validation(format!(
                     "duplicate transmit load transmitter name '{name}'"
@@ -368,6 +377,23 @@ mod tests {
     }
 
     #[test]
+    fn solar_array_stores_canonical_unit_normal() {
+        let input = [1.0 + 5.0e-10, 0.0, 0.0];
+        let spec = SolarArraySpec::new(
+            4.0,
+            0.3,
+            SolarArrayPointing::BodyFixedLvlh { normal_lvlh: input },
+        )
+        .expect("near-unit normal should be accepted and normalized");
+
+        let SolarArrayPointing::BodyFixedLvlh { normal_lvlh } = spec.pointing() else {
+            panic!("expected body-fixed pointing");
+        };
+        assert_eq!(normal_lvlh, [1.0, 0.0, 0.0]);
+        assert_ne!(normal_lvlh, input);
+    }
+
+    #[test]
     fn battery_happy_path_getters_echo_inputs() {
         let battery = BatterySpec::new(1200.0, 0.6, 0.95, 0.9).expect("battery should build");
         assert_eq!(battery.capacity_wh(), 1200.0);
@@ -431,8 +457,8 @@ mod tests {
         }
 
         // Area: zero / negative / NaN / infinite.
-        reject(0.0, 0.3, &["area_m2", "positive"]);
-        reject(-1.0, 0.3, &["area_m2", "positive"]);
+        reject(0.0, 0.3, &["area_m2", "> 0"]);
+        reject(-1.0, 0.3, &["area_m2", "> 0"]);
         reject(f64::NAN, 0.3, &["area_m2", "finite"]);
         reject(f64::INFINITY, 0.3, &["area_m2", "finite"]);
 
@@ -454,7 +480,7 @@ mod tests {
             );
         }
         reject_normal([0.0, 0.0, 2.0], &["normal_lvlh", "unit vector"]);
-        reject_normal([0.0, 0.0, 0.0], &["normal_lvlh", "non-zero"]);
+        reject_normal([0.0, 0.0, 0.0], &["normal_lvlh", "unit vector", "norm 0"]);
         reject_normal([f64::NAN, 0.0, 0.0], &["normal_lvlh", "finite"]);
 
         // A unit normal off the axes is accepted (within 1e-9 tolerance).
@@ -492,8 +518,8 @@ mod tests {
         }
 
         // Capacity: zero / negative / NaN / infinite.
-        reject(0.0, 0.8, 0.95, 0.9, &["capacity_wh", "positive"]);
-        reject(-10.0, 0.8, 0.95, 0.9, &["capacity_wh", "positive"]);
+        reject(0.0, 0.8, 0.95, 0.9, &["capacity_wh", "> 0"]);
+        reject(-10.0, 0.8, 0.95, 0.9, &["capacity_wh", "> 0"]);
         reject(f64::NAN, 0.8, 0.95, 0.9, &["capacity_wh", "finite"]);
         reject(f64::INFINITY, 0.8, 0.95, 0.9, &["capacity_wh", "finite"]);
 
@@ -537,10 +563,7 @@ mod tests {
     #[test]
     fn load_spec_rejections_name_field_and_bound() {
         // Negative / NaN / infinite base load.
-        expect_rejects(
-            LoadSpec::new(-1.0, Vec::new()),
-            &["base_load_w", "non-negative"],
-        );
+        expect_rejects(LoadSpec::new(-1.0, Vec::new()), &["base_load_w", ">= 0"]);
         expect_rejects(
             LoadSpec::new(f64::NAN, Vec::new()),
             &["base_load_w", "finite"],
@@ -559,7 +582,7 @@ mod tests {
         // Negative / NaN transmit load names the offending transmitter.
         expect_rejects(
             LoadSpec::new(10.0, vec![("tx-ka".to_string(), -5.0)]),
-            &["transmit_loads_w", "tx-ka", "non-negative"],
+            &["transmit_loads_w", "tx-ka", ">= 0"],
         );
         expect_rejects(
             LoadSpec::new(10.0, vec![("tx-ka".to_string(), f64::NAN)]),
@@ -603,7 +626,7 @@ mod tests {
         };
         expect_rejects(
             PowerSubsystem::new(sun_tracking_array(), invalid_battery, loads()),
-            &["capacity_wh", "positive"],
+            &["capacity_wh", "> 0"],
         );
     }
 
@@ -639,7 +662,7 @@ mod tests {
             Spacecraft::new(physical)
                 .expect("spacecraft should build")
                 .with_power(invalid),
-            &["area_m2", "positive"],
+            &["area_m2", "> 0"],
         );
     }
 

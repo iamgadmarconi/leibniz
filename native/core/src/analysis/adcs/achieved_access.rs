@@ -9,8 +9,7 @@
 //! - Epochs are ET seconds past J2000; telemetry times are seconds relative to
 //!   `epoch0_et` (the named conversion point between the two time scales).
 //! - Constraint switching function `g`: negative = access, positive = no
-//!   access, zero = boundary; impls never panic and return `f64::INFINITY` on
-//!   any backing failure (fail-safe: no access).
+//!   access, zero = boundary; backing failures are returned as errors.
 //!
 //! FROZEN tier semantics (shared with [`compute_achieved_access`]):
 //! - **geometric** = ideal pointing: the boresight flies the *commanded*
@@ -28,14 +27,15 @@ use std::sync::Arc;
 
 use crate::{
     analysis::{
-        access::{AccessConfig, AccessConstraint, AccessWindow, StateProvider, compute_access},
+        access::{AccessConfig, AccessConstraint, AccessPass, StateProvider, compute_access},
         adcs::{
             attitude_source::{AttitudeChannel, AttitudeSource, TelemetryAttitudeSource},
             telemetry::AdcsTelemetryView,
         },
-        coverage::scan::fov_boundary_offset,
+        coverage::sensor::{ExactFovEvaluator, PointingMode},
     },
     dynamics::attitude::ReferenceOrbit,
+    environment::frames::Frame,
     math::numerics::{
         math::{cross3, dot3, is_finite_vec3, norm3, normalize3, scale3, sub3},
         quaternion::quat_rotate_inv,
@@ -64,23 +64,28 @@ const INTERVAL_ZERO_LENGTH_S: f64 = 1.0e-12;
 /// (km, km/s, J2000).
 pub struct FixedTargetProvider {
     state: [f64; 6],
+    frame: Frame,
 }
 
 impl FixedTargetProvider {
-    /// Build from a fixed J2000 state (km, km/s).
-    pub fn new(state: [f64; 6]) -> LeibnizResult<Self> {
+    /// Build from a fixed state (km, km/s) in the exact declared frame.
+    pub fn new(state: [f64; 6], frame: Frame) -> LeibnizResult<Self> {
         if state.iter().any(|c| !c.is_finite()) {
             return Err(LeibnizError::validation(format!(
                 "FixedTargetProvider: state components must be finite, got {state:?}",
             )));
         }
-        Ok(Self { state })
+        Ok(Self { state, frame })
     }
 }
 
 impl StateProvider for FixedTargetProvider {
     fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         Ok(self.state)
+    }
+
+    fn frame(&self) -> Frame {
+        self.frame.clone()
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -93,18 +98,31 @@ impl StateProvider for FixedTargetProvider {
 pub struct ReferenceOrbitProvider {
     orbit: ReferenceOrbit,
     epoch0_et: f64,
+    frame: Frame,
 }
 
 impl ReferenceOrbitProvider {
     /// Build from a validated reference orbit anchored at `epoch0_et`.
-    pub fn new(orbit: ReferenceOrbit, epoch0_et: f64) -> LeibnizResult<Self> {
+    pub fn new(orbit: ReferenceOrbit, epoch0_et: f64, frame: Frame) -> LeibnizResult<Self> {
         if !epoch0_et.is_finite() {
             return Err(LeibnizError::validation(format!(
                 "ReferenceOrbitProvider: epoch0_et must be finite, got {epoch0_et}",
             )));
         }
         orbit.validate()?;
-        Ok(Self { orbit, epoch0_et })
+        if let ReferenceOrbit::Sampled(trajectory) = &orbit
+            && trajectory.frame() != &frame
+        {
+            return Err(LeibnizError::validation(format!(
+                "ReferenceOrbitProvider: declared frame '{frame}' does not match sampled trajectory frame '{}'",
+                trajectory.frame()
+            )));
+        }
+        Ok(Self {
+            orbit,
+            epoch0_et,
+            frame,
+        })
     }
 }
 
@@ -113,6 +131,10 @@ impl StateProvider for ReferenceOrbitProvider {
         let t = epoch_et - self.epoch0_et;
         let (r, v) = self.orbit.state_at(t)?;
         Ok([r[0], r[1], r[2], v[0], v[1], v[2]])
+    }
+
+    fn frame(&self) -> Frame {
+        self.frame.clone()
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -140,8 +162,8 @@ impl StateProvider for ReferenceOrbitProvider {
 ///
 /// The boresight and optional reference axis are unit vectors in the body
 /// frame; the attitude source supplies `q_BI` (scalar-first Hamilton,
-/// body-to-inertial) at each query epoch. Missing attitude coverage yields
-/// `f64::INFINITY` (fail-safe: no access).
+/// body-to-inertial) at each query epoch. Missing attitude coverage is an
+/// evaluation error.
 pub struct BodyFovConstraint {
     fov: FovGeometry,
     boresight_b: [f64; 3],
@@ -163,9 +185,11 @@ impl BodyFovConstraint {
         reference_b: Option<[f64; 3]>,
         attitude: Arc<dyn AttitudeSource>,
     ) -> LeibnizResult<Self> {
-        require_unit_vec3(boresight_b, "BodyFovConstraint boresight_b")?;
+        let boresight_b = require_unit_vec3(boresight_b, "BodyFovConstraint boresight_b")?;
+        let reference_b = reference_b
+            .map(|axis| require_unit_vec3(axis, "BodyFovConstraint reference_b"))
+            .transpose()?;
         if let Some(reference_b) = reference_b {
-            require_unit_vec3(reference_b, "BodyFovConstraint reference_b")?;
             let axis_dot = dot3(boresight_b, reference_b);
             if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
                 return Err(LeibnizError::validation(format!(
@@ -249,25 +273,32 @@ fn payload_axes(payload: &PayloadSpec) -> LeibnizResult<(FovGeometry, [f64; 3], 
 }
 
 impl AccessConstraint for BodyFovConstraint {
-    /// NEVER panics: any degenerate geometry or missing attitude coverage
-    /// returns `f64::INFINITY` (no access).
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+    /// Never panics: degenerate geometry and missing attitude coverage are
+    /// returned as evaluation errors.
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        _ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         let dir_j2000 = sub3(
             [target[0], target[1], target[2]],
             [observer[0], observer[1], observer[2]],
         );
         if !is_finite_vec3(dir_j2000) || norm3(dir_j2000) < 1e-15 {
-            return f64::INFINITY;
+            return Err(LeibnizError::runtime(
+                "body FOV constraint received degenerate or non-finite line-of-sight geometry",
+            ));
         }
-        // Fail-safe: an out-of-span / degenerate query (Err) maps to "no
-        // access" (INFINITY), mirroring the never-panic AccessConstraint rule.
-        let Ok(q) = self.attitude.attitude_at(epoch_et) else {
-            return f64::INFINITY;
-        };
+        let q = self.attitude.attitude_at(epoch_et).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "body FOV attitude source failed at epoch {epoch_et}: {error}"
+            ))
+        })?;
         // Inertial into body frame.
         let dir_b = quat_rotate_inv(q, dir_j2000);
-        // Canonical scan sensor frame: boresight is [-1, 0, 0]
-        // (see `fov_boundary_offset` in analysis/coverage/scan.rs).
+        // Canonical sensor frame: boresight is [-1, 0, 0].
         let x_axis = scale3(self.boresight_b, -1.0);
         // Index 1 is the ALONG-track slot of the rectangular test: the
         // reference axis when declared, else a deterministic orthonormal
@@ -276,7 +307,11 @@ impl AccessConstraint for BodyFovConstraint {
             Some(reference_b) => reference_b,
             None => match orthonormal_completion(self.boresight_b) {
                 Some(axis) => axis,
-                None => return f64::INFINITY,
+                None => {
+                    return Err(LeibnizError::runtime(
+                        "body FOV constraint could not construct a sensor reference axis",
+                    ));
+                }
             },
         };
         let z_axis = cross3(x_axis, y_axis);
@@ -286,9 +321,11 @@ impl AccessConstraint for BodyFovConstraint {
             dot3(z_axis, dir_b),
         ];
         if !is_finite_vec3(dir_sensor) {
-            return f64::INFINITY;
+            return Err(LeibnizError::runtime(
+                "body FOV constraint produced a non-finite sensor-frame direction",
+            ));
         }
-        fov_boundary_offset(dir_sensor, self.fov)
+        ExactFovEvaluator::new(self.fov, PointingMode::Nadir).boundary_offset_sensor(dir_sensor)
     }
 
     fn name(&self) -> &str {
@@ -419,12 +456,12 @@ pub(crate) fn interval_difference(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f6
 #[derive(Debug, Clone)]
 pub struct AchievedAccessReport {
     /// Ideal-pointing (commanded attitude channel) access windows.
-    pub geometric: Vec<AccessWindow>,
+    pub geometric: Vec<AccessPass>,
     /// Access windows achieved with the flown (true) attitude.
-    pub achieved: Vec<AccessWindow>,
+    pub achieved: Vec<AccessPass>,
     /// Achieved windows re-evaluated with the FOV shrunk by the pointing
     /// accuracy budget, when a pointing requirement is declared.
-    pub within_budget: Option<Vec<AccessWindow>>,
+    pub within_budget: Option<Vec<AccessPass>>,
     /// Geometric-minus-achieved intervals `(start_et, end_et)`.
     pub lost_intervals_et: Vec<(f64, f64)>,
     /// Total duration lost to pointing, seconds.
@@ -444,7 +481,10 @@ pub struct AchievedAccessReport {
 /// `time_span` is `(start_et, end_et)` in ET seconds past J2000 and must lie
 /// inside the telemetry epoch span; `epoch0_et` anchors the relative
 /// telemetry clock; `extra_constraints` are ANDed into every tier.
-#[allow(clippy::too_many_arguments)] // FROZEN M11 signature (mirrors compute_access + telemetry).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)] // FROZEN M11 signature (mirrors compute_access + telemetry).
 pub fn compute_achieved_access(
     observer: &dyn StateProvider,
     target: &dyn StateProvider,
@@ -496,7 +536,7 @@ pub fn compute_achieved_access(
     // Achieved tier: the true attitude with the declared FOV.
     let achieved_constraint = BodyFovConstraint::from_payload(payload, Arc::clone(&true_source))?;
 
-    let run_tier = |tier: &BodyFovConstraint| -> LeibnizResult<Vec<AccessWindow>> {
+    let run_tier = |tier: &BodyFovConstraint| -> LeibnizResult<Vec<AccessPass>> {
         let mut constraints: Vec<&dyn AccessConstraint> =
             Vec::with_capacity(1 + extra_constraints.len());
         constraints.push(tier);
@@ -536,11 +576,11 @@ pub fn compute_achieved_access(
 
     let geometric_intervals: Vec<(f64, f64)> = geometric
         .iter()
-        .map(|w| (w.start_epoch_et, w.end_epoch_et))
+        .map(|w| (w.start_epoch_et(), w.end_epoch_et()))
         .collect();
     let achieved_intervals: Vec<(f64, f64)> = achieved
         .iter()
-        .map(|w| (w.start_epoch_et, w.end_epoch_et))
+        .map(|w| (w.start_epoch_et(), w.end_epoch_et()))
         .collect();
     let lost_intervals_et = interval_difference(&geometric_intervals, &achieved_intervals);
     let lost_duration_s: f64 = lost_intervals_et.iter().map(|(s, e)| e - s).sum();
@@ -725,6 +765,27 @@ mod tests {
     }
 
     #[test]
+    fn body_fov_constraint_stores_canonical_axes() {
+        let boresight_input = [1.0 + 5.0e-10, 0.0, 0.0];
+        let reference_input = [0.0, 1.0 - 5.0e-10, 0.0];
+        let constraint = BodyFovConstraint::new(
+            FovGeometry::Rectangular {
+                cross_track_rad: 0.2,
+                along_track_rad: 0.1,
+            },
+            boresight_input,
+            Some(reference_input),
+            identity_source(),
+        )
+        .expect("near-unit orthogonal axes should canonicalize");
+
+        assert_eq!(constraint.boresight_b, [1.0, 0.0, 0.0]);
+        assert_eq!(constraint.reference_b, Some([0.0, 1.0, 0.0]));
+        assert_ne!(constraint.boresight_b, boresight_input);
+        assert_ne!(constraint.reference_b, Some(reference_input));
+    }
+
+    #[test]
     fn from_payload_errors_name_the_missing_field() {
         let attitude = identity_source();
 
@@ -755,11 +816,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // (f) g fail-safe + hand-built geometry
+    // (f) fallible g + hand-built geometry
     // -----------------------------------------------------------------------
 
     #[test]
-    fn g_returns_infinity_when_attitude_missing_and_when_observer_equals_target() {
+    fn g_returns_errors_when_attitude_missing_and_when_observer_equals_target() {
         let (spice, bodies) = test_ctx();
         let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Circular {
@@ -772,10 +833,10 @@ mod tests {
         let target = [100.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
         // Attitude source covers [0, 1]; epoch 50 is outside.
-        assert_eq!(constraint.g(50.0, &observer, &target, &ctx), f64::INFINITY);
+        assert!(constraint.g(50.0, &observer, &target, &ctx).is_err());
 
         // Observer == target: degenerate direction.
-        assert_eq!(constraint.g(0.5, &observer, &observer, &ctx), f64::INFINITY);
+        assert!(constraint.g(0.5, &observer, &observer, &ctx).is_err());
     }
 
     #[test]
@@ -795,7 +856,9 @@ mod tests {
         // offset zero, so g = -half_angle.
         let observer = [0.0; 6];
         let target = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = constraint.g(0.5, &observer, &target, &ctx);
+        let g = constraint
+            .g(0.5, &observer, &target, &ctx)
+            .expect("constraint evaluation should succeed");
         assert!(
             (g - (-half_angle_rad)).abs() <= 1e-12,
             "expected g = -{half_angle_rad}, got {g}",
@@ -858,8 +921,9 @@ mod tests {
                 half_angle_rad: 0.3,
             })
             .unwrap();
-        let observer = FixedTargetProvider::new([0.0; 6]).unwrap();
-        let target = FixedTargetProvider::new([-1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        let frame = Frame::body_j2000("earth");
+        let observer = FixedTargetProvider::new([0.0; 6], frame.clone()).unwrap();
+        let target = FixedTargetProvider::new([-1000.0, 0.0, 0.0, 0.0, 0.0, 0.0], frame).unwrap();
 
         let report = compute_achieved_access(
             &observer,

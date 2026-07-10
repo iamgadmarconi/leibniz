@@ -21,7 +21,7 @@
 //!
 //! Determinism: all sensor noise comes from `SeededRng` substreams
 //! (`math/rng.rs`); bit-identical replay is a test invariant. Each sensor
-//! draws ONLY from its own named substream (see [`FswPipeline::new`]), so
+//! draws ONLY from its own named substream (during pipeline assembly), so
 //! adding, removing, or reordering one sensor — or a dropout that skips
 //! draws — never perturbs any other sensor's noise sequence.
 
@@ -31,6 +31,7 @@ use super::{
     allocation::{AllocationFeedback, AllocationResult, TorqueAllocator},
     control::{AttitudeController, ControlInputs, ControllerOutput, MomentumManager},
     estimation::{AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, NavigationState},
+    fsw_control::{SensorCadence, SensorCadencePlan},
     guidance::{AttitudeReference, GuidanceContext, ModeManager, RpoGuidanceTarget},
     sensors::{
         AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorDropoutRecord,
@@ -40,10 +41,7 @@ use super::{
 use crate::{
     analysis::adcs::{DesatEventRecord, ModeTransitionRecord},
     math::{numerics::quaternion::quat_rotate_inv, rng::SeededRng},
-    runtime::{
-        errors::{LeibnizError, LeibnizResult},
-        validation::require_positive_finite,
-    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Everything one FSW tick produced (recorded into telemetry).
@@ -85,102 +83,6 @@ pub struct FswTickOutput {
     /// True while a momentum-manager desaturation window is open this
     /// tick. Always false when no momentum manager is configured.
     pub desat_active: bool,
-}
-
-/// Absolute tolerance for the integer cadence checks: the rate ratio
-/// `sample_rate_hz * control_dt_s` must sit within this tolerance of its
-/// rounded interior multiplicity (gyro-style), or its reciprocal within
-/// this tolerance of the rounded divisor (divisor-style).
-const CADENCE_INTEGRALITY_TOL: f64 = 1.0e-6;
-
-/// Maximum interior gyro multiplicity `m` (FROZEN cadence model: every
-/// gyro shares one rate `m x` the control rate, integer `m` in `1..=100`).
-const MAX_INTERIOR_MULTIPLICITY: f64 = 100.0;
-
-/// Maximum cadence divisor `d` for slower-than-control sensors (FROZEN
-/// cadence model: integer `d` in `1..=1_000_000`).
-const MAX_CADENCE_DIVISOR: f64 = 1_000_000.0;
-
-/// Per-channel sample cadence, derived once at pipeline assembly from
-/// `sample_rate_hz()` (FROZEN cadence model; due-ness at tick time is pure
-/// INDEX arithmetic — no floating time comparisons).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SensorCadence {
-    /// Gyro-style: due at EVERY truth sub-sample handed to `tick` (rate is
-    /// `m x` the control rate with interior multiplicity `m >= 2`).
-    EverySubSample,
-    /// Divisor-style: due ONLY at the tick-boundary (last) truth sample of
-    /// ticks whose index is a multiple of `d`. Tick 0 is due for every
-    /// `d`, so TRIAD can initialize at `t_start`.
-    EveryDTicks(u64),
-}
-
-/// Classify one channel's cadence from its declared sample rate.
-///
-/// `r = sample_rate_hz * control_dt_s`. `r` within `1e-6` of an integer
-/// `m >= 2` (at most 100) is gyro-style: due at every truth sub-sample,
-/// and `m` is returned so the caller can enforce ONE interior sub-grid.
-/// `r` within the same tolerance of exactly 1 is stored as divisor 1:
-/// multiplicity 1 and divisor 1 describe the same schedule (due once per
-/// tick), and the divisor form keeps a control-rate sensor (e.g. a 10 Hz
-/// star tracker under 10 Hz ticks) due only at the tick boundary even when
-/// a faster gyro adds interior sub-samples. Otherwise `1/r` must sit
-/// within `1e-6` of an integer divisor `d` (at most 1_000_000).
-fn classify_cadence(
-    name: &str,
-    sample_rate_hz: f64,
-    control_dt_s: f64,
-) -> LeibnizResult<(SensorCadence, Option<u32>)> {
-    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "fsw pipeline: sensor {name:?} sample_rate_hz must be a finite \
-             positive number, got {sample_rate_hz}",
-        )));
-    }
-    let ratio = sample_rate_hz * control_dt_s;
-    if ratio >= 1.0 - CADENCE_INTEGRALITY_TOL {
-        let multiplicity = ratio.round();
-        if (ratio - multiplicity).abs() > CADENCE_INTEGRALITY_TOL {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} sample_rate_hz \
-                 {sample_rate_hz} Hz is not an integer multiple of the \
-                 control rate (rate * control_dt_s = {ratio} must be an \
-                 integer within {CADENCE_INTEGRALITY_TOL:e})",
-            )));
-        }
-        if multiplicity > MAX_INTERIOR_MULTIPLICITY {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} interior multiplicity \
-                 {multiplicity} exceeds the supported maximum \
-                 {MAX_INTERIOR_MULTIPLICITY}",
-            )));
-        }
-        if multiplicity <= 1.0 {
-            // Multiplicity 1 == divisor 1: due once per tick, at the
-            // boundary sample only.
-            Ok((SensorCadence::EveryDTicks(1), None))
-        } else {
-            Ok((SensorCadence::EverySubSample, Some(multiplicity as u32)))
-        }
-    } else {
-        let inverse = 1.0 / ratio;
-        let divisor = inverse.round();
-        if (inverse - divisor).abs() > CADENCE_INTEGRALITY_TOL {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} sample_rate_hz \
-                 {sample_rate_hz} Hz does not divide the control rate \
-                 (1 / (rate * control_dt_s) = {inverse} must be an integer \
-                 within {CADENCE_INTEGRALITY_TOL:e})",
-            )));
-        }
-        if divisor > MAX_CADENCE_DIVISOR {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} cadence divisor {divisor} \
-                 exceeds the supported maximum {MAX_CADENCE_DIVISOR}",
-            )));
-        }
-        Ok((SensorCadence::EveryDTicks(divisor as u64), None))
-    }
 }
 
 /// One attitude sensor paired with its private noise substream and its
@@ -243,15 +145,16 @@ impl FswPipeline {
     /// sensor's noise sequence. Sensor names must therefore be unique;
     /// duplicates are rejected with a validation error.
     ///
-    /// Cadence derivation (FROZEN, see [`classify_cadence`]): each
-    /// channel's cadence comes from `sample_rate_hz() * control_dt_s` —
-    /// gyro-style multiplicity `m` (due at every truth sub-sample) or
-    /// divisor `d` (due at the boundary sample of every `d`-th tick).
-    /// Non-integer ratios are rejected, and at most ONE distinct interior
-    /// multiplicity may appear across gyro-cadenced channels (the service
-    /// derives ONE interior sub-grid from the gyro rate).
-    #[allow(clippy::too_many_arguments)] // House precedent: StarTrackerSpec::new.
-    pub fn new(
+    /// Low-level callers compile their sensor rates through the shared
+    /// [`SensorCadencePlan`]. Production ADCS/RPO compilers instead pass the
+    /// already-validated plan from `FswControlSpec` to
+    /// [`Self::new_with_cadence_plan`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )] // House precedent: StarTrackerSpec::new.
+    #[cfg(test)]
+    pub(crate) fn new(
         sensors: Vec<Box<dyn AttitudeSensor>>,
         estimator: Box<dyn AttitudeEstimator>,
         mode_manager: ModeManager,
@@ -262,7 +165,39 @@ impl FswPipeline {
         control_dt_s: f64,
         master_seed: u64,
     ) -> LeibnizResult<Self> {
-        require_positive_finite(control_dt_s, "fsw pipeline control_dt_s")?;
+        let cadence =
+            SensorCadencePlan::compile_runtime_sensors(&sensors, control_dt_s, "fsw pipeline")?;
+        Self::new_with_cadence_plan(
+            sensors,
+            estimator,
+            mode_manager,
+            controller,
+            allocator,
+            momentum,
+            environment,
+            &cadence,
+            master_seed,
+        )
+    }
+
+    /// Assemble a production pipeline from the cadence plan already validated
+    /// with the shared ADCS/RPO FSW control specification.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
+    pub(crate) fn new_with_cadence_plan(
+        sensors: Vec<Box<dyn AttitudeSensor>>,
+        estimator: Box<dyn AttitudeEstimator>,
+        mode_manager: ModeManager,
+        controller: Box<dyn AttitudeController>,
+        allocator: Box<dyn TorqueAllocator>,
+        momentum: Option<MomentumManager>,
+        environment: Arc<dyn AocsEnvironment>,
+        cadence: &SensorCadencePlan,
+        master_seed: u64,
+    ) -> LeibnizResult<Self> {
+        cadence.validate_runtime_channel_count(sensors.len())?;
         for (index, sensor) in sensors.iter().enumerate() {
             if sensors[..index]
                 .iter()
@@ -276,35 +211,14 @@ impl FswPipeline {
                 )));
             }
         }
-        let mut interior_multiplicity: Option<(String, u32)> = None;
         let mut channels = Vec::with_capacity(sensors.len());
-        for sensor in sensors {
-            let (cadence, multiplicity) =
-                classify_cadence(sensor.name(), sensor.sample_rate_hz(), control_dt_s)?;
-            if let Some(m) = multiplicity {
-                match &interior_multiplicity {
-                    Some((first_name, first_m)) if *first_m != m => {
-                        return Err(LeibnizError::validation(format!(
-                            "fsw pipeline: sensor {:?} declares interior \
-                             multiplicity {m} but sensor {first_name:?} \
-                             already fixed it at {first_m}; every \
-                             gyro-cadenced sensor must share one \
-                             multiplicity (the pipeline is fed ONE interior \
-                             sub-grid derived from the gyro rate)",
-                            sensor.name(),
-                        )));
-                    }
-                    None => {
-                        interior_multiplicity = Some((sensor.name().to_string(), m));
-                    }
-                    Some(_) => {}
-                }
-            }
+        for (index, sensor) in sensors.into_iter().enumerate() {
+            let channel_cadence = cadence.channel_cadence(index, sensor.name())?;
             let rng = SeededRng::substream(master_seed, &format!("adcs.sensors.{}", sensor.name()));
             channels.push(SensorChannel {
                 sensor,
                 rng,
-                cadence,
+                cadence: channel_cadence,
             });
         }
         Ok(Self {
@@ -431,13 +345,9 @@ impl FswPipeline {
             let is_boundary = sample_index == last_sample_index;
             let mut gyro: Option<Measurement> = None;
             for (channel_index, channel) in self.sensors.iter_mut().enumerate() {
-                let due = match channel.cadence {
-                    SensorCadence::EverySubSample => true,
-                    // Due-ness is pure INDEX arithmetic (frozen): a
-                    // divisor-d channel is due only at the tick-boundary
-                    // sample of every d-th tick (tick 0 due for every d).
-                    SensorCadence::EveryDTicks(d) => is_boundary && tick_index.is_multiple_of(d),
-                };
+                // Due-ness is pure INDEX arithmetic (frozen): divisor-d
+                // channels run only at the boundary of every d-th tick.
+                let due = channel.cadence.is_due(tick_index, is_boundary);
                 if !due {
                     continue;
                 }
@@ -445,7 +355,7 @@ impl FswPipeline {
                     sample_truth,
                     self.environment.as_ref(),
                     &mut channel.rng,
-                ) {
+                )? {
                     Some(measurement) => {
                         tick_outcomes[channel_index] = Some(Some(measurement.kind.clone()));
                         if gyro.is_none() && measurement.kind.drives_propagation() {
@@ -500,7 +410,7 @@ impl FswPipeline {
         let sun_direction_i = self.environment.sun_direction_i(truth.t_s);
         let b_field_b_t = self
             .environment
-            .b_field_i_t(truth.t_s, truth.position_i_km)
+            .b_field_i_t(truth.t_s, truth.position_i_km)?
             .map(|b_i_t| quat_rotate_inv(nav.q_bi, b_i_t));
 
         // (3) GUIDE.
@@ -811,16 +721,16 @@ mod tests {
             truth: &AttitudeTruth,
             _env: &dyn AocsEnvironment,
             rng: &mut SeededRng,
-        ) -> Option<Measurement> {
+        ) -> LeibnizResult<Option<Measurement>> {
             self.draws
                 .lock()
                 .expect("draw log lock")
                 .push(rng.uniform());
-            Some(Measurement {
+            Ok(Some(Measurement {
                 t_s: truth.t_s,
                 sensor: self.name.clone(),
                 kind: self.kind.clone(),
-            })
+            }))
         }
     }
 
@@ -872,8 +782,8 @@ mod tests {
             _truth: &AttitudeTruth,
             _env: &dyn AocsEnvironment,
             _rng: &mut SeededRng,
-        ) -> Option<Measurement> {
-            None
+        ) -> LeibnizResult<Option<Measurement>> {
+            Ok(None)
         }
     }
 
@@ -1454,12 +1364,12 @@ mod tests {
             None
         }
 
-        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
-            1.0
+        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<f64> {
+            Ok(1.0)
         }
 
-        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-            Some(self.b_i_t)
+        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+            Ok(Some(self.b_i_t))
         }
     }
 

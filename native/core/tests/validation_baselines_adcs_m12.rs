@@ -11,7 +11,7 @@
 //!   through the unified ADCS component harness, no `Context` needed;
 //! - `gg_capture_libration.csv` — open-loop gravity-gradient capture /
 //!   libration of a GG-stable spacecraft, driven through the
-//!   `PropagationService` public API (mock-SPICE fixture pattern from
+//!   the unified `Simulation::run` public API (mock-SPICE fixture pattern from
 //!   `native/core/tests/attitude_actuators_m3.rs`).
 //!
 //! The magnetic scenario deliberately uses the DIPOLE field (3 published
@@ -48,19 +48,14 @@ use std::{fs, path::PathBuf};
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsEnvironmentSpec, BdotConfig, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, SensorSuiteSpec,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, BdotConfig, ControllerConfig, EstimatorConfig, GuidanceModeConfig,
+        ModeTimeline, ModeTimelineEntry, SensorSuiteSpec, WheelAllocatorConfig,
     },
     analysis::adcs::AdcsTelemetryView,
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::ManeuverPlan,
-        propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
-        },
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     environment::{bodies::BodyRegistry, magnetics::MagneticFieldConfig, spice::SpiceBackend},
     math::numerics::{
@@ -71,19 +66,23 @@ use native_core::{
         },
     },
     mission::{
-        attitude::{MagnetorquerSpec, MassProperties, ReactionWheelSpec},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        attitude::{AttitudeSubsystem, MagnetorquerSpec, MassProperties, ReactionWheelSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
         context::Context, errors::LeibnizResult, rigid_body_layout::RigidBodyLayout,
         validation::Validated,
     },
+    simulation::{
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationSpec,
+    },
 };
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
+    run_adcs_component_attitude_only,
 };
 
 // ---------------------------------------------------------------------------
@@ -452,7 +451,7 @@ fn detumble_bdot_baseline_matches_stored_artifact() {
 }
 
 // ---------------------------------------------------------------------------
-// SCENARIO B — gg_capture_libration (open loop, PropagationService)
+// SCENARIO B — gg_capture_libration (open loop, Simulation::run)
 //
 // Gravity-gradient capture / libration of a GG-stable spacecraft on an
 // attitude-only layout (public-API fixture pattern of
@@ -466,7 +465,7 @@ const GG_FILE: &str = "gg_capture_libration.csv";
 /// GG condition, satisfied here).
 const GG_INERTIA_DIAG: [f64; 3] = [120.0, 100.0, 80.0];
 /// LAYOUT NOTE (documented deviation from the original attitude-only plan):
-/// `PropagationRequest::validate_rigid_body` rejects attitude-only layouts
+/// Unified lane composition rejects attitude-only layouts
 /// ("propagate them at the dynamics layer", request.rs), and the dynamics
 /// layer is pub(crate) — unreachable from an integration test. Scenario B
 /// therefore uses the COUPLED actuator-free layout `(true, false, 0, 0)`
@@ -533,8 +532,8 @@ fn earth_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth body id builds")),
-        vec![BodyId::new("earth").expect("earth body id builds")],
+        Some(BodyRegistryKey::new("earth").expect("earth body id builds")),
+        vec![BodyRegistryKey::new("earth").expect("earth body id builds")],
         Vec::new(),
     )
     .expect("two-body earth scenario builds")
@@ -592,11 +591,11 @@ fn dop853() -> IntegratorConfig {
         atol: 1.0e-12,
         max_step: 1.0e6,
         min_step: 1.0e-12,
-        max_steps: 1_000_000,
+        max_steps: 100_000,
     }
 }
 
-fn gg_request() -> PropagationRequest {
+fn gg_spec() -> Validated<SimulationSpec> {
     let layout = gg_layout();
     let n = gg_orbit_rate_rad_s();
     // Exactly circular initial state under the coupled two-body base
@@ -614,23 +613,15 @@ fn gg_request() -> PropagationRequest {
         Vec::new(),
     )
     .expect("coupled rigid-body state builds");
-    let spec = RigidBodySpec {
-        mass_properties: MassProperties::new(
-            [
-                [GG_INERTIA_DIAG[0], 0.0, 0.0],
-                [0.0, GG_INERTIA_DIAG[1], 0.0],
-                [0.0, 0.0, GG_INERTIA_DIAG[2]],
-            ],
-            [0.0; 3],
-        )
-        .expect("SPD inertia builds"),
-        layout,
-        torques: vec![TorqueModelConfig::GravityGradient {
-            mu_km3_s2: MU_KM3_S2,
-        }],
-        reference_orbit: None,
-        actuators: None,
-    };
+    let mass_properties = MassProperties::new(
+        [
+            [GG_INERTIA_DIAG[0], 0.0, 0.0],
+            [0.0, GG_INERTIA_DIAG[1], 0.0],
+            [0.0, 0.0, GG_INERTIA_DIAG[2]],
+        ],
+        [0.0; 3],
+    )
+    .expect("SPD inertia builds");
     let t_eval: Vec<f64> = (0..GG_SAMPLE_COUNT)
         .map(|index| index as f64 * GG_SAMPLE_DT_S)
         .collect();
@@ -647,16 +638,22 @@ fn gg_request() -> PropagationRequest {
     let spacecraft = Spacecraft::new(
         PhysicalProperties::new(500.0, 10.0, 2.2, 1.2).expect("physical properties build"),
     )
-    .expect("spacecraft builds");
-    PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        earth_scenario(),
+    .expect("spacecraft builds")
+    .with_attitude(AttitudeSubsystem::new(mass_properties))
+    .expect("attitude subsystem attaches");
+    let dynamics =
+        LaneDynamicsSpec::scenario().with_torques(vec![TorqueModelConfig::GravityGradient {
+            mu_km3_s2: MU_KM3_S2,
+        }]);
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("gg-capture").expect("object id builds"),
         spacecraft,
         state,
-        options,
-        ManeuverPlan::default(),
+        dynamics,
     )
-    .expect("rigid-body construction defers request validation to the service boundary")
-    .with_rigid_body(spec)
+    .expect("gravity-gradient lane builds");
+    SimulationSpec::new(earth_scenario(), vec![object], options)
+        .expect("gravity-gradient simulation spec builds")
 }
 
 /// One fresh scenario-B run: rows `t_s, qw, qx, qy, qz, wx, wy, wz,
@@ -667,9 +664,12 @@ fn gg_rows() -> Vec<Vec<f64>> {
     let spice = BaselineSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let response = PropagationService::propagate(gg_request(), ctx)
-        .expect("coupled gravity-gradient propagation succeeds");
-    let trajectory = &response.trajectory;
+    let run = Simulation::run(gg_spec(), ctx, None)
+        .expect("coupled gravity-gradient simulation succeeds");
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory("gg-capture")
+        .expect("gravity-gradient trajectory exists");
     let layout = gg_layout();
     let dim = layout.dim();
     assert_eq!(dim, 13, "coupled actuator-free layout dim");

@@ -9,8 +9,7 @@
 //! switching function is the max over the configured `TrackingLimits`
 //! excesses (absolute Doppler and Doppler rate against their bounds)
 //! with `g < 0` = trackable = access; constraints never panic and return
-//! `f64::INFINITY` on any backing failure (fail-safe: maximally violated,
-//! no access).
+//! backing failures as errors rather than no-access switching values.
 
 pub mod doppler;
 pub mod link_closure;

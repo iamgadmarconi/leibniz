@@ -17,9 +17,9 @@
 //! one-line physical justification.
 //!
 //! This file compiles as its own crate: only `pub` items of native-core are
-//! reachable, so `StateKey::object_state()` / `trajectory_interval()`
-//! (crate-private) are reached indirectly through the public
-//! `record_index()` / `trajectory_intervals()` surfaces.
+//! reachable, so crate-private object-state and trajectory-interval keys are
+//! reached indirectly through the public state-record metadata index. Dense
+//! interval payload contents are covered by the simulation module's unit gate.
 //!
 //! K5 fixture change only: `AdcsSpacecraftConfig`/`RpoSpacecraftConfig` lost
 //! their `integrator` field (truth integration is a lane property carried by
@@ -37,12 +37,16 @@ use native_core::{
         integrators::{IntegratorConfig, IntegratorMethod},
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoComponentRunResponse,
+            GlideslopeImpulseCount, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
             RpoExitRule, RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConfig, ScriptedAttitudeMode,
             TranslationalGuidanceConfig, glideslope_duration,
         },
     },
-    environment::{bodies::BodyRegistry, magnetics::MagneticFieldConfig, spice::SpiceBackend},
+    environment::{
+        bodies::BodyRegistry,
+        magnetics::MagneticFieldConfig,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
     math::numerics::{
         math::{add3, cross3, norm3, normalize3, scale3, transpose_mul_mat3_vec3},
         quaternion::{QUAT_IDENTITY, quat_angle, quat_error, quat_from_axis_angle},
@@ -51,7 +55,9 @@ use native_core::{
         attitude::{
             AttitudeSubsystem, GyroSpec, MagnetorquerSpec, MassProperties, ReactionWheelSpec,
         },
-        scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
+        scenario::{
+            BodyRegistryKey, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
+        },
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -62,7 +68,7 @@ use native_core::{
     },
     simulation::{
         AdcsSpacecraftConfig, LaneDynamicsSpec, RpoSpacecraftConfig, RpoTargetSource,
-        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationPhase, SimulationRun,
+        SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationPhase, SimulationRun,
         SimulationSpec, SpacecraftComponentSpec, SpacecraftRun, StateChannel, StateProvenance,
     },
 };
@@ -80,6 +86,10 @@ const ORBIT_RADIUS_KM: f64 = 7000.0;
 struct NoOpSpice;
 
 impl SpiceBackend for NoOpSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -122,8 +132,8 @@ fn earth_two_body_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth id is valid")),
-        vec![BodyId::new("earth").expect("earth id is valid")],
+        Some(BodyRegistryKey::new("earth").expect("earth id is valid")),
+        vec![BodyRegistryKey::new("earth").expect("earth id is valid")],
         Vec::new(),
     )
     .expect("scenario validates")
@@ -139,7 +149,7 @@ fn options(t_end_s: f64) -> PropagationOptions {
             atol: 1.0e-9,
             max_step: 60.0,
             min_step: 1.0e-6,
-            max_steps: 1_000_000,
+            max_steps: 100_000,
         },
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),
@@ -160,7 +170,7 @@ fn run_sim_in(
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     // Deterministic single-lane scheduler (fixed seeds throughout).
-    SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+    Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
 }
 
 /// Latest (highest-history-index) provenance on the object-state channel,
@@ -311,16 +321,13 @@ fn m5_closed_loop_adcs_on_lane_dynamics() {
         spacecraft,
         state,
         vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
-    )
-    .expect("base spacecraft validates")
-    .with_dynamics(
         LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2).with_torques(vec![
             TorqueModelConfig::GravityGradient {
                 mu_km3_s2: MU_EARTH_KM3_S2,
             },
         ]),
     )
-    .expect("two-body + GG lane dynamics attaches");
+    .expect("spacecraft with two-body + GG dynamics validates");
 
     let run = run_sim(vec![object], t_end_s).expect("closed-loop ADCS on lane dynamics runs");
     let sat = run.spacecraft_by_id("adcs").expect("adcs result present");
@@ -328,7 +335,7 @@ fn m5_closed_loop_adcs_on_lane_dynamics() {
     // Truth now steps through the propagation runtime; the ADCS payload is
     // still emitted with object-state-driven truth reflected in its telemetry.
     let response = sat
-        .component_payload::<AocsComponentRunResponse>("adcs")
+        .adcs_component("adcs")
         .expect("adcs telemetry payload present");
     let view = &response.telemetry;
     let last = view.len() - 1;
@@ -378,7 +385,8 @@ fn m5_closed_loop_adcs_on_lane_dynamics() {
     // dynamics component "trajectory" in the Integrate phase (NOT "adcs").
     let provenance = latest_object_state_provenance(sat);
     assert_eq!(
-        provenance.component_id, "trajectory",
+        provenance.component_id.as_ref(),
+        "trajectory",
         "object-state truth must come from the synthesized dynamics component",
     );
     assert_eq!(
@@ -446,7 +454,7 @@ fn rpo_approach_phase() -> RpoPhaseSpec {
             target_lvlh_km: RPO_HOLD_POINT_LVLH_KM,
             rho_dot_0_km_s: RPO_RHO_DOT_0_KM_S,
             rho_dot_t_km_s: RPO_RHO_DOT_T_KM_S,
-            impulse_count: 8,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::TargetPointing {
             boresight_b: [1.0, 0.0, 0.0],
@@ -591,12 +599,11 @@ fn rpo_objects(tick_count: usize) -> Vec<SimulatedSpacecraft> {
             SpacecraftComponentSpec::rpo("rpo", rpo_chaser_config(tick_count).into())
                 .expect("rpo component builds"),
         ],
+        LaneDynamicsSpec::two_body(RPO_MU).with_torques(vec![TorqueModelConfig::GravityGradient {
+            mu_km3_s2: RPO_MU,
+        }]),
     )
-    .expect("chaser base lane validates")
-    .with_dynamics(LaneDynamicsSpec::two_body(RPO_MU).with_torques(vec![
-        TorqueModelConfig::GravityGradient { mu_km3_s2: RPO_MU },
-    ]))
-    .expect("chaser two-body + GG dynamics attaches");
+    .expect("chaser two-body + GG dynamics validates");
 
     vec![target, chaser]
 }
@@ -614,7 +621,7 @@ fn m9_rpo_on_lane_dynamics() {
     let lane = run_sim(rpo_objects(tick_count), t_end_s).expect("lane-dynamics RPO runs");
     let sat = lane.spacecraft_by_id("rpo-chaser").expect("chaser present");
     let response = sat
-        .component_payload::<RpoComponentRunResponse>("rpo")
+        .rpo_component("rpo")
         .expect("lane-dynamics RPO payload present");
 
     // (a) Terminal LVLH separation reaches the hold point. The v-bar approach
@@ -651,7 +658,8 @@ fn m9_rpo_on_lane_dynamics() {
     // (c) Chaser truth is provenanced to the synthesized dynamics component.
     let provenance = latest_object_state_provenance(sat);
     assert_eq!(
-        provenance.component_id, "trajectory",
+        provenance.component_id.as_ref(),
+        "trajectory",
         "chaser object-state truth must come from the dynamics component",
     );
     assert_eq!(provenance.phase, SimulationPhase::Integrate);
@@ -703,10 +711,9 @@ fn attitude_only_object(control_dt_s: f64, tick_count: usize) -> SimulatedSpacec
         spacecraft,
         state,
         vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
+        LaneDynamicsSpec::reference_orbit(circular_kepler()),
     )
-    .expect("attitude-only base lane validates")
-    .with_dynamics(LaneDynamicsSpec::reference_orbit(circular_kepler()))
-    .expect("reference-orbit lane dynamics attaches")
+    .expect("attitude-only reference-orbit lane validates")
 }
 
 fn attitude_only_response() -> AocsComponentRunResponse {
@@ -718,7 +725,7 @@ fn attitude_only_response() -> AocsComponentRunResponse {
     )
     .expect("attitude-only ADCS run succeeds");
     run.spacecraft_by_id("adcs")
-        .and_then(|sat| sat.component_payload::<AocsComponentRunResponse>("adcs"))
+        .and_then(|sat| sat.adcs_component("adcs"))
         .cloned()
         .expect("attitude-only ADCS payload present")
 }
@@ -845,22 +852,20 @@ fn detumble_object(truth_field: bool, control_dt_s: f64, tick_count: usize) -> S
         },
     );
 
-    let base = SimulatedSpacecraft::new(
-        SimulatedObjectId::new("mtq").expect("id valid"),
-        spacecraft,
-        state,
-        vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
-    )
-    .expect("detumble base lane validates");
-
     let dynamics = LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2);
     let dynamics = if truth_field {
         dynamics.with_truth_magnetic_field(dipole_field())
     } else {
         dynamics
     };
-    base.with_dynamics(dynamics)
-        .expect("two-body lane dynamics attaches")
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new("mtq").expect("id valid"),
+        spacecraft,
+        state,
+        vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
+        dynamics,
+    )
+    .expect("detumble lane with two-body dynamics validates")
 }
 
 #[test]
@@ -879,7 +884,7 @@ fn mtq_truth_field_in_trajectory_runtime() {
     .expect("magnetorquer detumble with a truth field runs");
     let sat = run.spacecraft_by_id("mtq").expect("mtq result present");
     let response = sat
-        .component_payload::<AocsComponentRunResponse>("adcs")
+        .adcs_component("adcs")
         .expect("detumble telemetry present");
     let omega = &response.telemetry.omega_true_b_rad_s;
     let initial = norm3(omega[0]);
@@ -970,37 +975,36 @@ fn sub_cadence_interior_interval_grid() {
         spacecraft,
         state,
         vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
+        LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2),
     )
-    .expect("base lane validates")
-    .with_dynamics(LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2))
-    .expect("two-body dynamics attaches");
+    .expect("two-body dynamics lane validates");
 
     let run =
         run_sim(vec![object], tick_count as f64 * control_dt_s).expect("sub-cadence lane runs");
     let sat = run.spacecraft_by_id("gyro").expect("gyro result present");
-    let intervals = sat.state().trajectory_intervals();
-    assert!(
-        !intervals.is_empty(),
-        "lane must publish trajectory intervals"
-    );
-
-    // Every [t_k, t_k+dt] interval must contain the interior sub-cadence times
-    // t_k + j*dt/m (j = 1..m-1) as exact sample points, within the ClockPlan
-    // endpoint tolerance (1e-9 s).
-    const CLOCK_TOL_S: f64 = 1.0e-9;
-    for interval in &intervals {
-        let dt = interval.end_time_s - interval.start_time_s;
-        let times = interval.trajectory.times();
-        for j in 1..multiplicity {
-            let target = interval.start_time_s + j as f64 * dt / multiplicity as f64;
-            assert!(
-                times.iter().any(|&t| (t - target).abs() <= CLOCK_TOL_S),
-                "interval [{}, {}] times {times:?} must contain interior grid point {target}",
-                interval.start_time_s,
-                interval.end_time_s,
-            );
-        }
+    let interval_records = sat
+        .state_record_index()
+        .into_iter()
+        .filter(|record| {
+            record.channel() == StateChannel::Trajectory && record.quantity() == "interval"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(interval_records.len(), tick_count);
+    for (interval_index, record) in interval_records.iter().enumerate() {
+        assert_eq!(record.provenance().tick_index, Some(interval_index));
+        assert_eq!(
+            record.provenance().time_s,
+            Some(interval_index as f64 * control_dt_s),
+        );
     }
+
+    // The transient interval payload is latest-only by design. Its exact
+    // interior samples are asserted by
+    // simulation::tests::sub_cadence_interior_grid_present_in_intervals;
+    // this external gate proves the unified run published one interval per
+    // control tick while consuming the declared gyro multiplicity. Interval
+    // provenance identifies the scheduler tick that committed [t_k, t_k+1];
+    // unlike a point sample, it does not replace commit time with an endpoint.
 }
 
 // ===========================================================================
@@ -1010,14 +1014,10 @@ fn sub_cadence_interior_interval_grid() {
 #[test]
 fn integrate_phase_is_last_and_old_phases_gone() {
     // Phase ordering (derived Ord = scheduler order): Integrate runs after the
-    // comms-terminal phase and strictly before the trace capture phase.
+    // comms-terminal phase and is the final executable phase.
     assert!(
         SimulationPhase::Integrate > SimulationPhase::CommsTerminal,
         "Integrate must be ordered after CommsTerminal",
-    );
-    assert!(
-        SimulationPhase::Integrate < SimulationPhase::Trace,
-        "Integrate must be ordered before Trace",
     );
 
     // A small two-lane dynamics-only run.
@@ -1090,10 +1090,10 @@ fn earth_j2_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth id is valid")),
-        vec![BodyId::new("earth").expect("earth id is valid")],
+        Some(BodyRegistryKey::new("earth").expect("earth id is valid")),
+        vec![BodyRegistryKey::new("earth").expect("earth id is valid")],
         vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
-            body: BodyId::new("earth").expect("earth id is valid"),
+            body: BodyRegistryKey::new("earth").expect("earth id is valid"),
             degree: 2,
         })],
     )
@@ -1221,10 +1221,9 @@ fn dt_0_1_lanes_survive_large_absolute_time_anchor() {
         spacecraft,
         adcs_state,
         vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
+        LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2),
     )
-    .expect("base spacecraft validates")
-    .with_dynamics(LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2))
-    .expect("two-body lane dynamics attaches");
+    .expect("spacecraft with two-body dynamics validates");
 
     // Command-free lane: dynamics only, driven on the same 10 Hz control grid
     // (one-interval lookahead + buffered pending sample per tick).
@@ -1249,8 +1248,8 @@ fn dt_0_1_lanes_survive_large_absolute_time_anchor() {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(t_start_s),
-        Some(BodyId::new("earth").expect("earth id is valid")),
-        vec![BodyId::new("earth").expect("earth id is valid")],
+        Some(BodyRegistryKey::new("earth").expect("earth id is valid")),
+        vec![BodyRegistryKey::new("earth").expect("earth id is valid")],
         Vec::new(),
     )
     .expect("anchored scenario validates");
@@ -1262,7 +1261,7 @@ fn dt_0_1_lanes_survive_large_absolute_time_anchor() {
     .expect("simulation spec validates");
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+    let run = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
         .expect("10 Hz lanes at a large time anchor must run to completion");
 
     for lane_id in ["adcs", "free"] {
@@ -1408,7 +1407,7 @@ fn surface_trajectory_carries_derivatives_on_requested_grid() {
         SimulationSpec::new(earth_two_body_scenario(), vec![object], options).expect("spec builds");
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+    let run = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
         .expect("trajectory run succeeds");
 
     let sat = run

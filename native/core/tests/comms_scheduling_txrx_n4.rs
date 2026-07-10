@@ -413,11 +413,14 @@ fn trimming_floor_on_generalized_core() {
 /// and deleted): the terminal capacity fields land 1:1 and validate.
 #[test]
 fn from_terminal_reads_the_terminal_capacity_fields() {
-    let terminal = GroundTerminalSpec::new(GroundStationSpec::new("dss-14", 35.4, -116.9))
-        .with_antenna_count(3)
-        .expect("antenna count 3")
-        .with_setup_teardown_s(30.0, 45.0)
-        .expect("setup/teardown");
+    let terminal = GroundTerminalSpec::new(
+        GroundStationSpec::new("dss-14", 35.4, -116.9, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid"),
+    )
+    .with_antenna_count(3)
+    .expect("antenna count 3")
+    .with_setup_teardown_s(30.0, 45.0)
+    .expect("setup/teardown");
     let station = StationCapacity::from_terminal(&terminal);
     assert_eq!(station.station_id, "dss-14");
     assert_eq!(station.antenna_count, 3);

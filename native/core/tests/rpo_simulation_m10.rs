@@ -32,9 +32,9 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, RigidBodySpec, torques::TorqueModelConfig},
         rpo::{
-            CaptureCriteria, ExitReason, KeepOutZoneShape, NoisyRangeBearingConfig,
-            PassiveAbortConfig, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
-            RpoChaserConfig, RpoComponentRunRequest, RpoComponentRunResponse, RpoDockingConfig,
+            CaptureCriteria, ExitReason, GlideslopeImpulseCount, KeepOutZoneShape,
+            NoisyRangeBearingConfig, PassiveAbortConfig, RelativeNavConfig, RpoAbortPolicy,
+            RpoBurnModelConfig, RpoChaserConfig, RpoComponentRunResponse, RpoDockingConfig,
             RpoExitRule, RpoPhaseSpec, RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig,
             SafetyConditionSpec, SafetyConfig, SafetyEventKind, ScriptedAttitudeMode,
             TranslationalGuidanceConfig, ViolationPolicy, glideslope_duration,
@@ -45,11 +45,13 @@ use native_core::{
         attitude::{MassProperties, ReactionWheelSpec},
         spacecraft::{DockingPort, FuelTank, PropulsionSystem, ThrusterSpec},
     },
-    runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout, validation::Validatable},
+    runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout},
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::{RpoHarnessTruth, default_truth_integrator, run_rpo_component};
+use simulation_component_harness::{
+    RpoComponentRunRequest, RpoHarnessTruth, default_truth_integrator, run_rpo_component,
+};
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 6778.0;
@@ -88,10 +90,13 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn circular_target() -> RpoTargetConfig {
     RpoTargetConfig {
+        object_id: "target".to_string(),
         mu_km3_s2: MU_KM3_S2,
         r0_km: [R_TARGET_KM, 0.0, 0.0],
         v0_km_s: [0.0, (MU_KM3_S2 / R_TARGET_KM).sqrt(), 0.0],
-        attitude: RpoTargetAttitudeConfig::Scripted(ScriptedAttitudeMode::LvlhHold),
+        attitude_override: Some(RpoTargetAttitudeConfig::Scripted(
+            ScriptedAttitudeMode::LvlhHold,
+        )),
         port: None,
     }
 }
@@ -242,7 +247,7 @@ fn approach_phase() -> RpoPhaseSpec {
             target_lvlh_km: APPROACH_POINT_LVLH_KM,
             rho_dot_0_km_s: RHO_DOT_0_KM_S,
             rho_dot_t_km_s: RHO_DOT_T_KM_S,
-            impulse_count: 8,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::TargetPointing {
             boresight_b: [1.0, 0.0, 0.0],
@@ -593,7 +598,7 @@ fn passive_abort_screen_prevents_the_koz_entry() {
             rho_dot_t_km_s: -1.0e-4,
             // Two legs keep n * tof clear of the CW short-TOF singularity
             // guard at this hot closing rate.
-            impulse_count: 2,
+            impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::LvlhHold,
         exit: vec![RpoExitRule::RangeBelow { range_km: 0.05 }],
@@ -620,7 +625,7 @@ fn passive_abort_screen_prevents_the_koz_entry() {
     assert_eq!(passive.len(), response.telemetry.len());
     let first_predicted = passive
         .iter()
-        .position(|&margin| margin <= 0.0)
+        .position(|margin| margin.is_some_and(|value| value <= 0.0))
         .expect("the CW screen must predict the keep-out entry");
 
     // EVERY per-sample truth KOZ margin stays positive: the screening
@@ -832,7 +837,7 @@ fn dispersion_request(
                 // singularity guard over the 0.4 km slope.
                 rho_dot_0_km_s: -1.0e-3,
                 rho_dot_t_km_s: -2.0e-4,
-                impulse_count: 2,
+                impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
             },
             attitude: GuidanceModeConfig::LvlhHold,
             exit: Vec::new(),
@@ -1039,7 +1044,7 @@ fn safety_abort_cancels_the_active_finite_burn() {
             target_lvlh_km: APPROACH_POINT_LVLH_KM,
             rho_dot_0_km_s: -8.0e-3,
             rho_dot_t_km_s: -1.0e-4,
-            impulse_count: 2,
+            impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::LvlhHold,
         exit: vec![RpoExitRule::RangeBelow { range_km: 0.05 }],
@@ -1139,7 +1144,7 @@ fn burn_induced_envelope_violation_detects_at_the_next_boundary() {
             target_lvlh_km: APPROACH_POINT_LVLH_KM,
             rho_dot_0_km_s: -8.0e-3,
             rho_dot_t_km_s: -1.0e-4,
-            impulse_count: 2,
+            impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::LvlhHold,
         exit: vec![RpoExitRule::RangeBelow { range_km: 0.05 }],
@@ -1285,7 +1290,7 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
             target_lvlh_km: hold_point,
             rho_dot_0_km_s: RHO_DOT_0_KM_S,
             rho_dot_t_km_s: RHO_DOT_T_KM_S,
-            impulse_count: 8,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::TargetPointing {
             boresight_b: [1.0, 0.0, 0.0],

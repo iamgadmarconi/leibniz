@@ -1,6 +1,9 @@
 """Tests for Simulation.run() returning unified spacecraft simulation outputs."""
 
 import json
+import os
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import numpy as np
@@ -31,6 +34,8 @@ from leibniz.api.mission.rpo import (
 )
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import (
+    IntegratorConfig,
+    PropagationDiagnosticsConfig,
     Simulation,
     SimulationRun,
     SpacecraftSimulationResult,
@@ -47,9 +52,7 @@ ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
 
 def _leo_scenario() -> Scenario:
     return (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
 
 
@@ -158,7 +161,9 @@ def _rpo_sim() -> RpoComponentSpec:
             [
                 Phase(
                     name="hold",
-                    translational=HoldPoint([0.0, -0.5, 0.0], correction_period_s=400.0),
+                    translational=HoldPoint(
+                        [0.0, -0.5, 0.0], correction_period_s=400.0
+                    ),
                     attitude=LvlhHold(),
                     exit=[ElapsedInPhase(60.0)],
                 )
@@ -170,25 +175,57 @@ def _rpo_sim() -> RpoComponentSpec:
 class _DummyNativeSpacecraftResult:
     def __init__(self, spacecraft_id: str, trajectory, maneuver_report=None) -> None:
         self.id = spacecraft_id
+        self.valid_until_s = 1.0
         self.trajectory = trajectory
+        self.event = None
         self.maneuver_report = maneuver_report
+        self.accel_diagnostics = None
+        self.torque_diagnostics = None
         self.components = {}
+        self.state_records = []
+        self.object_state_samples = []
+        self.object_state_times_s = np.array([], dtype=np.float64)
+        self.object_state_array = np.empty((0, 0), dtype=np.float64)
+        self.object_state_layout = None
+
+    def component(self, component_id):
+        return self.components.get(component_id)
+
+    def components_by_kind(self, kind):
+        return []
 
     def to_dict(self):
         return {
             "id": self.id,
+            "valid_until_s": self.valid_until_s,
             "trajectory": self.trajectory,
+            "event": self.event,
             "maneuver_report": self.maneuver_report,
+            "accel_diagnostics": self.accel_diagnostics,
+            "torque_diagnostics": self.torque_diagnostics,
             "components": {},
+            "state_records": [],
+            "object_state_samples": [],
+            "object_state_layout": None,
         }
 
 
 class _DummyNativeSimulationRun:
     def __init__(self, spacecraft):
         self.spacecraft = spacecraft
+        self.schema_version = "1"
+        trajectory = spacecraft[0].trajectory if spacecraft else None
+        self.time_grid_s = [] if trajectory is None else list(trajectory.times)
 
     def to_dict(self):
-        return {"spacecraft": [item.to_dict() for item in self.spacecraft]}
+        return {
+            "ok": True,
+            "operation": "simulate",
+            "schema_version": self.schema_version,
+            "spacecraft_count": len(self.spacecraft),
+            "time_grid_s": self.time_grid_s,
+            "spacecraft": [item.to_dict() for item in self.spacecraft],
+        }
 
 
 def _dummy_native_simulation_run(ids: list[str], *, num_points: int = 2):
@@ -208,7 +245,10 @@ def _dummy_native_simulation_run(ids: list[str], *, num_points: int = 2):
     if num_points != 2:
         trajectory = trajectory.resample(num_points)
     return _DummyNativeSimulationRun(
-        [_DummyNativeSpacecraftResult(spacecraft_id, trajectory) for spacecraft_id in ids]
+        [
+            _DummyNativeSpacecraftResult(spacecraft_id, trajectory)
+            for spacecraft_id in ids
+        ]
     )
 
 
@@ -266,12 +306,16 @@ class TestSimulationSetup:
         assert "sat" in rendered
         assert "two_body" in rendered
 
-    def test_add_component_materializes_spec_against_simulation_time_span(self, monkeypatch):
+    def test_add_component_materializes_spec_against_simulation_time_span(
+        self, monkeypatch
+    ):
         class RpoSpec:
             def __init__(self) -> None:
                 self.kwargs = None
+                self.calls = 0
 
             def to_spec_dict(self, **kwargs):
+                self.calls += 1
                 self.kwargs = kwargs
                 return {"target": {}, "chaser": {}, "phases": [], "run": kwargs}
 
@@ -287,6 +331,14 @@ class TestSimulationSetup:
 
         assert spec.kwargs["time_span"] == (0, 4)
         assert spec.kwargs["seed"] == 12
+        assert spec.calls == 1
+
+    def test_add_component_rejects_trajectory_extension_vocabulary(self):
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        with pytest.raises(ValueError, match="trajectory truth belongs in dynamics"):
+            simulation.add_component("sat", "trajectory", {})
 
     def test_component_builders_derive_run_grid_from_simulation_time_span(
         self,
@@ -301,20 +353,20 @@ class TestSimulationSetup:
                 spacecraft,
                 state,
                 components,
+                dynamics,
+                dynamics_maneuver_plan=None,
             ) -> None:
                 self.id = spacecraft_id
                 captured_specs[spacecraft_id] = {
                     component.component_type: component.spec_json
                     for component in components
-                    if component.component_type != "trajectory"
                 }
 
         class FakeSimulationComponent:
-            def __init__(self, component_type, component_id=None, spec_json=None, maneuver_plan=None):
+            def __init__(self, component_type, component_id=None, spec_json=None):
                 self.component_type = component_type
                 self.id = component_id
                 self.spec_json = spec_json
-                self.maneuver_plan = maneuver_plan
 
         def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
@@ -354,8 +406,9 @@ class TestSimulationSetup:
         assert "t_start_s" not in rpo_run
         assert rpo_run["tick_count"] == 30
 
-    def test_spacecraft_can_disable_automatic_trajectory_component(self, monkeypatch):
+    def test_spacecraft_omission_uses_required_scenario_dynamics(self, monkeypatch):
         captured_components: dict[str, list[str]] = {}
+        captured_dynamics: dict[str, dict[str, object]] = {}
 
         class FakeSimulationSpacecraft:
             def __init__(
@@ -364,18 +417,20 @@ class TestSimulationSetup:
                 spacecraft,
                 state,
                 components,
+                dynamics,
+                dynamics_maneuver_plan=None,
             ) -> None:
                 self.id = spacecraft_id
                 captured_components[spacecraft_id] = [
                     component.component_type for component in components
                 ]
+                captured_dynamics[spacecraft_id] = json.loads(dynamics)
 
         class FakeSimulationComponent:
-            def __init__(self, component_type, component_id=None, spec_json=None, maneuver_plan=None):
+            def __init__(self, component_type, component_id=None, spec_json=None):
                 self.component_type = component_type
                 self.id = component_id
                 self.spec_json = spec_json
-                self.maneuver_plan = maneuver_plan
 
         def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
@@ -389,12 +444,12 @@ class TestSimulationSetup:
             _leo_spacecraft("analysis-host"),
             _leo_state(),
             components=[{"type": "adcs", "spec": _adcs_sim()}],
-            dynamics=None,
         )
 
         simulation.run(time_span=(0.0, 60.0), num_points=2)
 
         assert captured_components["analysis-host"] == ["adcs"]
+        assert captured_dynamics["analysis-host"] == {"model": {"type": "scenario"}}
 
     def test_run_no_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -440,6 +495,26 @@ class TestSimulationRun:
 
         with pytest.raises(NativeError, match="sat-2"):
             simulation.run(time_span=(0, 3600), num_points=2)
+
+        with pytest.raises(NativeError, match="sat-2"):
+            run_simulation(
+                _leo_scenario(),
+                [("sat-2", _leo_spacecraft("sat-2"), _leo_state())],
+                time_span=(0, 3600),
+                num_points=2,
+                ctx=_ctx(),
+            )
+
+    def test_python_programmer_errors_are_not_flattened_into_native_error(self):
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(
+            _leo_spacecraft(),
+            _leo_state(),
+            components=[object()],
+        )
+
+        with pytest.raises(TypeError, match="components must be mapping"):
+            simulation.run(time_span=(0.0, 60.0), num_points=2)
 
     def test_run_forwards_max_threads_to_unified_native_surface(self, monkeypatch):
         calls: dict[str, object] = {}
@@ -509,6 +584,55 @@ class TestSimulationRun:
         assert "adcs" not in serialized
         assert serialized["components"]["body-loop"]["kind"] == "adcs"
         assert serialized["components"]["body-loop"]["payload"]["seed"] == 11
+        assert (
+            serialized["components"]["body-loop"]["payload_type"]
+            == "adcs_component_run"
+        )
+        assert dict(component.to_dict()) == serialized["components"]["body-loop"]
+        assert (
+            dict(component.payload.to_dict())
+            == serialized["components"]["body-loop"]["payload"]
+        )
+        assert serialized["object_state_samples"]
+        assert (
+            dict(sat.object_state_samples[0].to_dict())
+            == serialized["object_state_samples"][0]
+        )
+        assert serialized["object_state_layout"]["name"] == "rigid_body"
+
+    def test_requested_rigid_body_torque_diagnostics_reach_python_and_serialized_run(
+        self,
+    ):
+        simulation = Simulation(
+            _leo_scenario(),
+            ctx=_ctx(),
+            config=IntegratorConfig(max_steps=100_000),
+        )
+        simulation.add_spacecraft(
+            _leo_adcs_spacecraft(),
+            _leo_rigid_body_state(),
+            dynamics=dict(_COUPLED_ADCS_DYNAMICS),
+        )
+
+        run = simulation.run(
+            time_span=(0.0, 2.0),
+            num_points=3,
+            diagnostics=PropagationDiagnosticsConfig(
+                return_torque_diagnostics=True,
+                max_points=2,
+            ),
+        )
+
+        diagnostics = run["sat"].torque_diagnostics
+        assert diagnostics is not None
+        assert diagnostics.term_ids == ["torque.gravity_gradient.0"]
+        assert diagnostics.n_samples == 2
+        assert diagnostics.n_terms == 1
+        assert np.asarray(diagnostics.values_3d()).shape == (2, 1, 3)
+        assert np.isfinite(np.asarray(diagnostics.values_flat)).all()
+        serialized = run.to_dict()["spacecraft"][0]["torque_diagnostics"]
+        assert serialized["units"] == "N*m_body"
+        assert serialized["term_ids"] == ["torque.gravity_gradient.0"]
 
     def test_attitude_only_adcs_runs_on_reference_orbit_dynamics(self):
         # Attitude-only ADCS lanes now take an analytic reference-orbit lane
@@ -540,29 +664,31 @@ class TestSimulationRun:
         assert component is not None
         assert component.kind == "adcs"
         assert component.payload.times_s.shape == (3,)
+        serialized = run.to_dict()["spacecraft"][0]
+        assert serialized["object_state_samples"]
+        assert serialized["object_state_layout"]["name"] == "rigid_body"
 
-    def test_component_only_adcs_lane_is_rejected(self):
-        # K3: the ADCS component never owns object-state truth, so an ADCS lane
-        # with no lane dynamics (dynamics=None) has no truth writer and the
-        # native compiler rejects it.
+    def test_explicit_none_dynamics_is_rejected_at_construction(self):
         simulation = Simulation(_leo_scenario(), ctx=Context.analytic())
-        simulation.add_spacecraft(
-            _leo_adcs_spacecraft(),
-            SpacecraftState.rigid_body(
-                q_bi=[1.0, 0.0, 0.0, 0.0],
-                omega_b_rad_s=[0.01, -0.005, 0.02],
-                frame="J2000",
-                epoch=0.0,
-                wheel_momenta_nms=[0.0, 0.0, 0.0],
-            ),
-            components=[
-                {"type": "adcs", "id": "attitude-only", "spec": _adcs_attitude_only_sim()}
-            ],
-            dynamics=None,
-        )
-
-        with pytest.raises(ValueError, match="object-state authority"):
-            simulation.run(time_span=(0.0, 2.0), num_points=3)
+        with pytest.raises(ValueError, match="dynamics cannot be None"):
+            simulation.add_spacecraft(
+                _leo_adcs_spacecraft(),
+                SpacecraftState.rigid_body(
+                    q_bi=[1.0, 0.0, 0.0, 0.0],
+                    omega_b_rad_s=[0.01, -0.005, 0.02],
+                    frame="J2000",
+                    epoch=0.0,
+                    wheel_momenta_nms=[0.0, 0.0, 0.0],
+                ),
+                components=[
+                    {
+                        "type": "adcs",
+                        "id": "attitude-only",
+                        "spec": _adcs_attitude_only_sim(),
+                    }
+                ],
+                dynamics=None,
+            )
 
     def test_run_exposes_generic_state_record_index(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -580,8 +706,10 @@ class TestSimulationRun:
         trajectory_records = [
             record for record in records if record.channel == "trajectory"
         ]
-        assert object_state_records[0].producer_component_id == "kernel"
+        assert object_state_records[0].producer_component_id == "trajectory"
         assert object_state_records[0].producer_phase == "environment"
+        assert object_state_records[0].write_stage == "kernel_seed"
+        assert object_state_records[0].time_s == 0.0
         assert object_state_records[0].history_index == 0
         assert trajectory_records
         assert run["sat"].to_dict()["state_records"][0]["channel"]
@@ -642,7 +770,7 @@ class TestSimulationRun:
         # state's own flat vector.
         for k, sample in enumerate(samples):
             assert sample.sample_index == k
-            assert np.float64(sample.time_s).tobytes() == times[k:k + 1].tobytes()
+            assert np.float64(sample.time_s).tobytes() == times[k : k + 1].tobytes()
             state_vector = np.asarray(sample.state_vector, dtype=np.float64)
             assert state_vector.shape == (layout["dim"],)
             assert state_vector.tobytes() == array[k].tobytes()
@@ -651,14 +779,16 @@ class TestSimulationRun:
 
         # Record-vs-sample alignment on the shared values: object_state
         # record k is history index k; record 0 is the kernel-committed t0
-        # seed (provenance "kernel", no commit time), the terminal record is
-        # the finalize commit (no commit time), and every tick-committed
+        # seed attributed to the trajectory producer, the terminal record is
+        # the finalize commit, and every tick-committed
         # record's provenance time is bit-identical to the sample time on
         # this output-sample lane.
-        assert object_state_records[0].producer_component_id == "kernel"
-        assert object_state_records[0].time_s is None
+        assert object_state_records[0].producer_component_id == "trajectory"
+        assert object_state_records[0].write_stage == "kernel_seed"
+        assert object_state_records[0].time_s == t_start
         assert object_state_records[-1].producer_component_id == "trajectory"
-        assert object_state_records[-1].time_s is None
+        assert object_state_records[-1].write_stage == "finalize"
+        assert object_state_records[-1].time_s == t_end
         for k, record in enumerate(object_state_records):
             assert record.history_index == k
             if record.time_s is not None:
@@ -673,7 +803,7 @@ class TestSimulationRun:
         position_offset = layout["position_offset"]
         assert trajectory_states.shape[0] == len(samples)
         assert np.array_equal(
-            array[:, position_offset:position_offset + 3],
+            array[:, position_offset : position_offset + 3],
             trajectory_states[:, :3],
         )
 
@@ -713,35 +843,37 @@ class TestSimulationRun:
         for k, sample in enumerate(samples):
             assert sample.sample_index == k
             assert times[k] == t_start + k * dt
-            assert np.float64(sample.time_s).tobytes() == times[k:k + 1].tobytes()
+            assert np.float64(sample.time_s).tobytes() == times[k : k + 1].tobytes()
             state_vector = np.asarray(sample.state_vector, dtype=np.float64)
             assert state_vector.tobytes() == array[k].tobytes()
 
         # Every quaternion block is unit-norm within 1e-9 (scalar-first
         # Hamilton [qw, qx, qy, qz], renormalized truth handoff).
         quat_offset = layout["quat_offset"]
-        quaternions = array[:, quat_offset:quat_offset + 4]
+        quaternions = array[:, quat_offset : quat_offset + 4]
         norms = np.linalg.norm(quaternions, axis=1)
         assert np.abs(norms - 1.0).max() <= 1e-9
 
         # Record alignment: record k is history index k; record 0 is the
-        # kernel t0 seed (no commit time), and every tick-committed record on
-        # this live-input lane carries the tick-start commit time
-        # t_start + (k - 1) * dt (exact — the sample itself is the state at
-        # the interval end t_start + k * dt).
+        # kernel t0 lifecycle seed attributed to trajectory. Provenance time_s
+        # is the logical point-sample epoch t_start + k * dt, while tick_index
+        # retains the earlier commit tick k - 1.
         object_state_records = [
             record
             for record in sat.state_records
             if record.channel == "object_state" and record.quantity == "object_state"
         ]
         assert len(object_state_records) == len(samples)
-        assert object_state_records[0].producer_component_id == "kernel"
-        assert object_state_records[0].time_s is None
+        assert object_state_records[0].producer_component_id == "trajectory"
+        assert object_state_records[0].write_stage == "kernel_seed"
+        assert object_state_records[0].time_s == t_start
         for k, record in enumerate(object_state_records):
             assert record.history_index == k
             if k > 0:
                 assert record.producer_component_id == "trajectory"
-                assert record.time_s == t_start + (k - 1) * dt
+                assert record.write_stage == "tick"
+                assert record.time_s == t_start + k * dt
+                assert record.tick_index == k - 1
 
     def test_object_state_times_are_simulation_relative_not_epoch_absolute(self):
         # K6 time-base pin: the object-state trace times are
@@ -779,16 +911,18 @@ class TestSimulationRun:
 
         run = simulation.run(time_span=(0, 60), num_points=2)
         data = run["sat"].to_dict()
+        assert run["sat"].valid_until_s == 60.0
+        assert data["valid_until_s"] == 60.0
 
         # All previously pinned keys survive.
         for key in (
             "id",
+            "valid_until_s",
             "trajectory",
             "event",
             "maneuver_report",
             "accel_diagnostics",
-            "provider_cache_stats",
-            "egm_cache_stats",
+            "torque_diagnostics",
             "components",
             "state_records",
         ):
@@ -799,18 +933,149 @@ class TestSimulationRun:
         assert set(data["object_state_samples"][0]) == {
             "sample_index",
             "time_s",
-            "state_vector",
+            "state",
         }
         assert "object_state_layout" in data
 
-        # A fake native result without the K6 attrs still serializes via the
-        # wrapper setdefault idiom (empty list / None).
-        fake = SpacecraftSimulationResult(
-            _DummyNativeSpacecraftResult("fake", None)
+        # Missing canonical fields are an ABI violation, never fabricated.
+        fake = SpacecraftSimulationResult(_DummyNativeSpacecraftResult("fake", None))
+        incomplete = fake._native_result.to_dict()
+        incomplete.pop("object_state_samples")
+        incomplete.pop("object_state_layout")
+        fake._native_result.to_dict = lambda: incomplete
+        with pytest.raises(NativeError, match="missing mandatory fields"):
+            fake.to_dict()
+
+    def test_cli_and_python_simulation_run_state_trace_parity(self):
+        """The Python dict is the same versioned DTO used by config/CLI."""
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        run = simulation.run(time_span=(0.0, 60.0), num_points=4)
+        payload = run.to_dict()
+
+        assert run.schema_version == "3"
+        assert run.time_grid_s == [0.0, 20.0, 40.0, 60.0]
+        assert set(payload) == {
+            "ok",
+            "operation",
+            "schema_version",
+            "spacecraft_count",
+            "time_grid_s",
+            "spacecraft",
+        }
+        assert payload["ok"] is True
+        assert payload["operation"] == "simulate"
+        assert payload["schema_version"] == run.schema_version
+        assert payload["spacecraft_count"] == 1
+        assert payload["time_grid_s"] == run.time_grid_s
+
+        lane = payload["spacecraft"][0]
+        assert set(lane) == {
+            "id",
+            "valid_until_s",
+            "trajectory",
+            "event",
+            "maneuver_report",
+            "accel_diagnostics",
+            "torque_diagnostics",
+            "state_records",
+            "object_state_samples",
+            "object_state_layout",
+            "components",
+        }
+        samples = lane["object_state_samples"]
+        object_records = [
+            record
+            for record in lane["state_records"]
+            if record["channel"] == "object_state"
+            and record["quantity"] == "object_state"
+        ]
+        assert len(samples) == len(object_records) == 4
+        assert [sample["sample_index"] for sample in samples] == list(range(4))
+        assert [record["history_index"] for record in object_records] == list(range(4))
+        for sample in samples:
+            assert sample["state"]["layout"] == lane["object_state_layout"]["name"]
+            assert "state_vector" not in sample
+            assert (
+                len(sample["state"]["state_vector"])
+                == lane["object_state_layout"]["dim"]
+            )
+
+    def test_cli_and_python_emit_identical_canonical_run_json(self, tmp_path):
+        repo_root = Path(__file__).resolve().parents[4]
+        cli = Path(os.environ.get("LEIBNIZ_CLI", repo_root / "target/debug/leibniz"))
+        if not cli.is_file():
+            pytest.skip("build leibniz-cli or set LEIBNIZ_CLI for cross-surface parity")
+
+        integrator = IntegratorConfig(
+            method="dop853",
+            order=8,
+            rtol=1.0e-9,
+            atol=1.0e-9,
+            max_step=60.0,
+            min_step=1.0e-6,
+            max_steps=100_000,
         )
-        fake_data = fake.to_dict()
-        assert fake_data["object_state_samples"] == []
-        assert fake_data["object_state_layout"] is None
+        simulation = Simulation(_leo_scenario(), ctx=_ctx(), config=integrator)
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+        python_run = simulation.run((0.0, 60.0), num_points=4)
+        python_payload = python_run.to_dict()
+
+        spec = {
+            "scenario": {
+                "dynamics": {"type": "two_body"},
+                "frame": "J2000",
+                "epoch_et_s": 0.0,
+                "central_body": "earth",
+                "body_ids": ["earth"],
+                "perturbations": [],
+            },
+            "spacecraft": [
+                {
+                    "id": "sat",
+                    "spacecraft": _leo_spacecraft().to_spec_dict(),
+                    "initial_state": {
+                        "time": {"type": "ephemeris_time", "epoch_et_s": 0.0},
+                        "frame": {
+                            "name": "J2000",
+                            "semantics": "physical_cartesian",
+                        },
+                        "layout": {
+                            "type": "translational",
+                            "position_km": LEO_STATE[:3],
+                            "velocity_kms": LEO_STATE[3:],
+                        },
+                    },
+                    "components": [],
+                    "dynamics": {"model": {"type": "scenario"}},
+                }
+            ],
+            "options": {
+                "t_eval_s": [0.0, 20.0, 40.0, 60.0],
+                "integrator": {
+                    "method": "dop853",
+                    "order": 8,
+                    "rtol": 1.0e-9,
+                    "atol": 1.0e-9,
+                    "max_step": 60.0,
+                    "min_step": 1.0e-6,
+                    "max_steps": 100_000,
+                },
+            },
+        }
+        spec_path = tmp_path / "simulate.json"
+        spec_path.write_text(json.dumps(spec))
+        completed = subprocess.run(
+            [str(cli), "simulate", str(spec_path), "--quiet"],
+            capture_output=True,
+            text=True,
+            cwd=repo_root,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stderr + completed.stdout
+        assert json.loads(completed.stdout) == python_payload
+        assert completed.stdout.strip().encode() == python_run.to_json().encode()
 
 
 class TestSimulationWithBurns:
@@ -851,7 +1116,9 @@ class TestCanonicalResponseConsumers:
         run = simulation.run(time_span=(0, 3600), num_points=50)
         trajectory = run["sat"].trajectory
 
-        cartesian = [CartesianElements.from_list(list(state)) for state in trajectory.states]
+        cartesian = [
+            CartesianElements.from_list(list(state)) for state in trajectory.states
+        ]
         elements = to_keplerian_series(cartesian, MU_EARTH)
 
         assert len(elements) == 50
@@ -862,7 +1129,9 @@ class TestCanonicalResponseConsumers:
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
         responses = simulation.run(time_span=(0, 3600), num_points=25)
-        transformed = Frames("earth").transform(responses["sat"].trajectory, "lvlh", ctx=_ctx())
+        transformed = Frames("earth").transform(
+            responses["sat"].trajectory, "lvlh", ctx=_ctx()
+        )
 
         assert transformed.n_points == 25
 

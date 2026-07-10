@@ -38,7 +38,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -149,7 +149,10 @@ fn assert_db_term(term: &str, actual: f64, documented: f64) {
 ///   margin_db    = 84.7060 − 4.4 = 80.3060
 #[test]
 fn golden_case_a_xband_leo_to_dss_34m() {
-    let breakdown = case_a_budget().evaluate(&LinkSample::ideal_free_space(2000.0));
+    let sample = LinkSample::ideal_free_space(2000.0).expect("valid free-space sample");
+    let breakdown = case_a_budget()
+        .evaluate(&sample)
+        .expect("valid case A budget evaluation");
 
     // Echoed inputs are exact.
     assert_eq!(breakdown.frequency_hz, 8.425e9);
@@ -200,7 +203,10 @@ fn golden_case_a_xband_leo_to_dss_34m() {
 ///   margin_db    = 43.9584 − 9.6 = 34.3584
 #[test]
 fn golden_case_b_sband_uplink_composite_g_over_t() {
-    let breakdown = case_b_budget(0.7).evaluate(&LinkSample::ideal_free_space(1500.0));
+    let sample = LinkSample::ideal_free_space(1500.0).expect("valid free-space sample");
+    let breakdown = case_b_budget(0.7)
+        .evaluate(&sample)
+        .expect("valid case B budget evaluation");
 
     // EIRP terms are all exact: assert within 1e-9.
     assert!(
@@ -233,7 +239,9 @@ fn golden_case_b_sband_uplink_composite_g_over_t() {
     // Companion assertion: in GOverT mode the rx line loss is echoed only
     // — C/N0 with 0.7 dB rx line loss is IDENTICAL to 0.0 (the composite
     // figure already includes it).
-    let no_line_loss = case_b_budget(0.0).evaluate(&LinkSample::ideal_free_space(1500.0));
+    let no_line_loss = case_b_budget(0.0)
+        .evaluate(&sample)
+        .expect("valid no-line-loss budget evaluation");
     assert_eq!(breakdown.cn0_dbhz, no_line_loss.cn0_dbhz);
     assert_eq!(breakdown.rx_line_loss_db, 0.7);
     assert_eq!(no_line_loss.rx_line_loss_db, 0.0);
@@ -250,7 +258,10 @@ fn golden_case_b_sband_uplink_composite_g_over_t() {
 /// chain order is reconstructible from the public per-term surface.
 #[test]
 fn breakdown_terms_sum_identity() {
-    let b: LinkBudgetBreakdown = case_a_budget().evaluate(&LinkSample::ideal_free_space(2000.0));
+    let sample = LinkSample::ideal_free_space(2000.0).expect("valid free-space sample");
+    let b: LinkBudgetBreakdown = case_a_budget()
+        .evaluate(&sample)
+        .expect("valid case A budget evaluation");
 
     let cn0_recomputed = b.eirp_dbw - b.fspl_db - b.atmospheric_db - b.polarization_db
         + b.g_over_t_db_k
@@ -283,14 +294,16 @@ fn breakdown_terms_sum_identity() {
 #[test]
 fn ideal_pointing_seam() {
     let budget = case_a_budget();
-    let aligned = LinkSample::ideal_free_space(2000.0);
-    let off_boresight = LinkSample {
-        tx_off_boresight_rad: CASE_A_TX_HPBW_RAD / 2.0,
-        ..aligned
-    };
+    let aligned = LinkSample::ideal_free_space(2000.0).expect("valid aligned sample");
+    let off_boresight = LinkSample::new(2000.0, CASE_A_TX_HPBW_RAD / 2.0, 0.0, 0.0)
+        .expect("valid off-boresight sample");
 
-    let a = budget.evaluate(&aligned);
-    let b = budget.evaluate(&off_boresight);
+    let a = budget
+        .evaluate(&aligned)
+        .expect("valid aligned budget evaluation");
+    let b = budget
+        .evaluate(&off_boresight)
+        .expect("valid off-boresight budget evaluation");
     assert_eq!(a.tx_gain_dbi - b.tx_gain_dbi, 3.0);
     assert!(
         (a.margin_db - b.margin_db - 3.0).abs() <= 1e-12,
@@ -320,6 +333,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         unimplemented!()
     }
@@ -385,32 +402,35 @@ fn overhead_trajectory() -> Trajectory {
 fn service_public_surface_smoke() {
     // Geometry-only station at (0, 0) plus a receive chain (case A's
     // 34 m temperature-path ground end).
-    let terminal = GroundTerminalSpec::new(GroundStationSpec::new("gs", 0.0, 0.0))
-        .with_antennas(vec![
-            AntennaSpec::new(
-                "dish",
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0, 0.0],
-                GainPattern::Parabolic {
-                    diameter_m: 34.0,
-                    aperture_efficiency: 0.7,
-                },
-                Polarization::Rhcp,
-            )
-            .expect("ground antenna builds"),
-        ])
-        .expect("antennas validate")
-        .with_receivers(vec![
-            ReceiverSpec::new(
-                "gs-rx",
-                "dish",
-                ReceiverNoise::SystemNoiseTemperature { temp_k: 21.0 },
-                0.2,
-            )
-            .expect("ground receiver builds"),
-        ])
-        .expect("receivers validate");
+    let terminal = GroundTerminalSpec::new(
+        GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid"),
+    )
+    .with_antennas(vec![
+        AntennaSpec::new(
+            "dish",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            GainPattern::Parabolic {
+                diameter_m: 34.0,
+                aperture_efficiency: 0.7,
+            },
+            Polarization::Rhcp,
+        )
+        .expect("ground antenna builds"),
+    ])
+    .expect("antennas validate")
+    .with_receivers(vec![
+        ReceiverSpec::new(
+            "gs-rx",
+            "dish",
+            ReceiverNoise::SystemNoiseTemperature { temp_k: 21.0 },
+            0.2,
+        )
+        .expect("ground receiver builds"),
+    ])
+    .expect("receivers validate");
 
     // Spacecraft transmit chain (case A's X-band end).
     let spacecraft_comms = CommsSubsystem::new()
@@ -466,10 +486,13 @@ fn service_public_surface_smoke() {
         diameter_m: 34.0,
         aperture_efficiency: 0.7,
     }
-    .gain_dbi(0.0, CASE_A_FREQUENCY_HZ);
+    .gain_dbi(0.0, CASE_A_FREQUENCY_HZ)
+    .expect("valid parabolic gain evaluation");
     let g_over_t_db_k = rx_gain_dbi - 0.2 - db(21.0);
-    let cn0_dbhz =
-        eirp_dbw - fspl_db(1000.0, CASE_A_FREQUENCY_HZ) + g_over_t_db_k - BOLTZMANN_DBW_PER_K_HZ;
+    let cn0_dbhz = eirp_dbw
+        - fspl_db(1000.0, CASE_A_FREQUENCY_HZ).expect("valid free-space path loss")
+        + g_over_t_db_k
+        - BOLTZMANN_DBW_PER_K_HZ;
     let expected_margin_db = cn0_dbhz - db(1.0e6) - 4.4;
 
     for (i, sample) in series.samples.iter().enumerate() {

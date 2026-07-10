@@ -25,7 +25,6 @@ import math
 
 import numpy as np
 
-import leibniz._native as _native
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import Simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
@@ -59,9 +58,7 @@ def _run_leibniz(scenario: Scenario, mu_earth: float) -> np.ndarray:
     simulation.add_spacecraft(
         Spacecraft("geo-sat", mass_kg=1000.0), _geo_state(mu_earth, epoch=ET0)
     )
-    run = simulation.run(
-        time_span=(ET0, ET0 + DURATION_S), num_points=N_STEPS + 1
-    )
+    run = simulation.run(time_span=(ET0, ET0 + DURATION_S), num_points=N_STEPS + 1)
     states = np.asarray(run["geo-sat"].trajectory.states)
     return states[:, :3]
 
@@ -85,9 +82,7 @@ def _rk4_positions(
         if moon_half_grid is not None:
             s = moon_half_grid[idx_half]
             d = s - r
-            a = a + mu_moon * (
-                d / np.linalg.norm(d) ** 3 - s / np.linalg.norm(s) ** 3
-            )
+            a = a + mu_moon * (d / np.linalg.norm(d) ** 3 - s / np.linalg.norm(s) ** 3)
         return a
 
     positions = np.empty((N_STEPS + 1, 3))
@@ -120,10 +115,7 @@ def test_geo_lunar_effect_matches_j2000_reference():
 
     # --- leibniz lunar-effect vector -----------------------------------
     nbody_scenario = (
-        Scenario(epoch=ET0)
-        .add_body("earth", central=True)
-        .add_body("moon")
-        .set_nbody()
+        Scenario(epoch=ET0).add_body("earth", central=True).add_body("moon").set_nbody()
     )
     twobody_scenario = (
         Scenario(epoch=ET0).add_body("earth", central=True).set_two_body(body="earth")
@@ -150,9 +142,7 @@ def test_geo_lunar_effect_matches_j2000_reference():
 
     ref_twobody = _rk4_positions(mu_earth, mu_moon, None, r0, v0)
     ref_nbody_j2000 = _rk4_positions(mu_earth, mu_moon, moon_j2000, r0, v0)
-    ref_nbody_ecl = _rk4_positions(
-        mu_earth, mu_moon, moon_ecliptic_mislabel, r0, v0
-    )
+    ref_nbody_ecl = _rk4_positions(mu_earth, mu_moon, moon_ecliptic_mislabel, r0, v0)
 
     delta_ref = ref_nbody_j2000[-1] - ref_twobody[-1]
     delta_ecl = ref_nbody_ecl[-1] - ref_twobody[-1]

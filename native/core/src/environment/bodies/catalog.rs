@@ -3,7 +3,12 @@
 //! Data is numerically identical to Python's `_RAW_BODIES` in
 //! `python/leibniz/catalog/bodies.py`.
 
-use super::{AtmosphereParams, BodyPhysicalData, CelestialBody, EphemerisSource};
+use super::{AtmosphereParams, BodyPhysicalData, BodyRegistryKey, CelestialBody, EphemerisSource};
+
+fn key(value: &str) -> BodyRegistryKey {
+    BodyRegistryKey::new(value)
+        .unwrap_or_else(|error| panic!("invalid built-in body registry key '{value}': {error}"))
+}
 
 /// Return all default solar system bodies.
 pub fn default_bodies() -> Vec<CelestialBody> {
@@ -12,7 +17,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Sun
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "sun".into(),
+            key: key("sun"),
             name: "Sun".into(),
             naif_id: 10,
             mu_km3_s2: 132712440041.94,
@@ -24,35 +29,35 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Inner planets
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "mercury".into(),
+            key: key("mercury"),
             name: "Mercury".into(),
             naif_id: 1,
             mu_km3_s2: 22031.868551,
             radius_km: 2439.7,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 57909050.0,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 200.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "venus".into(),
+            key: key("venus"),
             name: "Venus".into(),
             naif_id: 2,
             mu_km3_s2: 324858.592,
             radius_km: 6051.8,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 108208000.0,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 300.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "earth".into(),
+            key: key("earth"),
             name: "Earth".into(),
             naif_id: 399,
             mu_km3_s2: 398600.435507,
@@ -70,7 +75,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 90.0,
                 rotation_rate_rad_s: 7.2921159e-5,
                 semi_major_axis_km: 149597870.7,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 200.0,
                 atmosphere: Some(AtmosphereParams {
                     rho0: 1.225,
@@ -81,7 +86,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "moon".into(),
+            key: key("moon"),
             name: "Moon".into(),
             naif_id: 301,
             mu_km3_s2: 4902.800066,
@@ -92,7 +97,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 66.54,
                 rotation_rate_rad_s: 2.6617e-6,
                 semi_major_axis_km: 384400.0,
-                orbital_parent_key: Some("earth".into()),
+                orbital_parent_key: Some(key("earth")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -101,7 +106,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Mars system
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "mars".into(),
+            key: key("mars"),
             name: "Mars".into(),
             naif_id: 4,
             mu_km3_s2: 42828.375816,
@@ -113,7 +118,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 52.89,
                 rotation_rate_rad_s: 7.0882e-5,
                 semi_major_axis_km: 227939200.0,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 200.0,
                 atmosphere: Some(AtmosphereParams {
                     rho0: 0.020,
@@ -125,7 +130,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "phobos".into(),
+            key: key("phobos"),
             name: "Phobos".into(),
             naif_id: 401,
             mu_km3_s2: 7.087546066894452e-4,
@@ -138,13 +143,13 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 64.47,
                 rotation_rate_rad_s: 1.014e-5,
                 semi_major_axis_km: 9376.0,
-                orbital_parent_key: Some("mars".into()),
+                orbital_parent_key: Some(key("mars")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "deimos".into(),
+            key: key("deimos"),
             name: "Deimos".into(),
             naif_id: 402,
             mu_km3_s2: 9.615569648120313e-5,
@@ -157,7 +162,7 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 64.47,
                 rotation_rate_rad_s: 1.014e-5,
                 semi_major_axis_km: 23463.0,
-                orbital_parent_key: Some("mars".into()),
+                orbital_parent_key: Some(key("mars")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -166,35 +171,35 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Jupiter system
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "jupiter".into(),
+            key: key("jupiter"),
             name: "Jupiter".into(),
             naif_id: 599,
             mu_km3_s2: 126686531.9003704,
             radius_km: 69911.0,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 778479000.0,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "io".into(),
+            key: key("io"),
             name: "Io".into(),
             naif_id: 501,
             mu_km3_s2: 5959.915466180539,
             radius_km: 1821.5,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 421700.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "europa".into(),
+            key: key("europa"),
             name: "Europa".into(),
             naif_id: 502,
             mu_km3_s2: 3202.712099607295,
@@ -206,14 +211,14 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_ra_deg: 256.22,
                 pole_dec_deg: 64.47,
                 semi_major_axis_km: 671100.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "ganymede".into(),
+            key: key("ganymede"),
             name: "Ganymede".into(),
             naif_id: 503,
             mu_km3_s2: 9887.832752719638,
@@ -226,14 +231,14 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 64.47,
                 rotation_rate_rad_s: 1.014e-5,
                 semi_major_axis_km: 1070400.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "callisto".into(),
+            key: key("callisto"),
             name: "Callisto".into(),
             naif_id: 504,
             mu_km3_s2: 7179.283402579837,
@@ -246,77 +251,77 @@ pub fn default_bodies() -> Vec<CelestialBody> {
                 pole_dec_deg: 64.47,
                 rotation_rate_rad_s: 1.014e-5,
                 semi_major_axis_km: 1882700.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "amalthea".into(),
+            key: key("amalthea"),
             name: "Amalthea".into(),
             naif_id: 505,
             mu_km3_s2: 0.1645634534798259,
             radius_km: 87.3,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 181366.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "himalia".into(),
+            key: key("himalia"),
             name: "Himalia".into(),
             naif_id: 506,
             mu_km3_s2: 0.1515524299611265,
             radius_km: 85.0,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 129000000.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "thebe".into(),
+            key: key("thebe"),
             name: "Thebe".into(),
             naif_id: 514,
             mu_km3_s2: 0.030148,
             radius_km: 49.7,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 129000000.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "adrastea".into(),
+            key: key("adrastea"),
             name: "Adrastea".into(),
             naif_id: 515,
             mu_km3_s2: 0.000139,
             radius_km: 8.3,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 129000000.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "metis".into(),
+            key: key("metis"),
             name: "Metis".into(),
             naif_id: 516,
             mu_km3_s2: 0.002501,
             radius_km: 22.3,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 128000000.0,
-                orbital_parent_key: Some("jupiter".into()),
+                orbital_parent_key: Some(key("jupiter")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
@@ -326,154 +331,154 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Saturn system
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "saturn".into(),
+            key: key("saturn"),
             name: "Saturn".into(),
             naif_id: 699,
             mu_km3_s2: 37931206.23436167,
             radius_km: 58232.0,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 1432090000.0,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 60000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "mimas".into(),
+            key: key("mimas"),
             name: "Mimas".into(),
             naif_id: 601,
             mu_km3_s2: 2.503488768152587,
             radius_km: 198.2,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 185539.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "enceladus".into(),
+            key: key("enceladus"),
             name: "Enceladus".into(),
             naif_id: 602,
             mu_km3_s2: 7.210366688598896,
             radius_km: 252.1,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 238042.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "tethys".into(),
+            key: key("tethys"),
             name: "Tethys".into(),
             naif_id: 603,
             mu_km3_s2: 41.21352885489587,
             radius_km: 531.0,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 294672.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "dione".into(),
+            key: key("dione"),
             name: "Dione".into(),
             naif_id: 604,
             mu_km3_s2: 73.11607172482067,
             radius_km: 561.4,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 377415.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "rhea".into(),
+            key: key("rhea"),
             name: "Rhea".into(),
             naif_id: 605,
             mu_km3_s2: 153.9417519146563,
             radius_km: 763.5,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 527068.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "titan".into(),
+            key: key("titan"),
             name: "Titan".into(),
             naif_id: 606,
             mu_km3_s2: 8978.137095521046,
             radius_km: 2574.8,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 1221870.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "hyperion".into(),
+            key: key("hyperion"),
             name: "Hyperion".into(),
             naif_id: 607,
             mu_km3_s2: 0.3704913747932265,
             radius_km: 138.6,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 1353570000.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "iapetus".into(),
+            key: key("iapetus"),
             name: "Iapetus".into(),
             naif_id: 608,
             mu_km3_s2: 120.5151060137642,
             radius_km: 734.5,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 3560820.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "phoebe".into(),
+            key: key("phoebe"),
             name: "Phoebe".into(),
             naif_id: 609,
             mu_km3_s2: 0.5547860052791678,
             radius_km: 106.6,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 1221870000.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "helene".into(),
+            key: key("helene"),
             name: "Helene".into(),
             naif_id: 612,
             mu_km3_s2: 0.0004757419551776972,
             radius_km: 18.5,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 1221870000.0,
-                orbital_parent_key: Some("saturn".into()),
+                orbital_parent_key: Some(key("saturn")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
@@ -483,97 +488,97 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Uranus system
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "uranus".into(),
+            key: key("uranus"),
             name: "Uranus".into(),
             naif_id: 799,
             mu_km3_s2: 5793951.256527211,
             radius_km: 25362.0,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 2870972200.0,
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "ariel".into(),
+            key: key("ariel"),
             name: "Ariel".into(),
             naif_id: 701,
             mu_km3_s2: 83.46344431770477,
             radius_km: 578.9,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 190900.0,
-                orbital_parent_key: Some("uranus".into()),
+                orbital_parent_key: Some(key("uranus")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "umbriel".into(),
+            key: key("umbriel"),
             name: "Umbriel".into(),
             naif_id: 702,
             mu_km3_s2: 85.09338094489388,
             radius_km: 584.7,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 266000.0,
-                orbital_parent_key: Some("uranus".into()),
+                orbital_parent_key: Some(key("uranus")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "titania".into(),
+            key: key("titania"),
             name: "Titania".into(),
             naif_id: 703,
             mu_km3_s2: 226.9437003741248,
             radius_km: 788.9,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 436300.0,
-                orbital_parent_key: Some("uranus".into()),
+                orbital_parent_key: Some(key("uranus")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "oberon".into(),
+            key: key("oberon"),
             name: "Oberon".into(),
             naif_id: 704,
             mu_km3_s2: 205.3234302535623,
             radius_km: 761.4,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 583500.0,
-                orbital_parent_key: Some("uranus".into()),
+                orbital_parent_key: Some(key("uranus")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "miranda".into(),
+            key: key("miranda"),
             name: "Miranda".into(),
             naif_id: 705,
             mu_km3_s2: 4.319516899232100,
             radius_km: 235.8,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 129390.0,
-                orbital_parent_key: Some("uranus".into()),
+                orbital_parent_key: Some(key("uranus")),
                 min_flyby_altitude_km: 100000.0,
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "puck".into(),
+            key: key("puck"),
             name: "Puck".into(),
             naif_id: 715,
             mu_km3_s2: 0.001,
             radius_km: 77.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("uranus".into()),
+                orbital_parent_key: Some(key("uranus")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -582,110 +587,110 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Neptune system
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "neptune".into(),
+            key: key("neptune"),
             name: "Neptune".into(),
             naif_id: 899,
             mu_km3_s2: 6835103.145462294,
             radius_km: 24622.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "triton".into(),
+            key: key("triton"),
             name: "Triton".into(),
             naif_id: 801,
             mu_km3_s2: 1428.495462910464,
             radius_km: 1352.6,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 354759.0,
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "nereid".into(),
+            key: key("nereid"),
             name: "Nereid".into(),
             naif_id: 802,
             mu_km3_s2: 0.001,
             radius_km: 170.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "naiad".into(),
+            key: key("naiad"),
             name: "Naiad".into(),
             naif_id: 803,
             mu_km3_s2: 0.008530281246540886,
             radius_km: 29.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "thalassa".into(),
+            key: key("thalassa"),
             name: "Thalassa".into(),
             naif_id: 804,
             mu_km3_s2: 0.02358873197992170,
             radius_km: 40.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "despina".into(),
+            key: key("despina"),
             name: "Despina".into(),
             naif_id: 805,
             mu_km3_s2: 0.1167318403814998,
             radius_km: 74.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "galatea".into(),
+            key: key("galatea"),
             name: "Galatea".into(),
             naif_id: 806,
             mu_km3_s2: 0.1898985039060690,
             radius_km: 79.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "larissa".into(),
+            key: key("larissa"),
             name: "Larissa".into(),
             naif_id: 807,
             mu_km3_s2: 0.2548437405693583,
             radius_km: 96.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "proteus".into(),
+            key: key("proteus"),
             name: "Proteus".into(),
             naif_id: 808,
             mu_km3_s2: 2.583422379120727,
             radius_km: 209.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("neptune".into()),
+                orbital_parent_key: Some(key("neptune")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -694,13 +699,13 @@ pub fn default_bodies() -> Vec<CelestialBody> {
         // Pluto
         // ---------------------------------------------------------------
         CelestialBody {
-            key: "pluto".into(),
+            key: key("pluto"),
             name: "Pluto".into(),
             naif_id: 999,
             mu_km3_s2: 869.6138177608748,
             radius_km: 1188.3,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -752,14 +757,15 @@ fn asteroid_radius(num: i32) -> f64 {
 
 /// Registry key for an asteroid. Uses lowercase display name, with `ast_`
 /// prefix for names that collide with existing moon keys.
-fn asteroid_key(num: i32, name: &str) -> String {
+fn asteroid_key(num: i32, name: &str) -> BodyRegistryKey {
     // These asteroid names collide with planet/moon keys already in the registry.
     const CONFLICTING: &[i32] = &[9, 52, 74, 85, 106]; // Metis, Europa, Galatea, Io, Dione
-    let lower = name.to_ascii_lowercase().replace(' ', "_");
+    let canonical = BodyRegistryKey::new(name)
+        .unwrap_or_else(|error| panic!("invalid built-in asteroid name '{name}': {error}"));
     if CONFLICTING.contains(&num) {
-        format!("ast_{lower}")
+        key(&format!("ast_{canonical}"))
     } else {
-        lower
+        canonical
     }
 }
 
@@ -1080,7 +1086,7 @@ pub fn default_asteroids() -> Vec<CelestialBody> {
             mu_km3_s2: asteroid_mu(num),
             radius_km: asteroid_radius(num),
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -1098,73 +1104,73 @@ pub fn default_asteroids() -> Vec<CelestialBody> {
 pub fn default_comets() -> Vec<CelestialBody> {
     vec![
         CelestialBody {
-            key: "halley".into(),
+            key: key("halley"),
             name: "1P/Halley".into(),
             naif_id: 1_000_036,
             mu_km3_s2: 0.0,
             radius_km: 5.5,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "encke".into(),
+            key: key("encke"),
             name: "2P/Encke".into(),
             naif_id: 1_000_025,
             mu_km3_s2: 0.0,
             radius_km: 2.4,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "67p".into(),
+            key: key("67p"),
             name: "67P/Churyumov-Gerasimenko".into(),
             naif_id: 1_000_012,
             mu_km3_s2: 6.65e-4,
             radius_km: 2.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "tempel1".into(),
+            key: key("tempel1"),
             name: "9P/Tempel 1".into(),
             naif_id: 1_000_093,
             mu_km3_s2: 0.0,
             radius_km: 3.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "wild2".into(),
+            key: key("wild2"),
             name: "81P/Wild 2".into(),
             naif_id: 1_000_107,
             mu_km3_s2: 0.0,
             radius_km: 2.7,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
         },
         CelestialBody {
-            key: "borrelly".into(),
+            key: key("borrelly"),
             name: "19P/Borrelly".into(),
             naif_id: 1_000_005,
             mu_km3_s2: 0.0,
             radius_km: 4.0,
             physical: BodyPhysicalData {
-                orbital_parent_key: Some("sun".into()),
+                orbital_parent_key: Some(key("sun")),
                 ..Default::default()
             },
             ephemeris: EphemerisSource::Spice,
@@ -1186,8 +1192,8 @@ mod tests {
     fn catalog_keys_are_lowercase() {
         for body in default_bodies() {
             assert_eq!(
-                body.key,
-                body.key.to_ascii_lowercase(),
+                body.key.as_str(),
+                body.key.as_str().to_ascii_lowercase(),
                 "Body key '{}' is not lowercase",
                 body.key
             );
@@ -1236,7 +1242,7 @@ mod tests {
     #[test]
     fn catalog_numerical_match_python_earth() {
         let bodies = default_bodies();
-        let earth = bodies.iter().find(|b| b.key == "earth").unwrap();
+        let earth = bodies.iter().find(|b| b.key.as_str() == "earth").unwrap();
         assert_eq!(earth.naif_id, 399);
         assert_eq!(earth.mu_km3_s2, 398600.435507);
         assert_eq!(earth.radius_km, 6378.137);
@@ -1253,7 +1259,7 @@ mod tests {
     #[test]
     fn catalog_numerical_match_python_jupiter() {
         let bodies = default_bodies();
-        let jupiter = bodies.iter().find(|b| b.key == "jupiter").unwrap();
+        let jupiter = bodies.iter().find(|b| b.key.as_str() == "jupiter").unwrap();
         assert_eq!(jupiter.naif_id, 599);
         assert_eq!(jupiter.mu_km3_s2, 126686531.9003704);
         assert_eq!(jupiter.radius_km, 69911.0);
@@ -1293,17 +1299,24 @@ mod tests {
     #[test]
     fn asteroid_ceres_data() {
         let bodies = default_asteroids();
-        let ceres = bodies.iter().find(|b| b.key == "ceres").unwrap();
+        let ceres = bodies.iter().find(|b| b.key.as_str() == "ceres").unwrap();
         assert_eq!(ceres.naif_id, 2_000_001);
         assert!((ceres.mu_km3_s2 - 62.628888644409926).abs() < 1e-10);
         assert!((ceres.radius_km - 473.5333333333333).abs() < 1e-8);
-        assert_eq!(ceres.physical.orbital_parent_key.as_deref(), Some("sun"));
+        assert_eq!(
+            ceres
+                .physical
+                .orbital_parent_key
+                .as_ref()
+                .map(BodyRegistryKey::as_str),
+            Some("sun")
+        );
     }
 
     #[test]
     fn asteroid_eros_data() {
         let bodies = default_asteroids();
-        let eros = bodies.iter().find(|b| b.key == "eros").unwrap();
+        let eros = bodies.iter().find(|b| b.key.as_str() == "eros").unwrap();
         assert_eq!(eros.naif_id, 2_000_433);
         assert!((eros.mu_km3_s2 - 0.0004463).abs() < 1e-10);
         assert!((eros.radius_km - 9.333333333333334).abs() < 1e-8);
@@ -1313,11 +1326,11 @@ mod tests {
     fn asteroid_conflicting_keys_prefixed() {
         let bodies = default_asteroids();
         // These asteroids share names with moons — keys get ast_ prefix
-        assert!(bodies.iter().any(|b| b.key == "ast_metis")); // 9 Metis
-        assert!(bodies.iter().any(|b| b.key == "ast_europa")); // 52 Europa
-        assert!(bodies.iter().any(|b| b.key == "ast_galatea")); // 74 Galatea
-        assert!(bodies.iter().any(|b| b.key == "ast_io")); // 85 Io
-        assert!(bodies.iter().any(|b| b.key == "ast_dione")); // 106 Dione
+        assert!(bodies.iter().any(|b| b.key.as_str() == "ast_metis")); // 9 Metis
+        assert!(bodies.iter().any(|b| b.key.as_str() == "ast_europa")); // 52 Europa
+        assert!(bodies.iter().any(|b| b.key.as_str() == "ast_galatea")); // 74 Galatea
+        assert!(bodies.iter().any(|b| b.key.as_str() == "ast_io")); // 85 Io
+        assert!(bodies.iter().any(|b| b.key.as_str() == "ast_dione")); // 106 Dione
     }
 
     #[test]
@@ -1344,7 +1357,7 @@ mod tests {
     #[test]
     fn comet_halley_data() {
         let comets = default_comets();
-        let halley = comets.iter().find(|b| b.key == "halley").unwrap();
+        let halley = comets.iter().find(|b| b.key.as_str() == "halley").unwrap();
         assert_eq!(halley.naif_id, 1_000_036);
         assert_eq!(halley.mu_km3_s2, 0.0);
         assert!((halley.radius_km - 5.5).abs() < 1e-10);
@@ -1353,7 +1366,7 @@ mod tests {
     #[test]
     fn comet_67p_data() {
         let comets = default_comets();
-        let c67p = comets.iter().find(|b| b.key == "67p").unwrap();
+        let c67p = comets.iter().find(|b| b.key.as_str() == "67p").unwrap();
         assert_eq!(c67p.naif_id, 1_000_012);
         assert!((c67p.mu_km3_s2 - 6.65e-4).abs() < 1e-10);
         assert!((c67p.radius_km - 2.0).abs() < 1e-10);

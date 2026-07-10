@@ -77,8 +77,14 @@ mod tests {
         let prepared =
             PreparedCenterManifold::new(system.clone(), energy_polynomial.clone(), tables);
 
-        assert_eq!(prepared.system().jac_h, system.jac_h);
-        assert_eq!(prepared.system().clmo, system.clmo);
+        assert_eq!(
+            prepared.system().jacobian_coefficients(),
+            system.jacobian_coefficients()
+        );
+        assert_eq!(
+            prepared.system().coefficient_layout(),
+            system.coefficient_layout()
+        );
         assert_eq!(prepared.energy_polynomial(), &energy_polynomial);
         assert_eq!(prepared.tables().clmo, expected_clmo);
         assert_eq!(prepared.tables().max_deg, 2);

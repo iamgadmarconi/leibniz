@@ -1,16 +1,16 @@
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
 use super::registry::RecipeRegistry;
-use super::types::{
-    CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind, define_recipe, recipe_meta_methods,
-};
+use super::types::{CoastUntil, Recipe, RecipeStep, StepKind, define_recipe, recipe_meta_methods};
 use crate::{
     dynamics::transfers::{
         kepler::ic2par_ta,
         scan::{PlanningBodyTransferScanRequest, scan_state_to_body},
     },
+    environment::bodies::BodyRegistryKey,
     math::numerics::math::{orbit_normal, split_pos_vel},
     mission::objectives::types::{
-        ElementTarget, EpochRef, ManeuverObjective, OrbitalElement, PlanningContext,
+        ElementTarget, EncounterTarget, EpochRef, ManeuverObjective, OrbitalElement,
+        PreparedPlanningContext, SelectedEncounter,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -33,8 +33,8 @@ pub(super) fn register(registry: &mut RecipeRegistry) {
 // ---------------------------------------------------------------------------
 
 fn body_elements(
-    ctx: &PlanningContext,
-    body: &str,
+    ctx: &PreparedPlanningContext,
+    body: &BodyRegistryKey,
     epoch_ref: &EpochRef,
 ) -> LeibnizResult<[f64; 6]> {
     let table = ctx
@@ -44,9 +44,9 @@ fn body_elements(
         EpochRef::Fixed(value) => *value,
         EpochRef::AtManeuver => ctx.epoch,
     };
-    let state = table.state_at(epoch);
+    let state = table.state_at(epoch)?;
     let (r, v) = crate::math::numerics::math::split_pos_vel(&state);
-    Ok(ic2par_ta(r, v, ctx.mu))
+    ic2par_ta(r, v, ctx.mu())
 }
 
 // ---------------------------------------------------------------------------
@@ -62,13 +62,13 @@ define_recipe!(
 
 impl Recipe for MatchElementRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchElement { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::MatchElement {
             body,
@@ -87,7 +87,7 @@ impl Recipe for MatchElementRecipe {
         // analytical orbit-normal rotation instead of the NLP.
         if *element == OrbitalElement::Inclination || *element == OrbitalElement::Raan {
             let (r, v) = split_pos_vel(&ctx.state);
-            let current_el = ic2par_ta(r, v, ctx.mu);
+            let current_el = ic2par_ta(r, v, ctx.mu())?;
 
             let target_inc = if *element == OrbitalElement::Inclination {
                 body_el[2]
@@ -102,11 +102,7 @@ impl Recipe for MatchElementRecipe {
 
             let target_h_hat = orbit_normal(target_inc, target_raan);
 
-            return Ok(vec![RecipeStep {
-                kind: StepKind::MatchPlane { target_h_hat },
-                label: format!("Match {element:?} of {body}"),
-                constraints: StepConstraints::default(),
-            }]);
+            return super::element::match_plane_steps(ctx, target_h_hat);
         }
 
         // Route to the same analytical solvers the dedicated element recipes use.
@@ -115,13 +111,11 @@ impl Recipe for MatchElementRecipe {
                 let target_sma = body_el[0];
                 Ok(vec![RecipeStep {
                     kind: StepKind::TangentialBurn { target_sma },
-                    label: format!("Match SMA of {body} ({target_sma:.1} km)"),
-                    constraints: StepConstraints::default(),
                 }])
             }
             OrbitalElement::Eccentricity | OrbitalElement::ArgPeriapsis => {
                 let (r, v) = split_pos_vel(&ctx.state);
-                let current_el = ic2par_ta(r, v, ctx.mu);
+                let current_el = ic2par_ta(r, v, ctx.mu())?;
                 let value = if *element == OrbitalElement::Eccentricity {
                     body_el[1]
                 } else {
@@ -151,8 +145,6 @@ impl Recipe for MatchElementRecipe {
                         targets,
                         max_burns: 2,
                     },
-                    label: format!("Match {element:?} of {body}"),
-                    constraints: StepConstraints::default(),
                 }])
             }
             _ => Err(LeibnizError::validation(
@@ -175,13 +167,13 @@ define_recipe!(
 
 impl Recipe for MatchPlaneRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchPlane { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::MatchPlane { body, epoch_ref } = obj else {
             return Err(LeibnizError::validation(
@@ -192,11 +184,7 @@ impl Recipe for MatchPlaneRecipe {
         let body_el = body_elements(ctx, body, epoch_ref)?;
         let target_h_hat = orbit_normal(body_el[2], body_el[3]);
 
-        Ok(vec![RecipeStep {
-            kind: StepKind::MatchPlane { target_h_hat },
-            label: format!("Match plane of {body}"),
-            constraints: StepConstraints::default(),
-        }])
+        super::element::match_plane_steps(ctx, target_h_hat)
     }
 }
 
@@ -213,13 +201,13 @@ define_recipe!(
 
 impl Recipe for CoplanarTransferRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::CoplanarTransfer { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::CoplanarTransfer { body, epoch_ref } = obj else {
             return Err(LeibnizError::validation(
@@ -231,20 +219,13 @@ impl Recipe for CoplanarTransferRecipe {
         let target_a = body_el[0];
         let target_h_hat = orbit_normal(body_el[2], body_el[3]);
 
-        Ok(vec![
-            RecipeStep {
-                kind: StepKind::MatchPlane { target_h_hat },
-                label: format!("Match plane of {body}"),
-                constraints: StepConstraints::default(),
+        let mut steps = super::element::match_plane_steps(ctx, target_h_hat)?;
+        steps.push(RecipeStep {
+            kind: StepKind::AnalyticalHohmann {
+                target_radius: target_a,
             },
-            RecipeStep {
-                kind: StepKind::AnalyticalHohmann {
-                    target_radius: target_a,
-                },
-                label: format!("Hohmann transfer to {body}'s SMA ({target_a:.1} km)"),
-                constraints: StepConstraints::default(),
-            },
-        ])
+        });
+        Ok(steps)
     }
 }
 
@@ -261,13 +242,13 @@ define_recipe!(
 
 impl Recipe for RendezvousRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Rendezvous { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Rendezvous { body, window } = obj else {
             return Err(LeibnizError::validation(
@@ -275,37 +256,27 @@ impl Recipe for RendezvousRecipe {
             ));
         };
 
+        let body_ephemeris = ctx.body_transfer_ephemeris(body, window.earliest, window.latest)?;
         let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
             state: ctx.state,
             epoch: ctx.epoch,
-            mu: ctx.mu,
-            body: body.clone(),
+            mu: ctx.mu(),
             earliest_epoch: window.earliest,
             latest_epoch: window.latest,
             include_arrival_dv: true,
-            time_origin_epoch: ctx.time_origin_epoch,
-            environment: ctx.environment.clone(),
+            body_ephemeris,
         })?;
 
+        let target =
+            EncounterTarget::rendezvous(body.clone(), scan.arrival_epoch, scan.target_state)?;
+        let selected = SelectedEncounter::new(scan.departure_epoch, target)?;
         let mut steps = Vec::new();
 
-        if scan.dep_offset > 1.0 {
-            steps.push(RecipeStep::coast(
-                CoastUntil::Duration(scan.dep_offset),
-                format!("Coast {:.1} s to optimal departure", scan.dep_offset),
-            ));
+        if scan.departure_epoch > ctx.epoch {
+            steps.push(RecipeStep::coast(CoastUntil::Epoch(scan.departure_epoch)));
         }
 
-        steps.push(RecipeStep::lambert(
-            Some(scan.target_position),
-            Some(scan.target_velocity),
-            [scan.tof * 0.9, scan.tof * 1.1],
-            format!(
-                "Lambert transfer to {body} (TOF {:.1} days, C3 {:.1} km²/s²)",
-                scan.tof / 86400.0,
-                scan.best_c3.unwrap_or(0.0),
-            ),
-        ));
+        steps.push(RecipeStep::lambert(selected));
 
         Ok(steps)
     }
@@ -324,17 +295,17 @@ define_recipe!(
 
 impl Recipe for FlybyRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Flyby { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Flyby {
             body,
-            periapsis_km: _,
+            periapsis_km,
             window,
         } = obj
         else {
@@ -343,38 +314,42 @@ impl Recipe for FlybyRecipe {
             ));
         };
 
-        // Flyby: minimize departure C3 only (no arrival velocity matching)
+        // Select the lowest-C3 departure, then bind it to one exact physical
+        // encounter whose arrival handoff is replayed by the planner.
+        let body_ephemeris = ctx.body_transfer_ephemeris(body, window.earliest, window.latest)?;
         let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
             state: ctx.state,
             epoch: ctx.epoch,
-            mu: ctx.mu,
-            body: body.clone(),
+            mu: ctx.mu(),
             earliest_epoch: window.earliest,
             latest_epoch: window.latest,
             include_arrival_dv: false,
-            time_origin_epoch: ctx.time_origin_epoch,
-            environment: ctx.environment.clone(),
+            body_ephemeris,
         })?;
 
+        let encounter_body = ctx.find_body(body).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "flyby body '{body}' is missing prepared state or physical metadata"
+            ))
+        })?;
+        let target = EncounterTarget::hyperbolic_periapsis(
+            body.clone(),
+            scan.arrival_epoch,
+            scan.target_state,
+            scan.inbound_v_inf,
+            *periapsis_km,
+            0.0,
+            encounter_body.mu(),
+            encounter_body.radius_km(),
+        )?;
+        let selected = SelectedEncounter::new(scan.departure_epoch, target)?;
         let mut steps = Vec::new();
 
-        if scan.dep_offset > 1.0 {
-            steps.push(RecipeStep::coast(
-                CoastUntil::Duration(scan.dep_offset),
-                format!("Coast {:.1} s to optimal departure", scan.dep_offset),
-            ));
+        if scan.departure_epoch > ctx.epoch {
+            steps.push(RecipeStep::coast(CoastUntil::Epoch(scan.departure_epoch)));
         }
 
-        steps.push(RecipeStep::lambert(
-            Some(scan.target_position),
-            None, // flyby: don't match arrival velocity
-            [scan.tof * 0.9, scan.tof * 1.1],
-            format!(
-                "Lambert transfer to flyby {body} (TOF {:.1} days, C3 {:.1} km²/s²)",
-                scan.tof / 86400.0,
-                scan.best_c3.unwrap_or(0.0),
-            ),
-        ));
+        steps.push(RecipeStep::lambert(selected));
 
         Ok(steps)
     }
@@ -393,13 +368,13 @@ define_recipe!(
 
 impl Recipe for OrbitInsertionRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::OrbitInsertion { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::OrbitInsertion {
             body,
@@ -413,48 +388,96 @@ impl Recipe for OrbitInsertionRecipe {
         };
 
         // Include arrival dv in metric: lower v_inf → cheaper capture
+        let body_ephemeris = ctx.body_transfer_ephemeris(body, window.earliest, window.latest)?;
         let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
             state: ctx.state,
             epoch: ctx.epoch,
-            mu: ctx.mu,
-            body: body.clone(),
+            mu: ctx.mu(),
             earliest_epoch: window.earliest,
             latest_epoch: window.latest,
             include_arrival_dv: true,
-            time_origin_epoch: ctx.time_origin_epoch,
-            environment: ctx.environment.clone(),
+            body_ephemeris,
         })?;
 
+        let encounter_body = ctx.find_body(body).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "insertion body '{body}' is missing prepared state or physical metadata"
+            ))
+        })?;
+        let periapsis_km = insertion_periapsis(target_orbit)?;
+        let encounter = EncounterTarget::hyperbolic_periapsis(
+            body.clone(),
+            scan.arrival_epoch,
+            scan.target_state,
+            scan.inbound_v_inf,
+            periapsis_km,
+            0.0,
+            encounter_body.mu(),
+            encounter_body.radius_km(),
+        )?;
+        let selected = SelectedEncounter::new(scan.departure_epoch, encounter.clone())?;
         let mut steps = Vec::new();
 
-        if scan.dep_offset > 1.0 {
-            steps.push(RecipeStep::coast(
-                CoastUntil::Duration(scan.dep_offset),
-                format!("Coast {:.1} s to optimal departure", scan.dep_offset),
-            ));
+        if scan.departure_epoch > ctx.epoch {
+            steps.push(RecipeStep::coast(CoastUntil::Epoch(scan.departure_epoch)));
         }
 
-        steps.push(RecipeStep::lambert(
-            Some(scan.target_position),
-            None,
-            [scan.tof * 0.9, scan.tof * 1.1],
-            format!(
-                "Lambert transfer to {body} (TOF {:.1} days, C3 {:.1} km²/s²)",
-                scan.tof / 86400.0,
-                scan.best_c3.unwrap_or(0.0),
-            ),
-        ));
+        steps.push(RecipeStep::lambert(selected));
 
         steps.push(RecipeStep {
             kind: StepKind::Capture {
-                v_inf: None,
+                encounter,
                 target_elements: target_orbit.clone(),
-                body: Some(body.clone()),
             },
-            label: format!("Capture into orbit around {body}"),
-            constraints: StepConstraints::default(),
         });
 
         Ok(steps)
+    }
+}
+
+fn insertion_periapsis(target_orbit: &[ElementTarget]) -> LeibnizResult<f64> {
+    let semi_major_axis = target_orbit
+        .iter()
+        .find_map(|target| {
+            (target.element == OrbitalElement::SemiMajorAxis).then_some(target.value)
+        })
+        .ok_or_else(|| {
+            LeibnizError::validation(
+                "orbit insertion requires a semi-major-axis target to define encounter periapsis",
+            )
+        })?;
+    let eccentricity = target_orbit
+        .iter()
+        .find_map(|target| (target.element == OrbitalElement::Eccentricity).then_some(target.value))
+        .unwrap_or(0.0);
+    let periapsis = semi_major_axis * (1.0 - eccentricity);
+    if !periapsis.is_finite() || periapsis <= 0.0 {
+        return Err(LeibnizError::validation(
+            "orbit insertion target does not define a finite positive periapsis",
+        ));
+    }
+    Ok(periapsis)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn body_transfer_recipes_require_prepared_exact_ephemerides_and_finite_c3() {
+        let source = include_str!("body.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert_eq!(
+            production.matches("ctx.body_transfer_ephemeris(").count(),
+            3,
+            "rendezvous, flyby, and insertion must all consume prepared exact ephemerides"
+        );
+        assert!(
+            !production.contains("best_c3.unwrap_or"),
+            "a missing C3 must not be reported as zero"
+        );
+        assert!(
+            !production.contains("provider.state_at"),
+            "recipes must not interpolate or clamp a propagation provider"
+        );
     }
 }

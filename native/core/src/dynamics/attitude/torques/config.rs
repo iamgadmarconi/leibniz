@@ -3,7 +3,7 @@ use crate::{
         atmosphere::AtmosphereConfig, eclipse::EclipseModel, magnetics::MagneticFieldConfig,
     },
     math::numerics::math::is_finite_vec3,
-    mission::scenario::BodyId,
+    mission::scenario::BodyRegistryKey,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         units::{AreaM2, BodyRadiusKm},
@@ -12,7 +12,10 @@ use crate::{
 
 /// Pure-data torque model configuration. Rotational quantities are SI
 /// (N*m, A*m^2, kg*m^2, rad/s, m); translational radii/positions are km per
-/// the frozen unit convention.
+/// the frozen unit convention. Unified propagation derives provider-world
+/// demand from these variants: magnetic needs central-body metadata, aero
+/// needs the named body's vector and rotation providers, and SRP needs Sun
+/// and occulting-body vector providers.
 #[derive(Debug, Clone)]
 pub enum TorqueModelConfig {
     GravityGradient {
@@ -27,7 +30,7 @@ pub enum TorqueModelConfig {
         /// (ephemeris re-centering + rotation for body-fixed lat/lon) that
         /// the torque model must share with the drag force perturbation so
         /// force and torque sample the SAME atmosphere.
-        body: BodyId,
+        body: BodyRegistryKey,
         cd: f64,
         area_m2: AreaM2,
         cp_offset_b_m: [f64; 3],
@@ -36,7 +39,7 @@ pub enum TorqueModelConfig {
         atmosphere: AtmosphereConfig,
     },
     Srp {
-        occulting_body: BodyId,
+        occulting_body: BodyRegistryKey,
         cr: f64,
         area_m2: AreaM2,
         cp_offset_b_m: [f64; 3],
@@ -141,20 +144,19 @@ impl TorqueModelConfig {
                          (got {cp_offset_b_m:?})",
                     )));
                 }
-                // Zero radii legitimately disable shadowing.
                 if !occulting_body_radius_km.raw().is_finite()
-                    || occulting_body_radius_km.raw() < 0.0
+                    || occulting_body_radius_km.raw() <= 0.0
                 {
                     return Err(LeibnizError::validation(format!(
                         "srp torque config: occulting_body_radius_km must be \
-                         finite and non-negative (got {})",
+                         finite and positive (got {})",
                         occulting_body_radius_km.raw(),
                     )));
                 }
-                if !sun_radius_km.raw().is_finite() || sun_radius_km.raw() < 0.0 {
+                if !sun_radius_km.raw().is_finite() || sun_radius_km.raw() <= 0.0 {
                     return Err(LeibnizError::validation(format!(
                         "srp torque config: sun_radius_km must be finite and \
-                         non-negative (got {})",
+                         positive (got {})",
                         sun_radius_km.raw(),
                     )));
                 }
@@ -199,7 +201,7 @@ mod tests {
 
     fn aero_config() -> TorqueModelConfig {
         TorqueModelConfig::Aero {
-            body: BodyId::new("earth").expect("body id should build"),
+            body: BodyRegistryKey::new("earth").expect("body id should build"),
             cd: 2.2,
             area_m2: AreaM2::new(10.0),
             cp_offset_b_m: [0.4, -0.1, 0.25],
@@ -211,7 +213,7 @@ mod tests {
 
     fn srp_config() -> TorqueModelConfig {
         TorqueModelConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id should build"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id should build"),
             cr: 1.2,
             area_m2: AreaM2::new(2.0),
             cp_offset_b_m: [0.3, -0.2, 0.5],
@@ -273,7 +275,7 @@ mod tests {
                     body_radius_km: f64,
                     omega_rad_s: [f64; 3]| {
             TorqueModelConfig::Aero {
-                body: BodyId::new("earth").expect("body id should build"),
+                body: BodyRegistryKey::new("earth").expect("body id should build"),
                 cd,
                 area_m2: AreaM2::new(area_m2),
                 cp_offset_b_m,
@@ -306,7 +308,7 @@ mod tests {
                    occulting_body_radius_km: f64,
                    sun_radius_km: f64| {
             TorqueModelConfig::Srp {
-                occulting_body: BodyId::new("earth").expect("body id should build"),
+                occulting_body: BodyRegistryKey::new("earth").expect("body id should build"),
                 cr,
                 area_m2: AreaM2::new(area_m2),
                 cp_offset_b_m,

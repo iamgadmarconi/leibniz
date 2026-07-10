@@ -125,7 +125,11 @@ def golden_case(ctx):
     period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
     inc = math.radians(INC_DEG)
 
-    scenario = Scenario(epoch=EPOCH_ET_S).add_body("earth", central=True).set_two_body(body="earth")
+    scenario = (
+        Scenario(epoch=EPOCH_ET_S)
+        .add_body("earth", central=True)
+        .set_two_body(body="earth")
+    )
     spacecraft = Spacecraft("comm-sat", mass_kg=500, area_m2=10)
     state = SpacecraftState.translational(
         [r, 0.0, 0.0, 0.0, v * math.cos(inc), v * math.sin(inc)], epoch=EPOCH_ET_S
@@ -274,7 +278,10 @@ def _run_case(ctx, case):
     """One golden run: the link-budget series plus the contact windows."""
     analyzer = CommsAnalyzer()
     budget = analyzer.link_budget(
-        case["trajectory"], case["terminal"], case["comms"], case["link"],
+        case["trajectory"],
+        case["terminal"],
+        case["comms"],
+        case["link"],
         ctx=ctx,
         rf_propagation=case["rf_propagation"],
         modem=case["modem"],
@@ -283,7 +290,10 @@ def _run_case(ctx, case):
         sample_step_s=EVAL_STEP_S,
     )
     contacts = analyzer.contacts(
-        case["trajectory"], [case["terminal"]], case["comms"], case["link"],
+        case["trajectory"],
+        [case["terminal"]],
+        case["comms"],
+        case["link"],
         ctx=ctx,
         rf_propagation=case["rf_propagation"],
         modem=case["modem"],
@@ -373,12 +383,14 @@ def test_golden_reproduces_committed_baseline(ctx, golden_case):
     stored_windows = stored["windows"]
     assert len(fresh_windows) == len(stored_windows)
     for fresh_w, stored_w in zip(fresh_windows, stored_windows):
-        assert abs(fresh_w["start_et_s"] - stored_w["start_et_s"]) <= TOLERANCES[
-            "window_epochs_abs_s"
-        ]
-        assert abs(fresh_w["end_et_s"] - stored_w["end_et_s"]) <= TOLERANCES[
-            "window_epochs_abs_s"
-        ]
+        assert (
+            abs(fresh_w["start_et_s"] - stored_w["start_et_s"])
+            <= TOLERANCES["window_epochs_abs_s"]
+        )
+        assert (
+            abs(fresh_w["end_et_s"] - stored_w["end_et_s"])
+            <= TOLERANCES["window_epochs_abs_s"]
+        )
 
     # Series subsample (stride 10).
     fresh_series = payload["series_subsample"]
@@ -388,16 +400,22 @@ def test_golden_reproduces_committed_baseline(ctx, golden_case):
         fresh_series["times_et_s"], stored_series["times_et_s"], 1e-9, "times_et_s"
     )
     _assert_series_close(
-        fresh_series["margin_db"], stored_series["margin_db"],
-        TOLERANCES["margin_abs_db"], "margin_db",
+        fresh_series["margin_db"],
+        stored_series["margin_db"],
+        TOLERANCES["margin_abs_db"],
+        "margin_db",
     )
     _assert_series_close(
-        fresh_series["doppler_hz"], stored_series["doppler_hz"],
-        TOLERANCES["doppler_abs_hz"], "doppler_hz",
+        fresh_series["doppler_hz"],
+        stored_series["doppler_hz"],
+        TOLERANCES["doppler_abs_hz"],
+        "doppler_hz",
     )
     _assert_series_close(
-        fresh_series["elevation_rad"], stored_series["elevation_rad"],
-        TOLERANCES["elevation_abs_rad"], "elevation_rad",
+        fresh_series["elevation_rad"],
+        stored_series["elevation_rad"],
+        TOLERANCES["elevation_abs_rad"],
+        "elevation_rad",
     )
 
     # Summary: counts exact, margin extrema within 1e-6 dB.
@@ -406,9 +424,10 @@ def test_golden_reproduces_committed_baseline(ctx, golden_case):
     for count_key in ("sample_count", "visible_sample_count", "closed_sample_count"):
         assert fresh_summary[count_key] == stored_summary[count_key], count_key
     for margin_key in ("min_margin_db", "max_margin_db"):
-        assert abs(fresh_summary[margin_key] - stored_summary[margin_key]) <= TOLERANCES[
-            "margin_summary_abs_db"
-        ], margin_key
+        assert (
+            abs(fresh_summary[margin_key] - stored_summary[margin_key])
+            <= TOLERANCES["margin_summary_abs_db"]
+        ), margin_key
 
 
 def test_back_to_back_runs_are_bitwise_identical(ctx, golden_case):
@@ -467,7 +486,10 @@ def _parity_envelope(case_echo: dict) -> dict:
             "propagation": {
                 "spacecraft": {"mass_kg": 500.0, "area_m2": 10.0, "cd": 2.2, "cr": 1.2},
                 "initial_state": {
-                    "time": {"type": "ephemeris_time", "epoch_et_s": case_echo["epoch_et_s"]},
+                    "time": {
+                        "type": "ephemeris_time",
+                        "epoch_et_s": case_echo["epoch_et_s"],
+                    },
                     "frame": {"name": "J2000", "semantics": "physical_cartesian"},
                     "layout": {
                         "type": "translational",
@@ -498,7 +520,9 @@ def _parity_envelope(case_echo: dict) -> dict:
                     "lat_deg": case_echo["ground_terminal"]["lat_deg"],
                     "lon_deg": case_echo["ground_terminal"]["lon_deg"],
                     "alt_km": case_echo["ground_terminal"]["alt_km"],
-                    "min_elevation_deg": case_echo["ground_terminal"]["min_elevation_deg"],
+                    "min_elevation_deg": case_echo["ground_terminal"][
+                        "min_elevation_deg"
+                    ],
                     "body": case_echo["ground_terminal"]["body_name"],
                     "body_radius_km": case_echo["ground_terminal"]["body_radius_km"],
                 },
@@ -509,7 +533,9 @@ def _parity_envelope(case_echo: dict) -> dict:
                         "reference_b": [1.0, 0.0, 0.0],
                         "pattern": {
                             "type": "parabolic",
-                            "diameter_m": case_echo["ground_terminal"]["antenna_diameter_m"],
+                            "diameter_m": case_echo["ground_terminal"][
+                                "antenna_diameter_m"
+                            ],
                             "aperture_efficiency": case_echo["ground_terminal"][
                                 "aperture_efficiency"
                             ],
@@ -523,7 +549,9 @@ def _parity_envelope(case_echo: dict) -> dict:
                         "antenna": "dish",
                         "noise": {
                             "type": "g_over_t",
-                            "g_over_t_db_k": case_echo["ground_terminal"]["g_over_t_db_k"],
+                            "g_over_t_db_k": case_echo["ground_terminal"][
+                                "g_over_t_db_k"
+                            ],
                         },
                         "line_loss_db": 0.0,
                     }
@@ -537,7 +565,9 @@ def _parity_envelope(case_echo: dict) -> dict:
                         "reference_b": [1.0, 0.0, 0.0],
                         "pattern": {
                             "type": "parabolic",
-                            "diameter_m": case_echo["spacecraft_comms"]["dish_diameter_m"],
+                            "diameter_m": case_echo["spacecraft_comms"][
+                                "dish_diameter_m"
+                            ],
                             "aperture_efficiency": case_echo["spacecraft_comms"][
                                 "aperture_efficiency"
                             ],
@@ -550,7 +580,9 @@ def _parity_envelope(case_echo: dict) -> dict:
                         "name": "x-tx",
                         "frequency_hz": case_echo["spacecraft_comms"]["frequency_hz"],
                         "rf_power_w": case_echo["spacecraft_comms"]["rf_power_w"],
-                        "line_loss_db": case_echo["spacecraft_comms"]["tx_line_loss_db"],
+                        "line_loss_db": case_echo["spacecraft_comms"][
+                            "tx_line_loss_db"
+                        ],
                         "antenna": "hga",
                     }
                 ],

@@ -64,7 +64,16 @@ fn hga() -> AntennaSpec {
 /// The plan-frozen Vallado Ex 4-1 site (lat 39.007 deg, lon -104.883 deg,
 /// alt 2.187 km) used by both topocentric integration tests.
 fn vallado_station() -> GroundStationSpec {
-    GroundStationSpec::new("vallado-ex41", 39.007, -104.883).with_altitude(2.187)
+    GroundStationSpec::new(
+        "vallado-ex41",
+        39.007,
+        -104.883,
+        2.187,
+        5.0,
+        "earth",
+        EARTH_R_KM,
+    )
+    .expect("Vallado test station should be valid")
 }
 
 /// 20 satellite ECEF points on a synthetic arc (same construction for the
@@ -164,7 +173,9 @@ fn end_to_end_spacecraft_comms() {
 /// parabolic receive chain and validates Ok.
 #[test]
 fn ground_terminal_composes_dss14() {
-    let station = GroundStationSpec::new("DSS-14", 35.4260, -116.8899);
+    let station =
+        GroundStationSpec::new("DSS-14", 35.4260, -116.8899, 0.0, 5.0, "earth", EARTH_R_KM)
+            .expect("DSS-14 test station should be valid");
     let dish = AntennaSpec::new(
         "dss14-70m",
         [0.0, 0.0, 20.0],
@@ -194,7 +205,7 @@ fn ground_terminal_composes_dss14() {
         .expect("receivers validate");
 
     assert!(terminal.validate().is_ok());
-    assert_eq!(terminal.station().id, "DSS-14");
+    assert_eq!(terminal.station().id(), "DSS-14");
     assert_eq!(terminal.antennas().len(), 1);
     assert!(terminal.transmitters().is_empty());
     assert!(terminal.antenna("dss14-70m").is_some());
@@ -215,14 +226,15 @@ fn ground_terminal_composes_dss14() {
 fn topocentric_matches_coverage_delegation() {
     let station = vallado_station();
     let frame = TopocentricFrame::from_geodetic_spherical(
-        station.lat_rad,
-        station.lon_rad,
-        station.alt_km,
+        station.lat_rad(),
+        station.lon_rad(),
+        station.alt_km(),
         EARTH_R_KM,
     );
     let arc = synthetic_arc();
 
-    let elevations = compute_elevation_series(&station, &arc, EARTH_R_KM);
+    let elevations =
+        compute_elevation_series(&station, &arc).expect("test elevation series should compute");
     assert_eq!(elevations.len(), arc.len());
     for (pos, el) in arc.iter().zip(&elevations) {
         let aer = frame.azelrange(*pos);
@@ -242,9 +254,9 @@ fn topocentric_matches_coverage_delegation() {
 fn azimuth_now_computed_in_production_path() {
     let station = vallado_station();
     let frame = TopocentricFrame::from_geodetic_spherical(
-        station.lat_rad,
-        station.lon_rad,
-        station.alt_km,
+        station.lat_rad(),
+        station.lon_rad(),
+        station.alt_km(),
         EARTH_R_KM,
     );
     let arc = synthetic_arc();
@@ -301,7 +313,12 @@ fn key_oracles_via_public_api() {
         peak_gain_dbi: 30.0,
         half_power_beamwidth_rad: hpbw,
     };
-    assert_eq!(gaussian.gain_dbi(hpbw / 2.0, 8.4e9), 27.0);
+    assert_eq!(
+        gaussian
+            .gain_dbi(hpbw / 2.0, 8.4e9)
+            .expect("valid Gaussian gain evaluation"),
+        27.0
+    );
 
     // Parabolic boresight gain equals 10*log10(eta*(PI*D/lambda)^2)
     // recomputed in-test, within 1e-12.
@@ -312,7 +329,9 @@ fn key_oracles_via_public_api() {
     };
     let lambda_m = SPEED_OF_LIGHT_M_S / f_hz;
     let expected_dbi = 10.0 * (eta * (PI * diameter_m / lambda_m).powi(2)).log10();
-    let got_dbi = parabolic.gain_dbi(0.0, f_hz);
+    let got_dbi = parabolic
+        .gain_dbi(0.0, f_hz)
+        .expect("valid parabolic gain evaluation");
     assert!(
         (got_dbi - expected_dbi).abs() <= 1e-12,
         "parabolic peak gain: got {got_dbi}, expected {expected_dbi}"
@@ -323,7 +342,22 @@ fn key_oracles_via_public_api() {
         points: vec![(0.0, 20.0), (0.1, 15.0), (PI, -10.0)],
     };
     tabulated.validate().expect("tabulated pattern validates");
-    assert_eq!(tabulated.gain_dbi(0.0, f_hz), 20.0);
-    assert_eq!(tabulated.gain_dbi(0.1, f_hz), 15.0);
-    assert_eq!(tabulated.gain_dbi(PI, f_hz), -10.0);
+    assert_eq!(
+        tabulated
+            .gain_dbi(0.0, f_hz)
+            .expect("valid tabulated knot evaluation"),
+        20.0
+    );
+    assert_eq!(
+        tabulated
+            .gain_dbi(0.1, f_hz)
+            .expect("valid tabulated knot evaluation"),
+        15.0
+    );
+    assert_eq!(
+        tabulated
+            .gain_dbi(PI, f_hz)
+            .expect("valid tabulated knot evaluation"),
+        -10.0
+    );
 }

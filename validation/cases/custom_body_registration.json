@@ -1,0 +1,44 @@
+{
+  "cases": [
+    {
+      "id": "catalog_collision_rejected_by_default",
+      "name": " Earth ",
+      "naif_id": 399,
+      "mu_km3_s2": 1.0,
+      "radius_km": 1.0,
+      "registration_policy": "reject_existing",
+      "outcome": "error",
+      "message_contains": "already registered"
+    },
+    {
+      "id": "catalog_collision_replaced_only_when_explicit",
+      "name": " Earth ",
+      "naif_id": 399,
+      "mu_km3_s2": 1.0,
+      "radius_km": 1.0,
+      "registration_policy": "replace_explicit",
+      "outcome": "success",
+      "canonical_key": "earth"
+    },
+    {
+      "id": "naif_identity_cannot_move_to_another_key",
+      "name": "not earth",
+      "naif_id": 399,
+      "mu_km3_s2": 0.0,
+      "radius_km": 0.0,
+      "registration_policy": "replace_explicit",
+      "outcome": "error",
+      "message_contains": "NAIF ID 399"
+    },
+    {
+      "id": "negative_physics_rejected_before_mutation",
+      "name": "invalid radius",
+      "naif_id": 9000001,
+      "mu_km3_s2": 0.0,
+      "radius_km": -1.0,
+      "registration_policy": "reject_existing",
+      "outcome": "error",
+      "message_contains": "radius_km"
+    }
+  ]
+}

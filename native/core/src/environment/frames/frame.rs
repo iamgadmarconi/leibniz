@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use crate::environment::bodies::{BodyRegistryKey, IntoBodyRegistryKey};
+
 // ---------------------------------------------------------------------------
 // FrameOrigin — translational center
 // ---------------------------------------------------------------------------
@@ -15,8 +17,11 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum FrameOrigin {
-    CentralBody(String),
-    SystemBarycenter { primary: String, secondary: String },
+    CentralBody(BodyRegistryKey),
+    SystemBarycenter {
+        primary: BodyRegistryKey,
+        secondary: BodyRegistryKey,
+    },
     Opaque(String),
     Sun,
 }
@@ -27,7 +32,7 @@ impl FrameOrigin {
     /// - `CentralBody("earth")` -> `Some("earth")`
     /// - `SystemBarycenter { primary: "earth", .. }` -> `Some("earth")`
     /// - `Sun` -> `None`
-    pub fn body_name(&self) -> Option<&str> {
+    pub fn body_key(&self) -> Option<&BodyRegistryKey> {
         match self {
             Self::CentralBody(name) => Some(name),
             Self::SystemBarycenter { primary, .. } => Some(primary),
@@ -44,7 +49,7 @@ impl FrameOrigin {
     /// primary body (the barycenter must be computed separately).
     pub fn spice_target(&self) -> Option<String> {
         match self {
-            Self::CentralBody(name) => Some(name.to_uppercase()),
+            Self::CentralBody(name) => Some(name.as_str().to_ascii_uppercase()),
             Self::Sun => Some("SUN".to_string()),
             Self::SystemBarycenter { .. } | Self::Opaque(_) => None,
         }
@@ -75,11 +80,14 @@ pub enum FrameAxes {
     /// Non-rotating axes (e.g. J2000, ECLIPJ2000, ICRF).
     Inertial(InertialAxes),
     /// Axes rotating with a named body (e.g. IAU_EARTH, ITRF93).
-    BodyFixed(String),
+    BodyFixed(BodyRegistryKey),
     /// Local orbital frame defined by spacecraft state relative to a body.
     LocalOrbital(LocalOrbitalType),
     /// CR3BP synodic rotating frame defined by primary-secondary line.
-    Synodic { primary: String, secondary: String },
+    Synodic {
+        primary: BodyRegistryKey,
+        secondary: BodyRegistryKey,
+    },
     /// Unknown or unspecified axes (for arbitrary dynamics models).
     Unknown,
 }
@@ -109,7 +117,9 @@ impl FrameAxes {
             "J2000" => Ok(Self::Inertial(InertialAxes::J2000)),
             "ICRF" => Ok(Self::Inertial(InertialAxes::Icrf)),
             "ECLIPJ2000" => Ok(Self::Inertial(InertialAxes::EclipJ2000)),
-            _ if upper.starts_with("IAU_") => Ok(Self::BodyFixed(upper[4..].to_lowercase())),
+            _ if upper.starts_with("IAU_") => {
+                Ok(Self::BodyFixed(BodyRegistryKey::new(&upper[4..])?))
+            }
             _ => Err(crate::runtime::errors::LeibnizError::ValueError(format!(
                 "unrecognised SPICE frame name '{name}'"
             ))),
@@ -212,9 +222,9 @@ impl Frame {
     // -- Convenience constructors ------------------------------------------
 
     /// Body-centered J2000 inertial frame.
-    pub fn body_j2000(body: impl Into<String>) -> Self {
+    pub fn body_j2000(body: impl IntoBodyRegistryKey) -> Self {
         Self {
-            origin: FrameOrigin::CentralBody(body.into()),
+            origin: FrameOrigin::CentralBody(body.into_body_registry_key()),
             axes: FrameAxes::Inertial(InertialAxes::J2000),
         }
     }
@@ -228,17 +238,20 @@ impl Frame {
     }
 
     /// Body-centered ecliptic J2000 inertial frame.
-    pub fn body_eclipj2000(body: impl Into<String>) -> Self {
+    pub fn body_eclipj2000(body: impl IntoBodyRegistryKey) -> Self {
         Self {
-            origin: FrameOrigin::CentralBody(body.into()),
+            origin: FrameOrigin::CentralBody(body.into_body_registry_key()),
             axes: FrameAxes::Inertial(InertialAxes::EclipJ2000),
         }
     }
 
     /// CR3BP synodic rotating frame centered on system barycenter.
-    pub fn cr3bp_synodic(primary: impl Into<String>, secondary: impl Into<String>) -> Self {
-        let p = primary.into();
-        let s = secondary.into();
+    pub fn cr3bp_synodic(
+        primary: impl IntoBodyRegistryKey,
+        secondary: impl IntoBodyRegistryKey,
+    ) -> Self {
+        let p = primary.into_body_registry_key();
+        let s = secondary.into_body_registry_key();
         Self {
             origin: FrameOrigin::SystemBarycenter {
                 primary: p.clone(),
@@ -252,8 +265,8 @@ impl Frame {
     }
 
     /// Body-centered with body-fixed rotating axes.
-    pub fn body_fixed(body: impl Into<String>) -> Self {
-        let b = body.into();
+    pub fn body_fixed(body: impl IntoBodyRegistryKey) -> Self {
+        let b = body.into_body_registry_key();
         Self {
             origin: FrameOrigin::CentralBody(b.clone()),
             axes: FrameAxes::BodyFixed(b),
@@ -269,46 +282,46 @@ impl Frame {
     }
 
     /// Body-centered orbital rotating frame (body-Sun synodic).
-    pub fn body_orbital_rotating(body: impl Into<String>) -> Self {
-        let b = body.into();
+    pub fn body_orbital_rotating(body: impl IntoBodyRegistryKey) -> Self {
+        let b = body.into_body_registry_key();
         Self {
             origin: FrameOrigin::CentralBody(b.clone()),
             axes: FrameAxes::Synodic {
                 primary: b,
-                secondary: "sun".to_string(),
+                secondary: BodyRegistryKey::from_static("sun"),
             },
         }
     }
 
     /// Body-centered LVLH (Local Vertical Local Horizontal) frame.
-    pub fn lvlh(body: impl Into<String>) -> Self {
+    pub fn lvlh(body: impl IntoBodyRegistryKey) -> Self {
         Self {
-            origin: FrameOrigin::CentralBody(body.into()),
+            origin: FrameOrigin::CentralBody(body.into_body_registry_key()),
             axes: FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
         }
     }
 
     /// Body-centered VNB (Velocity-Normal-Binormal) frame.
-    pub fn vnb(body: impl Into<String>) -> Self {
+    pub fn vnb(body: impl IntoBodyRegistryKey) -> Self {
         Self {
-            origin: FrameOrigin::CentralBody(body.into()),
+            origin: FrameOrigin::CentralBody(body.into_body_registry_key()),
             axes: FrameAxes::LocalOrbital(LocalOrbitalType::Vnb),
         }
     }
 
     /// Body-centered RTN (Radial-Transverse-Normal) frame.
-    pub fn rtn(body: impl Into<String>) -> Self {
+    pub fn rtn(body: impl IntoBodyRegistryKey) -> Self {
         Self {
-            origin: FrameOrigin::CentralBody(body.into()),
+            origin: FrameOrigin::CentralBody(body.into_body_registry_key()),
             axes: FrameAxes::LocalOrbital(LocalOrbitalType::Rtn),
         }
     }
 
     // -- Body name extraction -----------------------------------------------
 
-    /// Returns the deduplicated set of celestial body names this frame needs
+    /// Returns the deduplicated set of celestial body keys this frame needs
     /// for ephemeris resolution (from both origin and axes).
-    pub fn required_body_names(&self) -> Vec<String> {
+    pub fn required_body_keys(&self) -> Vec<BodyRegistryKey> {
         let mut names = Vec::with_capacity(4);
         match &self.origin {
             FrameOrigin::CentralBody(name) => names.push(name.clone()),
@@ -317,19 +330,19 @@ impl Frame {
                 names.push(secondary.clone());
             }
             FrameOrigin::Opaque(_) => {}
-            FrameOrigin::Sun => names.push("sun".to_string()),
+            FrameOrigin::Sun => names.push(BodyRegistryKey::from_static("sun")),
         }
         match &self.axes {
             FrameAxes::BodyFixed(name) => {
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                if !names.iter().any(|n| n == name) {
                     names.push(name.clone());
                 }
             }
             FrameAxes::Synodic { primary, secondary } => {
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(primary)) {
+                if !names.iter().any(|n| n == primary) {
                     names.push(primary.clone());
                 }
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(secondary)) {
+                if !names.iter().any(|n| n == secondary) {
                     names.push(secondary.clone());
                 }
             }
@@ -391,10 +404,10 @@ impl Frame {
             )))
         }
 
-        fn required_string(
+        fn required_body_key(
             frame_params: &std::collections::HashMap<String, FrameParamValue>,
             key: &str,
-        ) -> LeibnizResult<String> {
+        ) -> LeibnizResult<BodyRegistryKey> {
             match frame_params.get(key) {
                 Some(FrameParamValue::String(value)) => normalize_body_name(value, key),
                 Some(_) => Err(LeibnizError::ValueError(format!(
@@ -452,7 +465,7 @@ impl Frame {
                     FrameOrigin::CentralBody(body.clone()),
                     FrameAxes::Synodic {
                         primary: body,
-                        secondary: "sun".to_string(),
+                        secondary: BodyRegistryKey::from_static("sun"),
                     },
                 ))
             }
@@ -465,8 +478,8 @@ impl Frame {
                 ))
             }
             "cr3bp_rotating" => {
-                let primary_body = required_string(frame_params, "primary_body")?;
-                let secondary_body = required_string(frame_params, "secondary_body")?;
+                let primary_body = required_body_key(frame_params, "primary_body")?;
+                let secondary_body = required_body_key(frame_params, "secondary_body")?;
                 reject_unknown(frame_params, &["primary_body", "secondary_body"])?;
                 if primary_body == secondary_body {
                     return Err(LeibnizError::ValueError(
@@ -602,9 +615,11 @@ mod tests {
     }
 
     #[test]
-    fn body_name_returns_correct_value() {
+    fn body_key_returns_correct_value() {
         assert_eq!(
-            FrameOrigin::CentralBody("earth".into()).body_name(),
+            FrameOrigin::CentralBody("earth".into())
+                .body_key()
+                .map(|key| key.as_str()),
             Some("earth")
         );
         assert_eq!(
@@ -612,11 +627,12 @@ mod tests {
                 primary: "earth".into(),
                 secondary: "moon".into()
             }
-            .body_name(),
+            .body_key()
+            .map(|key| key.as_str()),
             Some("earth")
         );
-        assert_eq!(FrameOrigin::Opaque("CANONICAL".into()).body_name(), None);
-        assert_eq!(FrameOrigin::Sun.body_name(), None);
+        assert_eq!(FrameOrigin::Opaque("CANONICAL".into()).body_key(), None);
+        assert_eq!(FrameOrigin::Sun.body_key(), None);
     }
 
     #[test]

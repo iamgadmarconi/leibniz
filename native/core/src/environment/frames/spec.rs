@@ -1,4 +1,7 @@
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    environment::bodies::BodyRegistryKey,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// A single typed value in a frame's `frame_params` map.
 ///
@@ -17,14 +20,9 @@ pub enum FrameParamValue {
     String(String),
 }
 
-pub(crate) fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {
-    let normalized = body_name.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Err(LeibnizError::ValueError(format!(
-            "{label} must be a non-empty string"
-        )));
-    }
-    Ok(normalized)
+pub(crate) fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<BodyRegistryKey> {
+    BodyRegistryKey::new(body_name)
+        .map_err(|error| LeibnizError::ValueError(format!("invalid {label}: {error}")))
 }
 
 /// Canonicalize a frame-type identifier for lookup.
@@ -74,8 +72,8 @@ mod tests {
                 primary,
                 secondary,
             } => {
-                assert_eq!(primary, "earth");
-                assert_eq!(secondary, "moon");
+                assert_eq!(primary.as_str(), "earth");
+                assert_eq!(secondary.as_str(), "moon");
             }
             _ => panic!("expected SystemBarycenter origin"),
         }

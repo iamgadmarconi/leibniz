@@ -5,21 +5,100 @@
 //! run/options block, and one or more named spacecraft objects with their own
 //! physical model and initial state.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::dto::{
     adcs::EmbeddedAdcsComponentDto,
     lane_dynamics::LaneDynamicsDto,
-    maneuvers::ManeuverPlanDto,
     options::{
-        DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
-        PropagationOptionsDto, TEvalDto,
+        DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, PropagationOptionsDto, TEvalDto,
     },
     rpo::EmbeddedRpoComponentDto,
     scenario::ScenarioSpecDto,
     spacecraft::SpacecraftDto,
     state::SpacecraftStateDto,
 };
+
+fn deserialize_simulated_spacecraft<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SimulatedSpacecraftDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_vec::<_, _, { native_core::simulation::MAX_SIMULATION_LANES }>(
+        deserializer,
+    )
+}
+
+fn deserialize_simulation_components<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SimulationComponentDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_vec::<
+        _,
+        _,
+        { native_core::simulation::MAX_SIMULATION_COMPONENTS },
+    >(deserializer)
+}
+
+fn deserialize_simulation_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_string::<_, { native_core::simulation::MAX_SIMULATION_ID_BYTES }>(
+        deserializer,
+    )
+}
+
+fn deserialize_optional_simulation_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_optional_string::<
+        _,
+        { native_core::simulation::MAX_SIMULATION_ID_BYTES },
+    >(deserializer)
+}
+
+#[cfg(feature = "schema")]
+fn schema_simulated_spacecraft(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        SimulatedSpacecraftDto,
+        { native_core::simulation::MAX_SIMULATION_LANES },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_simulation_components(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        SimulationComponentDto,
+        { native_core::simulation::MAX_SIMULATION_COMPONENTS },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_simulation_id(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_string_schema::<{ native_core::simulation::MAX_SIMULATION_ID_BYTES }>(
+        generator,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_optional_simulation_id(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_optional_string_schema::<{ native_core::simulation::MAX_SIMULATION_ID_BYTES }>(
+        generator,
+    )
+}
 
 /// Root DTO for the unified `simulate` operation.
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +108,11 @@ pub struct SimulationDto {
     /// Dynamics scenario shared by every simulated spacecraft.
     pub scenario: ScenarioSpecDto,
     /// One or more spacecraft objects, each with a stable serialized id.
+    #[serde(deserialize_with = "deserialize_simulated_spacecraft")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_simulated_spacecraft")
+    )]
     pub spacecraft: Vec<SimulatedSpacecraftDto>,
     /// Shared run/propagation options.
     pub options: SimulationOptionsDto,
@@ -40,19 +124,25 @@ pub struct SimulationDto {
 #[serde(deny_unknown_fields)]
 pub struct SimulatedSpacecraftDto {
     /// Stable object id used to label output telemetry.
+    #[serde(deserialize_with = "deserialize_simulation_id")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_simulation_id"))]
     pub id: String,
     /// Spacecraft physical and subsystem definition.
     pub spacecraft: SpacecraftDto,
     /// Initial state for this spacecraft.
     pub initial_state: SpacecraftStateDto,
     /// Executable components attached to this spacecraft lane.
+    #[serde(deserialize_with = "deserialize_simulation_components")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_simulation_components")
+    )]
     pub components: Vec<SimulationComponentDto>,
-    /// Optional lane dynamics spec. Truth models (coupled two-body base,
+    /// Required lane dynamics spec. Truth models (coupled two-body base,
     /// analytic reference orbit, truth magnetic field, torques, executed
     /// maneuver plan) are LANE properties; when present, the lane's truth is
-    /// this block rather than an explicit trajectory component.
-    #[serde(default)]
-    pub dynamics: Option<LaneDynamicsDto>,
+    /// this block; dynamics are never authored as a component.
+    pub dynamics: LaneDynamicsDto,
 }
 
 /// Executable component entry inside a spacecraft lane.
@@ -60,19 +150,14 @@ pub struct SimulatedSpacecraftDto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SimulationComponentDto {
-    /// Translational propagation component.
-    Trajectory {
-        /// Stable component id; defaults to `trajectory` when omitted.
-        #[serde(default)]
-        id: Option<String>,
-        /// Optional maneuver plan applied by this trajectory component.
-        #[serde(default)]
-        maneuvers: Option<ManeuverPlanDto>,
-    },
     /// ADCS/AOCS component.
     Adcs {
         /// Stable component id; defaults to `adcs` when omitted.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_optional_simulation_id")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema_optional_simulation_id")
+        )]
         id: Option<String>,
         /// ADCS component payload.
         spec: EmbeddedAdcsComponentDto,
@@ -80,7 +165,11 @@ pub enum SimulationComponentDto {
     /// RPO/guidance component.
     Rpo {
         /// Stable component id; defaults to `rpo` when omitted.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_optional_simulation_id")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema_optional_simulation_id")
+        )]
         id: Option<String>,
         /// RPO component payload.
         spec: EmbeddedRpoComponentDto,
@@ -106,9 +195,6 @@ pub struct SimulationOptionsDto {
     /// Optional acceleration diagnostics.
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsOptionsDto>,
-    /// Optional output sampling mode override.
-    #[serde(default)]
-    pub output_sampling: Option<OutputSamplingDto>,
 }
 
 impl SimulationOptionsDto {
@@ -118,7 +204,7 @@ impl SimulationOptionsDto {
             integrator: self.integrator,
             event: self.event,
             diagnostics: self.diagnostics,
-            output_sampling: self.output_sampling,
+            output_sampling: None,
         }
     }
 }

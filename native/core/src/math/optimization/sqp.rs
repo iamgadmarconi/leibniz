@@ -13,23 +13,101 @@ use super::{
 /// Uses a damped BFGS Hessian approximation, L1 exact penalty merit function,
 /// and backtracking line search.
 use crate::math::numerics::math::norm;
+use crate::{
+    math::optimization::budget::OptimizationWorkBudget,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// Nonlinear optimization problem definition.
 pub struct NlpProblem<'a> {
     /// Number of decision variables.
-    pub n: usize,
+    pub(crate) n: usize,
     /// Objective function.
-    pub f: Box<dyn FnMut(&[f64]) -> f64 + 'a>,
+    pub(crate) f: Box<dyn FnMut(&[f64]) -> f64 + 'a>,
     /// Equality constraints (return vector of length m_eq, should be zero at feasibility).
-    pub c_eq: Box<dyn FnMut(&[f64]) -> Vec<f64> + 'a>,
+    pub(crate) c_eq: Box<dyn FnMut(&[f64]) -> Vec<f64> + 'a>,
     /// Number of equality constraints.
-    pub m_eq: usize,
+    pub(crate) m_eq: usize,
     /// Inequality constraints (return vector of length m_ineq, should be <= 0 at feasibility).
-    pub c_ineq: Box<dyn FnMut(&[f64]) -> Vec<f64> + 'a>,
+    pub(crate) c_ineq: Box<dyn FnMut(&[f64]) -> Vec<f64> + 'a>,
     /// Number of inequality constraints.
-    pub m_ineq: usize,
+    pub(crate) m_ineq: usize,
     /// Box bounds on each variable.
-    pub bounds: Vec<Bounds>,
+    pub(crate) bounds: Vec<Bounds>,
+}
+
+impl<'a> NlpProblem<'a> {
+    pub fn new(
+        n: usize,
+        f: Box<dyn FnMut(&[f64]) -> f64 + 'a>,
+        c_eq: Box<dyn FnMut(&[f64]) -> Vec<f64> + 'a>,
+        m_eq: usize,
+        c_ineq: Box<dyn FnMut(&[f64]) -> Vec<f64> + 'a>,
+        m_ineq: usize,
+        bounds: Vec<Bounds>,
+    ) -> LeibnizResult<Self> {
+        OptimizationWorkBudget.validate_problem(n, m_eq, m_ineq)?;
+        if bounds.len() != n {
+            return Err(LeibnizError::dimension_mismatch(
+                "optimization bounds",
+                n,
+                bounds.len(),
+            ));
+        }
+        for (index, bound) in bounds.iter().copied().enumerate() {
+            bound.validate(&format!("optimization bound {index}"))?;
+        }
+        Ok(Self {
+            n,
+            f,
+            c_eq,
+            m_eq,
+            c_ineq,
+            m_ineq,
+            bounds,
+        })
+    }
+
+    pub const fn dimension(&self) -> usize {
+        self.n
+    }
+
+    pub const fn equality_constraint_count(&self) -> usize {
+        self.m_eq
+    }
+
+    pub const fn inequality_constraint_count(&self) -> usize {
+        self.m_ineq
+    }
+
+    pub fn bounds(&self) -> &[Bounds] {
+        &self.bounds
+    }
+}
+
+fn evaluate_problem(problem: &mut NlpProblem<'_>, x: &[f64]) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    let objective = (problem.f)(x);
+    let equality = (problem.c_eq)(x);
+    let inequality = (problem.c_ineq)(x);
+    (objective.is_finite()
+        && equality.len() == problem.m_eq
+        && inequality.len() == problem.m_ineq
+        && equality
+            .iter()
+            .chain(&inequality)
+            .all(|value| value.is_finite()))
+    .then_some((objective, equality, inequality))
+}
+
+fn numerical_failure(x: &[f64], iterations: usize, f_evals: usize) -> OptimizationResult {
+    OptimizationResult {
+        x: x.to_vec(),
+        f: f64::INFINITY,
+        constraints: Vec::new(),
+        iterations,
+        f_evals,
+        termination: TerminationReason::NumericalFailure,
+    }
 }
 
 /// Run the SQP solver.
@@ -41,15 +119,19 @@ pub struct NlpProblem<'a> {
 /// error result rather than aborting the process.
 pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> OptimizationResult {
     let n = problem.n;
-    if x0.len() != n || problem.bounds.len() != n {
-        return OptimizationResult {
-            x: x0.to_vec(),
-            f: f64::INFINITY,
-            constraints: vec![],
-            iterations: 0,
-            f_evals: 0,
-            termination: TerminationReason::NumericalFailure,
-        };
+    if x0.len() != n
+        || problem.bounds.len() != n
+        || options
+            .validate_for_problem(n, problem.m_eq, problem.m_ineq)
+            .is_err()
+        || x0.iter().any(|value| !value.is_finite())
+        || problem
+            .bounds
+            .iter()
+            .copied()
+            .any(|bound| bound.validate("SQP bound").is_err())
+    {
+        return numerical_failure(x0, 0, 0);
     }
 
     let lb: Vec<f64> = problem.bounds.iter().map(|b| b.lower).collect();
@@ -62,22 +144,26 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
         .map(|(i, &xi)| problem.bounds[i].clamp(xi))
         .collect();
 
-    let mut hessian = BfgsHessian::identity(n, 1.0);
+    let Ok(mut hessian) = BfgsHessian::identity(n, 1.0) else {
+        return numerical_failure(&x, 0, 0);
+    };
     let mut sigma = options.initial_penalty;
     let mut f_evals = 0usize;
 
     // Evaluate at initial point
-    let mut f_val = (problem.f)(&x);
-    let mut c_eq_val = (problem.c_eq)(&x);
-    let mut c_ineq_val = (problem.c_ineq)(&x);
+    let Some((mut f_val, mut c_eq_val, mut c_ineq_val)) = evaluate_problem(problem, &x) else {
+        return numerical_failure(&x, 0, 1);
+    };
     f_evals += 1;
 
-    let mut grad_f = finite_diff::gradient(
+    let Ok(mut grad_f) = finite_diff::gradient(
         &mut *problem.f,
         &x,
         options.finite_diff_step,
         Some(&problem.bounds),
-    );
+    ) else {
+        return numerical_failure(&x, 0, f_evals + 2 * n);
+    };
     f_evals += 2 * n;
 
     let mut termination = TerminationReason::MaxIterations;
@@ -87,24 +173,36 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
         iterations = _iter + 1;
         // Compute constraint Jacobians
         let jac_eq = if problem.m_eq > 0 {
-            finite_diff::jacobian(
+            match finite_diff::jacobian(
                 &mut *problem.c_eq,
                 &x,
                 problem.m_eq,
                 options.finite_diff_step,
                 Some(&problem.bounds),
-            )
+            ) {
+                Ok(jacobian) => jacobian,
+                Err(_) => {
+                    termination = TerminationReason::NumericalFailure;
+                    break;
+                }
+            }
         } else {
             vec![]
         };
         let jac_ineq = if problem.m_ineq > 0 {
-            finite_diff::jacobian(
+            match finite_diff::jacobian(
                 &mut *problem.c_ineq,
                 &x,
                 problem.m_ineq,
                 options.finite_diff_step,
                 Some(&problem.bounds),
-            )
+            ) {
+                Ok(jacobian) => jacobian,
+                Err(_) => {
+                    termination = TerminationReason::NumericalFailure;
+                    break;
+                }
+            }
         } else {
             vec![]
         };
@@ -122,6 +220,13 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
             &lb,
             &ub,
         );
+        let qp_sol = match qp_sol {
+            Ok(solution) => solution,
+            Err(_) => {
+                termination = TerminationReason::NumericalFailure;
+                break;
+            }
+        };
 
         let p = &qp_sol.p;
         let step_norm: f64 = norm(p);
@@ -165,6 +270,8 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
             options.armijo_c1,
             options.max_line_search_steps,
             Some(&problem.bounds),
+            problem.m_eq,
+            problem.m_ineq,
             &mut *problem.f,
             &mut *problem.c_eq,
             &mut *problem.c_ineq,
@@ -175,27 +282,35 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
             break;
         };
 
-        // Take the step
-        let x_prev = x.clone();
-        let grad_f_prev = grad_f.clone();
-
+        // Validate the complete candidate before mutating the accepted iterate.
+        let mut x_candidate = x.clone();
         for i in 0..n {
-            x[i] = problem.bounds[i].clamp(x[i] + alpha * p[i]);
+            x_candidate[i] = problem.bounds[i].clamp(x[i] + alpha * p[i]);
         }
-
-        // Evaluate at new point
-        f_val = (problem.f)(&x);
-        c_eq_val = (problem.c_eq)(&x);
-        c_ineq_val = (problem.c_ineq)(&x);
+        let Some((next_f, next_eq, next_ineq)) = evaluate_problem(problem, &x_candidate) else {
+            termination = TerminationReason::NumericalFailure;
+            break;
+        };
         f_evals += 1;
-
-        grad_f = finite_diff::gradient(
+        let Ok(next_grad) = finite_diff::gradient(
             &mut *problem.f,
-            &x,
+            &x_candidate,
             options.finite_diff_step,
             Some(&problem.bounds),
-        );
+        ) else {
+            termination = TerminationReason::NumericalFailure;
+            break;
+        };
         f_evals += 2 * n;
+
+        let x_prev = x.clone();
+        let f_prev = f_val;
+        let grad_f_prev = grad_f.clone();
+        x = x_candidate;
+        f_val = next_f;
+        c_eq_val = next_eq;
+        c_ineq_val = next_ineq;
+        grad_f = next_grad;
 
         // BFGS update
         let s: Vec<f64> = x.iter().zip(x_prev.iter()).map(|(a, b)| a - b).collect();
@@ -213,13 +328,19 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
             // Add constraint Jacobian contributions to make y the Lagrangian
             // gradient difference
             let jac_eq_new = if problem.m_eq > 0 {
-                finite_diff::jacobian(
+                match finite_diff::jacobian(
                     &mut *problem.c_eq,
                     &x,
                     problem.m_eq,
                     options.finite_diff_step,
                     Some(&problem.bounds),
-                )
+                ) {
+                    Ok(jacobian) => jacobian,
+                    Err(_) => {
+                        termination = TerminationReason::NumericalFailure;
+                        break;
+                    }
+                }
             } else {
                 vec![]
             };
@@ -227,7 +348,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
 
             for i in 0..n {
                 for k in 0..problem.m_eq {
-                    let lambda_k = qp_sol.lambda_eq.get(k).copied().unwrap_or(0.0);
+                    let lambda_k = qp_sol.lambda_eq[k];
                     let new_val = if !jac_eq_new.is_empty() {
                         jac_eq_new[k * n + i]
                     } else {
@@ -255,7 +376,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
         let grad_lag_norm: f64 = {
             let mut gl = grad_f.clone();
             for k in 0..problem.m_eq {
-                let lk = qp_sol.lambda_eq.get(k).copied().unwrap_or(0.0);
+                let lk = qp_sol.lambda_eq[k];
                 if !jac_eq.is_empty() {
                     for i in 0..n {
                         gl[i] += lk * jac_eq[k * n + i];
@@ -263,7 +384,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
                 }
             }
             for k in 0..problem.m_ineq {
-                let lk = qp_sol.lambda_ineq.get(k).copied().unwrap_or(0.0);
+                let lk = qp_sol.lambda_ineq[k];
                 if !jac_ineq.is_empty() {
                     for i in 0..n {
                         gl[i] += lk * jac_ineq[k * n + i];
@@ -273,8 +394,9 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
             norm(&gl)
         };
 
-        if grad_lag_norm < options.kkt_tolerance
-            && constraint_violation < options.constraint_tolerance
+        let objective_change = (f_val - f_prev).abs();
+        if constraint_violation < options.constraint_tolerance
+            && (grad_lag_norm < options.kkt_tolerance || objective_change <= options.f_tolerance)
         {
             termination = TerminationReason::Converged;
             break;
@@ -293,6 +415,8 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
     use super::*;
 
     #[test]
@@ -345,5 +469,147 @@ mod tests {
         let x0 = [1.0];
         let result = solve(&mut problem, &x0, &SqpOptions::default());
         assert!((result.x[0] - 2.0).abs() < 0.01, "x = {}", result.x[0]);
+    }
+
+    #[test]
+    fn sqp_stops_when_qp_subproblem_fails() {
+        let mut problem = NlpProblem {
+            n: 1,
+            f: Box::new(|x: &[f64]| x[0] * x[0]),
+            c_eq: Box::new(|x: &[f64]| vec![x[0], x[0] + 1.0]),
+            m_eq: 2,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::unbounded()],
+        };
+        let result = solve(&mut problem, &[0.0], &SqpOptions::default());
+        assert_eq!(result.termination, TerminationReason::NumericalFailure);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(result.x, vec![0.0]);
+    }
+
+    #[test]
+    fn sqp_rejects_callback_cardinality_and_nonfinite_drift_without_panic() {
+        let mut short = NlpProblem {
+            n: 1,
+            f: Box::new(|x: &[f64]| x[0] * x[0]),
+            c_eq: Box::new(|_: &[f64]| vec![]),
+            m_eq: 1,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::new(-1.0, 1.0)],
+        };
+        let result = solve(&mut short, &[0.25], &SqpOptions::default());
+        assert_eq!(result.termination, TerminationReason::NumericalFailure);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.x, vec![0.25]);
+
+        let calls = Rc::new(Cell::new(0_usize));
+        let callback_calls = Rc::clone(&calls);
+        let mut changing = NlpProblem {
+            n: 1,
+            f: Box::new(|x: &[f64]| x[0] * x[0]),
+            c_eq: Box::new(move |x: &[f64]| {
+                let call = callback_calls.get();
+                callback_calls.set(call + 1);
+                if call == 0 { vec![x[0]] } else { vec![] }
+            }),
+            m_eq: 1,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::new(-1.0, 1.0)],
+        };
+        let result = solve(&mut changing, &[0.25], &SqpOptions::default());
+        assert_eq!(result.termination, TerminationReason::NumericalFailure);
+        assert_eq!(result.x, vec![0.25]);
+        assert!(calls.get() >= 2);
+
+        let mut nonfinite = NlpProblem {
+            n: 1,
+            f: Box::new(|_: &[f64]| f64::NAN),
+            c_eq: Box::new(|_: &[f64]| vec![]),
+            m_eq: 0,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::new(-1.0, 1.0)],
+        };
+        let result = solve(&mut nonfinite, &[0.25], &SqpOptions::default());
+        assert_eq!(result.termination, TerminationReason::NumericalFailure);
+        assert_eq!(result.x, vec![0.25]);
+    }
+
+    #[test]
+    fn sqp_f_tolerance_controls_objective_change_convergence() {
+        let mut problem = NlpProblem {
+            n: 1,
+            f: Box::new(|x: &[f64]| (x[0] - 3.0).powi(2)),
+            c_eq: Box::new(|_: &[f64]| vec![]),
+            m_eq: 0,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::new(-10.0, 10.0)],
+        };
+        let options = SqpOptions {
+            max_iterations: 1,
+            kkt_tolerance: 0.0,
+            step_tolerance: 0.0,
+            f_tolerance: f64::MAX,
+            ..SqpOptions::default()
+        };
+
+        let result = solve(&mut problem, &[0.0], &options);
+
+        assert_eq!(result.termination, TerminationReason::Converged);
+        assert_eq!(result.iterations, 1);
+    }
+
+    #[test]
+    fn sqp_rejects_invalid_bounds_and_unbounded_dense_work_before_allocation() {
+        assert!(Bounds::try_new(f64::NAN, 1.0).is_err());
+        assert!(Bounds::try_new(2.0, 1.0).is_err());
+
+        let mut invalid_bounds = NlpProblem {
+            n: 1,
+            f: Box::new(|x: &[f64]| x[0]),
+            c_eq: Box::new(|_: &[f64]| vec![]),
+            m_eq: 0,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::new(f64::NAN, 1.0)],
+        };
+        let invalid = solve(&mut invalid_bounds, &[0.0], &SqpOptions::default());
+        assert_eq!(invalid.termination, TerminationReason::NumericalFailure);
+        assert_eq!(invalid.iterations, 0);
+
+        let dimension = crate::math::optimization::budget::MAX_OPTIMIZATION_VARIABLES + 1;
+        let mut oversized = NlpProblem {
+            n: dimension,
+            f: Box::new(|_: &[f64]| 0.0),
+            c_eq: Box::new(|_: &[f64]| vec![]),
+            m_eq: 0,
+            c_ineq: Box::new(|_: &[f64]| vec![]),
+            m_ineq: 0,
+            bounds: vec![Bounds::unbounded(); dimension],
+        };
+        let result = solve(
+            &mut oversized,
+            &vec![0.0; dimension],
+            &SqpOptions::default(),
+        );
+        assert_eq!(result.termination, TerminationReason::NumericalFailure);
+        assert_eq!(result.iterations, 0);
+
+        let Err(constructor_error) = NlpProblem::new(
+            dimension,
+            Box::new(|_: &[f64]| 0.0),
+            Box::new(|_: &[f64]| vec![]),
+            0,
+            Box::new(|_: &[f64]| vec![]),
+            0,
+            vec![Bounds::unbounded(); dimension],
+        ) else {
+            panic!("public problem construction must enforce the shared dense-work budget");
+        };
+        assert!(constructor_error.to_string().contains("variable count"));
     }
 }

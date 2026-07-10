@@ -3,16 +3,15 @@
 //! Computes the terminator curve (day/night boundary) and subsolar point on a
 //! reference body's surface for each time sample.  All outputs are body-fixed.
 //!
-//! This module has **no dependency on `frames::FrameSpec`** — it takes a
-//! `reference_body` name directly and uses SPICE to rotate from ECLIPJ2000
-//! to the body-fixed (IAU) frame when needed.
+//! Environment providers resolve the body-to-Sun direction directly into the
+//! reference body's fixed frame. This module has one context-resolved
+//! execution path and one fallible geometry implementation.
 
 use crate::{
-    analysis::coverage::groundtrack::{body_fixed_rotations, resample_positions},
+    analysis::budget::{AnalysisBudget, MAX_ANALYSIS_SAMPLES},
     dynamics::dynamics::providers::EnvironmentResolutionRequirements,
-    environment::frames::{FrameBundle, resolve_body_positions},
-    math::numerics::math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
-    mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    math::numerics::math::{cross3, norm3},
+    mission::scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -20,8 +19,11 @@ use crate::{
 };
 
 /// Validation limits (moved from `frames::request`).
-pub const MAX_TERMINATOR_TIMES: usize = 250_000;
+pub const MAX_TERMINATOR_TIMES: usize = MAX_ANALYSIS_SAMPLES;
 pub const MAX_TERMINATOR_CURVE_POINTS: usize = 721;
+
+/// Directions below this magnitude are undefined for terminator geometry.
+const MIN_BODY_TO_SUN_NORM_KM: f64 = 1.0e-12;
 
 // ── Public types ─────────────────────────────────────────────────────
 
@@ -43,68 +45,6 @@ pub struct Terminator {
 pub struct TerminatorService;
 
 impl TerminatorService {
-    /// Compute the terminator by rotating ECLIPJ2000 ephemeris to body-fixed
-    /// via SPICE.  This is the general-purpose entry point.
-    pub(crate) fn compute(
-        ctx: &Context<'_>,
-        reference_body: &str,
-        body_ephemeris: &FrameBundle,
-        sample_times: Option<&[f64]>,
-        n_curve_points: usize,
-    ) -> Option<Terminator> {
-        let (rotations, ref_positions, _, n_samples) =
-            body_fixed_rotations(ctx, reference_body, body_ephemeris, sample_times)?;
-
-        let sun_pos = resolve_body_positions(body_ephemeris, "sun")?;
-        let sun_arr = resample_positions(sun_pos, n_samples);
-        let ref_arr = resample_positions(ref_positions, n_samples);
-        let sun_bf: Vec<[f64; 3]> = sun_arr
-            .iter()
-            .zip(ref_arr.iter())
-            .zip(rotations.iter())
-            .map(|((s, r), rot)| mul_mat3_vec3(*rot, sub3(*s, *r)))
-            .collect();
-        Some(terminator_from_sun_positions(&sun_bf, n_curve_points))
-    }
-
-    /// Fast path: compute terminator when ephemeris is already in a body-fixed
-    /// frame.  No SPICE call needed.
-    pub(crate) fn from_body_fixed(
-        body_ephemeris: &FrameBundle,
-        n_samples: usize,
-        n_curve_points: usize,
-    ) -> Option<Terminator> {
-        let sun_pos = resolve_body_positions(body_ephemeris, "sun")?;
-        let sun_arr = resample_positions(sun_pos, n_samples);
-        Some(terminator_from_sun_positions(&sun_arr, n_curve_points))
-    }
-
-    /// Compute terminator from pre-transform ephemeris without SPICE rotation.
-    ///
-    /// This path handles the case where ephemeris positions are already in a
-    /// frame where sun position relative to the reference body can be computed
-    /// directly (e.g. body-centered inertial frames).
-    pub(crate) fn from_ephemeris(
-        body_ephemeris: &FrameBundle,
-        reference_body: &str,
-        n_times: usize,
-        n_curve_points: usize,
-    ) -> Option<Terminator> {
-        if n_times == 0 {
-            return None;
-        }
-        let sun_positions = resolve_body_positions(body_ephemeris, "sun")?;
-        let sun_arr = resample_positions(sun_positions, n_times);
-        let ref_positions = resolve_body_positions(body_ephemeris, reference_body)?;
-        let ref_arr = resample_positions(ref_positions, n_times);
-        let sun_rel: Vec<[f64; 3]> = sun_arr
-            .iter()
-            .zip(ref_arr.iter())
-            .map(|(s, r)| sub3(*s, *r))
-            .collect();
-        Some(terminator_from_sun_positions(&sun_rel, n_curve_points))
-    }
-
     /// Compute the terminator from a `Context`, resolving the reference body's
     /// rotation and the Sun's ephemeris via the scenario environment.
     ///
@@ -121,12 +61,15 @@ impl TerminatorService {
         sample_times: &[f64],
         n_curve_points: usize,
     ) -> LeibnizResult<Option<Terminator>> {
+        let reference_body_id = BodyRegistryKey::new(reference_body)?;
+        validate_reference_body(&reference_body_id)?;
         if sample_times.is_empty() {
             return Ok(None);
         }
+        AnalysisBudget::default().validate_sample_count(sample_times.len())?;
+        validate_curve_points(n_curve_points)?;
 
-        let reference_body_id = BodyId::new(reference_body)?;
-        let sun = BodyId::new("sun").expect("static body ids should always be valid");
+        let sun = BodyRegistryKey::from_static("sun");
         let time_origin_epoch = sample_times[0];
         let resolve_times = sample_times
             .iter()
@@ -164,11 +107,14 @@ impl TerminatorService {
         let sun_bf = resolve_times
             .iter()
             .map(|sample_time| {
-                let sun_position = sun_provider.position_at(*sample_time);
+                let sun_position = sun_provider.try_position_at(*sample_time)?;
                 rotation_provider.inertial_to_fixed(*sample_time, &sun_position)
             })
-            .collect::<Vec<_>>();
-        Ok(Some(terminator_from_sun_positions(&sun_bf, n_curve_points)))
+            .collect::<LeibnizResult<Vec<_>>>()?;
+        Ok(Some(terminator_from_sun_positions(
+            &sun_bf,
+            n_curve_points,
+        )?))
     }
 }
 
@@ -193,66 +139,95 @@ fn clamp_lon_deg(angle: f64) -> f64 {
     ((angle + 180.0).rem_euclid(360.0)) - 180.0
 }
 
-fn terminator_from_sun_positions(sun_bf: &[[f64; 3]], n_curve_points: usize) -> Terminator {
+fn validate_reference_body(reference_body: &BodyRegistryKey) -> LeibnizResult<()> {
+    if reference_body.as_str() == "sun" {
+        return Err(LeibnizError::validation(
+            "terminator reference body must not be the Sun because the body-to-Sun direction is undefined",
+        ));
+    }
+    Ok(())
+}
+
+fn body_to_sun_direction(sun_vector: [f64; 3], sample_index: usize) -> LeibnizResult<[f64; 3]> {
+    if sun_vector.iter().any(|component| !component.is_finite()) {
+        return Err(LeibnizError::validation(format!(
+            "terminator body-to-Sun direction at sample {sample_index} must contain only finite components"
+        )));
+    }
+
+    let magnitude = norm3(sun_vector);
+    if !magnitude.is_finite() || magnitude <= MIN_BODY_TO_SUN_NORM_KM {
+        return Err(LeibnizError::validation(format!(
+            "terminator body-to-Sun direction at sample {sample_index} is undefined: magnitude must be finite and greater than {MIN_BODY_TO_SUN_NORM_KM:e} km"
+        )));
+    }
+
+    Ok([
+        sun_vector[0] / magnitude,
+        sun_vector[1] / magnitude,
+        sun_vector[2] / magnitude,
+    ])
+}
+
+fn terminator_from_sun_positions(
+    sun_bf: &[[f64; 3]],
+    n_curve_points: usize,
+) -> LeibnizResult<Terminator> {
+    validate_curve_points(n_curve_points)?;
+    let directions = sun_bf
+        .iter()
+        .enumerate()
+        .map(|(sample_index, vector)| body_to_sun_direction(*vector, sample_index))
+        .collect::<LeibnizResult<Vec<_>>>()?;
+
     let n_times = sun_bf.len();
     let mut lon_series = Vec::with_capacity(n_times);
     let mut lat_series = Vec::with_capacity(n_times);
     let mut subsolar_lon = Vec::with_capacity(n_times);
     let mut subsolar_lat = Vec::with_capacity(n_times);
 
-    for vec in sun_bf {
-        let v_norm = norm3(*vec);
-        if v_norm > 0.0 && v_norm.is_finite() {
-            let ux = vec[0] / v_norm;
-            let uy = vec[1] / v_norm;
-            let uz = vec[2] / v_norm;
-            subsolar_lon.push(clamp_lon_deg(uy.atan2(ux).to_degrees()));
-            subsolar_lat.push(uz.atan2(norm3([ux, uy, 0.0])).to_degrees());
-        } else {
-            subsolar_lon.push(0.0);
-            subsolar_lat.push(0.0);
-        }
-        let (lon, lat) = build_terminator_curve_from_sun_vector(*vec, n_curve_points);
+    for direction in directions {
+        subsolar_lon.push(clamp_lon_deg(direction[1].atan2(direction[0]).to_degrees()));
+        subsolar_lat.push(
+            direction[2]
+                .atan2(norm3([direction[0], direction[1], 0.0]))
+                .to_degrees(),
+        );
+        let (lon, lat) = build_terminator_curve_from_sun_direction(direction, n_curve_points)?;
         lon_series.push(lon);
         lat_series.push(lat);
     }
 
-    Terminator {
+    Ok(Terminator {
         lon: lon_series,
         lat: lat_series,
         subsolar_lon,
         subsolar_lat,
-    }
+    })
 }
 
-fn build_terminator_curve_from_sun_vector(
-    sun_vec: [f64; 3],
+fn build_terminator_curve_from_sun_direction(
+    direction: [f64; 3],
     n_curve_points: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    if n_curve_points == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let n = match normalize3(sun_vec) {
-        Some(v) => v,
-        None => return (Vec::new(), Vec::new()),
-    };
-
-    let ref_axis = if n[2].abs() > 0.95 {
+) -> LeibnizResult<(Vec<f64>, Vec<f64>)> {
+    let ref_axis = if direction[2].abs() > 0.95 {
         [0.0, 1.0, 0.0]
     } else {
         [0.0, 0.0, 1.0]
     };
-    let mut e1 = cross3(n, ref_axis);
+    let mut e1 = cross3(direction, ref_axis);
     let e1_norm = norm3(e1);
-    if e1_norm <= 0.0 || !e1_norm.is_finite() {
-        return (Vec::new(), Vec::new());
+    if !e1_norm.is_finite() || e1_norm <= MIN_BODY_TO_SUN_NORM_KM {
+        return Err(LeibnizError::validation(
+            "terminator body-to-Sun direction could not produce a finite curve basis",
+        ));
     }
     e1 = [e1[0] / e1_norm, e1[1] / e1_norm, e1[2] / e1_norm];
-    let e2 = cross3(n, e1);
+    let e2 = cross3(direction, e1);
 
     let mut lon = Vec::with_capacity(n_curve_points);
     let mut lat = Vec::with_capacity(n_curve_points);
-    let denom = (n_curve_points - 1).max(1) as f64;
+    let denom = (n_curve_points - 1) as f64;
     for idx in 0..n_curve_points {
         let theta = 2.0 * std::f64::consts::PI * (idx as f64) / denom;
         let c = theta.cos();
@@ -262,57 +237,22 @@ fn build_terminator_curve_from_sun_vector(
             c * e1[1] + s * e2[1],
             c * e1[2] + s * e2[2],
         ];
-        lon.push(clamp_lon_deg(p[1].atan2(p[0]).to_degrees()));
-        lat.push(p[2].atan2(norm3([p[0], p[1], 0.0])).to_degrees());
+        let longitude = clamp_lon_deg(p[1].atan2(p[0]).to_degrees());
+        let latitude = p[2].atan2(norm3([p[0], p[1], 0.0])).to_degrees();
+        if !longitude.is_finite() || !latitude.is_finite() {
+            return Err(LeibnizError::validation(
+                "terminator body-to-Sun direction produced non-finite curve geometry",
+            ));
+        }
+        lon.push(longitude);
+        lat.push(latitude);
     }
-    (lon, lat)
+    Ok((lon, lat))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::environment::frames::{FrameBody, FrameBundle};
-
-    fn sun_earth_ephemeris() -> FrameBundle {
-        FrameBundle::new(vec![
-            FrameBody {
-                name: "sun".into(),
-                positions: vec![[1.0e8, 0.0, 0.0], [1.0e8, 0.0, 0.0]],
-                velocities: None,
-            },
-            FrameBody {
-                name: "earth".into(),
-                positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                velocities: None,
-            },
-        ])
-        .unwrap()
-    }
-
-    #[test]
-    fn from_body_fixed_produces_terminator() {
-        let ephem = sun_earth_ephemeris();
-        let term = TerminatorService::from_body_fixed(&ephem, 2, 16).unwrap();
-        assert_eq!(term.lon.len(), 2);
-        assert_eq!(term.lat.len(), 2);
-        assert_eq!(term.subsolar_lon.len(), 2);
-        assert_eq!(term.subsolar_lat.len(), 2);
-        assert_eq!(term.lon[0].len(), 16);
-    }
-
-    #[test]
-    fn from_ephemeris_produces_terminator() {
-        let ephem = sun_earth_ephemeris();
-        let term = TerminatorService::from_ephemeris(&ephem, "earth", 2, 16).unwrap();
-        assert_eq!(term.lon.len(), 2);
-        assert_eq!(term.subsolar_lon.len(), 2);
-    }
-
-    #[test]
-    fn from_ephemeris_returns_none_for_zero_times() {
-        let ephem = sun_earth_ephemeris();
-        assert!(TerminatorService::from_ephemeris(&ephem, "earth", 0, 16).is_none());
-    }
 
     #[test]
     fn validate_curve_points_rejects_out_of_range() {
@@ -321,5 +261,64 @@ mod tests {
         assert!(validate_curve_points(2).is_ok());
         assert!(validate_curve_points(721).is_ok());
         assert!(validate_curve_points(181).is_ok());
+    }
+
+    #[test]
+    fn groundtrack_and_terminator_have_one_resolved_environment_execution_path() {
+        let groundtrack_source = include_str!("groundtrack.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        let terminator_source = include_str!("terminator.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+
+        assert!(!groundtrack_source.contains("pub(crate) fn compute("));
+        assert!(!groundtrack_source.contains("fn compute_batch"));
+        assert!(!groundtrack_source.contains("body_fixed_rotations"));
+        assert!(groundtrack_source.contains("pub(crate) fn from_body_fixed("));
+        assert!(!terminator_source.contains("pub(crate) fn compute("));
+        assert!(!terminator_source.contains("fn from_body_fixed("));
+        assert!(!terminator_source.contains("fn from_ephemeris("));
+        assert!(terminator_source.contains("pub fn compute_from_context("));
+
+        let body_fixed_states = vec![vec![1.0, 0.0, 0.0]];
+        let groundtrack =
+            crate::analysis::coverage::groundtrack::GroundTrackService::from_body_fixed(Some(
+                &body_fixed_states,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(groundtrack.sc_lat, vec![0.0]);
+
+        let terminator = terminator_from_sun_positions(&[[1.0, 0.0, 0.0]], 16).unwrap();
+        assert_eq!(terminator.lon.len(), 1);
+        assert_eq!(terminator.lon[0].len(), 16);
+    }
+
+    #[test]
+    fn terminator_rejects_zero_or_nonfinite_body_to_sun_direction() {
+        let invalid_vectors = [
+            [0.0, 0.0, 0.0],
+            [MIN_BODY_TO_SUN_NORM_KM, 0.0, 0.0],
+            [f64::NAN, 0.0, 0.0],
+            [f64::INFINITY, 0.0, 0.0],
+        ];
+        for vector in invalid_vectors {
+            let error = terminator_from_sun_positions(&[vector], 16)
+                .expect_err("undefined body-to-Sun geometry must be rejected");
+            assert!(error.to_string().contains("body-to-Sun direction"));
+        }
+
+        let self_sun = BodyRegistryKey::from_static("sun");
+        let error = validate_reference_body(&self_sun)
+            .expect_err("the Sun cannot be its own terminator reference body");
+        assert!(error.to_string().contains("undefined"));
+
+        let nominal = terminator_from_sun_positions(&[[1.0e8, 0.0, 0.0]], 16).unwrap();
+        assert_eq!(nominal.lon[0].len(), 16);
+        assert_eq!(nominal.subsolar_lon, vec![0.0]);
+        assert_eq!(nominal.subsolar_lat, vec![0.0]);
     }
 }

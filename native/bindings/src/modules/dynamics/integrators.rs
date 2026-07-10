@@ -21,8 +21,6 @@ use crate::support::{
     py_errors::to_py_err,
 };
 
-const MAX_STATE_VECTOR_LEN: usize = 4096;
-
 fn validate_direction(direction: i32) -> PyResult<()> {
     propagation::validate_direction(direction).map_err(to_py_err)
 }
@@ -41,7 +39,42 @@ fn validate_max_steps(max_steps: usize) -> PyResult<()> {
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+fn preflight_integration_shape(
+    method: integrators::IntegratorMethod,
+    order: u8,
+    dimension: usize,
+    output_points: usize,
+    max_steps: usize,
+    has_event: bool,
+) -> PyResult<()> {
+    let stages = method.stages_per_step(order).map_err(to_py_err)?;
+    let effective_steps = if matches!(
+        method,
+        integrators::IntegratorMethod::Fixed
+            | integrators::IntegratorMethod::Rk4
+            | integrators::IntegratorMethod::Rk6
+            | integrators::IntegratorMethod::Rk8
+    ) {
+        output_points.saturating_sub(1).max(1)
+    } else {
+        max_steps
+    };
+    integrators::budget::IntegrationWorkBudget
+        .validate_shape(
+            dimension,
+            output_points,
+            effective_steps,
+            stages,
+            has_event,
+            false,
+        )
+        .map_err(to_py_err)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn dispatch_integrator(
     method: &str,
     order: u8,
@@ -72,6 +105,99 @@ fn dispatch_integrator(
         .map_err(to_py_err)
 }
 
+fn preflight_polynomial_runtime(
+    jac_h: &Bound<'_, PyList>,
+    clmo_h: &Bound<'_, PyList>,
+) -> PyResult<()> {
+    if jac_h.len() != polynomial::POLYNOMIAL_VARIABLE_COUNT {
+        return Err(PyValueError::new_err(format!(
+            "jac_h must contain exactly {} variable entries, got {}",
+            polynomial::POLYNOMIAL_VARIABLE_COUNT,
+            jac_h.len()
+        )));
+    }
+    let degree_count = clmo_h.len();
+    if degree_count == 0 || degree_count > polynomial::MAX_POLYNOMIAL_DEGREE + 1 {
+        return Err(PyValueError::new_err(format!(
+            "clmo_h must contain 1..={} degree blocks, got {degree_count}",
+            polynomial::MAX_POLYNOMIAL_DEGREE + 1
+        )));
+    }
+
+    let clmo_lengths = clmo_h
+        .iter()
+        .map(|values| values.len())
+        .collect::<PyResult<Vec<_>>>()?;
+    let mut jac_h_lengths = Vec::with_capacity(polynomial::POLYNOMIAL_VARIABLE_COUNT);
+    for (var_idx, variable) in jac_h.iter().enumerate() {
+        let degree_blocks = variable.cast::<PyList>().map_err(|_| {
+            PyValueError::new_err(format!("jac_h[{var_idx}] must be a list of degree arrays"))
+        })?;
+        if degree_blocks.len() != degree_count {
+            return Err(PyValueError::new_err(format!(
+                "jac_h[{var_idx}] has {} degree blocks, expected {degree_count}",
+                degree_blocks.len()
+            )));
+        }
+        let mut coefficient_lengths = Vec::with_capacity(degree_count);
+        for (degree, coefficients) in degree_blocks.iter().enumerate() {
+            let dtype_kind: String = coefficients
+                .getattr("dtype")
+                .and_then(|dtype| dtype.getattr("kind"))
+                .and_then(|kind| kind.extract())
+                .map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "jac_h[{var_idx}][{degree}] must be a real numpy array"
+                    ))
+                })?;
+            if dtype_kind == "c" {
+                return Err(PyValueError::new_err(format!(
+                    "jac_h[{var_idx}][{degree}] must be real-valued; complex coefficients are not accepted"
+                )));
+            }
+            coefficient_lengths.push(coefficients.len()?);
+        }
+        jac_h_lengths.push(coefficient_lengths);
+    }
+
+    polynomial::PolynomialSystem::validate_runtime_shape(&jac_h_lengths, &clmo_lengths)
+        .map_err(to_py_err)
+}
+
+fn preflight_symplectic_shape(
+    order: integrators::symplectic::SymplecticOrder,
+    dimension: usize,
+    output_points: usize,
+    has_event: bool,
+) -> PyResult<()> {
+    if dimension != polynomial::POLYNOMIAL_VARIABLE_COUNT {
+        return Err(PyValueError::new_err(format!(
+            "y0 must have exactly {} elements (2 * 3 DOF)",
+            polynomial::POLYNOMIAL_VARIABLE_COUNT
+        )));
+    }
+    if output_points > integrators::symplectic::MAX_SYMPLECTIC_TIME_POINTS {
+        return Err(PyValueError::new_err(format!(
+            "symplectic time grid has {output_points} points, exceeding the supported limit of {}",
+            integrators::symplectic::MAX_SYMPLECTIC_TIME_POINTS
+        )));
+    }
+    let step_count = output_points.checked_sub(1).ok_or_else(|| {
+        PyValueError::new_err("symplectic time grid must contain at least two points")
+    })?;
+    order.checked_stage_work(step_count).map_err(to_py_err)?;
+    integrators::budget::IntegrationWorkBudget
+        .validate_shape(
+            dimension,
+            output_points,
+            step_count,
+            order.stages_per_step(),
+            has_event,
+            false,
+        )
+        .map_err(to_py_err)
+}
+
 fn extract_jac_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<Vec<f64>>>> {
     let n_vars = obj.len();
     let mut jac_h = Vec::with_capacity(n_vars);
@@ -82,17 +208,7 @@ fn extract_jac_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<Vec<f64>>>> {
         let mut degrees = Vec::with_capacity(n_degrees);
         for d in 0..n_degrees {
             let arr_any = inner_list.get_item(d)?;
-            let real_arr = if arr_any
-                .getattr("dtype")?
-                .str()?
-                .to_string()
-                .contains("complex")
-            {
-                arr_any.getattr("real")?
-            } else {
-                arr_any.clone()
-            };
-            let values: Vec<f64> = real_arr.extract()?;
+            let values: Vec<f64> = arr_any.extract()?;
             degrees.push(values);
         }
         jac_h.push(degrees);
@@ -143,7 +259,10 @@ fn extract_clmo_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<u32>>> {
 
 #[pyfunction]
 #[pyo3(signature = (rhs, y0, t_eval, order=4, event_fn=None, event_type=None, event_component=0, event_value=0.0, direction=0, terminal=true, xtol=1e-12, gtol=1e-12))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn integrate_fixed<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -163,7 +282,21 @@ fn integrate_fixed<'py>(
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
 
-    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    preflight_integration_shape(
+        integrators::IntegratorMethod::Fixed,
+        order,
+        y0.len()?,
+        t_eval.len()?,
+        1,
+        event_fn.is_some() || event_type.is_some(),
+    )?;
+
+    let y0_vec = read_vec1_bounded(
+        "y0",
+        y0,
+        true,
+        integrators::budget::MAX_INTEGRATION_DIMENSION,
+    )?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
     validate_time_array(&t_vec, "t_eval")?;
 
@@ -200,7 +333,10 @@ fn integrate_fixed<'py>(
     pack_result(py, result)
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn integrate_adaptive_impl<'py>(
     py: Python<'py>,
     method: &str,
@@ -226,7 +362,23 @@ fn integrate_adaptive_impl<'py>(
     validate_event_tolerances(xtol, gtol)?;
     validate_max_steps(max_steps)?;
 
-    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let method_kind = integrators::IntegratorMethod::parse(method)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown method: '{method}'")))?;
+    preflight_integration_shape(
+        method_kind,
+        0,
+        y0.len()?,
+        t_eval.len()?,
+        max_steps,
+        event_fn.is_some() || event_type.is_some(),
+    )?;
+
+    let y0_vec = read_vec1_bounded(
+        "y0",
+        y0,
+        true,
+        integrators::budget::MAX_INTEGRATION_DIMENSION,
+    )?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
     validate_time_array(&t_vec, "t_eval")?;
 
@@ -282,7 +434,10 @@ fn integrate_adaptive_impl<'py>(
     xtol=1e-12,
     gtol=1e-12
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn integrate_rk45<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -343,7 +498,10 @@ fn integrate_rk45<'py>(
     xtol=1e-12,
     gtol=1e-12
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn integrate_dop853<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -402,7 +560,10 @@ fn integrate_dop853<'py>(
     xtol = 1e-12,
     gtol = 1e-12,
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn integrate_symplectic<'py>(
     py: Python<'py>,
     jac_h: &Bound<'py, PyList>,
@@ -423,36 +584,35 @@ fn integrate_symplectic<'py>(
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
 
-    if order < 2 || !order.is_multiple_of(2) {
-        return Err(PyValueError::new_err(
-            "Symplectic integrator order must be even and >= 2",
-        ));
-    }
+    let validated_order =
+        integrators::symplectic::SymplecticOrder::new(order).map_err(to_py_err)?;
     if !c_omega_heuristic.is_finite() || c_omega_heuristic <= 0.0 {
         return Err(PyValueError::new_err(
             "c_omega_heuristic must be finite and > 0",
         ));
     }
 
-    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    preflight_polynomial_runtime(jac_h, clmo_h)?;
+    preflight_symplectic_shape(
+        validated_order,
+        y0.len()?,
+        t_eval.len()?,
+        event_fn.is_some() || event_type.is_some(),
+    )?;
+
+    let y0_vec = read_vec1_bounded(
+        "y0",
+        y0,
+        true,
+        integrators::budget::MAX_INTEGRATION_DIMENSION,
+    )?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
     validate_time_array(&t_vec, "t_eval")?;
-    if y0_vec.len() != 6 {
-        return Err(PyValueError::new_err(
-            "y0 must have exactly 6 elements (2 * 3 DOF)",
-        ));
-    }
 
     let jac_data = extract_jac_h(jac_h)?;
     let clmo_data = extract_clmo_h(clmo_h)?;
 
-    if jac_data.len() != 6 {
-        return Err(PyValueError::new_err(
-            "jac_h must contain exactly 6 variable entries",
-        ));
-    }
-
-    let poly_sys = polynomial::PolynomialSystem::new(jac_data, clmo_data);
+    let poly_sys = polynomial::PolynomialSystem::new(jac_data, clmo_data).map_err(to_py_err)?;
 
     let result = run_with_event(
         py,
@@ -502,9 +662,15 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use native_core::{
+        dynamics::integrators::symplectic::{
+            MAX_SYMPLECTIC_ORDER, MAX_SYMPLECTIC_STAGE_WORK, SymplecticOrder,
+        },
+        math::polynomial,
+    };
     use pyo3::Python;
 
-    use super::dispatch_integrator;
+    use super::{dispatch_integrator, preflight_symplectic_shape};
 
     fn zero_rhs(
         _t: f64,
@@ -572,5 +738,46 @@ mod tests {
         )
         .expect_err("unknown method should fail");
         assert!(err.to_string().contains("unknown method"));
+    }
+
+    #[test]
+    fn symplectic_shape_and_polynomial_preflights_precede_payload_copy() {
+        let source = include_str!("integrators.rs");
+        let symplectic = source
+            .split("fn integrate_symplectic")
+            .nth(1)
+            .and_then(|body| body.split("pub(crate) fn register").next())
+            .expect("symplectic binding source should be present");
+        let polynomial_preflight = symplectic
+            .find("preflight_polynomial_runtime")
+            .expect("polynomial shape preflight should be present");
+        let integration_preflight = symplectic
+            .find("preflight_symplectic_shape")
+            .expect("integration work preflight should be present");
+        let payload_copy = symplectic
+            .find("read_vec1_bounded")
+            .expect("state payload extraction should be present");
+
+        assert!(polynomial_preflight < payload_copy);
+        assert!(integration_preflight < payload_copy);
+    }
+
+    #[test]
+    fn symplectic_preflight_accepts_order_twelve_and_rejects_limit_plus_one_work() {
+        Python::initialize();
+        let order = SymplecticOrder::new(MAX_SYMPLECTIC_ORDER)
+            .expect("maximum supported symplectic order should validate");
+        preflight_symplectic_shape(order, polynomial::POLYNOMIAL_VARIABLE_COUNT, 2, false)
+            .expect("shared integration budget must accept the maximum symplectic order");
+
+        let excessive_steps = MAX_SYMPLECTIC_STAGE_WORK / order.stages_per_step() + 1;
+        let error = preflight_symplectic_shape(
+            order,
+            polynomial::POLYNOMIAL_VARIABLE_COUNT,
+            excessive_steps + 1,
+            false,
+        )
+        .expect_err("aggregate symplectic stage work at limit + 1 must fail");
+        assert!(error.to_string().contains("recursive stages"));
     }
 }

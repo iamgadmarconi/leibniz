@@ -4,13 +4,14 @@ use super::{
     catalog::ModelSpec,
     hamiltonian, n_body,
     perturbations::PerturbationConfig,
-    providers::{EnvironmentQuery, validate_requested_perturbations},
+    providers::{EnvironmentQuery, ProviderWorldQuery, validate_requested_perturbations},
 };
 use crate::{
     dynamics::{
         attitude::{ActuatorCommandSource, RigidBodySpec},
         maneuvers::SharedGuidanceLaw,
     },
+    environment::frames::InertialAxes,
     mission::spacecraft::PropulsionSystem,
     runtime::{
         errors::LeibnizResult,
@@ -53,14 +54,20 @@ impl ThrustForceConfig {
                 )));
             }
         }
+        if !self.throttles.iter().any(|throttle| *throttle > 0.0) {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "thrust force must command at least one positive thruster throttle",
+            ));
+        }
+        self.guidance.validate()?;
         if !self.reference_mass_kg.is_finite() || self.reference_mass_kg <= 0.0 {
             return Err(crate::runtime::errors::LeibnizError::validation(
                 "thrust force reference_mass_kg must be a finite positive number",
             ));
         }
-        if self.propulsion.total_fuel_mass() > self.reference_mass_kg {
+        if self.propulsion.total_fuel_mass() >= self.reference_mass_kg {
             return Err(crate::runtime::errors::LeibnizError::validation(
-                "thrust force reference_mass_kg must be greater than or equal to total fuel mass",
+                "thrust force reference_mass_kg must be greater than total fuel mass",
             ));
         }
         Ok(())
@@ -74,10 +81,19 @@ pub enum ManeuverForceSpec {
 
 pub(crate) struct DynamicsRequest {
     pub model: ModelSpec,
+    /// Environment coupled to the translational model and symbolic force
+    /// perturbations. Its dynamics family must match `model`.
     pub environment: Option<Arc<dyn EnvironmentQuery>>,
+    /// Provider/body facet used only by rigid-body torque and actuator
+    /// decorators. A pure base override may consume this world without
+    /// inheriting or validating against its scenario force-model family.
+    pub provider_world: Option<Arc<dyn ProviderWorldQuery>>,
     pub perturbations: Vec<PerturbationConfig>,
     pub maneuver_forces: Vec<ManeuverForceSpec>,
     pub state_layout: StateLayout,
+    /// Exact inertial axes for dimensional two-body/n-body coordinates.
+    /// Intrinsic rotating/canonical model families carry `None`.
+    pub inertial_axes: Option<InertialAxes>,
     pub rigid_body: Option<RigidBodySpec>,
     /// M3: right-continuous ZOH actuator command source; requires a
     /// rigid-body spec carrying an actuator suite.
@@ -91,13 +107,16 @@ impl DynamicsRequest {
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
+        inertial_axes: Option<InertialAxes>,
     ) -> Self {
         Self {
             model,
             environment,
+            provider_world: None,
             perturbations,
             maneuver_forces,
             state_layout,
+            inertial_axes,
             rigid_body: None,
             attitude_commands: None,
         }
@@ -105,6 +124,11 @@ impl DynamicsRequest {
 
     pub(crate) fn with_rigid_body(mut self, rigid_body: RigidBodySpec) -> Self {
         self.rigid_body = Some(rigid_body);
+        self
+    }
+
+    pub(crate) fn with_provider_world(mut self, environment: Arc<dyn ProviderWorldQuery>) -> Self {
+        self.provider_world = Some(environment);
         self
     }
 
@@ -119,6 +143,11 @@ impl DynamicsRequest {
     /// checks live in `RigidBodySpec::validate` (run again during
     /// composition); this hook validates the spec against the REQUEST fields.
     fn validate_rigid_body(&self) -> LeibnizResult<()> {
+        if self.provider_world.is_some() && self.rigid_body.is_none() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "a rigid-body environment requires a rigid-body spec",
+            ));
+        }
         // M3: attitude commands only make sense against a rigid-body spec
         // that carries an actuator suite (the ZOH schedule commands devices
         // the suite declares).
@@ -175,12 +204,51 @@ impl DynamicsRequest {
                 }
             }
         }
+        match self.inertial_axes {
+            Some(InertialAxes::J2000 | InertialAxes::Icrf) => {}
+            Some(InertialAxes::EclipJ2000) => {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "rigid-body dynamics require J2000 or ICRF axes; ECLIPJ2000 \
+                     is not supported because attitude quaternions and torque \
+                     geometry are J2000-referenced",
+                ));
+            }
+            None => {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "rigid-body dynamics require exact J2000 or ICRF inertial axes",
+                ));
+            }
+        }
         Ok(())
     }
 }
 
 impl Validatable for DynamicsRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
+        match (&self.model, self.inertial_axes) {
+            (ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. }, Some(_)) => {}
+            (ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. }, None) => {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "dimensional two_body and n_body dynamics require exact inertial axes",
+                ));
+            }
+            (
+                ModelSpec::Cr3bp { .. }
+                | ModelSpec::Cr3bpVariational { .. }
+                | ModelSpec::Hamiltonian { .. },
+                None,
+            ) => {}
+            (
+                ModelSpec::Cr3bp { .. }
+                | ModelSpec::Cr3bpVariational { .. }
+                | ModelSpec::Hamiltonian { .. },
+                Some(_),
+            ) => {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "rotating/canonical dynamics must not be assigned inertial axes",
+                ));
+            }
+        }
         if let Some(environment) = self.environment.as_deref() {
             super::service::validate_model_environment(&self.model, environment)?;
         }
@@ -230,13 +298,25 @@ mod tests {
             prepare_dynamics,
             providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
         },
-        environment::bodies::{BodyRegistry, CelestialBody},
-        mission::scenario::BodyId,
+        environment::{
+            bodies::{BodyRegistry, CelestialBody},
+            frames::InertialAxes,
+        },
+        mission::scenario::BodyRegistryKey,
         runtime::{
-            units::{AreaM2, BodyRadiusKm, GravParam},
+            units::{AreaM2, BodyRadiusKm, Cr3bpMassRatio, GravitationalParameterKm3S2},
             validation::Validatable,
         },
     };
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
+    fn ratio(value: f64) -> Cr3bpMassRatio {
+        Cr3bpMassRatio::new(value).expect("test CR3BP mass ratio should be valid")
+    }
 
     fn earth_body() -> CelestialBody {
         BodyRegistry::default_solar_system()
@@ -257,7 +337,7 @@ mod tests {
 
     fn srp_config() -> PerturbationConfig {
         PerturbationConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id"),
             cr: 1.2,
             area_m2: AreaM2::new(12.0),
             occulting_body_radius_km: BodyRadiusKm::new(6378.137),
@@ -270,10 +350,12 @@ mod tests {
     fn empty_maneuver_forces_validate_and_prepare_successfully() {
         let validated = Validatable::validate(DynamicsRequest::new(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             Some(Arc::new(ResolvedEnvironment::new(
-                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                ResolvedDynamicsData::TwoBody {
+                    mu: grav(398600.4418),
+                },
                 Some(earth_body()),
                 Vec::new(),
                 None,
@@ -283,6 +365,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             crate::runtime::state_layout::StateLayout::Translational6,
+            Some(InertialAxes::J2000),
         ))
         .expect("dynamics request should validate");
 
@@ -295,10 +378,12 @@ mod tests {
     fn requested_perturbations_require_sun_provider() {
         let result = Validatable::validate(DynamicsRequest::new(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             Some(Arc::new(ResolvedEnvironment::new(
-                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                ResolvedDynamicsData::TwoBody {
+                    mu: grav(398600.4418),
+                },
                 Some(earth_body()),
                 Vec::new(),
                 None,
@@ -308,6 +393,7 @@ mod tests {
             vec![srp_config()],
             Vec::new(),
             crate::runtime::state_layout::StateLayout::Translational6,
+            Some(InertialAxes::J2000),
         ));
 
         let err = match result {
@@ -321,11 +407,11 @@ mod tests {
     fn resolved_environment_must_match_requested_model_family() {
         let result = Validatable::validate(DynamicsRequest::new(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             Some(Arc::new(ResolvedEnvironment::new(
                 ResolvedDynamicsData::Cr3bp {
-                    mass_ratio: 0.0121505856,
+                    mass_ratio: ratio(0.0121505856),
                     scaling: None,
                 },
                 None,
@@ -337,6 +423,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             crate::runtime::state_layout::StateLayout::Translational6,
+            Some(InertialAxes::J2000),
         ));
 
         let err = match result {
@@ -400,12 +487,13 @@ mod tests {
         expect_suite_rejection(
             DynamicsRequest::new(
                 ModelSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
+                    mu: grav(398600.4418),
                 },
                 None,
                 Vec::new(),
                 Vec::new(),
                 StateLayout::Translational6,
+                Some(InertialAxes::J2000),
             )
             .with_attitude_commands(schedule(0)),
         );
@@ -415,12 +503,13 @@ mod tests {
         expect_suite_rejection(
             DynamicsRequest::new(
                 ModelSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
+                    mu: grav(398600.4418),
                 },
                 None,
                 Vec::new(),
                 Vec::new(),
                 StateLayout::RigidBody(bare_layout),
+                Some(InertialAxes::J2000),
             )
             .with_rigid_body(RigidBodySpec {
                 mass_properties: mass_properties(),
@@ -437,12 +526,13 @@ mod tests {
         Validatable::validate(
             DynamicsRequest::new(
                 ModelSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
+                    mu: grav(398600.4418),
                 },
                 None,
                 Vec::new(),
                 Vec::new(),
                 StateLayout::RigidBody(wheel_layout),
+                Some(InertialAxes::J2000),
             )
             .with_rigid_body(RigidBodySpec {
                 mass_properties: mass_properties(),

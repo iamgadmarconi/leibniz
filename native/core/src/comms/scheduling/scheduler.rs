@@ -84,7 +84,7 @@ impl StationCapacity {
     /// capacity fields (`antenna_count >= 1`, finite non-negative gaps).
     pub fn from_terminal(terminal: &GroundTerminalSpec) -> Self {
         Self {
-            station_id: terminal.station().id.clone(),
+            station_id: terminal.station().id().to_owned(),
             antenna_count: terminal.antenna_count(),
             setup_s: terminal.setup_s(),
             teardown_s: terminal.teardown_s(),
@@ -1059,11 +1059,14 @@ mod tests {
 
     #[test]
     fn from_terminal_copies_capacity_fields() {
-        let terminal = GroundTerminalSpec::new(GroundStationSpec::new("dss-14", 35.4, -116.9))
-            .with_antenna_count(3)
-            .expect("antenna count 3")
-            .with_setup_teardown_s(30.0, 45.0)
-            .expect("setup/teardown");
+        let terminal = GroundTerminalSpec::new(
+            GroundStationSpec::new("dss-14", 35.4, -116.9, 0.0, 5.0, "earth", 6378.137)
+                .expect("test ground station should be valid"),
+        )
+        .with_antenna_count(3)
+        .expect("antenna count 3")
+        .with_setup_teardown_s(30.0, 45.0)
+        .expect("setup/teardown");
         let capacity = StationCapacity::from_terminal(&terminal);
         assert_eq!(capacity.station_id, "dss-14");
         assert_eq!(capacity.antenna_count, 3);

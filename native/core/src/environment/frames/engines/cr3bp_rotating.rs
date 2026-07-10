@@ -1,23 +1,14 @@
-// Two code paths:
-// - Ephemeris path: uses synodic_rotation_matrix, consistent with the
-//   orientation module (orientation::synodic_to_j2000).
-// - Idealized CR3BP path: uses analytical mean-motion rotation. No SPICE
-//   ephemeris available by design, so the orientation module cannot be used.
-// Both paths operate on pre-fetched arrays for batch performance.
-
-use super::{
-    FrameEngine, FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
-};
+use super::{FrameEngine, default_basis};
 use crate::{
-    dynamics::cr3bp::Cr3bpSystemDescriptor,
+    dynamics::cr3bp::systems::canonical_mass_ratio,
     environment::frames::{
-        FrameBundle, FrameContext,
+        FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin},
-        interp_vector_at, mul_mat3_vec3, resolve_body_positions, synodic_rotation_matrix,
     },
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
     },
 };
 
@@ -34,324 +25,247 @@ impl FrameEngine for Cr3bpRotatingEngine {
         )
     }
 
-    fn transform(
+    fn basis(
         &self,
         ctx: &Context<'_>,
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult> {
-        transform(ctx, frame, frame_ctx)
+    ) -> LeibnizResult<Vec<super::Basis3>> {
+        prepare_ephemeris_cr3bp_mass_ratio(ctx, frame)?;
+        default_basis(ctx, frame, frame_ctx)
     }
 }
 
-pub(crate) fn transform(
-    _ctx: &Context<'_>,
+/// Resolve and validate the physical mass pair for a real-ephemeris CR3BP frame.
+///
+/// This preparation is intentionally separate from ephemeris sampling so an
+/// invalid registry cannot trigger SPICE work or produce a numeric fallback.
+pub(crate) fn prepare_ephemeris_cr3bp_mass_ratio(
+    ctx: &Context<'_>,
     frame: &Frame,
-    frame_ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    let (primary_name, secondary_name) = match &frame.origin {
-        FrameOrigin::SystemBarycenter { primary, secondary } => {
-            (primary.as_str(), secondary.as_str())
-        }
-        _ => {
-            return Err(LeibnizError::ValueError(
-                "cr3bp_rotating requires explicit 'primary_body' and 'secondary_body'".into(),
-            ));
-        }
+) -> LeibnizResult<Option<Cr3bpMassRatio>> {
+    let (
+        FrameOrigin::SystemBarycenter { primary, secondary },
+        FrameAxes::Synodic {
+            primary: axes_primary,
+            secondary: axes_secondary,
+        },
+    ) = (&frame.origin, &frame.axes)
+    else {
+        return Ok(None);
     };
-    // Use the idealized CR3BP transform for known systems (Earth-Moon, etc.)
-    // to avoid artifacts from real ephemeris eccentricity and inclination.
-    // Fall back to the real-ephemeris transform for unknown body pairs.
-    if let Some(system) = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name) {
-        transform_cr3bp(system, primary_name, secondary_name, frame_ctx)
-    } else {
-        transform_ephemeris(primary_name, secondary_name, frame_ctx)
+
+    if primary != axes_primary || secondary != axes_secondary {
+        return Err(LeibnizError::validation(
+            "CR3BP frame origin and synodic axes must name the same primary and secondary bodies",
+        ));
     }
+
+    let primary_body = ctx.bodies().get_by_key(primary).ok_or_else(|| {
+        LeibnizError::validation(format!("CR3BP primary body '{primary}' is not registered"))
+    })?;
+    let secondary_body = ctx.bodies().get_by_key(secondary).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "CR3BP secondary body '{secondary}' is not registered"
+        ))
+    })?;
+
+    let primary_gm = GravitationalParameterKm3S2::new(primary_body.mu_km3_s2).map_err(|error| {
+        LeibnizError::validation(format!(
+            "invalid registered CR3BP primary GM for '{primary}': {error}"
+        ))
+    })?;
+    let secondary_gm =
+        GravitationalParameterKm3S2::new(secondary_body.mu_km3_s2).map_err(|error| {
+            LeibnizError::validation(format!(
+                "invalid registered CR3BP secondary GM for '{secondary}': {error}"
+            ))
+        })?;
+
+    canonical_mass_ratio(primary, secondary, primary_gm, secondary_gm)
+        .map(Some)
+        .map_err(|error| {
+            LeibnizError::validation(format!(
+                "invalid registered CR3BP mass pair '{primary}-{secondary}': {error}"
+            ))
+        })
 }
 
-/// Real-ephemeris rotating frame: derives rotation from actual body positions
-/// and velocities.  Suitable for N-body or non-CR3BP use cases where the
-/// bodies don't follow idealized circular orbits.
-pub(crate) fn transform_ephemeris(
-    primary_name: &str,
-    secondary_name: &str,
-    ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    if ctx.body_ephemeris.len() < 2 {
-        return Err(LeibnizError::ValueError(
-            "cr3bp_rotating requires at least two bodies in ephemeris".into(),
-        ));
-    }
-    let primary_positions =
-        resolve_body_positions(ctx.body_ephemeris, primary_name).ok_or_else(|| {
-            LeibnizError::ValueError("missing primary body ephemeris for cr3bp_rotating".into())
-        })?;
-    let secondary_positions = resolve_body_positions(ctx.body_ephemeris, secondary_name)
-        .ok_or_else(|| {
-            LeibnizError::ValueError("missing secondary body ephemeris for cr3bp_rotating".into())
-        })?;
-    let primary_velocities = ctx.body_ephemeris.body_velocities(primary_name);
-    let secondary_velocities = ctx.body_ephemeris.body_velocities(secondary_name);
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let n_points = primary_positions.len();
-    validate_body_length(
-        "secondary body ephemeris",
-        secondary_positions.len(),
-        n_points,
-    )?;
-    if n_points == 0 {
-        return Ok((
-            ctx.body_ephemeris.clone(),
-            clone_trajectory_states(ctx.trajectory.trajectory_states),
-        ));
+    use super::*;
+    use crate::{
+        environment::{
+            bodies::{BodyRegistry, CustomBody, EphemerisSource, RegistrationPolicy},
+            frames::{FrameTransformService, frame::InertialAxes},
+            spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+        },
+        runtime::errors::LeibnizError,
+    };
+
+    struct MassRatioSpice {
+        calls: AtomicUsize,
     }
 
-    // Mass-weighted barycenter
-    let mu = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name)
-        .map(|d| d.mu)
-        .unwrap_or(0.5);
-    let mu1 = 1.0 - mu;
-
-    let zero3 = [0.0f64; 3];
-
-    // Precompute barycenter and rotation matrix at each sample time.
-    let mut bary = vec![[0.0, 0.0, 0.0]; n_points];
-    let mut rot = vec![[[0.0; 3]; 3]; n_points];
-    for i in 0..n_points {
-        let pp = primary_positions[i];
-        let sp = secondary_positions[i];
-        bary[i] = [
-            mu1 * pp[0] + mu * sp[0],
-            mu1 * pp[1] + mu * sp[1],
-            mu1 * pp[2] + mu * sp[2],
-        ];
-        let pv = primary_velocities.map_or(zero3, |v| v[i]);
-        let sv = secondary_velocities.map_or(zero3, |v| v[i]);
-        rot[i] = synodic_rotation_matrix(pp, sp, pv, sv);
-    }
-
-    let sample_times = ctx.trajectory.sample_times.map_or_else(
-        || (0..n_points).map(|i| i as f64).collect(),
-        |times: &[f64]| times.to_vec(),
-    );
-    validate_body_length("sample_times", sample_times.len(), n_points)?;
-
-    // Transform body ephemeris: subtract barycenter, rotate into synodic frame.
-    let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
-    for body in ctx.body_ephemeris.bodies() {
-        let positions = body.positions.as_slice();
-        validate_body_length(
-            &format!("ephemeris body '{}'", body.name),
-            positions.len(),
-            n_points,
-        )?;
-        let mut out = vec![[0.0, 0.0, 0.0]; n_points];
-        for i in 0..n_points {
-            let rel = [
-                positions[i][0] - bary[i][0],
-                positions[i][1] - bary[i][1],
-                positions[i][2] - bary[i][2],
-            ];
-            out[i] = mul_mat3_vec3(rot[i], rel);
+    impl MassRatioSpice {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
         }
-        transformed_ephem.push(frame_body(&body.name, out));
+
+        fn reset(&self) {
+            self.calls.store(0, Ordering::SeqCst);
+        }
+
+        fn absolute_state(target: &str) -> LeibnizResult<[f64; 6]> {
+            match target {
+                "ALPHA" => Ok([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                "BETA" => Ok([10.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                "SUN" | "SSB" => Ok([0.0; 6]),
+                other => Err(LeibnizError::runtime(format!(
+                    "unexpected mock ephemeris target '{other}'"
+                ))),
+            }
+        }
     }
 
-    // Transform trajectory states.
-    let transformed_states = if let Some(states) = ctx.trajectory.trajectory_states {
-        let n_traj = states.len();
-        let traj_times = if let Some(times) = ctx.trajectory.trajectory_times {
-            validate_body_length("trajectory_times", times.len(), n_traj)?;
-            Some(times.to_vec())
-        } else if n_traj == n_points {
-            None
-        } else if n_traj > 1 {
-            let t0 = sample_times[0];
-            let tf = sample_times[n_points - 1];
-            let denom = (n_traj - 1) as f64;
-            Some(
-                (0..n_traj)
-                    .map(|i| t0 * (1.0 - (i as f64) / denom) + tf * ((i as f64) / denom))
-                    .collect(),
+    impl SpiceBackend for MassRatioSpice {
+        fn capabilities(&self) -> SpiceCapabilities {
+            SpiceCapabilities::only(SpiceCapability::EphemerisStates)
+                .with(SpiceCapability::FrameTransforms)
+        }
+
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok(std::array::from_fn(|row| {
+                std::array::from_fn(|column| if row == column { 1.0 } else { 0.0 })
+            }))
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let target = Self::absolute_state(target)?;
+            let observer = Self::absolute_state(observer)?;
+            Ok(std::array::from_fn(|index| target[index] - observer[index]))
+        }
+    }
+
+    fn register_body(
+        registry: &mut BodyRegistry,
+        name: &'static str,
+        naif_id: i32,
+        gm: f64,
+    ) -> LeibnizResult<()> {
+        let body = CustomBody::new(name, Some(naif_id), gm, 1.0, EphemerisSource::Spice)?;
+        registry.register_custom_body(body, RegistrationPolicy::RejectExisting)?;
+        Ok(())
+    }
+
+    fn frame(primary: &'static str, secondary: &'static str) -> Frame {
+        Frame::cr3bp_synodic(primary, secondary)
+    }
+
+    fn transform_error(
+        spice: &MassRatioSpice,
+        registry: &BodyRegistry,
+        target: &Frame,
+    ) -> LeibnizError {
+        spice.reset();
+        let ctx = Context::new(spice, registry);
+        FrameTransformService::new(&ctx)
+            .compute(
+                &Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000)),
+                target,
+                0.0,
+                None,
             )
-        } else {
-            Some(vec![sample_times[0]])
-        };
+            .expect_err("invalid registered GM data must fail before transformation")
+    }
 
-        // Precompute rotation rows as [f64; 3] arrays for interpolation.
-        let rot_row0: Vec<[f64; 3]> = rot.iter().map(|m| m[0]).collect();
-        let rot_row1: Vec<[f64; 3]> = rot.iter().map(|m| m[1]).collect();
-        let rot_row2: Vec<[f64; 3]> = rot.iter().map(|m| m[2]).collect();
+    #[test]
+    fn ephemeris_cr3bp_requires_registered_body_gms_and_never_assumes_equal_masses() {
+        let spice = MassRatioSpice::new();
+        let mut valid = BodyRegistry::new();
+        register_body(&mut valid, "alpha", 1_000_001, 9.0).unwrap();
+        register_body(&mut valid, "beta", 1_000_002, 1.0).unwrap();
 
-        let mut out_states = Vec::with_capacity(n_traj);
-        for (i, state) in states.iter().enumerate() {
-            let mut new_state = state.clone();
-            let t = traj_times
-                .as_ref()
-                .map(|times| times[i])
-                .unwrap_or(sample_times[i]);
+        let valid_frame = frame("alpha", "beta");
+        let valid_ctx = Context::new(&spice, &valid);
+        let ratio = prepare_ephemeris_cr3bp_mass_ratio(&valid_ctx, &valid_frame)
+            .unwrap()
+            .expect("a CR3BP frame must prepare a mass ratio");
+        assert_eq!(ratio.raw().to_bits(), 0.1f64.to_bits());
 
-            let bary_i = interp_vector_at(&bary, &sample_times, t);
-            let r0 = interp_vector_at(&rot_row0, &sample_times, t);
-            let r1 = interp_vector_at(&rot_row1, &sample_times, t);
-            let r2 = interp_vector_at(&rot_row2, &sample_times, t);
-            let rot_i = [
-                [r0[0], r0[1], r0[2]],
-                [r1[0], r1[1], r1[2]],
-                [r2[0], r2[1], r2[2]],
-            ];
+        let transform = FrameTransformService::new(&valid_ctx)
+            .compute(&Frame::sun_j2000(), &valid_frame, 0.0, None)
+            .expect("the valid ephemeris-backed CR3BP transform must execute");
+        let translated_x = transform
+            .translation
+            .expect("distinct origins must produce a translation")[0];
+        assert!((translated_x - 1.0).abs() <= f64::EPSILON);
+        assert!((translated_x - 5.0).abs() > 1.0);
 
-            if new_state.len() >= 3 {
-                let rel = [
-                    new_state[0] - bary_i[0],
-                    new_state[1] - bary_i[1],
-                    new_state[2] - bary_i[2],
-                ];
-                let rotated = mul_mat3_vec3(rot_i, rel);
-                new_state[0] = rotated[0];
-                new_state[1] = rotated[1];
-                new_state[2] = rotated[2];
-            }
-            if new_state.len() >= 6 {
-                let vel = [state[3], state[4], state[5]];
-                let rotated_vel = mul_mat3_vec3(rot_i, vel);
-                new_state[3] = rotated_vel[0];
-                new_state[4] = rotated_vel[1];
-                new_state[5] = rotated_vel[2];
-            }
-            out_states.push(new_state);
-        }
-        Some(out_states)
-    } else {
-        None
-    };
+        let mut missing = BodyRegistry::new();
+        register_body(&mut missing, "alpha", 1_000_001, 9.0).unwrap();
+        let error = transform_error(&spice, &missing, &valid_frame);
+        assert!(matches!(error, LeibnizError::Validation(_)));
+        assert_eq!(spice.calls.load(Ordering::SeqCst), 0);
 
-    Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
-}
+        let mut zero = BodyRegistry::new();
+        register_body(&mut zero, "alpha", 1_000_001, 9.0).unwrap();
+        register_body(&mut zero, "beta", 1_000_002, 0.0).unwrap();
+        let error = transform_error(&spice, &zero, &valid_frame);
+        assert!(matches!(error, LeibnizError::Validation(_)));
+        assert_eq!(spice.calls.load(Ordering::SeqCst), 0);
 
-/// Idealized CR3BP rotating frame.
-///
-/// Bodies: primary at `(-μ·d, 0, 0)`, secondary at `((1-μ)·d, 0, 0)`,
-/// fixed for all time steps.  No other bodies are emitted.
-///
-/// Trajectory: the forward path (propagator) was
-///   `nondim_rotating →[R(τ)]→ nondim_inertial →[×d]→ dim_inertial →[+bary]→ heliocentric`
-/// where `τ` is the nondimensional time and `R(τ)` is the idealized 2D
-/// rotation by angle `τ`.  We invert this exactly:
-///   `heliocentric →[-bary]→ dim_inertial →[R(-τ)]→ dim_rotating`
-/// using the same idealized `τ = mean_motion × (t - t₀)`.
-fn transform_cr3bp(
-    system: &Cr3bpSystemDescriptor,
-    primary_name: &str,
-    secondary_name: &str,
-    ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    let primary_positions =
-        resolve_body_positions(ctx.body_ephemeris, primary_name).ok_or_else(|| {
-            LeibnizError::ValueError("missing primary body ephemeris for cr3bp_rotating".into())
-        })?;
-    let secondary_positions = resolve_body_positions(ctx.body_ephemeris, secondary_name)
-        .ok_or_else(|| {
-            LeibnizError::ValueError("missing secondary body ephemeris for cr3bp_rotating".into())
-        })?;
+        let mut nonfinite = BodyRegistry::new();
+        register_body(&mut nonfinite, "alpha", 1_000_001, 9.0).unwrap();
+        spice.reset();
+        let error = register_body(&mut nonfinite, "beta", 1_000_002, f64::NAN)
+            .expect_err("non-finite GM must be rejected at the registry boundary");
+        assert!(matches!(error, LeibnizError::Validation(_)));
+        assert_eq!(spice.calls.load(Ordering::SeqCst), 0);
 
-    let n_points = primary_positions.len();
-    validate_body_length(
-        "secondary body ephemeris",
-        secondary_positions.len(),
-        n_points,
-    )?;
+        let error = transform_error(&spice, &valid, &frame("beta", "alpha"));
+        assert!(matches!(error, LeibnizError::Validation(_)));
+        assert_eq!(spice.calls.load(Ordering::SeqCst), 0);
 
-    let d = system.distance_scale_km;
-    let mu = system.mu;
-    let mu1 = 1.0 - mu;
-    let n = system.mean_motion(); // rad/s
-
-    // Primary and secondary at fixed idealized positions for all time steps.
-    let transformed_ephem = vec![
-        frame_body(primary_name, vec![[-mu * d, 0.0, 0.0]; n_points]),
-        frame_body(secondary_name, vec![[mu1 * d, 0.0, 0.0]; n_points]),
-    ];
-
-    let transformed_states = if let Some(states) = ctx.trajectory.trajectory_states {
-        let n_traj = states.len();
-        let sample_times = ctx.trajectory.sample_times.map_or_else(
-            || (0..n_points).map(|i| i as f64).collect::<Vec<_>>(),
-            |t| t.to_vec(),
-        );
-
-        let traj_times = if let Some(times) = ctx.trajectory.trajectory_times {
-            validate_body_length("trajectory_times", times.len(), n_traj)?;
-            times.to_vec()
-        } else if n_traj == n_points {
-            sample_times.clone()
-        } else if n_traj > 1 {
-            let t0 = sample_times[0];
-            let tf = *sample_times.last().ok_or_else(|| {
-                LeibnizError::Runtime("cr3bp_rotating: empty sample times".into())
-            })?;
-            let denom = (n_traj - 1) as f64;
-            (0..n_traj)
-                .map(|i| t0 + (tf - t0) * (i as f64) / denom)
-                .collect()
-        } else {
-            vec![sample_times[0]]
-        };
-
-        // Mass-weighted barycenter from real ephemeris (to undo heliocentric offset).
-        let mut bary = vec![[0.0, 0.0, 0.0]; n_points];
-        for i in 0..n_points {
-            bary[i] = [
-                mu1 * primary_positions[i][0] + mu * secondary_positions[i][0],
-                mu1 * primary_positions[i][1] + mu * secondary_positions[i][1],
-                mu1 * primary_positions[i][2] + mu * secondary_positions[i][2],
-            ];
-        }
-
-        // Reference epoch for the idealized rotation: t0 of the trajectory.
-        let t0_et = traj_times[0];
-
-        let mut out_states = Vec::with_capacity(n_traj);
-        for (i, state) in states.iter().enumerate() {
-            let mut new_state = state.clone();
-            let t = traj_times[i];
-
-            // Interpolate real barycenter at this time
-            let bary_i = interp_vector_at(&bary, &sample_times, t);
-
-            // Idealized rotation angle: τ = n * (t - t0)
-            let tau = n * (t - t0_et);
-            let ct = tau.cos();
-            let st = tau.sin();
-
-            if new_state.len() >= 3 {
-                // Subtract barycenter → apply R(-τ) (inertial_to_rotating)
-                let x = new_state[0] - bary_i[0];
-                let y = new_state[1] - bary_i[1];
-                let z = new_state[2] - bary_i[2];
-                // R(-τ) = [[cos τ, sin τ], [-sin τ, cos τ]]
-                new_state[0] = ct * x + st * y;
-                new_state[1] = -st * x + ct * y;
-                new_state[2] = z;
-            }
-            if new_state.len() >= 6 {
-                // Velocity: v_rot = R(-τ) · (v_inertial - Ω×r_inertial)
-                // where Ω×r = n * [-y, x, 0] (using barycenter-relative inertial pos)
-                let x = state[0] - bary_i[0];
-                let y = state[1] - bary_i[1];
-                let vx = state[3] - (-n * y);
-                let vy = state[4] - (n * x);
-                let vz = state[5];
-                new_state[3] = ct * vx + st * vy;
-                new_state[4] = -st * vx + ct * vy;
-                new_state[5] = vz;
-            }
-            out_states.push(new_state);
-        }
-        Some(out_states)
-    } else {
-        None
-    };
-
-    Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
+        let mut overflowing = BodyRegistry::new();
+        register_body(&mut overflowing, "alpha", 1_000_001, f64::MAX).unwrap();
+        register_body(&mut overflowing, "beta", 1_000_002, f64::MAX / 2.0).unwrap();
+        let error = transform_error(&spice, &overflowing, &valid_frame);
+        assert!(matches!(error, LeibnizError::Validation(_)));
+        assert_eq!(spice.calls.load(Ordering::SeqCst), 0);
+    }
 }

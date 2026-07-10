@@ -173,7 +173,7 @@ impl<T: TypedDynamics> TypedDynamicsAdapter<T> {
     }
 }
 
-impl<T: TypedDynamics + 'static> DynamicsModel for TypedDynamicsAdapter<T> {
+impl<T: TypedDynamics + DynamicsModel + 'static> DynamicsModel for TypedDynamicsAdapter<T> {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -183,7 +183,7 @@ impl<T: TypedDynamics + 'static> DynamicsModel for TypedDynamicsAdapter<T> {
     }
 
     fn name(&self) -> &'static str {
-        self.inner.name()
+        TypedDynamics::name(&self.inner)
     }
 
     fn dim(&self) -> usize {
@@ -195,14 +195,18 @@ impl<T: TypedDynamics + 'static> DynamicsModel for TypedDynamicsAdapter<T> {
         validate_state_len("typed dynamics derivative buffer", dy.len(), T::State::DIM)?;
         dy.fill(0.0);
         let state = T::State::decode(y)?;
-        self.inner.rhs_typed(t, &state, dy)
+        TypedDynamics::rhs_typed(&self.inner, t, &state, dy)
     }
 
     fn context(&self) -> DynamicsContext {
-        let mut context = self.inner.context();
+        let mut context = TypedDynamics::context(&self.inner);
         debug_assert_eq!(context.state_layout, T::State::layout());
         context.state_layout = T::State::layout();
         context
+    }
+
+    fn model_spec(&self) -> Option<super::ModelSpec> {
+        DynamicsModel::model_spec(&self.inner)
     }
 }
 
@@ -210,12 +214,16 @@ impl<T> AccelDiagnosticsProvider for TypedDynamicsAdapter<T>
 where
     T: TypedDynamics + AccelDiagnosticsProvider + 'static,
 {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        self.inner.declare_accel_terms(out);
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        self.inner.declared_accel_terms()
     }
 
-    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
-        self.inner.accel_terms(t, y, out);
+    fn accel_terms(
+        &self,
+        t: f64,
+        y: &[f64],
+    ) -> LeibnizResult<Vec<super::perturbations::AccelTermSample>> {
+        self.inner.accel_terms(t, y)
     }
 }
 
@@ -236,8 +244,9 @@ mod tests {
         DynamicsState, HamiltonianState6, StateLayout, TranslationalMassState7,
         TranslationalState6, TypedDynamicsAdapter, VariationalState42,
     };
-    use crate::dynamics::dynamics::{
-        DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody,
+    use crate::{
+        dynamics::dynamics::{DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody},
+        runtime::units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
     };
 
     fn rhs(model: &dyn DynamicsModel, t: f64, state: &[f64]) -> Vec<f64> {
@@ -321,7 +330,10 @@ mod tests {
 
     #[test]
     fn typed_adapter_preserves_builtin_model_rhs() {
-        let two_body = TwoBody::new(398600.4418);
+        let two_body = TwoBody::new(
+            GravitationalParameterKm3S2::new(398600.4418)
+                .expect("test gravitational parameter should be valid"),
+        );
         let two_body_adapter = TypedDynamicsAdapter::new(two_body.clone());
         let two_body_state = [7000.0, 120.0, 20.0, -0.1, 7.5, 1.0];
         assert_eq!(
@@ -330,12 +342,13 @@ mod tests {
         );
 
         let cr3bp = Cr3bp::new(
-            0.0121505856,
+            Cr3bpMassRatio::new(0.0121505856).expect("test CR3BP mass ratio should be valid"),
             Some(crate::dynamics::dynamics::Cr3bpScaling {
                 l_star: 384400.0,
                 t_star: 375200.0,
             }),
-        );
+        )
+        .expect("test CR3BP model should build");
         let cr3bp_adapter = TypedDynamicsAdapter::new(cr3bp.clone());
         let cr3bp_state = [0.8, 0.01, 0.05, -0.02, 0.2, 0.01];
         assert_eq!(

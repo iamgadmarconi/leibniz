@@ -21,7 +21,7 @@ pub(crate) fn solve<O: CorrectionOperator>(
     convergence: ConvergenceOptions,
     line_search: LineSearchOptions,
 ) -> LeibnizResult<NewtonSolveResult> {
-    let mut x = operator.initial_guess();
+    let mut x = operator.initial_guess()?;
 
     for iteration in 0..convergence.max_attempts {
         let residual = operator.residual(&x)?;
@@ -118,8 +118,8 @@ mod tests {
     struct LinearProblem;
 
     impl CorrectionOperator for LinearProblem {
-        fn initial_guess(&self) -> Vec<f64> {
-            vec![0.0, 0.0]
+        fn initial_guess(&self) -> LeibnizResult<Vec<f64>> {
+            Ok(vec![0.0, 0.0])
         }
 
         fn residual(&self, params: &[f64]) -> LeibnizResult<Vec<f64>> {
@@ -137,8 +137,8 @@ mod tests {
             }))
         }
 
-        fn reconstruct_state(&self, params: &[f64]) -> Vec<f64> {
-            params.to_vec()
+        fn reconstruct_state(&self, params: &[f64]) -> LeibnizResult<Vec<f64>> {
+            Ok(params.to_vec())
         }
 
         fn event_hit(&self, params: &[f64]) -> LeibnizResult<SectionHit> {

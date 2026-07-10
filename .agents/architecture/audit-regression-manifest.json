@@ -1,0 +1,2866 @@
+{
+  "schema_version": 1,
+  "snapshot": {
+    "base_commit": "884026d8c4213f5bdb3ea1203598d28d4120775e",
+    "branch": "codex/audit-remediation-plan",
+    "audit_path": "/Users/gad/Documents/Code/Work/leibniz/leibniz-production-code-audit.json",
+    "audit_sha256": "b2f517b38e72cc56fc64f16fc9a3970ade99ddbf858f03871bd4e044bb65494f",
+    "validation_matrix": "validation/VALIDATION_MATRIX.md",
+    "scope": "all 21 original high-severity production-code audit issues plus repeated/convergence-wave additions through LNZ-H126; production code; static reconciliation; no Clippy"
+  },
+  "summary": {
+    "high_issue_count": 126,
+    "completed": 126,
+    "in_progress": 0,
+    "pending": 0,
+    "with_existing_issue-specific_regression": 126,
+    "with_precise_planned_regression": 0,
+    "lacking_credible_planned_regression": 0
+  },
+  "reconciliation": {
+    "unmapped_high_issue_ids": [],
+    "duplicate_high_issue_ids": [],
+    "high_issues_lacking_credible_planned_regression": [],
+    "documented_in_validation_matrix": [
+      "LNZ-H001",
+      "LNZ-H002",
+      "LNZ-H003",
+      "LNZ-H004",
+      "LNZ-H005",
+      "LNZ-H006",
+      "LNZ-H007",
+      "LNZ-H008",
+      "LNZ-H009",
+      "LNZ-H010",
+      "LNZ-H011",
+      "LNZ-H012",
+      "LNZ-H013",
+      "LNZ-H014",
+      "LNZ-H015",
+      "LNZ-H016",
+      "LNZ-H017",
+      "LNZ-H018",
+      "LNZ-H019",
+      "LNZ-H020",
+      "LNZ-H021",
+      "LNZ-H022",
+      "LNZ-H023",
+      "LNZ-H024",
+      "LNZ-H025",
+      "LNZ-H026",
+      "LNZ-H027",
+      "LNZ-H028",
+      "LNZ-H029",
+      "LNZ-H030",
+      "LNZ-H031",
+      "LNZ-H032",
+      "LNZ-H033",
+      "LNZ-H034",
+      "LNZ-H035",
+      "LNZ-H036",
+      "LNZ-H037",
+      "LNZ-H038",
+      "LNZ-H039",
+      "LNZ-H040",
+      "LNZ-H041",
+      "LNZ-H042",
+      "LNZ-H043",
+      "LNZ-H044",
+      "LNZ-H045",
+      "LNZ-H046",
+      "LNZ-H047",
+      "LNZ-H048",
+      "LNZ-H049",
+      "LNZ-H050",
+      "LNZ-H051",
+      "LNZ-H052",
+      "LNZ-H053",
+      "LNZ-H054",
+      "LNZ-H055",
+      "LNZ-H056",
+      "LNZ-H057",
+      "LNZ-H058",
+      "LNZ-H059",
+      "LNZ-H060",
+      "LNZ-H061",
+      "LNZ-H062",
+      "LNZ-H063",
+      "LNZ-H064",
+      "LNZ-H065",
+      "LNZ-H066",
+      "LNZ-H067",
+      "LNZ-H068",
+      "LNZ-H069",
+      "LNZ-H070",
+      "LNZ-H071",
+      "LNZ-H072",
+      "LNZ-H073",
+      "LNZ-H074",
+      "LNZ-H075",
+      "LNZ-H076",
+      "LNZ-H077",
+      "LNZ-H078",
+      "LNZ-H079",
+      "LNZ-H080",
+      "LNZ-H081",
+      "LNZ-H082",
+      "LNZ-H083",
+      "LNZ-H084",
+      "LNZ-H085",
+      "LNZ-H086",
+      "LNZ-H087",
+      "LNZ-H088",
+      "LNZ-H089",
+      "LNZ-H090",
+      "LNZ-H091",
+      "LNZ-H092",
+      "LNZ-H093",
+      "LNZ-H094",
+      "LNZ-H095",
+      "LNZ-H096",
+      "LNZ-H097",
+      "LNZ-H098",
+      "LNZ-H099",
+      "LNZ-H100",
+      "LNZ-H101",
+      "LNZ-H102",
+      "LNZ-H103",
+      "LNZ-H104",
+      "LNZ-H105",
+      "LNZ-H106",
+      "LNZ-H107",
+      "LNZ-H108",
+      "LNZ-H109",
+      "LNZ-H110",
+      "LNZ-H111",
+      "LNZ-H112",
+      "LNZ-H113",
+      "LNZ-H114",
+      "LNZ-H115",
+      "LNZ-H116",
+      "LNZ-H117",
+      "LNZ-H118",
+      "LNZ-H119",
+      "LNZ-H120",
+      "LNZ-H121",
+      "LNZ-H122",
+      "LNZ-H123",
+      "LNZ-H124",
+      "LNZ-H125",
+      "LNZ-H126"
+    ],
+    "implemented_regressions_missing_validation_matrix_entry": [],
+    "pending_replacement_regressions": [],
+    "planned_regressions_requiring_matrix_update_when_implemented": []
+  },
+  "issues": [
+    {
+      "id": "LNZ-H001",
+      "package": "K04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_partial",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "terminal_outcome_latched_at_tick_zero_completes_with_a_command_free_coast",
+          "gap": "Starts command-free and therefore cannot detect a previously active nonzero RCS command being held after termination."
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "nonzero_finite_burn_ceases_force_torque_and_mass_flow_for_every_terminal_outcome"
+        }
+      ],
+      "acceptance_oracle": "For capture, abort, safety stop, exhaustion, and completion after a nonzero finite-burn command, the scheduler stages Ceased before the next integration; every later force, torque, throttle, and mass-flow sample is exactly zero, the component is not ticked again, and sequential/parallel traces are bit-identical.",
+      "current_evidence": [
+        "The scheduler-owned Complete/Ceased implementation is exercised after a physically active finite burn for Captured, refined safety termination, delta-v exhaustion, SequenceComplete, and timeout abort.",
+        "Each path proves exactly one Ceased write on actuator and translational ports, no retick, zero later actuation/mass-flow, bit-identical later mass, and sequential/parallel identity.",
+        "Unified engine 23/23, scheduler lifecycle 1/1, RPO M9 11/11, and RPO M10 14/14 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H002",
+      "package": "K07",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "terminal_lane_ends_at_exact_event_without_post_event_samples"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "continuing_lane_retains_full_run_grid_when_peer_terminates"
+        }
+      ],
+      "acceptance_oracle": "The terminated lane's final sample time and state equal the located event epoch/state, valid_until equals that epoch, and no later lane sample exists; a peer lane continues on the shared run grid through the requested end time.",
+      "current_evidence": [
+        "Both exact-terminal/no-tail and continuing-peer regressions pass; lane validity is propagated through core, config, bindings, and Python outputs."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H003",
+      "package": "K06",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_partial",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime",
+          "gap": "Covers live target translational intervals but not target attitude/rate truth."
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "rpo_reads_live_rotating_target_attitude_and_rate_from_target_lane"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/unified_engine_refactor.rs",
+          "test": "scripted_target_attitude_override_records_explicit_provenance"
+        }
+      ],
+      "acceptance_oracle": "A rotating target changes docking-port pose and capture geometry according to the target lane's authoritative quaternion/rate samples; a scripted override differs only when explicitly selected and its provenance identifies the override source.",
+      "current_evidence": [
+        "The live rotating-target regression recomputes port geometry from exact authoritative target/chaser ObjectState samples, bit-pins RPO misalignment to that oracle, and distinguishes capture behavior through the authoritative 0.2 rad/s body rate.",
+        "The explicit scripted LVLH override reports target id and mode provenance and is telemetry-, outcome-, and trajectory-deterministic across sequential and parallel execution.",
+        "The complete unified-engine suite passed 23/23 and the Live RPO Target Truth section documents both issue-specific regressions."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H004",
+      "package": "K08",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_partial",
+          "path": "python/tests/api/mission/test_simulation.py",
+          "test": "test_run_simulation_function_uses_unified_native_surface",
+          "gap": "Historical partial coverage: this test proves only the Python mission entrypoint; the implemented regressions below prove the completed analysis, coverage, comms, and relay cutover."
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/tests/unified_truth_authority.rs",
+          "test": "analysis_and_comms_execute_through_simulation_run"
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/tests/unified_truth_authority.rs",
+          "test": "production_source_has_no_direct_propagation_service_calls"
+        }
+      ],
+      "acceptance_oracle": "Every externally initiated truth run lowers to SimulationSpec and consumes SimulationRun through one adapter; source deletion gates find no native/config PropagationService::propagate call or alternate public scalar runner, and approved nominal outputs remain unchanged.",
+      "current_evidence": [
+        "Analysis and comms now lower to a one-object SimulationSpec, execute Simulation::run, and resolve truth through one lane-validity-aware SimulationRunTrajectoryAdapter.",
+        "Scalar request/response/service surfaces are internal, the scalar batch and Python DTO registrations are deleted, and shipped examples/fixtures use the canonical run surface.",
+        "The two unified_truth_authority tests, binding removed-type registration test, config analysis/comms/golden/roundtrip suites, migrated core fixtures, examples, CLI, native-Python check, and validation target passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H005",
+      "package": "K09",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_partial",
+          "path": "python/tests/api/mission/test_simulation.py",
+          "test": "test_object_state_samples_layout_exact_against_state_records",
+          "gap": "Pins Python state-trace integrity but does not cover CLI/config serialization."
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/tests/simulate_run_contract.rs",
+          "test": "cli_simulate_serializes_all_authoritative_state_samples_and_records"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/mission/test_simulation.py",
+          "test": "test_cli_and_python_simulation_run_state_trace_parity"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/mod.rs",
+          "test": "simulation_service_returns_propagation_and_adcs_outputs_under_one_object_id"
+        }
+      ],
+      "acceptance_oracle": "CLI JSON and Python to_dict expose the same versioned run grid, lane validity, typed object-state samples, layout, provenance records, events, maneuvers, deterministic diagnostics, and exhaustive component results with one-to-one sample/record alignment; runtime cache counters are excluded from simulation truth.",
+      "current_evidence": [
+        "SimulationRun has a stable schema version and the config serializer projects every canonical run/lane field with fail-closed layout and one-to-one sample/provenance checks.",
+        "PyO3 to_dict reuses the same canonical config JSON, while typed getters are built from the same core run; CLI and Python field sets and values are exact.",
+        "Point-sample writes carry their logical epoch separately from the scheduler tick that commits command-free lookahead, so authoritative and trajectory projection record provenance aligns with every sample while retaining tick identity.",
+        "The config completeness test, Python parity/mixed-attitude trace tests, 61-sample command-free provenance regression, Rust checks, full Python simulation 33/33, py_compile, rustfmt, and diff-check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H006",
+      "package": "S01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "native/bindings/src/types/runtime/context.rs",
+          "test": "analytic_context_rejects_capabilities_and_cross_frame_transforms"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/mission/test_simulation.py",
+          "test": "test_analytic_context_runs_two_body_simulation"
+        },
+        {
+          "state": "implemented",
+          "path": "native/cli/src/runtime.rs",
+          "test": "analytic_runtime_rejects_spice_body_registration_before_mutation_or_backend_call"
+        },
+        {
+          "state": "implemented",
+          "path": "native/cli/src/runtime.rs",
+          "test": "spk_coverage_failure_is_propagated_before_cli_registry_mutation / custom_body_registration_matches_shared_cli_python_cases"
+        }
+      ],
+      "acceptance_oracle": "Every adapter, including CLI environment application, registers through the capability-bearing Context; analytic runtimes reject SPICE-backed bodies before mutation; coverage-query failures propagate; CLI and Python registration outcomes agree.",
+      "current_evidence": [
+        "One shared registration type-state requires EphemerisStates and, for supplied kernels, KernelLoading plus CoverageQueries before backend work; only a coverage-validated value can mutate the registry.",
+        "CLI and Python use that same service; analytic runtimes reject before backend calls, coverage failures and empty coverage propagate before mutation, and loaded-kernel proof paths are opaque and exact.",
+        "Core registration 6/6, CLI runtime 13/13, binding context 13/13, public Python parity 4/4, analytic smoke 1/1, editable rebuild, production checks, rustfmt, and scoped diff-check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H007",
+      "package": "D03",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_partial",
+          "path": "native/core/tests/rigid_body_layout_audit.rs",
+          "test": "trajectory_frame_conversion_rejects_rigid_body_layout",
+          "gap": "Protects generic post-propagation conversion rejection but not propagation-time axes erasure."
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/exact_frame_semantics_d03.rs",
+          "test": "eclipj2000_translational_output_retains_exact_axes_and_units"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/exact_frame_semantics_d03.rs",
+          "test": "eclipj2000_rigid_body_input_fails_before_preparation"
+        }
+      ],
+      "acceptance_oracle": "ECLIPJ2000 translational input produces output metadata with exact ECLIPJ2000 axes and unchanged physical state semantics; ECLIPJ2000 rigid-body preparation fails before integration naming the unsupported axes; J2000 output remains unchanged.",
+      "current_evidence": [
+        "The exact-frame suite passes ECLIPJ2000 translational preservation and rigid-body rejection, plus unchanged J2000 and supported ICRF-equivalent behavior."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H008",
+      "package": "D06",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/tests/zonal_pole_inclination.rs",
+          "test": "catalog_pole_metadata_does_not_override_resolved_zonal_rotation"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/zonal_pole_inclination.rs",
+          "test": "zonal_acceleration_is_frame_equivalent_between_j2000_and_eclipj2000"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/zonal_pole_inclination.rs",
+          "test": "time_varying_body_fixed_orientation_remains_frame_equivalent"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/zonal_pole_inclination.rs",
+          "test": "zonal_resolution_rejects_unavailable_scenario_transform"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/zonal_pole_inclination.rs",
+          "test": "zonal_resolution_rejects_incompatible_scenario_transform"
+        }
+      ],
+      "acceptance_oracle": "Representing one physical state in J2000 and ECLIPJ2000 yields zonal accelerations related by the exact frame rotation within 1e-12 relative per component; existing J2000 J2/J3/J4 validation baselines remain unchanged.",
+      "current_evidence": [
+        "Zonal construction now requires the resolved scenario-to-body-fixed provider and no longer stores or constructs a pole-derived override.",
+        "J2000/ECLIPJ2000 scenario diagnostics and two-epoch J2/J3/J4 provider oracles pass at 1e-12 relative per component; unavailable and incompatible transforms fail before integration.",
+        "cargo test -p native-core --test zonal_pole_inclination: 6 passed; cargo test -p native-core --lib zonal: 6 passed; sampled rotation rejection tests: 2 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H009",
+      "package": "D07",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/attitude/torques/aero.rs",
+          "test": "drag_force_and_aero_torque_consume_identical_relative_flow"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/atmosphere_relative_flow.rs",
+          "test": "relative_flow_subtracts_atmosphere_body_velocity"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/atmosphere_relative_flow.rs",
+          "test": "co_moving_atmosphere_body_yields_exactly_zero_flow_and_drag"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/atmosphere_relative_flow.rs",
+          "test": "atmospheric_relative_flow_is_transform_equivalent_between_j2000_and_eclipj2000"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/drag.rs",
+          "test": "drag_acceleration_is_transform_equivalent_between_j2000_and_eclipj2000"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/providers/resolution.rs",
+          "test": "resolve_environment_expresses_drag_spin_in_scenario_inertial_axes"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/providers/resolution.rs",
+          "test": "nbody_resolution_preserves_authoritative_sample_velocities"
+        }
+      ],
+      "acceptance_oracle": "For every environment source, including N-body, computed flow uses authoritative aligned position and velocity samples; N-body resolution must preserve states_at velocities exactly rather than reconstructing them from position slopes.",
+      "current_evidence": [
+        "AtmosphericRelativeFlowEvaluator is the single relative-flow, body-state, rotation, and density-sampling home used by drag and aerodynamic torque.",
+        "EphemerisProvider preserves authoritative body velocity samples; the moving-body oracle proves (v_sc-v_body)-omega cross (r_sc-r_body), and the co-moving fixture produces exact zero flow and force.",
+        "Catalog pole-derived spin is declared J2000-equatorial and transformed once into scenario axes; J2000/ECLIPJ2000 flow and drag covariance regressions pass.",
+        "The force/torque parity regression uses body velocity [1, 2, -1] km/s and passes within 1e-12 relative per component.",
+        "NBodyEphemerisData retains authoritative velocity rows aligned with all_positions_flat; the resolver constructs shared offset-aware state providers rather than position-only slope providers.",
+        "nbody_resolution_preserves_authoritative_sample_velocities proves the interpolated authoritative [2,3,4] km/s result differs from the [10,0,0] position slope; builder, provider, resolver, and ISL/relay focused gates pass."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H010",
+      "package": "D07",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/tests/atmosphere_failure_policy.rs",
+          "test": "atmosphere_failure_is_error_when_fallback_is_forbidden"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/atmosphere_failure_policy.rs",
+          "test": "allowed_atmosphere_fallback_reports_density_source_provenance"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/atmosphere_failure_policy.rs",
+          "test": "legitimate_near_vacuum_sample_is_distinct_from_failure"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/diagnostics.rs",
+          "test": "diagnostics_preserve_unique_term_order_provenance_and_endpoints"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/attitude/torques/diagnostics.rs",
+          "test": "torque_diagnostics_preserve_unique_term_order_provenance_and_endpoints"
+        }
+      ],
+      "acceptance_oracle": "A failing primary atmosphere returns a typed error when fallback is forbidden; when explicitly allowed, DensitySample identifies the fallback source and propagates through force/torque diagnostics; a valid zero or near-zero density remains a successful primary sample, never an error sentinel.",
+      "current_evidence": [
+        "DensitySample validates finite nonnegative density and carries Primary or Fallback provenance; zero and 1e-300 remain successful primary samples.",
+        "FallbackAtmosphere enforces application-selected Forbidden or UseExponential policy and reports requested source, selected fallback source, and failure reason.",
+        "Drag, aerodynamic torque, composed translational RHS, and rigid-body RHS propagate environment failures; acceleration and torque diagnostics preserve aligned density provenance.",
+        "Focused fallback/flow tests passed 5/5, aero and drag groups passed 9/9 and 12/12, diagnostic provenance and RHS propagation regressions passed, and native-core/native-python compile gates passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H011",
+      "package": "A03",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/computation.rs",
+          "test": "detects_window_narrower_than_sample_step"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "coverage_grid_detects_window_narrower_than_sample_step"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/comms/relay.rs",
+          "test": "relay_detects_composed_window_narrower_than_sample_step"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/switching.rs",
+          "test": "evaluator_failure_is_never_replaced_with_a_sentinel"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/computation.rs",
+          "test": "tca_provider_failure_is_not_replaced_with_a_zero_state"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "coverage_grid_propagates_asset_provider_failure"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/switching.rs",
+          "test": "narrow_window_minimum_iteration_exhaustion_is_an_error"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/analysis/access/computation.rs",
+          "test": "tca_iteration_exhaustion_is_an_error"
+        }
+      ],
+      "acceptance_oracle": "Access, access-grid, and relay callers all delegate one fallible finder and recover analytically equivalent windows that open and close between coarse samples; provider failure and solver nonconvergence are errors, so no fabricated state, edge, or TCA appears.",
+      "current_evidence": [
+        "native/core/src/analysis/access/switching.rs owns the only production switching scan; access computation, coverage grid, and relay each delegate it while retaining caller-specific indexed evaluation.",
+        "Caller regressions recover 10-second windows between coarse samples; provider failure, NaN evaluation, crossing/minimum exhaustion, and TCA exhaustion propagate as errors.",
+        "Focused gates passed: access 126/126, relay 12/12, rootfinding 5/5, contact compatibility 1/1, and native-core compile check."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H012",
+      "package": "A02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/analysis_budgets.rs",
+          "test": "coverage_grid_accepts_exact_limits_and_rejects_limit_plus_one_before_allocation"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/analysis_budgets.rs",
+          "test": "coverage_total_work_checked_arithmetic_rejects_overflow"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/analysis/test_coverage.py",
+          "test": "test_unbounded_coverage_dimensions_fail_before_native_work"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/footprint.rs",
+          "test": "footprint_series_rejects_aggregate_vertices_before_geometry"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/batch.rs",
+          "test": "batch_rejects_aggregate_footprint_vertices_before_item_work"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/modules/analysis/coverage.rs",
+          "test": "batch_binding_rejects_unbounded_boundary_before_numpy_payload_copy"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/modules/analysis/coverage.rs",
+          "test": "batch_binding_rejects_exact_cardinality_exploit_before_numpy_payload_copy / batch_binding_rejects_aggregate_samples_before_payload_scan_or_copy"
+        }
+      ],
+      "acceptance_oracle": "Exact-cardinality finite strictly-monotonic CoverageSampleSeries and optional arrays are validated, and aggregate raw input sizes are charged, before any Python/NumPy payload copy; min-length truncation is impossible.",
+      "current_evidence": [
+        "SampleGrid, CoverageGridDimensions, and AnalysisBudget validate all allocation/work-shaping counts with checked arithmetic before materialization or provider/SPICE execution; the exact limit, limit+1, zero, NaN, total-work ceiling, and multiplication-overflow regressions pass 7/7.",
+        "Exact per-item cardinality and aggregate raw sample counts are now derived from borrowed array shapes before any payload scan or copy; the repeated-wave min-length mismatch bypass is closed.",
+        "Validated SensorSpec and ValidatedAccessConfig are enforced at core, config, native-binding, and Python construction/service boundaries; invalid FOV geometry, non-finite/zero tolerances, and zero or over-limit iterations fail before analysis work.",
+        "Footprint vertex work is checked at the direct core, batch, and native-binding boundaries before geometry work, payload scans, or NumPy copying.",
+        "Budget contracts 7/7, direct/batch aggregate-work regressions, native binding pre-copy 4/4, Python coverage 19/19, and native-core/config/native-python checks pass."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H013",
+      "package": "A04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "provider_failure_is_error_not_empty_coverage"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "successful_no_visibility_is_the_only_empty_coverage_result"
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/src/operations/analysis.rs",
+          "test": "coverage_runtime_failure_is_not_serialized_as_zero_coverage / coverage_completed_no_visibility_serializes_zero_coverage"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/analysis/test_coverage.py",
+          "test": "test_provider_failure_and_zero_coverage_are_distinct"
+        }
+      ],
+      "acceptance_oracle": "Missing kernels, frame transforms, or provider states produce typed errors across core/config/Python; a completed evaluation with valid infrastructure and no visible cells succeeds with an empty result. The two outcomes cannot serialize identically.",
+      "current_evidence": [
+        "AccessConstraint::g is fallible across every implementation and adapter; provider/frame/attitude failures propagate instead of becoming numeric sentinels or empty results.",
+        "The legacy error-to-empty and backing-error-to-infinity branches plus scan::empty_result are deleted; completed no-visibility remains a successful zero result.",
+        "Core focused 171/171, config analysis 24/24, Python coverage 14/14, compile, formatting, deletion, and diff gates pass."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H014",
+      "package": "A05",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "access_grid_culling_matches_no_cull_oracle_for_required_geometries"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "access_grid_disables_culling_when_boresight_intercept_is_unprovable"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/scan.rs",
+          "test": "conservative_cap_centers_on_off_nadir_boresight_intercept / conservative_cap_falls_back_when_boresight_misses_body / conservative_cap_encloses_sampled_cone_intercepts_across_altitudes_and_tilts"
+        }
+      ],
+      "acceptance_oracle": "For off-nadir circular/rectangular FOVs, polar cells, and antimeridian-wrapped longitudes, culled and exhaustive evaluation return identical visible-cell/window sets; when a conservative bound cannot be proven, the candidate set equals the no-cull set.",
+      "current_evidence": [
+        "ConservativeSurfaceCap uses the actual boresight intercept, a rectangular corner-enclosing cone, wrapped longitude ranges, polar/full-grid handling, and no-cull fallback when proof is unavailable.",
+        "The canonical access-grid culled-vs-exhaustive oracle covers off-nadir circular/rectangular, polar, antimeridian, horizon-edge, and fallback cases; the deleted duplicate footprint-grid engine cannot diverge.",
+        "Access 129/129, coverage 117/117, FOV baseline 4/4, native-core check, rustfmt, and diff-check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H015",
+      "package": "A06",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_partial",
+          "path": "native/core/src/analysis/coverage/footprint.rs",
+          "test": "rectangular_off_nadir_shifts_center",
+          "gap": "Checks standalone footprint displacement, not batch/grid transform direction parity."
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/coverage_sensor_geometry.rs",
+          "test": "off_nadir_batch_grid_and_point_footprint_visibility_match"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/sensor.rs",
+          "test": "sensor_to_lvlh_and_lvlh_to_sensor_round_trip"
+        }
+      ],
+      "acceptance_oracle": "For a non-symmetric off-nadir fixture, point footprint, batch footprint, and coverage-grid visibility agree exactly on boresight/intercepts; SensorToLvlh followed by LvlhToSensor returns each test vector within 1e-12 and the wrong-direction transpose fixture fails.",
+      "current_evidence": [
+        "Point and batch paths share one exact FOV evaluator and direction-named transforms; the non-symmetric off-nadir integration oracle places a one-cell canonical coverage grid exactly on their shared intercept and catches a transpose regression.",
+        "Coverage 126/126, access 136/136, frames 129/129, and the off-nadir integration regression 1/1 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H016",
+      "package": "A06",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/sample_series.rs",
+          "test": "coverage_sample_series_rejects_every_required_cardinality_mismatch"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/footprint.rs",
+          "test": "footprint_series_optional_columns_are_all_or_none_and_row_aligned"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/types/analysis/coverage_result.rs",
+          "test": "python_footprint_series_serialization_rejects_ragged_optional_columns"
+        }
+      ],
+      "acceptance_oracle": "A fallible request rejects any time/state/attitude/FOV cardinality mismatch before indexing; every emitted row appends exactly one value to each enabled optional column, so each optional vector is absent or has length exactly equal to footprints/times in native and Python serialization.",
+      "current_evidence": [
+        "CoverageSampleSeries and FootprintSeriesRequest make mismatched required or optional columns unrepresentable past their fallible boundary; row construction appends all enabled optional values together.",
+        "Native binding pre-copy 4/4, ragged serialization 1/1, and rebuilt Python coverage 19/19 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H017",
+      "package": "D05",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/spice_batch_transform.rs",
+          "test": "heliocentric_batch_applies_epoch_specific_rotating_frame_transform"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/spice_batch_transform.rs",
+          "test": "constant_inertial_batch_transform_remains_bit_identical"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/tests/spice_batch_transform.rs",
+          "test": "heliocentric_batch_rejects_every_cardinality_mismatch"
+        }
+      ],
+      "acceptance_oracle": "A mock frame rotating between sample epochs yields each output state equal to that epoch's hand-applied 6x6 transform within 1e-12; reusing the first transform fails the fixture, while a typed constant inertial transform preserves prior output bit-for-bit.",
+      "current_evidence": [
+        "The focused suite passed 3/3: every epoch received its own hand-checked rotating 6x6 transform within 1e-12, the first-transform-reuse fixture diverges, the constant inertial case remains bit-identical, and all input/backend cardinality mismatches fail closed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H018",
+      "package": "S02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/mission/test_simulation_preflight.py",
+          "test": "test_num_points_limit_is_exported_from_native_core"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/mission/test_simulation_preflight.py",
+          "test": "test_excessive_num_points_fails_before_grid_allocation"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/mission/test_simulation_preflight.py",
+          "test": "test_non_integer_num_points_fails_before_grid_allocation"
+        }
+      ],
+      "acceptance_oracle": "The Python limit equals the native 250000-point limit; bool, non-integer, and limit+1 input raises before numpy.linspace is called, proven by a fail-if-called monkeypatch.",
+      "current_evidence": [
+        "python/src/leibniz/api/mission/simulation.py validates before allocation.",
+        "Reported selected Python mission gate: 44/44 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H019",
+      "package": "S02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/mission/test_simulation_preflight.py",
+          "test": "test_every_spacecraft_map_rejects_unknown_ids"
+        }
+      ],
+      "acceptance_oracle": "The parameterized dynamics, maneuver_plans, and components maps each reject a ghost ID against the same spacecraft set before native object construction, naming the offending argument and ID.",
+      "current_evidence": [
+        "python/src/leibniz/api/mission/simulation.py validates all spacecraft-indexed maps through one helper.",
+        "Reported selected Python mission gate: 44/44 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H020",
+      "package": "S02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "python/tests/api/mission/test_spacecraft.py",
+          "test": "test_spacecraft_rejects_explicit_propulsion_with_attitude_rcs"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/bindings/src/types/mission/spacecraft.rs",
+          "test": "py_spacecraft_spec_rejects_explicit_propulsion_with_attitude_rcs"
+        }
+      ],
+      "acceptance_oracle": "Supplying both explicit propulsion and attitude RCS fails at both Python and native binding boundaries with an ambiguity error; neither actuator suite silently replaces the other.",
+      "current_evidence": [
+        "python/src/leibniz/api/mission/spacecraft.py and native/bindings/src/types/mission/spacecraft.rs both reject the ambiguity.",
+        "Reported selected Python mission gate: 44/44 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H021",
+      "package": "D01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/environment/bodies/mod.rs",
+          "test": "custom_body_rejects_non_finite_physics / custom_body_rejects_negative_radius"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/core/src/environment/bodies/mod.rs",
+          "test": "registry_rejects_catalog_replacement_by_default / registry_replaces_catalog_body_only_when_explicit / registry_rejects_naif_collision_owned_by_another_key"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/config/src/dto/environment.rs",
+          "test": "custom_body_registration_policy_defaults_to_reject_existing / custom_body_registration_policy_parses_explicit_replacement"
+        },
+        {
+          "state": "existing_issue_specific",
+          "path": "native/bindings/src/types/runtime/context.rs",
+          "test": "add_body_rejects_catalog_collision_by_default / add_body_allows_catalog_collision_only_when_explicit / add_body_rejects_non_finite_physics"
+        },
+        {
+          "state": "implemented",
+          "path": "native/cli/src/runtime.rs + python/tests/api/test_context.py",
+          "test": "custom_body_registration_matches_shared_cli_python_cases / test_custom_body_registration_matches_shared_cli_cases"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/bodies/mod.rs",
+          "test": "prospective_registration_rejects_unknown_ephemeris_center_atomically_under_both_policies / prospective_registration_rejects_self_center_atomically_under_both_policies / prospective_registration_rejects_chained_non_spice_center_atomically_under_both_policies / prospective_registration_rejects_self_centered_tle_replacement_atomically / prospective_registration_rejects_cycles_atomically_under_both_policies / prospective_registration_rejects_non_spice_anchor_replacement_atomically"
+        }
+      ],
+      "acceptance_oracle": "Custom-body insertion validates the complete prospective registry dependency graph before mutation; unknown, self-referential, and cyclic non-SPICE ephemeris centers fail atomically under both insertion policies.",
+      "current_evidence": [
+        "native/core/src/environment/bodies/mod.rs contains validated CustomBody and explicit RegistrationPolicy.",
+        "validation/cases/custom_body_registration.json drives identical CLI and public Python outcomes for default collision rejection, explicit same-key replacement, cross-key NAIF collision rejection, and invalid physical values.",
+        "Shared parity gates passed: CLI 1/1 and Python 4/4.",
+        "BodyRegistry::insert_validated now checks the complete prospective registry before mutation; all non-SPICE sources require one existing direct SPICE anchor and no self, cycle, or chain is representable.",
+        "Six regressions cover unknown/self/chained centers under both policies, new-key and replacement cycles, Earth self-centered TLE replacement, existing-dependent anchor replacement, and sorted full-registry atomicity.",
+        "Focused prospective registration 6/6, environment::bodies 57/57, native-core check, rustfmt, and diff-check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H022",
+      "package": "A02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/footprint.rs",
+          "test": "footprint_config_rejects_unbounded_boundary_counts / footprint_series_rejects_aggregate_vertices_before_geometry"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/batch.rs",
+          "test": "batch_rejects_aggregate_footprint_vertices_before_item_work"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/modules/analysis/coverage.rs",
+          "test": "batch_binding_rejects_unbounded_boundary_before_numpy_payload_copy"
+        }
+      ],
+      "acceptance_oracle": "Boundary points and aggregate footprint vertices are checked against finite ceilings with checked arithmetic before geometry, allocation, or NumPy payload parsing/copying.",
+      "current_evidence": [
+        "FootprintConfig storage is private and all constructors enforce MAX_FOOTPRINT_BOUNDARY_POINTS.",
+        "Direct, core-batch, and native-binding paths enforce MAX_FOOTPRINT_VERTICES before work; focused gates passed footprint 22/22, batch 9/9, and both binding pre-copy regressions."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H023",
+      "package": "A04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/constraint.rs",
+          "test": "composite_and_rejects_nan_child_before_composition"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/grid.rs",
+          "test": "coverage_grid_rejects_nan_constraint_after_valid_built_in_siblings"
+        }
+      ],
+      "acceptance_oracle": "Provider states and each child constraint value must be finite before composition; NaN or infinity is an indexed error and cannot be masked by max/min, while conservative outer culling remains separate.",
+      "current_evidence": [
+        "Direct, composite, switching, grid, relay, and contacts paths use checked_constraint_value; built-in unconstrained sentinels are finite +/-f64::MAX.",
+        "Focused gates passed access 136/136, relay 12/12, config analysis 24/24, config relay 9/9, and contacts 6/6."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H024",
+      "package": "P01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
+          "test": "planning_context_rejects_nbody_model_without_nbody_runtime / nbody_model_construction_error_is_propagated / correction_solver_error_is_propagated_instead_of_using_seed / two_body_coast_remains_explicit_kepler_propagation"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/nbody.rs",
+          "test": "final_translational_state_rejects_malformed_result_buffer / periapsis_propagation_propagates_integrator_rhs_failure / periapsis_propagation_rejects_outbound_state_without_substitution"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "orbit_insertion_capture_recenters_sun_nbody_context_on_mars / orbit_insertion_capture_recenters_two_body_environment_on_mars"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/types.rs + native/core/src/dynamics/dynamics/nbody_builder.rs",
+          "test": "prepared_planning_context_binds_erased_environment_model_and_center_identity / centered_on_rejects_unprepared_target_body"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/nbody_builder.rs + native/core/src/mission/objectives/planner.rs",
+          "test": "centered_on_reprojects_sun_ephemeris_to_mars_with_provenance / target_centered_two_body_model_rejects_incomplete_target_coverage"
+        }
+      ],
+      "acceptance_oracle": "When N-body dynamics are selected, model construction, integration, malformed output, periapsis search, and correction failures propagate as typed errors; no successful plan contains a coast or capture burn computed by an implicit Kepler fallback. Explicit two-body mode remains unchanged.",
+      "current_evidence": [
+        "PreparedPlanningDynamics privately binds model identity, central-body mu, resolved environment, ephemeris time origin, and reference frame; target-body recentering atomically rebuilds the complete planning context.",
+        "Focused transfer 20/20, mission objectives 57/57, builders 11/11, providers 36/36, recipes 7/7, and full native-core library gates passed.",
+        "Sun-scenario/Mars-target regressions prove N-body and two-body capture paths retain one coherent center identity, frame, mu, ephemeris origin, and model without fallback."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H025",
+      "package": "D04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/frames/vectors.rs",
+          "test": "frame_vector_shape_requires_explicit_exact_trajectory_times / frame_vector_shape_rejects_every_partial_reference_combination / frame_vector_shape_rejects_every_reference_cardinality_mismatch"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/modules/environment/vectors.rs",
+          "test": "lvlh_binding_preflight_rejects_partial_reference_options / lvlh_binding_preflight_rejects_cardinality_before_payload_copy / lvlh_binding_propagates_value_and_geometry_errors"
+        }
+      ],
+      "acceptance_oracle": "The public LVLH vector surface accepts one exact-cardinality finite monotonic aggregate; trajectory times are explicit, reference position/velocity/time inputs are all-or-none and aligned, interpolation is fallible/in-range, and malformed inputs return errors before indexing or copying rather than fabricating zero frames or panicking.",
+      "current_evidence": [
+        "One validated FrameVectorSamples aggregate with a validated optional reference series replaces all independent raw arrays and synthesized/fallback time behavior.",
+        "Core 9/9, environment frames 138/138, frame integrations 5/5 and 4/4, binding 4/4, native-python 172/172, checks, rustfmt, deletion scans, and diff-check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H026",
+      "package": "S01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/bodies/mod.rs",
+          "test": "body_state_batch_shape_enforces_each_axis_product_and_overflow_without_allocation"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/types/runtime/context.rs",
+          "test": "body_state_batch_rejects_aggregate_product_before_backend_work"
+        }
+      ],
+      "acceptance_oracle": "Body and epoch axes, their checked product, and the six-scalar expansion are validated against finite ceilings before allocation/provider work; non-finite epochs and duplicate canonical bodies fail, while exact limits remain accepted.",
+      "current_evidence": [
+        "BodyStateBatchShape is shared by core registry and Python Context batch boundaries with a 250,000-state aggregate ceiling.",
+        "Exact-limit/overflow and Python provider-no-call regressions passed 1/1 each; owned-file rustfmt and diff-check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H027",
+      "package": "A08",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/computation.rs",
+          "test": "mixed_origins_are_transformed_into_the_observer_frame / incompatible_opaque_origin_is_rejected_before_state_evaluation"
+        }
+      ],
+      "acceptance_oracle": "Every access state provider declares an exact frame origin and axes; pairwise evaluation transforms both endpoints into one declared observer frame or returns a typed incompatibility before provider sampling, so finite vectors from different origins can never be subtracted directly.",
+      "current_evidence": [
+        "StateProvider returns exact Frame authority and AlignedStateProvider uses the single FrameTransformService path; native-core access 140/140, config analysis/comms 78/78, and Python access 5/5 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H028",
+      "package": "A08",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/computation.rs",
+          "test": "target_validity_is_enforced_before_either_provider_is_evaluated"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/analysis/test_inter_satellite_access.py",
+          "test": "test_target_trajectory_must_cover_the_complete_requested_span"
+        }
+      ],
+      "acceptance_oracle": "The complete requested interval must lie inside every provider validity interval before any sample is requested; trajectory interpolation never clamps outside coverage and cannot fabricate endpoint-constant access windows.",
+      "current_evidence": [
+        "Shared provider-span preflight is wired ahead of state evaluation; zero-call core and complete-span Python regressions passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H029",
+      "package": "A09",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/types.rs",
+          "test": "surface_point_and_ground_station_reject_every_nonfinite_or_out_of_domain_field"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/mission/test_ground_stations.py",
+          "test": "test_ground_station_constructor_matches_core_geometry_validation"
+        }
+      ],
+      "acceptance_oracle": "Surface points and ground stations are valid-by-construction across core, config, and Python: identity, latitude, longitude policy, altitude, body radius, and elevation mask are finite and in their physical domains before geometry or registry use; direct field construction is impossible.",
+      "current_evidence": [
+        "Core/config/binding station and provider gates plus the rebuilt Python parity suite passed; direct invalid construction and duplicate elevation-radius authority were removed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H030",
+      "package": "A09",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/constraint.rs",
+          "test": "constraint_constructors_reject_nonfinite_negative_or_degenerate_physical_domains"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/types/analysis/access.rs",
+          "test": "python_constraint_construction_propagates_native_domain_errors"
+        }
+      ],
+      "acceptance_oracle": "Range, line-of-sight, angular-separation, raw-FOV, and elevation constraints can only be constructed with finite, ordered, nonnegative, normalized, and nondegenerate parameters appropriate to each physical domain; all public surfaces share the same native constructors and typed errors.",
+      "current_evidence": [
+        "Focused core access/comms, config analysis/comms, native binding, and 95 rebuilt-extension Python tests passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H031",
+      "package": "A08",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/access/constraint.rs",
+          "test": "occlusion_rejects_an_opaque_source_origin_instead_of_assuming_ssb_or_earth"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/analysis/test_inter_satellite_access.py",
+          "test": "test_cr3bp_without_central_body_uses_observer_frame_not_earth_fallback"
+        }
+      ],
+      "acceptance_oracle": "Occlusion construction requires an explicit source frame with transform authority; no constructor or Python adapter supplies Earth or SSB when scenario central-body metadata is absent, and the occluder state is resolved in the declared observer frame.",
+      "current_evidence": [
+        "Core and Python callers derive occlusion authority from the observer trajectory; opaque-origin, CR3BP Moon-occlusion, and crosslink regressions passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H032",
+      "package": "S01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/bodies/mod.rs",
+          "test": "multi_body_states_rejects_malformed_parallel_storage"
+        }
+      ],
+      "acceptance_oracle": "MultiBodyStates has one fallible constructor that enforces bounded nonzero shape, exact checked scalar cardinality, finite strictly valid time/state storage, and unique canonical body identities; fields are private and every accessor is checked, so malformed public construction and slicing panics are impossible.",
+      "current_evidence": [
+        "Bindings use the validated aggregate getters; the malformed-storage regression passed and full core plus native-Python checks exercised the migrated surface."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H033",
+      "package": "D05",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/bodies/ephemeris_source.rs",
+          "test": "supplied_spice_time_conversion_failure_is_not_approximated"
+        }
+      ],
+      "acceptance_oracle": "TLE epoch conversion propagates every error from a supplied SPICE backend; the documented fixed UTC-to-ET approximation is used only when no backend is supplied, never as recovery from backend failure.",
+      "current_evidence": [
+        "A forced utc2et backend failure remains an error and cannot become an approximate successful epoch; focused regression passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H034",
+      "package": "D08",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/gravity.rs",
+          "test": "zonal_construction_rejects_invalid_physics_before_evaluation"
+        }
+      ],
+      "acceptance_oracle": "Every zonal-gravity model is valid-by-construction: mu and reference radius are finite and positive, the coefficient set is nonempty, and every coefficient is finite; all builders and public callers propagate construction errors before acceleration evaluation.",
+      "current_evidence": [
+        "ZonalFieldModel::new and ZonalHarmonics::new are fallible, all call sites were migrated, and the invalid-physics regression passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H035",
+      "package": "A10",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/analysis/coverage/service.rs",
+          "test": "all_public_coverage_entrypoints_delegate_to_one_kernel_and_metric_reducer"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/analysis/test_coverage.py",
+          "test": "test_legacy_and_primary_coverage_surfaces_are_exactly_equivalent_or_one_is_removed"
+        }
+      ],
+      "acceptance_oracle": "Exactly one authoritative coverage kernel owns visibility constraints, timing, transition refinement, pass construction, and metric reduction; every retained public entrypoint delegates to it and returns identical windows and metrics, while duplicated engines and reducers are deleted.",
+      "current_evidence": [
+        "The raw single/multi grid engines and duplicate state machine were deleted; analysis/access/grid.rs owns coverage and coverage/scan.rs owns one reducer.",
+        "Reported gates: access 142/142, coverage 105/105, access-grid 29/29, scan 9/9, grid values 2/2, footprint batch 7/7, native binding 5/5, Python 20/20, docs 5/5, integration 1/1, checks, maturin, and deletion scans."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H036",
+      "package": "P02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/burns.rs",
+          "test": "plane_change_rejects_radial_state_instead_of_inventing_normal / plane_change_rejects_zero_velocity_instead_of_emitting_maneuver"
+        }
+      ],
+      "acceptance_oracle": "Plane-change and related maneuver solvers construct one finite nondegenerate orbital basis and return a typed error for zero velocity, zero angular momentum, or radial states; no fixed normal is invented and no partial maneuver is emitted.",
+      "current_evidence": [
+        "The exact radial-state and zero-velocity no-maneuver regressions passed 2/2; transfer 34/34, objectives 88/88, recipes 10/10, and the native-core library check passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H037",
+      "package": "P02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
+          "test": "escape_rejects_parallel_incompatible_asymptote_instead_of_tangential_fallback / escape_rejects_zero_angular_momentum_before_periapsis_search / escape_requested_asymptote_matches_resulting_hyperbola"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/types.rs",
+          "test": "escape_energy_rejects_nonfinite_or_negative_c3 / escape_energy_rejects_nonfinite_or_negative_v_infinity"
+        }
+      ],
+      "acceptance_oracle": "Escape lowering rejects nonfinite or negative energy, invalid direction vectors, undefined orbital bases, and asymptote/periapsis incompatibility; only an explicitly absent direction chooses the documented tangential policy, and no error path substitutes +X, +Z, or tangential geometry.",
+      "current_evidence": [
+        "Production scans found no fixed-axis or error-triggered tangential fallback and the unused seed_escape path was removed; focused and full gates passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H038",
+      "package": "P02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
+          "test": "arrival_metadata_exactly_matches_authoritative_bplane_solution / capture_callers_propagate_arrival_geometry_failure_without_plan / composite_capture_preserves_authoritative_arrival_metadata"
+        }
+      ],
+      "acceptance_oracle": "Arrival metadata is all-or-error and comes from the same authoritative B-plane solution as the asymptotic velocity; direct, composite, and multi-burn capture paths propagate B-plane errors and preserve the exact direction, magnitude, and B-plane values without finite-position substitution.",
+      "current_evidence": [
+        "Optional/suppressed arrival metadata paths were deleted; transfer 31/31, objectives 72/72, recipes 7/7, full core 2511/2511, and config checks passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H039",
+      "package": "K09T",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/config/src/output/adcs.rs",
+          "test": "canonical_adcs_field_census_keeps_every_core_channel"
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/src/output/rpo.rs",
+          "test": "captured_response_with_port_channels_shapes_the_m10_output"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/mission/test_simulation.py",
+          "test": "test_cli_and_python_emit_identical_canonical_run_json"
+        }
+      ],
+      "acceptance_oracle": "One versioned canonical transport schema losslessly represents every ADCS and RPO telemetry field, transition quaternion, estimator update, and provenance field; CLI, SimulationRun.to_dict, and typed Python reuse that projection exactly, and retired compatibility adapters remain absent.",
+      "current_evidence": [
+        "Canonical schema-v3 preserves the complete frozen-base ADCS/RPO field census and provenance; config census passed 4/4, native bindings passed 173/173, and Python simulation passed 35/35."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H040",
+      "package": "K09T",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/context.rs",
+          "test": "unit_system_wire_tags_are_exhaustive_and_stable"
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/src/output/mod.rs + native/config/tests/simulate_run_contract.rs",
+          "test": "dimensional_and_nondimensional_trajectories_keep_explicit_units / cli_simulate_serializes_all_authoritative_state_samples_and_records"
+        }
+      ],
+      "acceptance_oracle": "Every canonical trajectory carries an explicit stable UnitSystem wire value through core, config/CLI, SimulationRun.to_dict, and typed Python; omission, implicit defaults, Rust Debug spellings, and surface-specific unit inference are impossible.",
+      "current_evidence": [
+        "Schema-v3 carries stable explicit units/layout/payload/component tags and one value-bearing state vector per sample; the legacy schema adapter is absent, stable-tag tests passed 3/3, and transport contracts passed 2/2."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H041",
+      "package": "K09S",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/kernel/scheduler.rs",
+          "test": "lane_terminated_stops_later_phases_and_still_finalizes_once"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/kernel/unit_of_work.rs",
+          "test": "sealed_lane_rejects_late_writes_atomically_including_refined_samples"
+        }
+      ],
+      "acceptance_oracle": "A terminal lane finalizes exactly once at its valid_until epoch under sequential and parallel scheduling; after sealing, every later timed or untimed write is rejected before mutation and cannot append a record whose provenance exceeds lane validity.",
+      "current_evidence": [
+        "Sequential/parallel and atomic late-write regressions passed; kernel group 74/74 and full native-core library 2511/2511 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H042",
+      "package": "P03",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/types.rs",
+          "test": "objective_domain_contract_rejects_invalid_raw_variants_before_planning / objective_constraints_reject_invalid_limits_and_windows"
+        },
+        {
+          "state": "implemented",
+          "path": "native/config/src/operations/planning.rs",
+          "test": "planning_lowering_uses_core_objective_and_constraint_invariants"
+        },
+        {
+          "state": "implemented",
+          "path": "python/tests/api/mission/test_planner.py",
+          "test": "test_native_objective_boundary_uses_core_domain_invariants"
+        }
+      ],
+      "acceptance_oracle": "One core-owned executable boundary rejects every invalid objective, nested value, and constraint before recipe selection; core, config, PyO3, and high-level Python cannot disagree or defer invalid state.",
+      "current_evidence": [
+        "Core objective tests passed 75/75, both adapter invariant tests passed, and the rebuilt high-level Python boundary regression passed 1/1."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H043",
+      "package": "P03",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/spacecraft.rs",
+          "test": "physical_request_epoch_has_one_ephemeris_relative_and_nondimensional_policy"
+        }
+      ],
+      "acceptance_oracle": "Planning and physical Cartesian propagation use one scenario-relative epoch authority: matching ephemeris time and relative zero resolve to the scenario epoch, while nonzero relative and nondimensional physical requests fail before execution.",
+      "current_evidence": [
+        "The shared epoch-policy regression and propagation-request suite 28/28 passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H044",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "constraint_failure_rejects_result_atomically_without_plan_or_report_divergence"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "accepted_plan_replay_matches_steps_report_and_final_state"
+        }
+      ],
+      "acceptance_oracle": "Timing, delta-v, and burn-count constraints participate in solving or reject the complete result atomically; no post-hoc command truncation or report/final-state split can remain executable.",
+      "current_evidence": [
+        "Constraint rejection and accepted-plan replay regressions passed within objectives 85/85; plan, steps, report, convergence, delta-v, and final state share canonical replay."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H045",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/coast.rs",
+          "test": "unmet_wait_event_is_unsatisfied_and_stops_sequence"
+        }
+      ],
+      "acceptance_oracle": "Event absence is an explicit unsatisfied outcome that stops sequencing; it cannot be converted to an unchanged state, empty plan, zero delta-v, or converged objective.",
+      "current_evidence": [
+        "The unmet-wait regression passed within objectives 85/85 and sequencing stops on explicit unsatisfied outcome."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H046",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "primer_refinement_failure_propagates_and_success_rebuilds_every_projection"
+        }
+      ],
+      "acceptance_oracle": "Requested primer refinement is fallible; accepted refinement atomically rebuilds plan, steps, diagnostics, report, and final state, while every model, propagation, analysis, or optimization failure is returned with provenance.",
+      "current_evidence": [
+        "Fallible atomic primer-refinement and invalid-primer-maximum regressions passed; primer 11/11 and objectives 85/85."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H047",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/element.rs",
+          "test": "element_optimizer_requires_success_finite_cardinality_residual_and_replay"
+        }
+      ],
+      "acceptance_oracle": "Element planning succeeds only after successful numerical termination, finite complete decisions, residual tolerance, and canonical replay; dynamics or replay failures never become penalty-only success or an initial-state final result.",
+      "current_evidence": [
+        "The element termination/cardinality/residual/replay regression passed within objectives 85/85."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H048",
+      "package": "P05",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "target_orbit_preserves_or_explicitly_rejects_every_singular_element_intent"
+        }
+      ],
+      "acceptance_oracle": "Every requested orbital-element target is represented in the solved variable set or rejected with a named singularity; ElementRepr is enforced or removed, and an all-dropped target cannot produce zero-burn success.",
+      "current_evidence": [
+        "Target preservation regression, 77/77 mission objectives, 11/11 config planning, native objective-boundary regression, checks, formatting, and deletion scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H049",
+      "package": "P05",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "apsis_and_plane_recipes_encode_required_burn_locations"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/maneuvers/event_conditions.rs",
+          "test": "arbitrary_plane_crossing_uses_validated_plane_normal"
+        },
+        {
+          "state": "implemented",
+          "path": "native/bindings/src/types/dynamics/burn.rs",
+          "test": "plane_crossing_trigger_validates_and_preserves_normal"
+        }
+      ],
+      "acceptance_oracle": "Apsis and node semantics are executable preconditions, not labels: recipes coast to the required event or solve current geometry, and canonical replay verifies the requested elements or plane.",
+      "current_evidence": [
+        "Burn-location recipe regression, 7/7 recipes, both core plane-event regressions, native binding parity, config lowering, and high-level Python wrapper coverage passed or are documented for the shared editable-extension gate."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H050",
+      "package": "T01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/lambert/porkchop.rs",
+          "test": "departure_grid_uses_canonical_propagation_for_eccentric_orbit"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/scan.rs",
+          "test": "prepared_body_ephemeris_rejects_incomplete_coverage"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/request.rs",
+          "test": "planning_request_rejects_out_of_coverage_exact_transfer_ephemeris"
+        }
+      ],
+      "acceptance_oracle": "Canonical propagation supplies every departure state and exact body queries supply every arrival state; rigid rotation, constant-radius approximations, fixed axes, index interpolation, clamping, and endpoint extrapolation are absent.",
+      "current_evidence": [
+        "Porkchop 9/9, scan 4/4, planning request 16/16, body-recipe source guard 1/1, core/config/native-Python checks, formatting, diff, and legacy scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H051",
+      "package": "T01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/lambert/porkchop.rs",
+          "test": "all_infeasible_porkchop_has_no_best_cell"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/scan.rs",
+          "test": "scan_rejects_all_infeasible_grid_without_selecting_cell_zero"
+        }
+      ],
+      "acceptance_oracle": "Best-cell selection represents absence explicitly; no infinite/non-finite metric or default index reaches a mission recipe, and absent C3 is not displayed or consumed as zero.",
+      "current_evidence": [
+        "BestCell is optional and finite by construction, all-infeasible scan errors, recipes consume nonoptional selected C3, and default-cell/zero-C3 deletion scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H052",
+      "package": "T02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
+          "test": "selected_departure_arrival_epochs_and_target_state_survive_planning_exactly"
+        }
+      ],
+      "acceptance_oracle": "The selected scan departure epoch, arrival epoch, time of flight, and exact target state are carried into the executable step; planning cannot recompute a different Hohmann time or endpoint.",
+      "current_evidence": [
+        "The exact selected-epoch/state regression passed within objectives 88/88 and recipes 9/9; no Hohmann recomputation or legacy scan-field path remains."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H053",
+      "package": "T02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/lambert.rs",
+          "test": "lambert_plan_replay_includes_arrival_match_and_exactly_reproduces_final_state"
+        }
+      ],
+      "acceptance_oracle": "Replaying every emitted Lambert command, including arrival matching, exactly reproduces StepResult.final_state and a requested rendezvous ends at the target velocity.",
+      "current_evidence": [
+        "Exact independent Lambert replay passed; endpoint impulses now append post-burn truth, with propagation service 4/4 and primer 11/11 green."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H054",
+      "package": "T02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
+          "test": "encounter_target_governs_flyby_periapsis_capture_body_epoch_and_handoff_state"
+        }
+      ],
+      "acceptance_oracle": "One encounter target owns body, epoch, periapsis/B-plane, asymptote, and handoff state; flyby, insertion, and capture all consume it and cannot target the body centre or bypass hyperbolic encounter semantics.",
+      "current_evidence": [
+        "The encounter-target regression passed; bodyful Capture is enforced across core/config/PyO3/Python and legacy target/bypass scans are clean."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H055",
+      "package": "D09",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/kepler/mod.rs",
+          "test": "mean_elements_reject_non_finite_and_inconsistent_conics / mean_elements_reject_parabolic_singularity / cartesian_parabolic_state_is_rejected_before_anomaly_conversion"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/kepler/mod.rs",
+          "test": "anomaly_nonconvergence_is_an_error_not_a_substituted_root / extreme_hyperbolic_mean_anomaly_meets_scaled_residual"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/bodies/ephemeris_source.rs",
+          "test": "keplerian_source_rejects_non_finite_epoch_and_query_time / keplerian_source_propagates_anomaly_and_output_failures"
+        }
+      ],
+      "acceptance_oracle": "Keplerian elements are valid-by-construction for their conic regime; anomaly/root conversion is fallible with a checked residual, and no input anomaly, zero, or finite-looking state substitutes for failure in ephemeris, registry, binding, or planning paths.",
+      "current_evidence": [
+        "Full core passed 2553/2553; Kepler 17/17, element ephemeris 8/8, transfer objectives 31/31, attitude reference 6/6, native-Python invariant 1/1, CLI registration regressions, checks, formatting, and fallback scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H056",
+      "package": "P06",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/maneuvers/guidance.rs",
+          "test": "fixed_guidance_rejects_zero_or_nonfinite_direction_at_construction"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/thrust.rs",
+          "test": "acceleration_propagates_propulsion_force_evaluation_failure"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/thrust.rs",
+          "test": "combined_force_and_mass_evaluation_samples_guidance_once"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/service.rs",
+          "test": "translational_mass_integration_propagates_mass_flow_failure_without_output"
+        }
+      ],
+      "acceptance_oracle": "Guidance construction and evaluation are fallible; zero or non-finite direction, non-finite or out-of-range throttle, and propulsion force/mass-flow failures return typed errors without clamping or successful zero thrust.",
+      "current_evidence": [
+        "Core and native-Python checks plus guidance, thrust, finite-burn, maneuver-validation, propulsion, Mass7 integration, PyO3, ADCS/RPO compatibility, documentation, formatting, diff, and bypass-scan gates passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H057",
+      "package": "O01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/qp.rs",
+          "test": "singular_or_infeasible_qp_is_failure_not_zero_success"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/qp.rs",
+          "test": "malformed_or_nonfinite_qp_input_is_rejected_before_matrix_indexing"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/sqp.rs",
+          "test": "sqp_stops_when_qp_subproblem_fails"
+        }
+      ],
+      "acceptance_oracle": "QP dimensions and finite domains are validated, every KKT/multiplier solve and active-set termination is fallible and residual-checked, and SQP never consumes a failed or fabricated zero subproblem step.",
+      "current_evidence": [
+        "QP 5/5, SQP 4/4, full optimization 32/32, and element integration 2/2 passed; native-core library and all-test checks passed before a later unrelated concurrent T02 test edit."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H058",
+      "package": "D10",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/frames/math.rs",
+          "test": "frame_transforms_require_explicit_aligned_trajectory_epochs"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/frames/vectors.rs",
+          "test": "frame_vector_samples_reject_nonmonotonic_time_axes / reference_interpolation_is_fallible_and_closed_interval_only / lvlh_basis_nominal_relative_interpolation_matches_absolute_oracle"
+        }
+      ],
+      "acceptance_oracle": "Every frame series has explicit finite strictly increasing epochs and exact cardinality; interpolation is fallible and in-range, and missing references, times, or derivative geometry cannot become index-resampled positions, zero references, synthetic epochs, or zero rates.",
+      "current_evidence": [
+        "Exact epoch/cardinality/closed-interval/derivative authority is shared across frame engines, ground track, vectors, and acceleration reframing.",
+        "Reported gates: core 2562/2562, frames 142/142, groundtrack 5/5, terminator 4/4, native vectors 4/4, docs 5/5, checks, formatting, and scans."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H059",
+      "package": "D11",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/rotation.rs",
+          "test": "sampled_rotation_uses_continuous_so3_interpolation_without_axis_substitution"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/rotation.rs",
+          "test": "sampled_rotation_rejects_out_of_coverage_queries"
+        }
+      ],
+      "acceptance_oracle": "Validated sampled rotations interpolate on SO(3) inside their closed time interval and return typed failures for invalid or out-of-coverage queries; component-wise matrix interpolation, endpoint clamping, and fixed-axis Gram-Schmidt recovery are absent.",
+      "current_evidence": [
+        "Quaternion-backed samples use shortest-arc slerp and successful-only caching; errors propagate through gravity, drag, aero torque, coverage, and terminator callers.",
+        "Reported gates: rotation 8/8, gravity 5/5, drag 14/14, aero torque 10/10, coverage 105/105, zonal integration 6/6, docs 5/5, formatting and static scans."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H060",
+      "package": "P07",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/maneuvers/event_search.rs",
+          "test": "event_hit_without_complete_finite_metadata_is_error"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/event_dispatch.rs",
+          "test": "event_refinement_failure_never_uses_bracket_endpoint"
+        }
+      ],
+      "acceptance_oracle": "An event hit is representable only with a finite refined epoch and exact-dimension finite state. Missing metadata or failed bracketing/refinement is a typed error and cannot become NaN, an empty/final state, target time, or bracket endpoint.",
+      "current_evidence": [
+        "Both exact regressions plus event search 3/3, conditions 9/9, dispatch 9/9, RPO 2/2, service 4/4, n-body 5/5, docs 5/5, core/config/native checks, formatting, diff, and fallback scans passed before the later D15 trait migration."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H061",
+      "package": "D12",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/atmosphere/nrlmsis21/api.rs",
+          "test": "space_weather_series_is_validated_and_out_of_coverage_is_error"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/atmosphere/models.rs",
+          "test": "nrlmsis_config_cannot_bypass_weather_invariants"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/tests/callerless_production_helpers_remain_deleted.rs",
+          "test": "raw_nrlmsis_evaluator_is_not_publicly_addressable"
+        }
+      ],
+      "acceptance_oracle": "Space weather is valid by construction with aligned finite samples and a declared closed interval; public NRLMSIS configuration cannot bypass it, raw evaluator/state/table modules are not publicly addressable, and malformed or out-of-coverage input never becomes generic or endpoint-clamped weather.",
+      "current_evidence": [
+        "One private SpaceWeather value validates all samples and closed-interval queries; config/model fields and the private NRLMSIS implementation modules cannot bypass the public model facade.",
+        "The three weather regressions and raw-facade privacy regression passed, along with atmosphere 6/6, native-core library/all-test checks, production scans, formatting, and diff check."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H062",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/element.rs",
+          "test": "period_dependent_planning_rejects_hyperbolic_or_nonfinite_geometry"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/recipes/transfer.rs",
+          "test": "phasing_recipe_rejects_nonelliptic_and_nonpositive_periods"
+        }
+      ],
+      "acceptance_oracle": "Period-dependent planning uses one fallible finite positive elliptic-period contract. Hyperbolic/parabolic/non-finite geometry and a nonpositive derived phasing period fail before solver setup or recipe command emission; abs() and infinity sentinels are absent.",
+      "current_evidence": [
+        "Period-dependent element and phasing regressions passed within objectives 85/85 and recipes 9/9; one fallible elliptic-period contract gates both paths."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H063",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/catalog.rs",
+          "test": "factory_built_adapter_preserves_registered_model_identity"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "accepted_plan_replay_matches_steps_report_and_final_state"
+        }
+      ],
+      "acceptance_oracle": "Every typed dynamics adapter delegates the wrapped registered model identity through model_spec; factory-built models enter SharedPropagationContext and canonical plan replay without an unregistered-model rejection or alternate adapter path.",
+      "current_evidence": [
+        "TypedDynamicsAdapter delegates model_spec; factory identity and accepted canonical replay regressions passed with dynamics catalog 5/5 and objectives 85/85."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H064",
+      "package": "P04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "planning_replay_normalizes_nonzero_epoch_to_prepared_model_time"
+        }
+      ],
+      "acceptance_oracle": "Every planning solve, primer refinement, and canonical replay propagation enters one scenario time-axis normalizer. Absolute PlanningContext epochs are rebased exactly once, and nonzero-epoch time-varying dynamics observe the same relative model time as public propagation.",
+      "current_evidence": [
+        "One normalized planning propagation helper serves replay, element solve/extraction, and primer refinement; the nonzero-epoch N-body regression passed bit-identically."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H065",
+      "package": "D13",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/frames/engines/cr3bp_rotating.rs",
+          "test": "ephemeris_cr3bp_requires_registered_body_gms_and_never_assumes_equal_masses"
+        }
+      ],
+      "acceptance_oracle": "Ephemeris-backed CR3BP transforms derive one finite physical mass ratio from both registered body gravitational parameters and reject missing or invalid body physics before transformation; an equal-mass fallback is absent.",
+      "current_evidence": [
+        "The exact unequal 9:1 and missing/zero/non-finite/reversed/overflow failure oracle passed 1/1; frames 126/126, CR3BP 68/68, native-core check, formatting, diff, and no-fallback scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H066",
+      "package": "G01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/gravity/coefficient_service.rs",
+          "test": "coefficient_loader_rejects_malformed_missing_duplicate_out_of_order_or_nonfinite_data"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/gravity_spherical_harmonic.rs",
+          "test": "spherical_harmonic_build_propagates_coefficient_parse_failure_before_model_creation"
+        }
+      ],
+      "acceptance_oracle": "One private validated coefficient table strictly parses every data-like line with path/line provenance, contains finite unique valid n/m values and complete requested coverage, and is the only table cached or admitted to spherical-harmonic evaluation.",
+      "current_evidence": [
+        "Strict-ingestion, source-ceiling, and invalid-table-not-cached regressions passed; gravity 15/15 plus force/config/native/public-Python/environment checks are green."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H067",
+      "package": "G01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/gravity/coefficients.rs",
+          "test": "spherical_harmonic_truncation_rejects_unsupported_or_overflowing_dimensions_before_allocation"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/gravity_spherical_harmonic.rs",
+          "test": "spherical_harmonic_order_above_degree_is_error_not_clamped"
+        }
+      ],
+      "acceptance_oracle": "A shared SphericalHarmonicTruncation validates degree/order against source capability and an execution ceiling, uses checked allocation arithmetic, and is required across core/config/Python; invalid order or dimensions fail before allocation without clamping.",
+      "current_evidence": [
+        "Shared truncation validation, checked-allocation, order-above-degree, and degree/order 360 execution-ceiling regressions passed across all public layers."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H068",
+      "package": "D14",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/composition.rs",
+          "test": "composed_rhs_rejects_missing_layout_or_nonfinite_component_before_accumulation"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/mod.rs",
+          "test": "physical_zero_force_cases_remain_successful_but_component_failure_is_error"
+        }
+      ],
+      "acceptance_oracle": "Every configured perturbation returns one fallible finite PerturbationSample with acceleration, mass derivative, and provenance after required-layout validation; composition commits only the complete sample while explicit eclipse, vacuum, and zero-flow forces remain successful zeros.",
+      "current_evidence": [
+        "Perturbations 78/78, atmospheric flow 5/5, attitude torques 43/43, dynamics service 20/20, docs 3/3, core checks, formatting, and diff checks passed; full core reached 2609 green with only two unrelated O02 failures."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H069",
+      "package": "D15",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/diagnostics.rs",
+          "test": "collect_accel_diagnostics_rejects_ragged_unknown_duplicate_missing_or_nonfinite_terms"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/attitude/torques/diagnostics.rs",
+          "test": "requested_torque_diagnostics_failure_aborts_without_partial_zero_terms"
+        }
+      ],
+      "acceptance_oracle": "Acceleration and torque diagnostic providers and collectors are fallible and atomic, require exact finite time/state cardinality and exact unique declared/emitted term alignment, and abort the requested response with provenance on any failure.",
+      "current_evidence": [
+        "Exact regressions plus acceleration 3/3, torque 3/3, propagation diagnostics 4/4, perturbations 80/80, torque suite 44/44, dynamics service 20/20, propagation service 4/4, zonal 6/6, docs 5/5, checks, formatting, and diff passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H070",
+      "package": "O02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/de.rs",
+          "test": "h070_rejects_invalid_options_without_silently_rewriting_them"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/de.rs",
+          "test": "h070_rejects_invalid_bounds_and_nonfinite_objective_values"
+        }
+      ],
+      "acceptance_oracle": "DE validates finite ordered bounds, all option domains, dimension/allocation arithmetic, exact variant and explicit population intent before allocation; any non-finite objective aborts atomically and no invalid run exposes a candidate or sorted population.",
+      "current_evidence": [
+        "H070 issue regressions passed 3/3; complete optimization passed 36/36 with native-core checks, formatting, diff, and legacy clamp scans clean."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H071",
+      "package": "O02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/mbh.rs",
+          "test": "h071_mbh_does_not_promote_step_too_small_to_inner_success / h071_rejects_a_failed_later_hop_before_it_can_replace_the_incumbent"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/mbh.rs",
+          "test": "h071_rejects_invalid_input_and_initial_inner_results"
+        }
+      ],
+      "acceptance_oracle": "MBH validates its complete problem and option contract, accepts only converged exact-dimension finite inner results with exact constraint cardinality, and never uses a failed hop as incumbent, feasibility evidence, or a source for indexed perturbation.",
+      "current_evidence": [
+        "H071 issue regressions passed 3/3; the realistic Ackley StepTooSmall case now proves rejection instead of promotion."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H072",
+      "package": "O02",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/mga/optimize_tests.rs",
+          "test": "h072_mga_rejects_invalid_decisions_and_optimizer_results"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/mga/optimize_tests.rs",
+          "test": "h072_optimizer_failure_cannot_be_upgraded_by_physical_feasibility"
+        }
+      ],
+      "acceptance_oracle": "MGA orchestration propagates DE, SQP, and MBH failure before candidate reconstruction, validates every successful decision and public result, and keeps solver convergence distinct from physical trajectory feasibility.",
+      "current_evidence": [
+        "H072 issue regressions passed 4/4; complete MGA passed 28/28 and the exact transfer-service dispatch regression passed 1/1."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H073",
+      "package": "R01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/rpo/safety.rs",
+          "test": "invalid_or_nonfinite_safety_margin_aborts_evaluation_instead_of_failing_open"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/rpo/safety.rs",
+          "test": "safety_boundary_step_is_atomic_on_nonfinite_relative_state_or_time"
+        }
+      ],
+      "acceptance_oracle": "All RPO safety condition, prepared, boundary, passive-screen, and event margins are finite fallible values; malformed conditions or non-finite time/state/margin abort evaluation before latches, previous margins, telemetry, or routing mutate.",
+      "current_evidence": [
+        "All raw, prepared, passive, event, and boundary margins are finite/fallible; empty armed sets are explicit absence and coherent RelativeState validation precedes atomic mutation.",
+        "Both exact regressions, telemetry, armed-handler, full RPO safety/simulation, config output, native checks, docs, formatting, diff, and sentinel scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H074",
+      "package": "E01",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/gravity/coefficient_service.rs",
+          "test": "gravity_cache_reloads_when_coefficient_source_at_same_path_changes"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/magnetics/igrf.rs",
+          "test": "igrf_cache_reloads_when_coefficient_source_at_same_path_changes"
+        }
+      ],
+      "acceptance_oracle": "Every external coefficient cache key includes a validated immutable source identity tied to file content; replacement at one canonical path cannot return stale physics, concurrent loads agree on one snapshot, and failed parsing is never cached.",
+      "current_evidence": [
+        "Every independent source load performs a bounded stable read and SHA-256 identity check; successful snapshots alone enter the shared cache, and explicit gravity snapshots serve multiple truncations without reparse.",
+        "Both same-path replacement regressions, concurrency, failed-parse, oversized-source, gravity/IGRF numerical suites, native-core 2639/2639, all test checks, docs, formatting, diff, and forbidden-cache scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H075",
+      "package": "C11",
+      "status": "completed",
+      "regressions": [
+        {
+        "state": "implemented",
+          "path": "native/core/src/comms/simulation/power.rs",
+          "test": "validated_solar_input_geometry_rejects_invalid_input_before_frozen_energy_balance_math"
+        },
+        {
+        "state": "implemented",
+          "path": "native/core/src/comms/simulation/service.rs",
+          "test": "invalid_solar_geometry_aborts_power_march_without_battery_or_zero_power_output"
+        }
+      ],
+      "acceptance_oracle": "Every comms service validates solar geometry before the bit-frozen C7 EnergyBalance helper is invoked; non-finite state/radius, degenerate Sun range, or undefined LVLH attitude aborts before telemetry or battery mutation, while the legacy helper signature/formula and physical eclipse/back-facing zeros remain bit-identical.",
+      "current_evidence": [
+        "Both comms services now invoke one fallible solar-input boundary before series insertion or power march; physical zero generation and the frozen C7 helper remain unchanged.",
+        "Exact regressions plus power 13/13, simulation service 24/24, C7 8/8, network power 9/9, network service 11/11, native/config goldens, three crate checks, docs 5/5, formatting, diff, and static scans passed; no Clippy."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H076",
+      "package": "T04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/flyby/geometry.rs",
+          "test": "gtop_flyby_frame_rejects_collinear_body_velocity_without_generic_bplane_substitution"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/mga/leg.rs",
+          "test": "mga_flyby_rejects_undefined_turn_plane_without_alternate_frame"
+        }
+      ],
+      "acceptance_oracle": "The body-velocity-tied GTOP flyby frame requires finite non-collinear incoming v-infinity and body velocity; undefined transverse geometry propagates as failure/infeasibility and never falls back to a generic inertial B-plane orientation.",
+      "current_evidence": [
+        "The GTOP frame constructor now requires finite nonzero incoming v-infinity/body velocity and a nondegenerate transverse axis; both MGADSM flyby modes propagate failure as infeasibility.",
+        "Both exact regressions passed 1/1, geometry 11/11, MGA leg 3/3, full MGA 29/29, the non-incremental native-core test check, docs 3/3, rustfmt, diff-check, and scoped source scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H077",
+      "package": "N04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/linalg/mod.rs",
+          "test": "eigendecomposition_preserves_sorted_eigenpair_correspondence_and_residuals"
+        }
+      ],
+      "acceptance_oracle": "Finite validated 6x6 eigendecomposition carries one explicit permutation through eigenvalues and eigenvectors, normalizes only nonzero vectors, and residual-checks every pair with a scale-aware tolerance before returning it.",
+      "current_evidence": [
+        "One explicit permutation now governs residual-checked finite eigenvalue/eigenvector pairs produced through fallible SVD null-space extraction.",
+        "The exact correspondence regression, eigensystem 6/6, linalg 9/9, continuation 22/22, CR3BP 27/27, native checks, docs, formatting, diff, consumer, and fallback scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H078",
+      "package": "N04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/linalg/mod.rs",
+          "test": "stability_indices_reject_missing_reciprocal_pairs_without_nan_padding"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/continuation/diagnostics.rs",
+          "test": "continuation_stability_diagnostics_never_succeed_with_nonfinite_values"
+        }
+      ],
+      "acceptance_oracle": "Stability diagnostics validate finite input and tolerance, produce exactly three finite reciprocal-pair indices with finite eigenvalues, or return a typed failure; NaN placeholders are not a result representation.",
+      "current_evidence": [
+        "Exactly three finite reciprocal pairs are required; indices use the exact reciprocal formula and continuation diagnostics propagate malformed spectra atomically.",
+        "Missing-pair, non-finite diagnostics, inexact-within-tolerance formula, and complex-unit-pair regressions passed with the full N04 gates."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H079",
+      "package": "N04",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/cr3bp/manifolds.rs",
+          "test": "manifold_rejects_unavailable_or_degenerate_eigenvector_without_first_or_zero_fallback"
+        }
+      ],
+      "acceptance_oracle": "Manifold generation uses exactly the requested finite real stable/unstable eigenvector, rejects unavailable indices and zero/non-finite eigenvectors or transported directions, and cannot emit an unperturbed or wrong-branch trajectory as success.",
+      "current_evidence": [
+        "Manifolds require the exact requested finite real residual-checked branch and reject zero/non-finite initial or STM-transported directions.",
+        "The unavailable/degenerate-vector regression and the expanded manifold, CR3BP, native-check, docs, formatting, and forbidden-fallback gates passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H080",
+      "package": "C12",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/comms/link/budget.rs",
+          "test": "link_budget_rejects_invalid_or_nonfinite_sample_and_arithmetic_before_breakdown"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/comms/link/pointing.rs",
+          "test": "attitude_pointing_rejects_invalid_attitude_or_los_instead_of_substituting_pi"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/comms/constraints/link_closure.rs",
+          "test": "link_consumers_propagate_invalid_geometry_before_window_or_telemetry_output"
+        }
+      ],
+      "acceptance_oracle": "Every executable link sample and pointing value is domain-valid and every gain, loss, breakdown, margin, and switching value is finite on success; invalid attitude, line of sight, range, atmospheric loss, or numeric overflow returns a typed error before downstream modem, telemetry, access-window, relay, or transport mutation, while valid frozen-chain bits remain unchanged.",
+      "current_evidence": [
+        "Validated fallible link samples, pointing, gain/loss arithmetic, complete breakdowns, closure switching, modem evaluation, and relay composition now propagate failure atomically before public mutation.",
+        "Exact regressions 3/3, atomic modem/relay 2/2, comms 540/540, integrations 48 passed/1 ignored, bindings 14/14, native/config checks, docs 5/5, formatting, diff, and sentinel scans passed; no Clippy."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H081",
+      "package": "P10",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/finite_burn.rs",
+          "test": "finite_burn_never_advances_past_requested_propagation_end"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/finite_burn.rs",
+          "test": "until_depletion_without_crossing_is_not_a_successful_one_year_burn"
+        }
+      ],
+      "acceptance_oracle": "Every finite burn receives and obeys the requested execution deadline; fixed-duration, event-terminated, and depletion-terminated burns never publish samples or consume fuel past it, and an event/depletion not reached by the deadline is an explicit incomplete result rather than a fabricated one-year completion.",
+      "current_evidence": [
+        "All finite-burn modes obey the request deadline, absent stop conditions produce explicit incomplete outcomes, and exact deadline/report/transport tests plus propagation, objective, checks, docs, formatting, and deletion scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H082",
+      "package": "D17",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/maneuvers/event_conditions.rs",
+          "test": "event_ephemeris_outside_prepared_coverage_is_error_not_endpoint_clamp"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/maneuvers/event_conditions.rs",
+          "test": "single_position_sample_cannot_supply_event_velocity"
+        }
+      ],
+      "acceptance_oracle": "All production ephemeris reads are fallible and in-range; event conditions propagate out-of-coverage and insufficient-sample failures through root search before accepting closest-approach, SOI, eclipse, dominant-body, or finite-burn event geometry, and no legacy endpoint clamp or fabricated zero velocity remains executable.",
+      "current_evidence": [
+        "All 24 production EphemerisProvider queries use fallible in-range access; five legacy accessors are deleted and exact event/provider plus focused domain suites, checks, docs, formatting, diff, and static scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H083",
+      "package": "N06",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/cr3bp/equilibria.rs",
+          "test": "libration_point_mode_failure_is_typed_absence_or_error_never_nan_success"
+        }
+      ],
+      "acceptance_oracle": "A failed collinear local-mode calculation is represented as typed absence or typed failure; every mode present in a successful core or config result is finite, and no NaN is serialized as successful CR3BP science output.",
+      "current_evidence": [
+        "Cr3bpLinearModes is finite by construction and equilibrium mode failure is explicit absence; core/config exact oracles, both 28-test CR3BP scopes, checks, doctests, docs, scans, formatting, and diff validation passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H084",
+      "package": "P14",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/poincare/singlehit.rs",
+          "test": "malformed_surface_or_projection_is_rejected_before_event_evaluation_and_cannot_panic"
+        }
+      ],
+      "acceptance_oracle": "Every surface event and correction projection is dimensionally valid, finite, direction-valid, and in range before indexed evaluation; malformed config or core requests return typed validation failure and cannot panic after a crossing.",
+      "current_evidence": [
+        "The exact malformed-surface/projection panic-safety oracle passed 1/1; after a clean maturin rebuild the Python CR3BP facade, including invalid section direction/projection, passed 8/8."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H085",
+      "package": "N07",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/continuation/types.rs",
+          "test": "accepted_continuation_points_preserve_corrector_convergence_without_delta_vs_residual_heuristic"
+        }
+      ],
+      "acceptance_oracle": "Every continuation point accepted by the corrector carries the corrector's authoritative convergence outcome through core and JSON/NDJSON output; no predictor-distance versus residual-norm heuristic can relabel it.",
+      "current_evidence": [
+        "Accepted members and run termination are invariant-bearing typed values with complete finite validation and panic-free dimensions; direct config, CR3BP config, PyO3, and Python preserve stable member/result tags. Exact and focused suites, all-target checks, docs, formatting, and forbidden-heuristic scans passed after independent review."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H086",
+      "package": "N09",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/tests/unsafe_callerless_interpolation_authority_is_absent.rs",
+          "test": "unsafe_callerless_interpolation_authority_is_absent"
+        }
+      ],
+      "acceptance_oracle": "Callerless public interpolation and matrix-normalization helpers cannot clamp epochs, fabricate zero values or canonical axes, panic on ragged parallel arrays, or component-interpolate rotations; only live validated interpolation authorities remain.",
+      "current_evidence": [
+        "The unsafe callerless scalar/vector/matrix point and batch helpers, orphaned brackets, and fallback orthonormalization are deleted; exact deletion, interpolation, native-core, formatting, diff, and source scans passed."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H087",
+      "package": "K14",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/mod.rs",
+          "test": "runtime_canonical_initial_state_is_single_tick_zero_object_and_projection_authority"
+        }
+      ],
+      "acceptance_oracle": "The tick-zero authoritative ObjectState and transient trajectory projection use the exact prepared runtime numeric row even when typed rigid-body canonicalization changes bits without changing layout dimension; no caller/runtime dual truth can abort a valid lane.",
+      "current_evidence": [
+        "The exact single-authority regression passed 1/1 and the previously failing ADCS M5 integration suite passed 4/4."
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H088",
+      "package": "T05",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/transfers/request.rs", "test": "transfer_work_budget_rejects_every_unbounded_surface_before_work"}],
+      "acceptance_oracle": "One checked transfer budget bounds every direct and service grid, sample count, solver-evaluation product, recursive depth, and materialized result count before allocation, provider work, solver calls, or recursion.",
+      "current_evidence": ["one TransferWorkBudget now preflights porkchop, Tisserand, propagation, MGA enumeration/family, ephemeris sampling, solver evaluations, recursion, and result work across core, config, bindings, and Python","transfer_work_budget_rejects_every_unbounded_surface_before_work passed; core transfer 114/114, native-Python transfer 16/16, and Python transfer 14/14 passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H089",
+      "package": "N12",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/cr3bp/service.rs", "test": "cr3bp_work_budget_rejects_unbounded_or_nonprogressing_grids_before_allocation"}],
+      "acceptance_oracle": "CR3BP orbit, family, seed, and branch grids have checked aggregate sample ceilings; sub-ULP nonprogress and oversized or overflowing work fail before materialization.",
+      "current_evidence": ["checked CR3BP family, manifold, center-map, and heteroclinic budgets reject nonprogressing and oversized orbit/seed/branch/aggregate grids before allocation, and propagation_steps bounds actual integration work","cr3bp_work_budget_rejects_unbounded_or_nonprogressing_grids_before_allocation passed; native CR3BP 32/32, config CR3BP 32/32, bindings 13/13, and Python CR3BP 15/15 passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H090",
+      "package": "N12",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/cr3bp/manifolds.rs", "test": "manifold_integrator_selection_never_substitutes_algorithms"}],
+      "acceptance_oracle": "Every accepted manifold integrator request executes the exact named supported algorithm; unsupported orders or algorithms return typed failure and provenance cannot lie.",
+      "current_evidence": ["CR3BP manifold execution runs only exact supported fixed-order algorithms; unsupported fixed orders and symplectic requests return typed failure and provenance names the executed method","manifold_integrator_selection_never_substitutes_algorithms passed within the green native/config/binding/Python CR3BP lane"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H091",
+      "package": "N13",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/cr3bp/normal_form.rs", "test": "normal_form_degree_rejects_combinatorial_work_before_index_allocation"}],
+      "acceptance_oracle": "An invariant normal-form degree enforces supported degree and checked monomial work before any IndexTables or coefficient allocation.",
+      "current_evidence": ["bounded NormalFormDegree validates supported degree and checked monomial/index/coefficient work before combinatorial allocation and is propagated through config, bindings, and Python","normal_form_degree_rejects_combinatorial_work_before_index_allocation passed with the CR3BP lane gates"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H092",
+      "package": "N14",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/math/polynomial/mod.rs", "test": "polynomial_system_rejects_malformed_runtime_layout_before_evaluation"}],
+      "acceptance_oracle": "Every polynomial runtime constructor validates six variables, finite coefficients, exact outer and inner cardinality, valid packed exponents, supported degree, and total term work before evaluation.",
+      "current_evidence": ["PolynomialSystem has one fallible invariant-bearing constructor with private fields, six-variable and exact-cardinality checks, finite coefficients, unique valid packed exponents, and degree/term ceilings","polynomial_system_rejects_malformed_runtime_layout_before_evaluation passed; 31 polynomial tests plus core/config/binding checks passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H093",
+      "package": "P16",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/maneuvers/event_conditions.rs", "test": "orbital_event_frame_binds_body_state_and_gm_for_entire_search"}],
+      "acceptance_oracle": "A prepared orbital-event frame binds one body identity, state provider, frame, and gravitational parameter for an entire event search; relative state and GM cannot switch independently.",
+      "current_evidence": ["PreparedOrbitalEventFrame resolves one body identity, provider-backed origin, and matching gravitational parameter together and freezes them for the complete event search","orbital_event_frame_binds_body_state_and_gm_for_entire_search passed; the full event-condition module passed 12/12"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H094",
+      "package": "P16",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/maneuvers/event_conditions.rs", "test": "undefined_orbital_event_geometry_is_error_and_never_a_root"}],
+      "acceptance_oracle": "Degenerate relative radius, angular momentum, anomaly, or coincident closest-approach geometry returns typed failure and can never emit a refined zero root or command.",
+      "current_evidence": ["apsis, node, anomaly, radius, plane, SOI, and closest-approach scalar evaluation rejects zero relative radius, zero angular momentum, invalid GM, and coincident geometry instead of fabricating root-valued zero","undefined_orbital_event_geometry_is_error_and_never_a_root passed within event-condition 12/12"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H095",
+      "package": "T06",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/transfers/lambert/service.rs", "test": "lambert_success_requires_finite_invariant_solution"}],
+      "acceptance_oracle": "Every successful Lambert result has finite departure and arrival velocities and valid finite/nonnegative derived geometry, or returns typed numerical failure before downstream use.",
+      "current_evidence": ["LambertSolution now has private fields and validated construction that rejects non-finite velocities and invalid derived geometry before service, propagation, or planning consumption","lambert_success_requires_finite_invariant_solution passed within core transfer 114/114 and adapter transfer suites"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H096",
+      "package": "O04",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/math/optimization/sqp.rs", "test": "sqp_rejects_callback_cardinality_and_nonfinite_drift_without_panic"}],
+      "acceptance_oracle": "Every NLP objective/equality/inequality callback evaluation has exact declared cardinality and finite values before finite-difference indexing, line search, or iterate mutation.",
+      "current_evidence": ["SQP, finite differences, and line search validate objective finiteness plus exact equality/inequality cardinality and finite values before indexing or accepted-iterate mutation","sqp_rejects_callback_cardinality_and_nonfinite_drift_without_panic passed; optimization module 38/38 passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H097",
+      "package": "N15",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/integrators/symplectic.rs", "test": "symplectic_order_and_stage_work_are_bounded_before_evaluation"}],
+      "acceptance_oracle": "A bounded symplectic order and checked stage estimate reject excessive recursion before coefficient allocation or Hamiltonian evaluation; frequency and time grid are finite and valid.",
+      "current_evidence": ["bounded SymplecticOrder accepts supported order 2 through 12, enforces a checked 10M-stage ceiling, and validates finite strict time grids plus Tao frequency/angle before allocation or Hamiltonian evaluation","symplectic_order_and_stage_work_are_bounded_before_evaluation passed; symplectic, center-manifold, config, binding, and Python Hamiltonian gates passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H098",
+      "package": "O05",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/math/optimization/mbh.rs", "test": "mbh_always_terminates_at_explicit_hop_budget"}],
+      "acceptance_oracle": "MBH has an absolute validated hop/evaluation budget and returns stable budget exhaustion with the best incumbent even when every hop improves.",
+      "current_evidence": ["MbhOptions now requires a positive absolute max_hops and solve_mbh stops at that ceiling even when every validated inner result improves, preserving the best incumbent","mbh_always_terminates_at_explicit_hop_budget passed; optimization module 38/38 passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H099",
+      "package": "S08",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/mission/constellation/cgt.rs", "test": "constellation_sizing_rejects_zero_unbounded_and_nonfinite_inputs_before_work"}],
+      "acceptance_oracle": "Fallible constellation sizing validates positive counts and finite physical inputs, caps derived rows/work, and uses checked scaling arithmetic before loops or allocation.",
+      "current_evidence": ["Walker and CGT/RGT sizing are fallible, validate finite physical inputs and positive repeat counts, and enforce checked subcycle-row, aggregate scaling, plane, satellite, and product ceilings before loops or allocation","constellation_sizing_rejects_zero_unbounded_and_nonfinite_inputs_before_work passed; the constellation module passed 20/20 and native-Python/examples checks passed"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H100",
+      "package": "P17",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/mission/objectives/problems/element.rs", "test": "element_targeting_burn_budget_rejects_unbounded_decision_work_before_allocation"}],
+      "acceptance_oracle": "Objective validation enforces a checked burn, decision-dimension, and solver-work ceiling before constructing element-targeting vectors or solvers.",
+      "current_evidence": ["ObjectiveConstraints caps max_burns at 32 and element targeting checks burn count, target count, decision dimension, and strategy-specific solver work before model construction, vector allocation, or solver setup","element_targeting_burn_budget_rejects_unbounded_decision_work_before_allocation passed; element targeting tests passed 3/3"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H101",
+      "package": "S09",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "python/tests/api/dynamics/test_transfers.py", "test": "test_lambert_context_mutation_never_reuses_stale_cache"}],
+      "acceptance_oracle": "Mutating kernels or body physics on a Context always forces Lambert recomputation; cache identity cannot outlive environment identity.",
+      "current_evidence": ["the Python Lambert facade cache was deleted, so every request reaches the native Context and mutations cannot reuse stale pre-mutation physics","test_lambert_context_mutation_never_reuses_stale_cache passed within Python transfer 14/14"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H102",
+      "package": "K15",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/core/src/simulation/budget.rs", "test": "simulation_work_budget_rejects_aggregate_lane_component_and_output_work"}],
+      "acceptance_oracle": "One overflow-safe simulation budget bounds lane count, component count, lane and component ticks, and output scalar work before adapters or kernel compilation materialize work.",
+      "current_evidence": ["one SimulationWorkBudget preflights lane count, component count, lane/component ticks, and output scalar products with checked arithmetic before config, Python, adapter, or kernel materialization","simulation_work_budget_rejects_aggregate_lane_component_and_output_work passed; native-core 2659/2659, config 243/243, and focused Python gates passed in the resource-bound lane"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H103",
+      "package": "S10",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/bindings/src/modules/comms/compute.rs", "test": "comms_schedule_binding_rejects_cartesian_batch_before_materialization"}],
+      "acceptance_oracle": "The PyO3 comms schedule validates spacecraft by terminal product against the shared 1000-item cap before context resolution, cloning, allocation, or detached work.",
+      "current_evidence": ["shared ContactBatchShape validates the spacecraft by terminal Cartesian product at the PyO3 boundary before context resolution, cloning, allocation, or detached work","comms_schedule_binding_rejects_cartesian_batch_before_materialization covers exact 1000, 1001, and overflow behavior and passed with native-Python 184/184"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H104",
+      "package": "S11",
+      "status": "completed",
+      "regressions": [{"state": "implemented", "path": "native/bindings/src/types/dynamics/trajectory.rs", "test": "trajectory_resampling_rejects_unbounded_target_work_before_allocation"}],
+      "acceptance_oracle": "Trajectory resampling validates canonical target sample count and checked target_count by state_dim work before allocating a grid or invoking interpolation.",
+      "current_evidence": ["trajectory sample and resample paths validate target count plus checked target_count by state_dim work before copying, grid allocation, or interpolation","trajectory_resampling_rejects_unbounded_target_work_before_allocation passed with the resource-bound core/binding gates"],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H105",
+      "package": "K16",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/kernel/environment.rs",
+          "test": "shared_environment_provider_work_is_charged_once_per_run"
+        }
+      ],
+      "acceptance_oracle": "A simulation compiles exactly one run-scoped union of scenario, force-world, provider-world, maneuver, attitude, and FSW environment demand before any lane is prepared.",
+      "current_evidence": [
+        "native/core/src/simulation/kernel/environment.rs compiles one run-scoped environment/provider union before lane preparation",
+        "shared_environment_provider_work_is_charged_once_per_run proves shared provider work is planned once"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H106",
+      "package": "K16",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/mod.rs",
+          "test": "mixed_nbody_and_detached_finite_burn_requests_keep_their_model_families"
+        }
+      ],
+      "acceptance_oracle": "Environment sharing never changes a lane's selected dynamics family; detached provider consumers cannot inherit the force model of another lane.",
+      "current_evidence": [
+        "EnvironmentDemand and ForceWorldDemand keep scenario-provider demand independent from each lane's selected force-model family",
+        "mixed_nbody_and_detached_finite_burn_requests_keep_their_model_families passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H107",
+      "package": "K16",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/mod.rs",
+          "test": "pure_two_body_simulation_needs_no_backend_capability_or_invocation"
+        }
+      ],
+      "acceptance_oracle": "Structural validation is side-effect free, and backend/provider resolution occurs only after all static validation and before runtime construction.",
+      "current_evidence": [
+        "static validation completes before environment resolution and runtime lane/FSW construction; validation performs no backend calls",
+        "pure_two_body_simulation_needs_no_backend_capability_or_invocation and frame_dependent_simulation_defers_provider_resolution_until_execution cover ordering"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H108",
+      "package": "K16",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/shared_context.rs",
+          "test": "model_compatibility_rejects_same_family_with_different_parameters"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/service.rs",
+          "test": "dynamics_request_rejects_same_family_environment_with_different_parameters"
+        }
+      ],
+      "acceptance_oracle": "Model/environment compatibility compares complete selected parameters, so same-family but different-physics values fail before propagation.",
+      "current_evidence": [
+        "model/environment compatibility compares complete model parameters rather than family tags",
+        "model_compatibility_rejects_same_family_with_different_parameters and dynamics_request_rejects_same_family_environment_with_different_parameters passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H109",
+      "package": "K16",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/mod.rs",
+          "test": "same_scenario_lanes_share_exactly_one_provider_sampling_pass"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/mod.rs",
+          "test": "mixed_nbody_snapshot_and_detached_srp_torque_share_external_sun_provider"
+        }
+      ],
+      "acceptance_oracle": "A run charges and executes shared provider work once while projecting only demanded facets into each lane.",
+      "current_evidence": [
+        "the run environment union deduplicates provider requirements and projects provider-only facets into detached lanes",
+        "same_scenario_lanes_share_exactly_one_provider_sampling_pass and mixed_nbody_snapshot_and_detached_srp_torque_share_external_sun_provider cover the shared-work contract"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H110",
+      "package": "K17",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/budget.rs",
+          "test": "lane_output_shape_counts_state_telemetry_and_command_histories"
+        }
+      ],
+      "acceptance_oracle": "The retained-output budget includes every trajectory, derivative, control, command, sensor, event, maneuver, diagnostics, provenance, and metadata allocation.",
+      "current_evidence": [
+        "SimulationLaneOutputResources accounts for retained trajectory, control, telemetry, events, maneuvers, diagnostics, provenance, and component state",
+        "lane_output_shape_counts_state_telemetry_and_command_histories and retained_control_grid_rows_reject_shape_that_legacy_output_grid_misses passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H111",
+      "package": "K17",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/budget.rs",
+          "test": "transport_copy_budget_accepts_exact_ceiling_and_rejects_one_more_unit"
+        }
+      ],
+      "acceptance_oracle": "Checked transport expansion and concurrent-copy accounting reject peak materialization above 512 MiB before serialization or adapter copying.",
+      "current_evidence": [
+        "transport copies are charged with checked expansion and simultaneous-copy factors under a 512 MiB peak ceiling",
+        "transport_copy_budget_accepts_exact_ceiling_and_rejects_one_more_unit passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H112",
+      "package": "K17",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/service.rs",
+          "test": "rigid_body_zoh_dense_rows_scale_with_grid_share_not_tick_count"
+        }
+      ],
+      "acceptance_oracle": "Dense segment output is accumulated incrementally with bounded local rows; retained work grows linearly and never repeatedly copies the full history.",
+      "current_evidence": [
+        "event dispatch and propagation retain bounded segment output incrementally instead of rebuilding growing histories",
+        "rigid_body_zoh_dense_rows_scale_with_grid_share_not_tick_count and the 256-tick/512-row dense-output oracle passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H113",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/service.rs",
+          "test": "finite_burn_resumes_across_ticks_with_direct_report_parity"
+        }
+      ],
+      "acceptance_oracle": "Direct propagation and simulation lanes use one IncrementalManeuverExecution state machine; alternate batch/queue execution authorities remain deleted.",
+      "current_evidence": [
+        "PropagationService and simulation lanes now share IncrementalManeuverExecution; BatchPropagationLane, PropagationLaneRuntimeMode, QueueEntry, and execute_command_queue are deleted",
+        "direct and simulation propagation maneuver suites execute through the same state machine"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H114",
+      "package": "D19",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/drag.rs",
+          "test": "drag_propagates_atmosphere_failure"
+        }
+      ],
+      "acceptance_oracle": "Configured atmosphere failure propagates as a typed error and cannot become zero density or a plausible force/torque sample.",
+      "current_evidence": [
+        "configured atmosphere lookups propagate model/coverage failure rather than fabricating density",
+        "drag_propagates_atmosphere_failure and aero_torque_propagates_atmosphere_failure passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H115",
+      "package": "D19",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/gravity.rs",
+          "test": "zonal_gravity_propagates_rotation_coverage_failure_without_output"
+        }
+      ],
+      "acceptance_oracle": "Missing, invalid, or out-of-coverage body spin/rotation truth fails closed before force or torque output.",
+      "current_evidence": [
+        "body spin-angle resolution is fallible and rotation coverage failures propagate through force/torque consumers",
+        "zonal_gravity_propagates_rotation_coverage_failure_without_output and drag_propagates_rotation_coverage_failure_without_output passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H116",
+      "package": "D19",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/providers/validation.rs",
+          "test": "validate_dynamics_rejects_nbody_zero_central_mu"
+        }
+      ],
+      "acceptance_oracle": "Central gravitational parameter truth must be finite, positive, and explicitly resolved; incomplete data cannot infer or default physics.",
+      "current_evidence": [
+        "central gravitational parameter resolution no longer defaults or infers physics from incomplete runtime state",
+        "validate_dynamics_rejects_nbody_zero_central_mu and provider-world central-metadata regressions cover fail-closed resolution"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H117",
+      "package": "D19",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/tests/adcs_closed_loop_m5_montecarlo.rs",
+          "test": "nees_within_chi_square_95_band"
+        }
+      ],
+      "acceptance_oracle": "MEKF covariance telemetry is evaluated against the actual simulated gyro-bias truth; absent truth-bias or estimate channels return error rather than zero.",
+      "current_evidence": [
+        "MEKF initialization requires the configured truth-bias channel instead of silently substituting zero bias",
+        "missing-bias validation and estimator initialization regressions passed in the focused ADCS lane"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H118",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/maneuvers/types.rs",
+          "test": "maneuver_plan_validation_rejects_retrocausal_event_offset"
+        }
+      ],
+      "acceptance_oracle": "Event-relative command offsets must preserve causal command order; a retrocausal offset fails plan validation before search.",
+      "current_evidence": [
+        "event-relative command offsets are validated against causal ordering before runtime search",
+        "maneuver_plan_validation_rejects_retrocausal_event_offset passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H119",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/service.rs",
+          "test": "coast_to_records_non_terminal_crossing_without_false_state_reset"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/event_dispatch.rs",
+          "test": "enrich_event_refines_metadata_without_claiming_a_state_reset"
+        }
+      ],
+      "acceptance_oracle": "A non-terminal event crossing records metadata without emitting ResetState or claiming a discontinuity that did not occur.",
+      "current_evidence": [
+        "non-terminal event crossings enrich metadata without claiming a state reset",
+        "coast_to_records_non_terminal_crossing_without_false_state_reset and enrich_event_refines_metadata_without_claiming_a_state_reset passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H120",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/budget.rs",
+          "test": "sparse_grid_long_finite_burn_rejects_at_first_tick_above_retained_ceiling"
+        }
+      ],
+      "acceptance_oracle": "Long finite-burn execution ticks and dense source/stitch rows are bounded before propagation work or allocation.",
+      "current_evidence": [
+        "finite-burn execution ticks and dense source/stitch rows are charged before long-burn work",
+        "sparse_grid_long_finite_burn_rejects_at_first_tick_above_retained_ceiling passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H121",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/simulation/budget.rs",
+          "test": "sparse_requested_grid_charges_dense_finite_burn_source_stitch_and_final_rows"
+        }
+      ],
+      "acceptance_oracle": "The simulation budget charges simultaneous trajectory source, derivative, interpolation, stitch, and final-row peak allocations.",
+      "current_evidence": [
+        "trajectory_peak_allocation_work charges simultaneous derivative, interpolation, and final-row allocations",
+        "sparse_requested_grid_charges_dense_finite_burn_source_stitch_and_final_rows passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H122",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/service.rs",
+          "test": "no_hit_event_trigger_commits_its_search_integration_without_recoasting"
+        }
+      ],
+      "acceptance_oracle": "Event search commits its already-integrated span exactly once and never duplicates the coast integration.",
+      "current_evidence": [
+        "event search retains one tick span plus one command refinement and does not integrate a duplicate coast arc",
+        "sparse_requested_grid_charges_event_search_dense_rows_without_duplicate_coast and event_search_is_one_retained_tick_span_plus_one_command_refinement passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H123",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/service.rs",
+          "test": "long_finite_burn_report_excludes_two_body_gravity_velocity_change"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/finite_burn.rs",
+          "test": "chunked_finite_burn_delta_v_matches_direct_mass_ratio_accounting"
+        }
+      ],
+      "acceptance_oracle": "Finite-burn achieved delta-v is physical thrust/mass-flow impulse and excludes gravitational velocity change.",
+      "current_evidence": [
+        "finite-burn reports derive achieved delta-v from physical thrust/mass flow rather than total gravity-driven velocity change",
+        "long_finite_burn_report_excludes_two_body_gravity_velocity_change and chunked_finite_burn_delta_v_matches_direct_mass_ratio_accounting passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H124",
+      "package": "P18",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/propagation/request.rs",
+          "test": "request_rejects_competing_propagation_and_maneuver_event_authorities"
+        }
+      ],
+      "acceptance_oracle": "Preflight rejects competing propagation-event and maneuver-event authorities before integration.",
+      "current_evidence": [
+        "PropagationRequest rejects competing propagation-event and maneuver-event authorities before execution",
+        "request_rejects_competing_propagation_and_maneuver_event_authorities passed"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H125",
+      "package": "D19",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/eclipse/mod.rs",
+          "test": "shadow_fractions_reject_non_finite_inputs"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/environment/magnetics/dipole.rs",
+          "test": "dipole_rejects_invalid_evaluations_and_validates"
+        }
+      ],
+      "acceptance_oracle": "Magnetic-field and eclipse providers are fallible through every ADCS/actuator/torque consumer; provider errors cannot become physical zero.",
+      "current_evidence": [
+        "magnetic-field and eclipse evaluation are fallible through ADCS environment, actuator, and torque consumers; no consumer can turn provider failure into physical zero",
+        "strict production compile passed; focused magnetic/eclipse lanes passed: magnetics 13/13, eclipse 5/5, sensors 28/28, scripted control 9/9, pipeline 13/13, torques 49/49, actuators 8/8, SRP 9/9, and comms power 13/13"
+      ],
+      "validation_matrix_status": "documented"
+    },
+    {
+      "id": "LNZ-H126",
+      "package": "D20",
+      "status": "completed",
+      "regressions": [
+        {
+          "state": "implemented",
+          "path": "native/core/src/adcs/control/scripted.rs",
+          "test": "magnetic_slot_dependency_is_static_and_missing_runtime_field_is_an_error"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/adcs/simulation/request.rs",
+          "test": "scripted_magnetic_slot_dependency_requires_environment_field_at_preparation"
+        }
+      ],
+      "acceptance_oracle": "Static scripted-expression inspection identifies reads of y[16] through y[18]; preparation requires a configured magnetic field exactly for scripts that read those slots, and a missing runtime magnetic input returns a typed error rather than zero-valued physics.",
+      "current_evidence": [
+        "ScriptedControllerConfig::requires_magnetic_field and both issue-specific regressions are present in production/test source",
+        "both exact dependency regressions passed; scripted control passed 9/9 and strict native-core compilation passed"
+      ],
+      "validation_matrix_status": "documented"
+    }
+  ]
+}

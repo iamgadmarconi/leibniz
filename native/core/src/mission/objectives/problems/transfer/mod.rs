@@ -1,9 +1,7 @@
 /// Transfer problem implementations: analytical Hohmann/bi-elliptic and
 /// Lambert-based transfers.
 ///
-/// The analytical functions in `maneuvers::impulsive` compute burns in a
-/// canonical frame (spacecraft at [r,0,0] moving along y). This module
-/// re-derives the delta-v in the actual inertial frame by:
+/// These solvers derive delta-v in the actual inertial frame by:
 /// 1. Using vis-viva to get the scalar magnitude at each burn point.
 /// 2. Propagating to each burn epoch to get the local velocity direction.
 /// 3. Projecting the magnitude along that direction.
@@ -15,35 +13,90 @@ pub(crate) mod nbody;
 // Re-export internal helpers for the objective planner.
 pub(crate) use burns::{
     solve_bielliptic, solve_circularize, solve_escape, solve_hohmann, solve_match_plane,
-    solve_plane_change, solve_tangential_burn,
+    solve_tangential_burn,
 };
 pub(crate) use capture::{
     solve_capture_and_circularize, solve_hyperbolic_capture, solve_multi_burn_insertion,
 };
 pub(crate) use lambert::solve_lambert_arc;
-#[cfg(test)]
-use nbody::build_nbody_from_ephemerides;
 
 use super::targeting::bplane_from_state;
 // ---------------------------------------------------------------------------
 // Shared private helpers (used across sub-modules)
 // ---------------------------------------------------------------------------
 use crate::{
-    dynamics::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
-    math::numerics::math::{add3, norm3, normalize3, scale3},
+    dynamics::{
+        correctors::{
+            newton::{self, NewtonSolveResult},
+            operators::CorrectionOperator,
+            types::{ConvergenceOptions, LineSearchOptions},
+        },
+        maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
+    },
+    math::numerics::math::{add3, norm3, scale3},
     mission::objectives::types::{BPlaneInfo, OrbitalElement, TransferMetadata},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
+/// Run a differential correction and accept only a finite, converged velocity.
+///
+/// N-body solvers share this gate so a failed or malformed correction can
+/// never be reinterpreted as permission to use the analytical seed velocity.
+pub(super) fn solve_corrected_velocity<O: CorrectionOperator>(
+    operator: &O,
+    convergence: ConvergenceOptions,
+    line_search: LineSearchOptions,
+    operation: &str,
+) -> LeibnizResult<[f64; 3]> {
+    let result = newton::solve(operator, convergence, line_search)?;
+    validated_corrected_velocity(&result, convergence.tol, operation)
+}
+
+fn validated_corrected_velocity(
+    result: &NewtonSolveResult,
+    tolerance: f64,
+    operation: &str,
+) -> LeibnizResult<[f64; 3]> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(LeibnizError::runtime(format!(
+            "{operation} correction has invalid convergence tolerance {tolerance}"
+        )));
+    }
+    if !result.residual_norm.is_finite() || result.residual_norm >= tolerance {
+        return Err(LeibnizError::runtime(format!(
+            "{operation} correction did not satisfy tolerance: residual {} >= {tolerance}",
+            result.residual_norm
+        )));
+    }
+    let params = result.params.get(..3).ok_or_else(|| {
+        LeibnizError::runtime(format!(
+            "{operation} correction returned {} parameters; expected at least 3",
+            result.params.len()
+        ))
+    })?;
+    if params.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::runtime(format!(
+            "{operation} correction returned a non-finite velocity"
+        )));
+    }
+    Ok([params[0], params[1], params[2]])
+}
+
 /// Build a tangential burn in the actual inertial frame.
 /// `dv_mag` is signed: positive = prograde, negative = retrograde.
-pub(super) fn tangential_burn(v: [f64; 3], dv_mag: f64) -> [f64; 3] {
+pub(super) fn tangential_burn(v: [f64; 3], dv_mag: f64) -> LeibnizResult<[f64; 3]> {
     let v_norm = norm3(v);
-    if v_norm < 1.0e-15 {
-        return [dv_mag, 0.0, 0.0];
+    if !v_norm.is_finite() || v_norm < 1.0e-15 {
+        return Err(LeibnizError::validation(
+            "tangential burn requires a finite non-zero velocity",
+        ));
     }
-    let inv = dv_mag / v_norm;
-    [v[0] * inv, v[1] * inv, v[2] * inv]
+    if !dv_mag.is_finite() {
+        return Err(LeibnizError::validation(
+            "tangential burn magnitude must be finite",
+        ));
+    }
+    Ok(scale3(v, dv_mag / v_norm))
 }
 
 /// Compute DLA and RLA from a v-infinity vector.
@@ -79,25 +132,25 @@ pub(super) fn lambert_departure_metadata(
 
 /// Build arrival metadata from a hyperbolic approach state.
 ///
-/// Returns `None` if the orbit is not hyperbolic (energy <= 0).
-pub(super) fn arrival_metadata(r: [f64; 3], v: [f64; 3], mu: f64) -> Option<TransferMetadata> {
-    let energy = norm3(v).powi(2) / 2.0 - mu / norm3(r);
-    if energy <= 0.0 {
-        return None;
-    }
-    let v_inf_mag = (2.0 * energy).sqrt();
-    let v_inf_hat = normalize3(v).unwrap_or([1.0, 0.0, 0.0]);
-    let v_inf_arr = scale3(v_inf_hat, v_inf_mag);
-    let bp = bplane_from_state(r, v, mu).ok().map(|(bp, _)| BPlaneInfo {
-        b_t: bp.b_t,
-        b_r: bp.b_r,
-        b_mag: bp.b_mag,
-        theta: bp.beta,
-    });
-    Some(TransferMetadata {
+/// The B-plane solution is the authority for both the coordinates and the
+/// incoming asymptotic velocity. Non-hyperbolic or degenerate geometry is an
+/// error, never absent metadata.
+pub(super) fn arrival_metadata(
+    r: [f64; 3],
+    v: [f64; 3],
+    mu: f64,
+) -> LeibnizResult<TransferMetadata> {
+    let (bp, v_inf_arr) = bplane_from_state(r, v, mu)?;
+    let v_inf_mag = norm3(v_inf_arr);
+    Ok(TransferMetadata {
         v_inf_arrival: Some(v_inf_arr),
         v_inf_arrival_mag: Some(v_inf_mag),
-        b_plane: bp,
+        b_plane: Some(BPlaneInfo {
+            b_t: bp.b_t,
+            b_r: bp.b_r,
+            b_mag: bp.b_mag,
+            theta: bp.beta,
+        }),
         ..Default::default()
     })
 }
@@ -167,7 +220,7 @@ pub(super) fn build_capture_burn(
         Vec::new().into_boxed_slice()
     };
 
-    let dv_inertial = tangential_burn(v_peri, dv_mag);
+    let dv_inertial = tangential_burn(v_peri, dv_mag)?;
     let v_post = add3(v_peri, dv_inertial);
 
     Ok((burns, dv_abs, v_post))
@@ -184,17 +237,30 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::{
+            correctors::types::{ConvergenceOptions, LineSearchOptions},
             dynamics::{
-                DynamicsModel,
+                NBodyEphemerisData,
                 providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
             },
+            events::SectionHit,
             integrators::IntegratorMethod,
             transfers::kepler::{ic2par_true_anomaly, propagate_kep},
         },
-        math::numerics::math::{add3, cross3, join_state, norm3, normalize3, split_pos_vel, sub3},
-        mission::objectives::types::{
-            DynamicsMode, ElementTarget, OrbitalElement, PlanningContext,
+        environment::bodies::BodyRegistry,
+        math::numerics::math::{
+            add3, cross3, join_state, norm3, normalize3, scale3, split_pos_vel, sub3,
         },
+        mission::{
+            objectives::{
+                problems::targeting::bplane_from_state,
+                types::{
+                    BPlaneInfo, ElementTarget, EncounterGeometry, EncounterTarget, OrbitalElement,
+                    PreparedPlanningContext, SelectedEncounter, TransferMetadata,
+                },
+            },
+            recipes::types::{RecipeStep, StepKind},
+        },
+        runtime::units::GravitationalParameterKm3S2,
     };
 
     const MU_MARS: f64 = 4.282_837_362_069_91e4;
@@ -214,7 +280,10 @@ mod tests {
 
     fn erased_environment(mu: f64) -> Arc<dyn EnvironmentQuery> {
         Arc::new(ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu },
+            ResolvedDynamicsData::TwoBody {
+                mu: GravitationalParameterKm3S2::new(mu)
+                    .expect("test gravitational parameter should be valid"),
+            },
             None,
             Vec::new(),
             None,
@@ -223,23 +292,240 @@ mod tests {
         ))
     }
 
-    fn twobody_ctx(state: [f64; 6], mu: f64) -> PlanningContext {
-        PlanningContext {
+    fn twobody_ctx(state: [f64; 6], mu: f64) -> PreparedPlanningContext {
+        PreparedPlanningContext::new(
             state,
-            epoch: 0.0,
-            mu,
-            dynamics_mode: DynamicsMode::TwoBody { mu },
-            integrator: test_integrator(),
-            planning_window: crate::mission::objectives::types::TimeWindow {
+            0.0,
+            test_integrator(),
+            crate::mission::objectives::types::TimeWindow {
                 earliest: 0.0,
                 latest: 86_400.0,
             },
-            model_spec: Arc::new(crate::dynamics::dynamics::ModelSpec::TwoBody {
-                mu: crate::runtime::units::GravParam::new(mu),
+            crate::dynamics::dynamics::ModelSpec::TwoBody {
+                mu: GravitationalParameterKm3S2::new(mu)
+                    .expect("test gravitational parameter should be valid"),
+            },
+            0.0,
+            erased_environment(mu),
+        )
+        .expect("two-body test context should be internally consistent")
+    }
+
+    fn nbody_without_runtime_ctx(
+        state: [f64; 6],
+        mu: f64,
+    ) -> LeibnizResult<PreparedPlanningContext> {
+        PreparedPlanningContext::new(
+            state,
+            0.0,
+            test_integrator(),
+            crate::mission::objectives::types::TimeWindow {
+                earliest: 0.0,
+                latest: 86_400.0,
+            },
+            crate::dynamics::dynamics::ModelSpec::NBody {
+                central_mu: mu,
+                mus: Vec::new(),
+                positions: Arc::<[f64]>::from(Vec::new()),
+                sample_times: Arc::<[f64]>::from(vec![0.0, 86_400.0]),
+            },
+            0.0,
+            erased_environment(mu),
+        )
+    }
+
+    fn nbody_runtime_ctx(state: [f64; 6], mu: f64) -> PreparedPlanningContext {
+        let sample_times = Arc::<[f64]>::from(vec![0.0, 86_400.0]);
+        let environment = ResolvedEnvironment::new(
+            ResolvedDynamicsData::NBody(NBodyEphemerisData {
+                reference_frame: crate::environment::frames::Frame::body_j2000("mars"),
+                central_mu: mu,
+                third_body_mus: Vec::new(),
+                third_body_positions_flat: Arc::<[f64]>::from(Vec::new()),
+                sample_times_rel: sample_times.clone(),
+                n_third_bodies: 0,
+                all_positions_flat: vec![0.0; 6],
+                all_velocities_flat: vec![0.0; 6],
+                all_n_bodies: 1,
+                body_ids: vec![crate::environment::bodies::BodyRegistryKey::from_static(
+                    "mars",
+                )],
+                body_radii: vec![3_396.2],
+                soi_radii: vec![None],
+                sun_body_index: None,
+                central_body_index: Some(0),
             }),
-            time_origin_epoch: 0.0,
-            environment: erased_environment(mu),
+            Some(
+                BodyRegistry::default_solar_system()
+                    .get("mars")
+                    .expect("Mars should exist in the default catalog")
+                    .clone(),
+            ),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        PreparedPlanningContext::new(
+            state,
+            0.0,
+            test_integrator(),
+            crate::mission::objectives::types::TimeWindow {
+                earliest: 0.0,
+                latest: 86_400.0,
+            },
+            crate::dynamics::dynamics::ModelSpec::NBody {
+                central_mu: mu,
+                mus: Vec::new(),
+                positions: Arc::<[f64]>::from(Vec::new()),
+                sample_times,
+            },
+            0.0,
+            Arc::new(environment),
+        )
+        .expect("n-body test context should be internally consistent")
+    }
+
+    struct FailingCorrection;
+
+    impl CorrectionOperator for FailingCorrection {
+        fn initial_guess(&self) -> LeibnizResult<Vec<f64>> {
+            Ok(vec![1.0, 2.0, 3.0])
         }
+
+        fn residual(&self, _params: &[f64]) -> LeibnizResult<Vec<f64>> {
+            Err(LeibnizError::runtime("forced correction failure"))
+        }
+
+        fn reconstruct_state(&self, params: &[f64]) -> LeibnizResult<Vec<f64>> {
+            Ok(params.to_vec())
+        }
+
+        fn event_hit(&self, _params: &[f64]) -> LeibnizResult<SectionHit> {
+            Err(LeibnizError::runtime("unused correction event"))
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // N-body physics selection
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn planning_context_rejects_nbody_model_without_nbody_runtime() {
+        let radius = 7_000.0;
+        let speed = (MU_MARS / radius).sqrt();
+        let error =
+            nbody_without_runtime_ctx(join_state([radius, 0.0, 0.0], [0.0, speed, 0.0]), MU_MARS)
+                .expect_err("missing n-body runtime must abort context preparation");
+
+        assert!(error.to_string().contains("n-body planning model"));
+    }
+
+    #[test]
+    fn planning_context_rejects_nbody_capture_without_nbody_runtime() {
+        let state = join_state([10_000.0, 0.0, 0.0], [-1.0, 3.0, 0.0]);
+        let error = nbody_without_runtime_ctx(state, MU_MARS)
+            .expect_err("capture must not prepare mismatched dynamics");
+
+        assert!(error.to_string().contains("n-body planning model"));
+    }
+
+    #[test]
+    fn nbody_model_construction_error_is_propagated() {
+        let ctx = nbody_runtime_ctx([7_000.0, 0.0, 0.0, 0.0, 2.0, 0.0], MU_MARS);
+
+        let error = nbody::require_nbody_model(&ctx, 10.0, 10.0, "test objective")
+            .expect_err("invalid model interval must be propagated");
+
+        assert!(error.to_string().contains("finite and increasing"));
+    }
+
+    #[test]
+    fn nbody_model_rejects_partial_ephemeris_coverage() {
+        let ctx = nbody_runtime_ctx([7_000.0, 0.0, 0.0, 0.0, 2.0, 0.0], MU_MARS);
+
+        let error = nbody::require_nbody_model(&ctx, 0.0, 90_000.0, "test objective")
+            .expect_err("partial ephemeris coverage must not be extrapolated");
+
+        assert!(error.to_string().contains("entire requested interval"));
+    }
+
+    #[test]
+    fn correction_solver_error_is_propagated_instead_of_using_seed() {
+        let error = solve_corrected_velocity(
+            &FailingCorrection,
+            ConvergenceOptions {
+                max_attempts: 1,
+                tol: 1.0,
+                max_delta: None,
+                fd_step: 1.0e-5,
+            },
+            LineSearchOptions::default(),
+            "n-body capture",
+        )
+        .expect_err("correction failure must abort the objective");
+
+        assert!(error.to_string().contains("forced correction failure"));
+    }
+
+    #[test]
+    fn correction_gate_rejects_nonconverged_result_instead_of_using_seed() {
+        let result = NewtonSolveResult {
+            params: vec![1.0, 2.0, 3.0],
+            iterations: 3,
+            residual_norm: 1.0,
+            residual: vec![1.0],
+        };
+
+        let error = validated_corrected_velocity(&result, 1.0, "n-body capture")
+            .expect_err("nonconverged correction must abort the objective");
+
+        assert!(error.to_string().contains("did not satisfy tolerance"));
+    }
+
+    #[test]
+    fn correction_gate_rejects_short_velocity_result() {
+        let result = NewtonSolveResult {
+            params: vec![1.0, 2.0],
+            iterations: 1,
+            residual_norm: 0.1,
+            residual: vec![0.1],
+        };
+
+        let error = validated_corrected_velocity(&result, 1.0, "n-body Lambert arc")
+            .expect_err("short corrected velocity must abort the objective");
+
+        assert!(error.to_string().contains("expected at least 3"));
+    }
+
+    #[test]
+    fn correction_gate_rejects_nonfinite_velocity_result() {
+        let result = NewtonSolveResult {
+            params: vec![1.0, f64::NAN, 3.0],
+            iterations: 1,
+            residual_norm: 0.1,
+            residual: vec![0.1],
+        };
+
+        let error = validated_corrected_velocity(&result, 1.0, "n-body Lambert arc")
+            .expect_err("non-finite corrected velocity must abort the objective");
+
+        assert!(error.to_string().contains("non-finite velocity"));
+    }
+
+    #[test]
+    fn two_body_coast_remains_explicit_kepler_propagation() {
+        let radius = 7_000.0;
+        let velocity = [0.0, (MU_MARS / radius).sqrt(), 0.0];
+        let position = [radius, 0.0, 0.0];
+        let ctx = twobody_ctx(join_state(position, velocity), MU_MARS);
+        let dt = 1_000.0;
+        let expected = propagate_kep(position, velocity, dt, MU_MARS).unwrap();
+
+        let actual = nbody::propagate_coast(position, velocity, dt, &ctx, ctx.epoch)
+            .expect("two-body coast should remain available");
+
+        assert_eq!(actual, expected);
     }
 
     // -----------------------------------------------------------------------
@@ -273,6 +559,82 @@ mod tests {
     }
 
     #[test]
+    fn escape_accepts_zero_c3_under_explicit_tangential_policy() {
+        let r_park = 3_596.2;
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let ctx = twobody_ctx(join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]), MU_MARS);
+
+        let result = solve_escape(&ctx, 0.0, None).unwrap();
+
+        assert_eq!(
+            result.metadata.and_then(|metadata| metadata.e_departure),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn escape_rejects_nonfinite_or_negative_c3_before_maneuver() {
+        let r_park = 3_596.2;
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let ctx = twobody_ctx(join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]), MU_MARS);
+
+        for c3 in [-1.0, f64::NAN, f64::INFINITY] {
+            let error = solve_escape(&ctx, c3, None)
+                .expect_err("invalid C3 must not produce an escape maneuver");
+            assert_eq!(
+                error.to_string(),
+                "validation: escape C3 must be finite and nonnegative"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_rejects_zero_or_nonfinite_requested_asymptote() {
+        let r_park = 3_596.2;
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let ctx = twobody_ctx(join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]), MU_MARS);
+
+        for direction in [[0.0; 3], [f64::NAN, 1.0, 0.0]] {
+            let error = solve_escape(&ctx, 9.0, Some(direction))
+                .expect_err("invalid asymptote must not produce an escape maneuver");
+            assert_eq!(
+                error.to_string(),
+                "validation: escape asymptote direction must be finite and non-zero"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_rejects_parallel_incompatible_asymptote_instead_of_tangential_fallback() {
+        let r_park = 3_596.2;
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let ctx = twobody_ctx(join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]), MU_MARS);
+
+        let error = solve_escape(&ctx, 9.0, Some([0.0, 1.0, 0.0]))
+            .expect_err("a parallel requested asymptote must fail loud");
+
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible with the periapsis")
+        );
+    }
+
+    #[test]
+    fn escape_rejects_zero_angular_momentum_before_periapsis_search() {
+        let state = join_state([3_596.2, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+        let ctx = twobody_ctx(state, MU_MARS);
+
+        let error = solve_escape(&ctx, 9.0, None)
+            .expect_err("a radial state cannot define an escape burn basis");
+
+        assert_eq!(
+            error.to_string(),
+            "validation: escape requires finite non-zero angular momentum"
+        );
+    }
+
+    #[test]
     fn escape_asymptote_burns_match_final_state() {
         // Circular orbit, escape with asymptote direction
         let r_park = 3596.2;
@@ -280,7 +642,15 @@ mod tests {
         let state = join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]);
         let ctx = twobody_ctx(state, MU_MARS);
         let c3 = 9.0;
-        let asymptote = [0.0, 1.0, 0.3]; // not aligned with velocity
+        let eccentricity = 1.0 + r_park * c3 / MU_MARS;
+        let radial_projection = -1.0 / eccentricity;
+        let transverse_projection = (1.0 - radial_projection * radial_projection).sqrt();
+        let transverse_hat = normalize3([0.0, 1.0, 0.3]).unwrap();
+        let asymptote = [
+            radial_projection,
+            transverse_projection * transverse_hat[1],
+            transverse_projection * transverse_hat[2],
+        ];
 
         let result = solve_escape(&ctx, c3, Some(asymptote)).unwrap();
 
@@ -308,6 +678,101 @@ mod tests {
             err < 1.0e-10,
             "burns/final_state inconsistency: velocity error = {err:.2e} km/s",
         );
+    }
+
+    #[test]
+    fn escape_requested_asymptote_matches_resulting_hyperbola() {
+        let r_park = 3_596.2;
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let c3 = 9.0;
+        let eccentricity = 1.0 + r_park * c3 / MU_MARS;
+        let radial_projection = -1.0 / eccentricity;
+        let transverse_projection = (1.0 - radial_projection * radial_projection).sqrt();
+        let asymptote = [radial_projection, transverse_projection, 0.0];
+        let ctx = twobody_ctx(join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]), MU_MARS);
+
+        let result = solve_escape(&ctx, c3, Some(asymptote)).unwrap();
+        let (r_post, v_post) = split_pos_vel(&result.final_state);
+        let (_, actual_incoming_v_inf) = bplane_from_state(r_post, v_post, MU_MARS).unwrap();
+        let expected_incoming_v_inf = scale3(asymptote, -c3.sqrt());
+
+        assert!(
+            norm3(sub3(actual_incoming_v_inf, expected_incoming_v_inf)) < 1.0e-10,
+            "resulting hyperbola does not match the requested outbound asymptote"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Arrival metadata
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arrival_metadata_exactly_matches_authoritative_bplane_solution() {
+        let v_inf = 3.0;
+        let r_peri = 3_600.0;
+        let v_peri = (v_inf * v_inf + 2.0 * MU_MARS / r_peri).sqrt();
+        let position = [r_peri, 0.0, 0.0];
+        let velocity = [0.0, v_peri, 0.0];
+        let (b_plane, v_inf_arrival) = bplane_from_state(position, velocity, MU_MARS).unwrap();
+        let expected = TransferMetadata {
+            v_inf_arrival: Some(v_inf_arrival),
+            v_inf_arrival_mag: Some(norm3(v_inf_arrival)),
+            b_plane: Some(BPlaneInfo {
+                b_t: b_plane.b_t,
+                b_r: b_plane.b_r,
+                b_mag: b_plane.b_mag,
+                theta: b_plane.beta,
+            }),
+            ..Default::default()
+        };
+
+        let actual = arrival_metadata(position, velocity, MU_MARS).unwrap();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn capture_callers_propagate_arrival_geometry_failure_without_plan() {
+        let radius = 3_600.0;
+        let circular_velocity = (MU_MARS / radius).sqrt();
+        let ctx = twobody_ctx(
+            join_state([radius, 0.0, 0.0], [0.0, circular_velocity, 0.0]),
+            MU_MARS,
+        );
+        let targets = vec![ElementTarget {
+            element: OrbitalElement::SemiMajorAxis,
+            value: 10_000.0,
+        }];
+
+        let direct = solve_hyperbolic_capture(&ctx, &targets).unwrap_err();
+        let composite = solve_capture_and_circularize(&ctx, &targets, 10_000.0).unwrap_err();
+        let multi_burn = solve_multi_burn_insertion(&ctx, &targets).unwrap_err();
+
+        assert_eq!(
+            [
+                direct.to_string(),
+                composite.to_string(),
+                multi_burn.to_string()
+            ],
+            ["validation: orbit is not hyperbolic (energy <= 0) for B-plane computation"; 3]
+        );
+    }
+
+    #[test]
+    fn composite_capture_preserves_authoritative_arrival_metadata() {
+        let v_inf = 3.0;
+        let r_peri = 3_600.0;
+        let v_peri = (v_inf * v_inf + 2.0 * MU_MARS / r_peri).sqrt();
+        let ctx = twobody_ctx(join_state([r_peri, 0.0, 0.0], [0.0, v_peri, 0.0]), MU_MARS);
+        let targets = vec![ElementTarget {
+            element: OrbitalElement::SemiMajorAxis,
+            value: 10_000.0,
+        }];
+
+        let direct = solve_hyperbolic_capture(&ctx, &targets).unwrap();
+        let composite = solve_capture_and_circularize(&ctx, &targets, 10_000.0).unwrap();
+
+        assert_eq!(composite.metadata, direct.metadata);
     }
 
     // -----------------------------------------------------------------------
@@ -358,20 +823,148 @@ mod tests {
         let target_pos = [0.0, 2.0e8, 0.0]; // ~1.5 AU, 90° away
         let tof = 1.5e7; // ~174 days
 
-        let result = solve_lambert_arc(&ctx, target_pos, None, tof, 0, true).unwrap();
+        let encounter = crate::mission::objectives::types::EncounterTarget::rendezvous(
+            crate::environment::bodies::BodyRegistryKey::from_static("target"),
+            tof,
+            join_state(target_pos, [0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        let selected =
+            crate::mission::objectives::types::SelectedEncounter::new(0.0, encounter).unwrap();
+        let result = solve_lambert_arc(&ctx, &selected, 0, true).unwrap();
         let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
         assert!(!burns.is_empty());
 
         // Apply departure burn and propagate — should reach target_pos
         let (r0, v0) = split_pos_vel(&ctx.state);
         let v_post = add3(v0, burns[0].delta_v);
-        let (r_final, _) = propagate_kep(r0, v_post, tof, MU_SUN);
+        let (r_final, _) = propagate_kep(r0, v_post, tof, MU_SUN).unwrap();
 
         let pos_err = norm3(sub3(r_final, target_pos));
         assert!(
             pos_err < 1.0, // < 1 km
             "Lambert roundtrip position error = {pos_err:.2} km",
         );
+    }
+
+    #[test]
+    fn selected_departure_arrival_epochs_and_target_state_survive_planning_exactly() {
+        let departure_epoch = 12_345.25_f64;
+        let arrival_epoch = 98_765.5_f64;
+        let target_state = [220_000_000.0, -30_000_000.0, 4_000.0, 5.0, 21.0, -0.25];
+        let encounter = EncounterTarget::rendezvous(
+            crate::environment::bodies::BodyRegistryKey::from_static("mars"),
+            arrival_epoch,
+            target_state,
+        )
+        .expect("selected body state should define a rendezvous encounter");
+        let selected = SelectedEncounter::new(departure_epoch, encounter)
+            .expect("selected transfer epochs should be ordered");
+
+        let executable_step = RecipeStep::lambert(selected);
+        let StepKind::LambertArc {
+            selected_encounter: selected,
+            ..
+        } = &executable_step.kind
+        else {
+            panic!("selected encounter was not retained by the executable Lambert step");
+        };
+
+        assert_eq!(
+            selected.departure_epoch().to_bits(),
+            departure_epoch.to_bits()
+        );
+        assert_eq!(selected.target().epoch().to_bits(), arrival_epoch.to_bits());
+        assert_eq!(selected.target().body_state(), target_state);
+        assert_eq!(selected.target().handoff_state(), target_state);
+        assert_eq!(
+            selected.time_of_flight().to_bits(),
+            (arrival_epoch - departure_epoch).to_bits()
+        );
+    }
+
+    #[test]
+    fn encounter_target_governs_flyby_periapsis_capture_body_epoch_and_handoff_state() {
+        let body = crate::environment::bodies::BodyRegistryKey::from_static("earth");
+        let body_state = [1.0e8, -2.0e7, 1.0e6, 4.0, 27.0, -0.5];
+        let inbound_v_inf = [-4.0, 2.0, 0.5];
+        let epoch = 42_000.0;
+        let target = EncounterTarget::hyperbolic_periapsis(
+            body.clone(),
+            epoch,
+            body_state,
+            inbound_v_inf,
+            7_000.0,
+            0.35,
+            398_600.441_8,
+            6_378.136_3,
+        )
+        .expect("physical periapsis and asymptote should define one encounter");
+        let higher_periapsis = EncounterTarget::hyperbolic_periapsis(
+            body.clone(),
+            epoch,
+            body_state,
+            inbound_v_inf,
+            9_000.0,
+            0.35,
+            398_600.441_8,
+            6_378.136_3,
+        )
+        .expect("a second physical periapsis should define another encounter");
+
+        let selected = SelectedEncounter::new(epoch - 1_000.0, target.clone())
+            .expect("flyby encounter should bind to an earlier departure");
+        let lambert_step = RecipeStep::lambert(selected);
+        let capture_step = RecipeStep {
+            kind: StepKind::Capture {
+                encounter: target.clone(),
+                target_elements: vec![ElementTarget {
+                    element: OrbitalElement::SemiMajorAxis,
+                    value: 10_000.0,
+                }],
+            },
+        };
+
+        let StepKind::LambertArc {
+            selected_encounter, ..
+        } = &lambert_step.kind
+        else {
+            panic!("flyby target was not retained by the Lambert step");
+        };
+        let StepKind::Capture {
+            encounter: capture_encounter,
+            ..
+        } = &capture_step.kind
+        else {
+            panic!("capture did not retain the encounter target");
+        };
+        assert_eq!(selected_encounter.target(), capture_encounter);
+
+        assert_eq!(target.body(), &body);
+        assert_eq!(target.epoch().to_bits(), epoch.to_bits());
+        target
+            .require_handoff(epoch, &target.handoff_state())
+            .expect("the capture handoff must be governed by the encounter target");
+        let EncounterGeometry::Hyperbolic {
+            periapsis_km,
+            b_plane,
+            inbound_v_inf: actual_v_inf,
+        } = target.geometry()
+        else {
+            panic!("flyby encounter lost its hyperbolic geometry");
+        };
+        assert_eq!(periapsis_km.to_bits(), 7_000.0_f64.to_bits());
+        assert_eq!(*actual_v_inf, inbound_v_inf);
+        assert_ne!(target.handoff_state(), body_state);
+        assert_ne!(target.handoff_state(), higher_periapsis.handoff_state());
+        let EncounterGeometry::Hyperbolic {
+            b_plane: higher_b_plane,
+            ..
+        } = higher_periapsis.geometry()
+        else {
+            panic!("higher flyby target lost its hyperbolic geometry");
+        };
+        assert_ne!(b_plane.b_mag.to_bits(), higher_b_plane.b_mag.to_bits());
     }
 
     // -----------------------------------------------------------------------
@@ -409,7 +1002,7 @@ mod tests {
 
         // Final orbit should be roughly circular at target SMA
         let (r_f, v_f) = split_pos_vel(&result.final_state);
-        let el_f = ic2par_true_anomaly(r_f, v_f, MU_MARS);
+        let el_f = ic2par_true_anomaly(r_f, v_f, MU_MARS).unwrap();
         let a_final = el_f.sma;
         let e_final = el_f.ecc;
 
@@ -420,42 +1013,6 @@ mod tests {
         assert!(
             e_final < 0.05,
             "final eccentricity={e_final:.4}, expected ~0",
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // build_nbody_from_ephemerides
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn build_nbody_nonuniform_grid() {
-        use crate::dynamics::transfers::mga::BodyEphemerisTable;
-
-        // Non-uniform time grid: first interval is 100s, second is 10s
-        let table = BodyEphemerisTable {
-            body_id: "test".into(),
-            mu: 1.0e5,
-            radius_km: 1000.0,
-            soi_radius_km: 10_000.0,
-            min_flyby_altitude_km: 100.0,
-            times: vec![0.0, 100.0, 110.0, 120.0],
-            positions: vec![
-                1.0e5, 0.0, 0.0, // t=0
-                1.0e5, 100.0, 0.0, // t=100
-                1.0e5, 110.0, 0.0, // t=110
-                1.0e5, 120.0, 0.0, // t=120
-            ],
-            velocities: vec![0.0; 12],
-        };
-
-        let model = build_nbody_from_ephemerides(&[table], 0.0, 120.0, 1.327e11).unwrap();
-        // The model should use the smallest interval (10s), not the first (100s).
-        // With a 120s range and 10s step, expect ~13 samples (120/10 + 1).
-        // With the first-interval bug (100s step), would get only ~2-3 samples.
-        assert!(
-            model.dim() == 6,
-            "n-body model dimension should be 6, got {}",
-            model.dim(),
         );
     }
 }

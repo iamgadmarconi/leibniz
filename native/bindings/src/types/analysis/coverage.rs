@@ -1,9 +1,14 @@
-use native_core::analysis::coverage::{
-    grid::CoverageGridSpec,
-    sensor::{
-        FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
+use native_core::{
+    analysis::coverage::{
+        grid::CoverageGridSpec,
+        sensor::{
+            FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
+            ValidatedSensorSpec,
+        },
+        station::GroundStationSpec,
     },
-    station::GroundStationSpec,
+    environment::bodies::BodyRegistryKey,
+    runtime::validation::Validatable,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -11,7 +16,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Sensor {
-    pub(crate) spec: SensorSpec,
+    pub(crate) spec: ValidatedSensorSpec,
 }
 
 #[pymethods]
@@ -30,7 +35,10 @@ impl Sensor {
         max_range_km = None,
         min_solar_exclusion_deg = None,
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         id: String,
         fov_type: &str,
@@ -88,36 +96,39 @@ impl Sensor {
             min_solar_exclusion_rad: min_solar_exclusion_deg.map(f64::to_radians),
         };
 
-        Ok(Self {
-            spec: SensorSpec {
-                id,
-                fov,
-                pointing: point,
-                constraints,
-            },
-        })
+        let spec = SensorSpec {
+            id,
+            fov,
+            pointing: point,
+            constraints,
+        }
+        .validate()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { spec })
     }
 
     /// Create a circular nadir-pointing sensor.
     #[staticmethod]
     #[pyo3(signature = (id, half_angle_deg))]
-    fn circular(id: String, half_angle_deg: f64) -> Self {
-        Self {
-            spec: SensorSpec::circular(id, half_angle_deg.to_radians()),
-        }
+    fn circular(id: String, half_angle_deg: f64) -> PyResult<Self> {
+        let spec = SensorSpec::circular(id, half_angle_deg.to_radians())
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { spec })
     }
 
     /// Create a rectangular nadir-pointing sensor.
     #[staticmethod]
     #[pyo3(signature = (id, cross_track_deg, along_track_deg))]
-    fn rectangular(id: String, cross_track_deg: f64, along_track_deg: f64) -> Self {
-        Self {
-            spec: SensorSpec::rectangular(
-                id,
-                cross_track_deg.to_radians(),
-                along_track_deg.to_radians(),
-            ),
-        }
+    fn rectangular(id: String, cross_track_deg: f64, along_track_deg: f64) -> PyResult<Self> {
+        let spec = SensorSpec::rectangular(
+            id,
+            cross_track_deg.to_radians(),
+            along_track_deg.to_radians(),
+        )
+        .validate()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { spec })
     }
 
     #[getter]
@@ -209,7 +220,10 @@ impl GroundStation {
         body_name = "earth",
         body_radius_km = 6378.137,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         id: String,
         lat_deg: f64,
@@ -218,56 +232,63 @@ impl GroundStation {
         alt_km: f64,
         body_name: &str,
         body_radius_km: f64,
-    ) -> Self {
-        Self {
-            spec: GroundStationSpec::new(id, lat_deg, lon_deg)
-                .with_altitude(alt_km)
-                .with_min_elevation_deg(min_elevation_deg)
-                .with_body(body_name, body_radius_km),
-        }
+    ) -> PyResult<Self> {
+        let body_name = BodyRegistryKey::new(body_name)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let spec = GroundStationSpec::new(
+            id,
+            lat_deg,
+            lon_deg,
+            alt_km,
+            min_elevation_deg,
+            body_name,
+            body_radius_km,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { spec })
     }
 
     #[getter]
     fn id(&self) -> &str {
-        &self.spec.id
+        self.spec.id()
     }
 
     #[getter]
     fn lat_deg(&self) -> f64 {
-        self.spec.lat_rad.to_degrees()
+        self.spec.lat_rad().to_degrees()
     }
 
     #[getter]
     fn lon_deg(&self) -> f64 {
-        self.spec.lon_rad.to_degrees()
+        self.spec.lon_rad().to_degrees()
     }
 
     #[getter]
     fn min_elevation_deg(&self) -> f64 {
-        self.spec.min_elevation_rad.to_degrees()
+        self.spec.min_elevation_rad().to_degrees()
     }
 
     #[getter]
     fn alt_km(&self) -> f64 {
-        self.spec.alt_km
+        self.spec.alt_km()
     }
 
     #[getter]
     fn body_name(&self) -> &str {
-        &self.spec.body_name
+        self.spec.body_name().as_str()
     }
 
     #[getter]
     fn body_radius_km(&self) -> f64 {
-        self.spec.body_radius_km
+        self.spec.body_radius_km()
     }
 
     fn __repr__(&self) -> String {
         format!(
             "GroundStation('{}', lat={:.3}°, lon={:.3}°)",
-            self.spec.id,
-            self.spec.lat_rad.to_degrees(),
-            self.spec.lon_rad.to_degrees()
+            self.spec.id(),
+            self.spec.lat_rad().to_degrees(),
+            self.spec.lon_rad().to_degrees()
         )
     }
 }
@@ -287,14 +308,16 @@ impl CoverageGrid {
         lat_bounds: Option<[f64; 2]>,
         lon_bounds: Option<[f64; 2]>,
         resolution_deg: f64,
-    ) -> Self {
-        Self {
-            spec: CoverageGridSpec {
-                lat_bounds_deg: lat_bounds.unwrap_or([-90.0, 90.0]),
-                lon_bounds_deg: lon_bounds.unwrap_or([-180.0, 180.0]),
-                resolution_deg,
-            },
+    ) -> PyResult<Self> {
+        let spec = CoverageGridSpec {
+            lat_bounds_deg: lat_bounds.unwrap_or([-90.0, 90.0]),
+            lon_bounds_deg: lon_bounds.unwrap_or([-180.0, 180.0]),
+            resolution_deg,
         }
+        .validate()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?
+        .into_inner();
+        Ok(Self { spec })
     }
 
     #[getter]

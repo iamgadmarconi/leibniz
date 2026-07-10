@@ -2,10 +2,10 @@
 
 Each class here is a small, declarative dataclass that lowers to the
 corresponding ``leibniz._native`` comms DTO via ``to_native()`` (the
-``api/mission`` ``GroundStation``/``Instrument`` idiom). Validation is
-delegated to the native constructors — the wrapped ``native_core`` spec
-types are the single validation source; ``ValueError`` messages surface
-from core unchanged.
+``api/mission`` ``GroundStation``/``Instrument`` idiom). Semantic validation
+is delegated to the native constructors; retained-input guards use constants
+exported by ``native_core`` and reject before nested lowering. ``ValueError``
+messages from core surface unchanged.
 
 FROZEN conventions: degrees at the python boundary (radians in core);
 frequencies Hz, power W, temperatures K, rates bit/s, dB link math;
@@ -65,6 +65,144 @@ def _finite(value, field: str) -> float:
     return number
 
 
+def _validate_count(field: str, count: int, maximum: int) -> None:
+    """Apply a core-owned retained-input limit before child lowering."""
+    if count > maximum:
+        raise ValueError(f"{field} {count} exceeds the supported limit of {maximum}")
+
+
+def _bounded_tuple(values, *, field: str, maximum: int, convert):
+    """Collect at most ``maximum`` values, rejecting before an unbounded copy."""
+    try:
+        _validate_count(field, len(values), maximum)
+    except TypeError:
+        pass
+    retained = []
+    for index, value in enumerate(values):
+        if index == maximum:
+            raise ValueError(
+                f"{field} {index + 1} exceeds the supported limit of {maximum}"
+            )
+        retained.append(convert(value))
+    return tuple(retained)
+
+
+def _gain_point(value) -> tuple[float, float]:
+    off_boresight_deg, gain_dbi = value
+    return float(off_boresight_deg), float(gain_dbi)
+
+
+def _prepare_rf_chain(antennas, transmitters, receivers, transponders=()):
+    """Bound RF sequences and validate nested knots before any ``to_native``."""
+    fields = (
+        "RF antenna count",
+        "RF transmitter count",
+        "RF receiver count",
+        "RF transponder count",
+    )
+    raw = (antennas, transmitters, receivers, transponders)
+    known_counts = []
+    for field, values in zip(fields, raw, strict=True):
+        try:
+            count = len(values)
+        except TypeError:
+            known_counts.append(None)
+            continue
+        _validate_count(field, count, _native.MAX_RF_COMPONENTS_PER_KIND)
+        known_counts.append(count)
+    if all(count is not None for count in known_counts):
+        _validate_count(
+            "RF total component count",
+            sum(count for count in known_counts if count is not None),
+            _native.MAX_RF_COMPONENTS_TOTAL,
+        )
+
+    prepared = tuple(
+        _bounded_tuple(
+            values,
+            field=field,
+            maximum=_native.MAX_RF_COMPONENTS_PER_KIND,
+            convert=lambda value: value,
+        )
+        for field, values in zip(fields, raw, strict=True)
+    )
+    counts = tuple(len(values) for values in prepared)
+    _validate_count(
+        "RF total component count",
+        sum(counts),
+        _native.MAX_RF_COMPONENTS_TOTAL,
+    )
+
+    total_gain_points = 0
+    for antenna in prepared[0]:
+        pattern = antenna.pattern
+        point_count = len(pattern.points_deg_dbi) if pattern.kind == "tabulated" else 0
+        _validate_count(
+            "tabulated gain pattern point count",
+            point_count,
+            _native.MAX_GAIN_PATTERN_POINTS,
+        )
+        total_gain_points += point_count
+    _validate_count(
+        "RF chain tabulated gain point count",
+        total_gain_points,
+        _native.MAX_RF_CHAIN_GAIN_POINTS,
+    )
+    return prepared
+
+
+def _bounded_attitude_times(values):
+    """Bound and shape-check the time channel before NumPy may copy it."""
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            raise ValueError(f"times_s must be 1-D, got shape {values.shape}")
+        _validate_count(
+            "attitude times_s sample count",
+            values.shape[0],
+            _native.MAX_ATTITUDE_SOURCE_SAMPLES,
+        )
+        return values, values.shape[0]
+    values = _bounded_tuple(
+        values,
+        field="attitude times_s sample count",
+        maximum=_native.MAX_ATTITUDE_SOURCE_SAMPLES,
+        convert=float,
+    )
+    return values, len(values)
+
+
+def _quaternion_row(row) -> tuple[float, float, float, float]:
+    values = _bounded_tuple(
+        row,
+        field="attitude q_bi row width",
+        maximum=4,
+        convert=float,
+    )
+    if len(values) != 4:
+        raise ValueError(f"q_bi rows must contain 4 values, got {len(values)}")
+    return values
+
+
+def _bounded_attitude_quaternions(values):
+    """Bound both quaternion rows and width before NumPy may copy them."""
+    if isinstance(values, np.ndarray):
+        if values.ndim != 2 or values.shape[1] != 4:
+            raise ValueError(f"q_bi must have shape (n, 4), got {values.shape}")
+        _validate_count(
+            "attitude q_bi sample count",
+            values.shape[0],
+            _native.MAX_ATTITUDE_SOURCE_SAMPLES,
+        )
+        return values, values.shape[0]
+    values = _bounded_tuple(
+        values,
+        field="attitude q_bi sample count",
+        maximum=_native.MAX_ATTITUDE_SOURCE_SAMPLES,
+        convert=_quaternion_row,
+    )
+    return values, len(values)
+
+
 # ---------------------------------------------------------------------------
 # RF chain specs
 # ---------------------------------------------------------------------------
@@ -102,7 +240,9 @@ class GainPattern:
         return cls(kind="isotropic")
 
     @classmethod
-    def gaussian(cls, peak_gain_dbi: float, half_power_beamwidth_deg: float) -> GainPattern:
+    def gaussian(
+        cls, peak_gain_dbi: float, half_power_beamwidth_deg: float
+    ) -> GainPattern:
         """Gaussian main lobe: -3 dB at half the half-power beamwidth."""
         return cls(
             kind="gaussian",
@@ -124,7 +264,12 @@ class GainPattern:
         """Tabulated ``(off_boresight_deg, gain_dbi)`` sample points."""
         return cls(
             kind="tabulated",
-            points_deg_dbi=tuple((float(a), float(g)) for a, g in points_deg_dbi),
+            points_deg_dbi=_bounded_tuple(
+                points_deg_dbi,
+                field="tabulated gain pattern point count",
+                maximum=_native.MAX_GAIN_PATTERN_POINTS,
+                convert=_gain_point,
+            ),
         )
 
     def to_native(self):
@@ -140,7 +285,13 @@ class GainPattern:
                 self.diameter_m, self.aperture_efficiency
             )
         if self.kind == "tabulated":
-            return _native.GainPattern.tabulated(list(self.points_deg_dbi))
+            points = _bounded_tuple(
+                self.points_deg_dbi,
+                field="tabulated gain pattern point count",
+                maximum=_native.MAX_GAIN_PATTERN_POINTS,
+                convert=_gain_point,
+            )
+            return _native.GainPattern.tabulated(list(points))
         raise ValueError(
             f"unknown gain pattern kind '{self.kind}'; expected 'isotropic', "
             "'gaussian', 'parabolic', or 'tabulated'"
@@ -293,11 +444,17 @@ class CommsSubsystem:
 
     def to_native(self):
         """Lower to the ``leibniz._native.CommsSubsystem`` DTO."""
+        antennas, transmitters, receivers, transponders = _prepare_rf_chain(
+            self.antennas,
+            self.transmitters,
+            self.receivers,
+            self.transponders,
+        )
         return _native.CommsSubsystem(
-            antennas=[a.to_native() for a in self.antennas],
-            transmitters=[t.to_native() for t in self.transmitters],
-            receivers=[r.to_native() for r in self.receivers],
-            transponders=[t.to_native() for t in self.transponders],
+            antennas=[a.to_native() for a in antennas],
+            transmitters=[t.to_native() for t in transmitters],
+            receivers=[r.to_native() for r in receivers],
+            transponders=[t.to_native() for t in transponders],
         )
 
 
@@ -327,14 +484,17 @@ class GroundTerminal:
     def to_native(self):
         """Lower to the ``leibniz._native.GroundTerminal`` DTO.
 
-        The station dataclass is lowered first (``station.to_native()``);
-        the RF chain and scheduling capacity follow.
+        RF retained-input shape is preflighted before the station or any RF
+        child is lowered; construction then preserves the public field order.
         """
+        antennas, transmitters, receivers, _ = _prepare_rf_chain(
+            self.antennas, self.transmitters, self.receivers
+        )
         return _native.GroundTerminal(
             self.station.to_native(),
-            antennas=[a.to_native() for a in self.antennas],
-            transmitters=[t.to_native() for t in self.transmitters],
-            receivers=[r.to_native() for r in self.receivers],
+            antennas=[a.to_native() for a in antennas],
+            transmitters=[t.to_native() for t in transmitters],
+            receivers=[r.to_native() for r in receivers],
             antenna_count=self.antenna_count,
             setup_s=self.setup_s,
             teardown_s=self.teardown_s,
@@ -456,7 +616,13 @@ class Modem:
 
     def to_native(self):
         """Lower to the ``leibniz._native.Modem`` DTO."""
-        return _native.Modem(self.symbol_rate_hz, list(self.modcods), self.acm.to_native())
+        modcods = _bounded_tuple(
+            self.modcods,
+            field="modem modcod_ids",
+            maximum=_native.MAX_MODEM_MODCODS,
+            convert=lambda value: value,
+        )
+        return _native.Modem(self.symbol_rate_hz, list(modcods), self.acm.to_native())
 
 
 @dataclass(kw_only=True)
@@ -585,6 +751,7 @@ class ScheduleSpacecraft:
             self.id, self.trajectory, self.comms.to_native(), self.priority
         )
 
+
 # ---------------------------------------------------------------------------
 # Attitude telemetry (C9)
 # ---------------------------------------------------------------------------
@@ -611,9 +778,18 @@ class AttitudeTelemetry:
 
     def to_native(self):
         """Lower to the ``leibniz._native.AttitudeTelemetry`` DTO."""
-        times = np.ascontiguousarray(self.times_s, dtype=np.float64)
-        quats = np.ascontiguousarray(self.q_bi, dtype=np.float64)
+        times_input, time_count = _bounded_attitude_times(self.times_s)
+        quats_input, quaternion_count = _bounded_attitude_quaternions(self.q_bi)
+        if time_count != quaternion_count:
+            raise ValueError(
+                "TelemetryAttitudeSource::from_samples: times_s has "
+                f"{time_count} entries but q_bi has {quaternion_count}; "
+                "the channels must be parallel"
+            )
+        times = np.ascontiguousarray(times_input, dtype=np.float64)
+        quats = np.ascontiguousarray(quats_input, dtype=np.float64)
         return _native.AttitudeTelemetry(times, quats, self.epoch_et_s)
+
 
 # ---------------------------------------------------------------------------
 # Catalog bridge

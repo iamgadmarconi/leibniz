@@ -1,4 +1,4 @@
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::PI;
 
 // Single home for ENU/topocentric math is `environment/frames/topocentric.rs`;
 // these re-exports keep existing import paths working with zero duplication.
@@ -6,94 +6,198 @@ pub use crate::environment::frames::topocentric::{
     geodetic_to_ecef_spherical, surface_normal_spherical,
 };
 use crate::{
-    environment::frames::topocentric::{self, TopocentricFrame},
+    analysis::budget::AnalysisBudget,
+    environment::{
+        bodies::{BodyRegistryKey, IntoBodyRegistryKey},
+        frames::{
+            Frame,
+            topocentric::{self, TopocentricFrame},
+        },
+    },
     math::numerics::math::sub3,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        validation::{Validatable, Validated, require_finite, require_in_open_interval},
+        validation::{Validatable, Validated},
     },
 };
+
+/// Validated body-fixed geodetic location shared by station and surface-point
+/// domain values.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BodyFixedLocation {
+    lat_rad: f64,
+    lon_rad: f64,
+    alt_km: f64,
+    body_name: BodyRegistryKey,
+    body_radius_km: f64,
+}
+
+impl BodyFixedLocation {
+    pub(crate) fn new(
+        lat_deg: f64,
+        lon_deg: f64,
+        alt_km: f64,
+        body_name: impl IntoBodyRegistryKey,
+        body_radius_km: f64,
+    ) -> LeibnizResult<Self> {
+        if !lat_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) {
+            return Err(LeibnizError::validation(
+                "lat_deg must be finite and in [-90, 90]",
+            ));
+        }
+        if !lon_deg.is_finite() || !(-180.0..=180.0).contains(&lon_deg) {
+            return Err(LeibnizError::validation(
+                "lon_deg must be finite and in [-180, 180]",
+            ));
+        }
+        if !alt_km.is_finite() || alt_km < 0.0 {
+            return Err(LeibnizError::validation(
+                "alt_km must be finite and greater than or equal to zero",
+            ));
+        }
+        if !body_radius_km.is_finite() || body_radius_km <= 0.0 {
+            return Err(LeibnizError::validation(
+                "body_radius_km must be finite and greater than zero",
+            ));
+        }
+        if !(body_radius_km + alt_km).is_finite() {
+            return Err(LeibnizError::validation(
+                "body_radius_km + alt_km must be finite",
+            ));
+        }
+
+        // +180 and -180 describe the same meridian. Store one canonical
+        // representation so equality and serialized getters cannot disagree.
+        let lon_rad = if lon_deg == 180.0 {
+            -PI
+        } else {
+            lon_deg.to_radians()
+        };
+        Ok(Self {
+            lat_rad: lat_deg.to_radians(),
+            lon_rad,
+            alt_km,
+            body_name: body_name.into_body_registry_key(),
+            body_radius_km,
+        })
+    }
+
+    pub(crate) fn lat_rad(&self) -> f64 {
+        self.lat_rad
+    }
+
+    pub(crate) fn lon_rad(&self) -> f64 {
+        self.lon_rad
+    }
+
+    pub(crate) fn alt_km(&self) -> f64 {
+        self.alt_km
+    }
+
+    pub(crate) fn body_name(&self) -> &BodyRegistryKey {
+        &self.body_name
+    }
+
+    pub(crate) fn body_radius_km(&self) -> f64 {
+        self.body_radius_km
+    }
+
+    pub(crate) fn frame(&self) -> Frame {
+        Frame::body_j2000(&self.body_name)
+    }
+}
 
 /// Ground station specification for access and visibility analysis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroundStationSpec {
-    pub id: String,
-    /// Geodetic latitude in radians.
-    pub lat_rad: f64,
-    /// Geodetic longitude in radians (east-positive).
-    pub lon_rad: f64,
-    /// Altitude above the reference sphere in km.
-    pub alt_km: f64,
-    /// Minimum elevation angle above the local horizon for visibility.
-    pub min_elevation_rad: f64,
-    /// Name of the parent body (lowercase catalog key, e.g. "earth").
-    pub body_name: String,
-    /// Equatorial radius of the parent body in km.
-    pub body_radius_km: f64,
+    id: String,
+    location: BodyFixedLocation,
+    min_elevation_rad: f64,
 }
 
 impl GroundStationSpec {
-    /// Create a ground station from geodetic coordinates in degrees.
+    /// Create a fully specified, validated ground station.
     ///
-    /// Defaults: altitude = 0 km, minimum elevation = 5°.
-    pub fn new(id: impl Into<String>, lat_deg: f64, lon_deg: f64) -> Self {
-        Self {
-            id: id.into(),
-            lat_rad: lat_deg.to_radians(),
-            lon_rad: lon_deg.to_radians(),
-            alt_km: 0.0,
-            min_elevation_rad: 5.0_f64.to_radians(),
-            body_name: "earth".to_string(),
-            body_radius_km: 6378.137,
+    /// # Errors
+    ///
+    /// Rejects an empty identity, non-finite values, latitude outside
+    /// `[-90, 90]`, longitude outside `[-180, 180]`, negative altitude,
+    /// non-positive body radius, or elevation mask outside `(-90, 90)`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The validated station boundary keeps each physical coordinate and body field explicit."
+    )]
+    pub fn new(
+        id: impl Into<String>,
+        lat_deg: f64,
+        lon_deg: f64,
+        alt_km: f64,
+        min_elevation_deg: f64,
+        body_name: impl IntoBodyRegistryKey,
+        body_radius_km: f64,
+    ) -> LeibnizResult<Self> {
+        let id = id.into();
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(LeibnizError::validation(
+                "ground station id must be non-empty",
+            ));
         }
+        if id.chars().any(char::is_control) {
+            return Err(LeibnizError::validation(
+                "ground station id must not contain control characters",
+            ));
+        }
+        if !min_elevation_deg.is_finite() || min_elevation_deg <= -90.0 || min_elevation_deg >= 90.0
+        {
+            return Err(LeibnizError::validation(
+                "min_elevation_deg must be finite and in (-90, 90)",
+            ));
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            location: BodyFixedLocation::new(lat_deg, lon_deg, alt_km, body_name, body_radius_km)?,
+            min_elevation_rad: min_elevation_deg.to_radians(),
+        })
     }
 
-    /// Set the altitude above the reference sphere.
-    pub fn with_altitude(mut self, alt_km: f64) -> Self {
-        self.alt_km = alt_km;
-        self
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
-    /// Set the minimum elevation mask in degrees.
-    pub fn with_min_elevation_deg(mut self, deg: f64) -> Self {
-        self.min_elevation_rad = deg.to_radians();
-        self
+    pub fn lat_rad(&self) -> f64 {
+        self.location.lat_rad()
     }
 
-    /// Set the parent body (name and equatorial radius).
-    pub fn with_body(mut self, name: impl Into<String>, radius_km: f64) -> Self {
-        self.body_name = name.into();
-        self.body_radius_km = radius_km;
-        self
+    pub fn lon_rad(&self) -> f64 {
+        self.location.lon_rad()
+    }
+
+    pub fn alt_km(&self) -> f64 {
+        self.location.alt_km()
+    }
+
+    pub fn min_elevation_rad(&self) -> f64 {
+        self.min_elevation_rad
+    }
+
+    pub fn body_name(&self) -> &BodyRegistryKey {
+        self.location.body_name()
+    }
+
+    pub fn body_radius_km(&self) -> f64 {
+        self.location.body_radius_km()
+    }
+
+    pub fn frame(&self) -> Frame {
+        self.location.frame()
     }
 }
 
 impl Validatable for GroundStationSpec {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
-        // Latitude: closed interval [-PI/2, PI/2] (poles are valid locations)
-        if !self.lat_rad.is_finite() || self.lat_rad < -FRAC_PI_2 || self.lat_rad > FRAC_PI_2 {
-            return Err(LeibnizError::validation(
-                "lat_rad must be finite and in [-PI/2, PI/2]",
-            ));
-        }
-        require_finite(self.lon_rad, "lon_rad")?;
-        if !self.alt_km.is_finite() || self.alt_km < 0.0 {
-            return Err(LeibnizError::validation("alt_km must be finite and >= 0"));
-        }
-        require_in_open_interval(
-            self.min_elevation_rad,
-            -FRAC_PI_2,
-            FRAC_PI_2,
-            "min_elevation_rad",
-        )?;
-        // A zero radius puts the site at the body center, a negative one at
-        // the antipode with an inverted ENU basis, and NaN flows to NaN site
-        // ECEF — all silently wrong geometry, so reject here.
-        if !self.body_radius_km.is_finite() || self.body_radius_km <= 0.0 {
-            return Err(LeibnizError::validation(
-                "body_radius_km must be finite and > 0",
-            ));
-        }
+        // Construction is the only field-writing path; this adapter remains
+        // for generic request types that uniformly consume `Validated<T>`.
         Ok(Validated::new(self))
     }
 }
@@ -113,8 +217,8 @@ pub(crate) struct StationGeometry {
 }
 
 impl StationGeometry {
-    pub(crate) fn from_spec(station: &GroundStationSpec, body_radius_km: f64) -> Self {
-        let frame = topocentric_from_spec(station, body_radius_km);
+    pub(crate) fn from_spec(station: &GroundStationSpec) -> Self {
+        let frame = topocentric_from_spec(station);
         Self {
             ecef: frame.ecef_km(),
             frame,
@@ -126,15 +230,12 @@ impl StationGeometry {
 ///
 /// Convenience for consumers (e.g. the comms link chain) that need the full
 /// az/el/range interface rather than elevation alone.
-pub(crate) fn topocentric_from_spec(
-    station: &GroundStationSpec,
-    body_radius_km: f64,
-) -> TopocentricFrame {
+pub(crate) fn topocentric_from_spec(station: &GroundStationSpec) -> TopocentricFrame {
     TopocentricFrame::from_geodetic_spherical(
-        station.lat_rad,
-        station.lon_rad,
-        station.alt_km,
-        body_radius_km,
+        station.lat_rad(),
+        station.lon_rad(),
+        station.alt_km(),
+        station.body_radius_km(),
     )
 }
 
@@ -163,87 +264,103 @@ pub(crate) fn compute_elevation(sat_ecef: [f64; 3], sg: &StationGeometry) -> f64
 pub fn compute_elevation_series(
     station: &GroundStationSpec,
     positions_body_fixed: &[[f64; 3]],
-    body_radius_km: f64,
-) -> Vec<f64> {
-    let sg = StationGeometry::from_spec(station, body_radius_km);
-    positions_body_fixed
+) -> LeibnizResult<Vec<f64>> {
+    AnalysisBudget::default().validate_sample_count(positions_body_fixed.len())?;
+    let sg = StationGeometry::from_spec(station);
+    Ok(positions_body_fixed
         .iter()
         .map(|pos| compute_elevation(*pos, &sg))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
+    use std::f64::consts::{FRAC_PI_2, PI};
 
     use super::*;
 
     const TOL: f64 = 1e-10;
     const EARTH_R: f64 = 6378.137;
 
+    fn station(id: &str, lat_deg: f64, lon_deg: f64) -> GroundStationSpec {
+        GroundStationSpec::new(id, lat_deg, lon_deg, 0.0, 5.0, "earth", EARTH_R)
+            .expect("test station must be valid")
+    }
+
     #[test]
     fn new_converts_degrees_to_radians() {
-        let gs = GroundStationSpec::new("test", 35.0, -117.0);
-        assert!((gs.lat_rad - 35.0_f64.to_radians()).abs() < TOL);
-        assert!((gs.lon_rad - (-117.0_f64).to_radians()).abs() < TOL);
+        let gs = station("test", 35.0, -117.0);
+        assert!((gs.lat_rad() - 35.0_f64.to_radians()).abs() < TOL);
+        assert!((gs.lon_rad() - (-117.0_f64).to_radians()).abs() < TOL);
     }
 
     #[test]
-    fn default_elevation_is_five_degrees() {
-        let gs = GroundStationSpec::new("test", 0.0, 0.0);
-        assert!((gs.min_elevation_rad - 5.0_f64.to_radians()).abs() < TOL);
+    fn constructor_stores_explicit_elevation() {
+        let gs = GroundStationSpec::new("test", 0.0, 0.0, 0.0, 12.0, "earth", EARTH_R).unwrap();
+        assert!((gs.min_elevation_rad() - 12.0_f64.to_radians()).abs() < TOL);
     }
 
     #[test]
-    fn with_altitude_sets_alt() {
-        let gs = GroundStationSpec::new("test", 0.0, 0.0).with_altitude(1.0);
-        assert!((gs.alt_km - 1.0).abs() < TOL);
+    fn constructor_stores_explicit_altitude() {
+        let gs = GroundStationSpec::new("test", 0.0, 0.0, 1.0, 5.0, "earth", EARTH_R).unwrap();
+        assert!((gs.alt_km() - 1.0).abs() < TOL);
     }
 
     #[test]
-    fn with_min_elevation_sets_radians() {
-        let gs = GroundStationSpec::new("test", 0.0, 0.0).with_min_elevation_deg(10.0);
-        assert!((gs.min_elevation_rad - 10.0_f64.to_radians()).abs() < TOL);
+    fn constructor_canonicalizes_positive_antimeridian() {
+        let gs = station("test", 0.0, 180.0);
+        assert_eq!(gs.lon_rad(), -PI);
     }
 
     #[test]
     fn validates_valid_station() {
-        let gs = GroundStationSpec::new("DSS-14", 35.426, -116.890);
+        let gs = station("DSS-14", 35.426, -116.890);
         assert!(gs.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_canonicalizes_body_registry_identity() {
+        let station =
+            GroundStationSpec::new("test", 0.0, 0.0, 0.0, 5.0, "  Earth\t Orbit ", EARTH_R)
+                .expect("body identity should canonicalize");
+
+        assert_eq!(station.body_name().as_str(), "earth_orbit");
+    }
+
+    #[test]
+    fn body_identity_is_validated_before_station_construction() {
+        let error = BodyRegistryKey::new(" \t ")
+            .expect_err("empty body identity must fail before entering a station");
+
+        assert!(error.to_string().contains("non-empty"));
     }
 
     #[test]
     fn rejects_latitude_out_of_range() {
-        let gs = GroundStationSpec::new("bad", 100.0, 0.0);
-        assert!(gs.validate().is_err());
+        assert!(GroundStationSpec::new("bad", 100.0, 0.0, 0.0, 5.0, "earth", EARTH_R).is_err());
     }
 
     #[test]
     fn accepts_pole_latitude() {
-        let gs = GroundStationSpec::new("south-pole", 90.0, 0.0);
-        assert!(gs.validate().is_ok());
+        assert!(
+            GroundStationSpec::new("south-pole", 90.0, 0.0, 0.0, 5.0, "earth", EARTH_R,).is_ok()
+        );
     }
 
     #[test]
     fn rejects_negative_altitude() {
-        let gs = GroundStationSpec::new("test", 0.0, 0.0).with_altitude(-1.0);
-        assert!(gs.validate().is_err());
+        assert!(GroundStationSpec::new("test", 0.0, 0.0, -1.0, 5.0, "earth", EARTH_R).is_err());
     }
 
     #[test]
     fn rejects_nan_longitude() {
-        let mut gs = GroundStationSpec::new("test", 0.0, 0.0);
-        gs.lon_rad = f64::NAN;
-        assert!(gs.validate().is_err());
+        assert!(GroundStationSpec::new("test", 0.0, f64::NAN, 0.0, 5.0, "earth", EARTH_R).is_err());
     }
 
     #[test]
     fn rejects_degenerate_body_radius() {
         for bad in [0.0, -6378.137, f64::NAN, f64::INFINITY] {
-            let gs = GroundStationSpec::new("test", 0.0, 0.0).with_body("earth", bad);
-            let err = gs
-                .validate()
-                .map(drop)
+            let err = GroundStationSpec::new("test", 0.0, 0.0, 0.0, 5.0, "earth", bad)
                 .expect_err("degenerate body radius must be rejected");
             assert!(
                 err.to_string().contains("body_radius_km"),
@@ -312,15 +429,16 @@ mod tests {
     /// duplicate or diverging math.
     #[test]
     fn delegation_equivalence() {
-        let station = GroundStationSpec::new("del", 38.4, -76.1).with_altitude(0.42);
-        let frame = topocentric_from_spec(&station, EARTH_R);
+        let station =
+            GroundStationSpec::new("del", 38.4, -76.1, 0.42, 5.0, "earth", EARTH_R).unwrap();
+        let frame = topocentric_from_spec(&station);
         let sat_points: Vec<[f64; 3]> = (0..10)
             .map(|k| {
                 let a = 0.37 * k as f64;
                 [7000.0 * a.cos(), 7000.0 * a.sin(), 1500.0 * (a * 0.5).sin()]
             })
             .collect();
-        let elevations = compute_elevation_series(&station, &sat_points, EARTH_R);
+        let elevations = compute_elevation_series(&station, &sat_points).unwrap();
         for (pos, el) in sat_points.iter().zip(&elevations) {
             let aer = frame.azelrange(*pos);
             assert!(
@@ -334,12 +452,12 @@ mod tests {
 
     #[test]
     fn compute_elevation_series_matches_manual() {
-        let station = GroundStationSpec::new("eq", 0.0, 0.0).with_min_elevation_deg(0.0);
+        let station = GroundStationSpec::new("eq", 0.0, 0.0, 0.0, 0.0, "earth", EARTH_R).unwrap();
         let positions = vec![
             [EARTH_R + 500.0, 0.0, 0.0], // directly overhead
             [0.0, EARTH_R + 500.0, 0.0], // 90 deg east
         ];
-        let elevations = compute_elevation_series(&station, &positions, EARTH_R);
+        let elevations = compute_elevation_series(&station, &positions).unwrap();
         assert_eq!(elevations.len(), 2);
         assert!(
             (elevations[0] - FRAC_PI_2).abs() < 1e-6,

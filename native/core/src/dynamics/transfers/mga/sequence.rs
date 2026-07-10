@@ -1,4 +1,5 @@
 /// Automatic flyby sequence enumeration and pruning.
+use crate::{dynamics::transfers::budget::TransferWorkBudget, runtime::errors::LeibnizResult};
 
 /// Specification of a flyby sequence.
 ///
@@ -48,8 +49,10 @@ pub struct EnumerationConfig {
 /// Enumerate all valid flyby sequences up to `max_flybys`.
 ///
 /// Returns a list of `SequenceSpec` for each candidate sequence.
-pub fn enumerate_sequences(config: &EnumerationConfig) -> Vec<SequenceSpec> {
-    let mut results = Vec::new();
+pub fn enumerate_sequences(config: &EnumerationConfig) -> LeibnizResult<Vec<SequenceSpec>> {
+    let result_upper_bound = TransferWorkBudget::default()
+        .checked_sequence_result_upper_bound(config.flyby_candidates.len(), config.max_flybys)?;
+    let mut results = Vec::with_capacity(result_upper_bound);
 
     // Direct transfer (no flybys)
     results.push(SequenceSpec {
@@ -60,7 +63,7 @@ pub fn enumerate_sequences(config: &EnumerationConfig) -> Vec<SequenceSpec> {
     let mut current = Vec::new();
     enumerate_recursive(config, &mut current, config.max_flybys, &mut results);
 
-    results
+    Ok(results)
 }
 
 fn enumerate_recursive(
@@ -112,6 +115,21 @@ fn enumerate_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::transfers::MAX_TRANSFER_RECURSION_DEPTH;
+
+    #[test]
+    fn rejects_limit_plus_one_before_sequence_recursion() {
+        let error = enumerate_sequences(&EnumerationConfig {
+            departure_idx: 0,
+            arrival_idx: 1,
+            flyby_candidates: Vec::new(),
+            max_flybys: MAX_TRANSFER_RECURSION_DEPTH + 1,
+            allow_resonant: false,
+        })
+        .expect_err("unbounded sequence depth must fail before recursion");
+
+        assert!(error.to_string().contains("supported limit"));
+    }
 
     #[test]
     fn enumerates_direct_transfer() {
@@ -122,7 +140,7 @@ mod tests {
             max_flybys: 3,
             allow_resonant: false,
         };
-        let seqs = enumerate_sequences(&config);
+        let seqs = enumerate_sequences(&config).expect("bounded sequence search should succeed");
         assert_eq!(seqs.len(), 1); // just the direct transfer
         assert_eq!(seqs[0].body_indices, vec![0, 1]);
     }
@@ -136,7 +154,7 @@ mod tests {
             max_flybys: 1,
             allow_resonant: false,
         };
-        let seqs = enumerate_sequences(&config);
+        let seqs = enumerate_sequences(&config).expect("bounded sequence search should succeed");
         // Direct + E-V-J + E-M-J
         assert_eq!(seqs.len(), 3);
     }
@@ -150,7 +168,7 @@ mod tests {
             max_flybys: 2,
             allow_resonant: false,
         };
-        let seqs = enumerate_sequences(&config);
+        let seqs = enumerate_sequences(&config).expect("bounded sequence search should succeed");
         // Direct: 1
         // 1 flyby: E-V-J, E-M-J = 2
         // 2 flybys (no consecutive identical):
@@ -167,7 +185,7 @@ mod tests {
             max_flybys: 2,
             allow_resonant: true,
         };
-        let seqs = enumerate_sequences(&config);
+        let seqs = enumerate_sequences(&config).expect("bounded sequence search should succeed");
         // Direct: 1
         // 1 flyby: E-V-J = 1
         // 2 flybys: E-V-V-J = 1

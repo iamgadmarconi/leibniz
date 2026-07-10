@@ -91,13 +91,13 @@
 //!   membership list becomes `schedule_gate_windows(&windows,
 //!   schedule)` — the RAW response windows on the a-side (tca
 //!   inheritance from the real windows), the schedule intervals lifted
-//!   into `AccessWindow` values on the b-side; when `None` the
+//!   into `AccessPass` values on the b-side; when `None` the
 //!   membership list stays the raw response windows (the C6/C7 code
 //!   path, bit-identical).
 
 use crate::{
     analysis::{
-        access::{AccessWindow, StateProvider},
+        access::{AccessPass, StateProvider},
         comms::{CommsTelemetry, FlowDirection, TransmitGateEvent},
     },
     comms::{
@@ -119,7 +119,7 @@ use crate::{
         relay::{RelayContactRequest, RelayContactService, RelayEndToEndSample},
         simulation::{
             flow::{DataFlowInput, DataFlowSim, MAX_DATA_FLOW_SAMPLES},
-            power::{PowerFlowInput, solar_input_w},
+            power::{PowerFlowInput, validated_solar_input_w},
             profile::DataGenerationProfile,
         },
     },
@@ -258,7 +258,7 @@ pub struct CommsDataFlowResponse {
     /// even when a C8 `schedule` is present — the schedule gate surfaces
     /// only through the telemetry `link_closed` channel (which then
     /// carries the scheduled INTERSECT closed drain-eligibility gate).
-    pub windows: Vec<AccessWindow>,
+    pub windows: Vec<AccessPass>,
     /// Scalar summary of the run.
     pub summary: CommsDataFlowSummary,
 }
@@ -535,11 +535,13 @@ impl CommsDataFlowService {
     ///    trajectory, the sun state through the SPICE-backed
     ///    `CelestialBody::state_at` relative to the trajectory frame's
     ///    central body (both looked up ONCE from `ctx.bodies()`), and
-    ///    [`solar_input_w`] with the central body — at the origin of the
-    ///    trajectory frame — as the occulting body (CYLINDRICAL shadow,
-    ///    the frozen v1 eclipse model); the trajectory frame origin must
-    ///    be `FrameOrigin::CentralBody` and both body lookups must
-    ///    resolve, else a loud validation error;
+    ///    [`validated_solar_input_w`] with the central body — at the origin
+    ///    of the trajectory frame — as the occulting body (CYLINDRICAL
+    ///    shadow, the frozen v1 eclipse model); the fallible boundary
+    ///    rejects malformed geometry before the bit-frozen C7 helper or
+    ///    any series sample is published; the trajectory frame origin must
+    ///    be `FrameOrigin::CentralBody` and both body lookups must resolve,
+    ///    else a loud validation error;
     /// 3. run the engine: ground sources through
     ///    `ContactService::compute` (no extra constraints), relay
     ///    sources through `RelayContactService::compute` whose
@@ -577,9 +579,9 @@ impl CommsDataFlowService {
     ///
     /// Request validation errors, power-precompute resolution errors
     /// (non-central-body trajectory frame origin, a central body or sun
-    /// missing from the body registry, provider/SPICE state failures),
-    /// engine errors, march input errors, and telemetry-shape errors all
-    /// propagate loudly.
+    /// missing from the body registry, provider/SPICE state failures,
+    /// invalid or non-finite solar geometry), engine errors, march input
+    /// errors, and telemetry-shape errors all propagate loudly.
     pub fn simulate(
         request: CommsDataFlowRequest,
         ctx: Context<'_>,
@@ -655,7 +657,7 @@ impl CommsDataFlowService {
                         )));
                     };
                     // Both body lookups hoisted out of the sample loop.
-                    let central = ctx.bodies().get(central_name).ok_or_else(|| {
+                    let central = ctx.bodies().get_by_key(central_name).ok_or_else(|| {
                         LeibnizError::validation(format!(
                             "comms data-flow power evaluation: central body \
                              '{central_name}' is not in the body registry"
@@ -679,14 +681,21 @@ impl CommsDataFlowService {
                         // SPICE path (spkezr, NAIF ids, abcorr NONE);
                         // errors propagate loudly.
                         let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
-                        solar_series.push(solar_input_w(
+                        let solar_input_w = validated_solar_input_w(
                             subsystem.solar_array(),
                             [state[0], state[1], state[2]],
                             [state[3], state[4], state[5]],
                             [sun_state[0], sun_state[1], sun_state[2]],
                             [0.0; 3],
                             central.radius_km,
-                        ));
+                        )
+                        .map_err(|error| {
+                            LeibnizError::validation(format!(
+                                "comms data-flow solar-input sample {i} at epoch {t_i} \
+                                 is invalid: {error}"
+                            ))
+                        })?;
+                        solar_series.push(solar_input_w);
                     }
                     // Defensive: validation rule (f4) already guaranteed
                     // the entry exists.
@@ -751,8 +760,8 @@ impl CommsDataFlowService {
             // windows — the drain gate is never open. The gate is
             // source-agnostic (Ground AND Relay): the schedule enters
             // the march ONLY through the `link_closed` flags.
-            let schedule_gate = schedule_gate_windows(&windows, schedule.as_deref());
-            let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&windows);
+            let schedule_gate = schedule_gate_windows(&windows, schedule.as_deref())?;
+            let gate_windows: &[AccessPass] = schedule_gate.as_deref().unwrap_or(&windows);
 
             // (5) Per-sample parallel vectors.
             let mut times_s = Vec::with_capacity(n);
@@ -792,7 +801,7 @@ impl CommsDataFlowService {
                 link_closed.push(
                     gate_windows
                         .iter()
-                        .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et),
+                        .any(|w| t_i >= w.start_epoch_et() && t_i <= w.end_epoch_et()),
                 );
                 // (5d) Scheduled drain rate, scaled by the FROZEN
                 // framing/protocol overhead efficiency factor; the
@@ -1157,6 +1166,12 @@ mod tests {
     /// equals J2000 and the flyby geometry has closed forms.
     struct IdentitySpice;
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -1218,7 +1233,8 @@ mod tests {
     }
 
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -1426,7 +1442,8 @@ mod tests {
     /// Relay-side ground terminal (mirrored chains on one carrier both
     /// directions; translation 0.0 is allowed).
     fn relay_ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![relay_antenna("dish")])
             .expect("antennas should validate")
@@ -1591,6 +1608,12 @@ mod tests {
         sun_pos_km: [f64; 3],
     }
     impl SpiceBackend for SunSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -1681,10 +1704,10 @@ mod tests {
 
     /// Whether `t` lies inside any window (both endpoints inclusive —
     /// the FROZEN closure-gate rule).
-    fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+    fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
         windows
             .iter()
-            .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+            .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
     }
 
     fn expect_rejects(request: CommsDataFlowRequest, needles: &[&str]) {
@@ -2185,18 +2208,18 @@ mod tests {
             .enumerate()
         {
             assert_eq!(
-                got.start_epoch_et.to_bits(),
-                oracle.start_epoch_et.to_bits(),
+                got.start_epoch_et().to_bits(),
+                oracle.start_epoch_et().to_bits(),
                 "window {i} start"
             );
             assert_eq!(
-                got.end_epoch_et.to_bits(),
-                oracle.end_epoch_et.to_bits(),
+                got.end_epoch_et().to_bits(),
+                oracle.end_epoch_et().to_bits(),
                 "window {i} end"
             );
             assert_eq!(
-                got.duration_s.to_bits(),
-                oracle.duration_s.to_bits(),
+                got.duration_s().to_bits(),
+                oracle.duration_s().to_bits(),
                 "window {i} duration"
             );
         }
@@ -2325,9 +2348,9 @@ mod tests {
 
         assert_eq!(first.windows.len(), second.windows.len());
         for (a, b) in first.windows.iter().zip(&second.windows) {
-            assert_eq!(a.start_epoch_et.to_bits(), b.start_epoch_et.to_bits());
-            assert_eq!(a.end_epoch_et.to_bits(), b.end_epoch_et.to_bits());
-            assert_eq!(a.duration_s.to_bits(), b.duration_s.to_bits());
+            assert_eq!(a.start_epoch_et().to_bits(), b.start_epoch_et().to_bits());
+            assert_eq!(a.end_epoch_et().to_bits(), b.end_epoch_et().to_bits());
+            assert_eq!(a.duration_s().to_bits(), b.duration_s().to_bits());
         }
 
         let summary_bits = |s: &CommsDataFlowSummary| {
@@ -2418,6 +2441,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_solar_geometry_aborts_power_march_without_battery_or_zero_power_output() {
+        let error = simulate_with_sun(powered_ground_request(128.0, 0.25), [f64::NAN, 0.0, 0.0])
+            .expect_err("non-finite solar geometry must abort the service")
+            .to_string();
+
+        for needle in [
+            "solar-input sample 0",
+            "sun_pos_i_km must be finite",
+            "validation",
+        ] {
+            assert!(
+                error.contains(needle),
+                "error '{error}' should contain '{needle}'"
+            );
+        }
+    }
+
     /// MILESTONE KEY TEST (eclipse fractions consistent with
     /// `environment/eclipse`, `to_bits` tolerance 0): the
     /// crossing-geometry flyby (y0 = -8000 km, vy = 10 km/s, sun on -x)
@@ -2475,7 +2516,8 @@ mod tests {
                 StateProvider::state_at(&trajectory, t_i, &ctx).expect("state should sample");
             let sc_pos = [state[0], state[1], state[2]];
             let nu =
-                cylindrical_shadow_fraction(sc_pos, SUN_ECLIPSE_POS_KM, [0.0; 3], earth_radius_km);
+                cylindrical_shadow_fraction(sc_pos, SUN_ECLIPSE_POS_KM, [0.0; 3], earth_radius_km)
+                    .expect("valid eclipse geometry");
             // The frozen factor order, spacecraft-to-sun range through
             // the same sub3/norm3 ops the implementation runs.
             let expected = solar_irradiance_w_m2(norm3(sub3(SUN_ECLIPSE_POS_KM, sc_pos)))
@@ -2666,9 +2708,9 @@ mod tests {
 
         assert_eq!(baseline.windows.len(), unpowered.windows.len());
         for (a, b) in baseline.windows.iter().zip(&unpowered.windows) {
-            assert_eq!(a.start_epoch_et.to_bits(), b.start_epoch_et.to_bits());
-            assert_eq!(a.end_epoch_et.to_bits(), b.end_epoch_et.to_bits());
-            assert_eq!(a.duration_s.to_bits(), b.duration_s.to_bits());
+            assert_eq!(a.start_epoch_et().to_bits(), b.start_epoch_et().to_bits());
+            assert_eq!(a.end_epoch_et().to_bits(), b.end_epoch_et().to_bits());
+            assert_eq!(a.duration_s().to_bits(), b.duration_s().to_bits());
         }
 
         assert_eq!(
@@ -2849,28 +2891,28 @@ mod tests {
         assert_eq!(a.windows.len(), b.windows.len());
         for (i, (wa, wb)) in a.windows.iter().zip(&b.windows).enumerate() {
             assert_eq!(
-                wa.start_epoch_et.to_bits(),
-                wb.start_epoch_et.to_bits(),
+                wa.start_epoch_et().to_bits(),
+                wb.start_epoch_et().to_bits(),
                 "window {i} start"
             );
             assert_eq!(
-                wa.end_epoch_et.to_bits(),
-                wb.end_epoch_et.to_bits(),
+                wa.end_epoch_et().to_bits(),
+                wb.end_epoch_et().to_bits(),
                 "window {i} end"
             );
             assert_eq!(
-                wa.duration_s.to_bits(),
-                wb.duration_s.to_bits(),
+                wa.duration_s().to_bits(),
+                wb.duration_s().to_bits(),
                 "window {i} duration"
             );
             assert_eq!(
-                wa.tca_epoch_et.to_bits(),
-                wb.tca_epoch_et.to_bits(),
+                wa.tca_epoch_et().map(f64::to_bits),
+                wb.tca_epoch_et().map(f64::to_bits),
                 "window {i} tca epoch"
             );
             assert_eq!(
-                wa.tca_range_km.to_bits(),
-                wb.tca_range_km.to_bits(),
+                wa.tca_range_km().map(f64::to_bits),
+                wb.tca_range_km().map(f64::to_bits),
                 "window {i} tca range"
             );
         }
@@ -2930,11 +2972,11 @@ mod tests {
         assert_eq!(unscheduled.windows.len(), 1, "the flyby is a single pass");
         let window = &unscheduled.windows[0];
         assert!(
-            window.start_epoch_et < SCHED.0 && SCHED.1 < window.end_epoch_et,
+            window.start_epoch_et() < SCHED.0 && SCHED.1 < window.end_epoch_et(),
             "the schedule must sit strictly inside the RF window \
              [{}, {}]",
-            window.start_epoch_et,
-            window.end_epoch_et
+            window.start_epoch_et(),
+            window.end_epoch_et()
         );
 
         let response = simulate_with_identity_spice(scheduled_ground_request(Some(vec![SCHED])))
@@ -2943,12 +2985,12 @@ mod tests {
         // The response windows stay the RAW RF-feasible windows.
         assert_eq!(response.windows.len(), 1);
         assert_eq!(
-            response.windows[0].start_epoch_et.to_bits(),
-            window.start_epoch_et.to_bits()
+            response.windows[0].start_epoch_et().to_bits(),
+            window.start_epoch_et().to_bits()
         );
         assert_eq!(
-            response.windows[0].end_epoch_et.to_bits(),
-            window.end_epoch_et.to_bits()
+            response.windows[0].end_epoch_et().to_bits(),
+            window.end_epoch_et().to_bits()
         );
         assert_eq!(response.summary.pass_count, 1);
 

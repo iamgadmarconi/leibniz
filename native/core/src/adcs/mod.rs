@@ -24,6 +24,7 @@
 pub mod allocation;
 pub mod control;
 pub mod estimation;
+pub(crate) mod fsw_control;
 pub mod guidance;
 pub mod pipeline;
 pub mod sensors;
@@ -44,6 +45,9 @@ pub use estimation::{
     AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, InitialAttitude, Mekf, MekfConfig,
     NavigationState, PerfectNav, triad_attitude,
 };
+pub(crate) use fsw_control::{
+    FswControlInputs, FswControlSpec, validated_gyro_interior_multiplicity,
+};
 pub use guidance::{
     AntennaAlign, AttitudeGuidance, AttitudeReference, Detumble, GroundTargetTrack,
     GuidanceContext, GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold, ModeManager,
@@ -57,7 +61,7 @@ pub use sensors::{
     OrbitKnowledgeSensor, SensorDropoutRecord, SensorKind, SensorSuiteSpec, SensorTickSample,
     StarTrackerSensor, SunModelSpec, SunSensor, build_aocs_environment, build_sensor_suite,
 };
+pub(crate) use simulation::AocsComponentRunRequest;
 pub use simulation::{
-    AocsComponentRunRequest, AocsComponentRunResponse, EstimatorConfig, NavTelemetry,
-    SensorTelemetry, SensorTelemetryData,
+    AocsComponentRunResponse, EstimatorConfig, NavTelemetry, SensorTelemetry, SensorTelemetryData,
 };

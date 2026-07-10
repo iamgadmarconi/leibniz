@@ -8,15 +8,10 @@
 /// terms are detected via the full frequency vector omega rather than
 /// the simple k[0]==k[3] test.
 use super::{
-    lie::{apply_poly_transform, solve_homological_equation},
     point::LibrationPoint,
-    shared::select_and_accumulate_terms,
+    shared::{run_lie_normalization, select_and_accumulate_terms},
 };
-use crate::math::polynomial::{
-    algebra::C64,
-    base::IndexTables,
-    ops::{self, Poly},
-};
+use crate::math::polynomial::{algebra::C64, base::IndexTables, ops::Poly};
 
 // ---------------------------------------------------------------------------
 // Term selection
@@ -77,49 +72,9 @@ pub fn lie_transform_normal(
 
     let eta = [C64::new(lam, 0.0), C64::new(0.0, om1), C64::new(0.0, om2)];
 
-    // Clone needed: poly_init is borrowed and poly_trans is mutated in the loop.
-    let mut poly_trans: Poly = poly_init.to_vec();
-    let mut poly_g_total = ops::zero_list(degree, tables);
-    let mut poly_elim_total = ops::zero_list(degree, tables);
-
-    for n in 3..=degree {
-        if n >= poly_trans.len() {
-            break;
-        }
-
-        if poly_trans[n].iter().all(|c| c.norm() == 0.0) {
-            continue;
-        }
-
-        let p_elim = select_nonresonant_terms(&poly_trans, n, &eta, resonance_tol, tables);
-        if p_elim[n].iter().all(|c| c.norm() == 0.0) {
-            continue;
-        }
-
-        if n < poly_elim_total.len() && poly_elim_total[n].len() == p_elim[n].len() {
-            poly_elim_total[n] = p_elim[n].clone();
-        }
-
-        let mut p_g_n = solve_homological_equation(&p_elim[n], n, &eta, tables);
-
-        for c in p_g_n.iter_mut() {
-            if c.norm() <= tol {
-                *c = C64::new(0.0, 0.0);
-            }
-        }
-
-        poly_trans = apply_poly_transform(&poly_trans, &p_g_n, n, degree, tol, tables);
-
-        if n < poly_g_total.len() && poly_g_total[n].len() == p_g_n.len() {
-            for i in 0..p_g_n.len() {
-                poly_g_total[n][i] += p_g_n[i];
-            }
-        }
-    }
-
-    poly_g_total = ops::clean(&poly_g_total, tol);
-    poly_elim_total = ops::clean(&poly_elim_total, tol);
-    (poly_trans, poly_g_total, poly_elim_total)
+    run_lie_normalization(poly_init, degree, tol, &eta, tables, |poly, n| {
+        select_nonresonant_terms(poly, n, &eta, resonance_tol, tables)
+    })
 }
 
 // ---------------------------------------------------------------------------

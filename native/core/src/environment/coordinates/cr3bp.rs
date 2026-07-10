@@ -16,7 +16,11 @@
 ///
 /// # References
 /// Szebehely, V. (1967). *Theory of Orbits*. Academic Press.
-use crate::math::numerics::math::{join_state, norm3, position, scale3, velocity};
+use crate::{
+    dynamics::dynamics::sampled::SampledSeries,
+    math::numerics::math::{join_state, norm3, position, scale3, velocity},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 /// SI gravitational constant (m³ kg⁻¹ s⁻²). Used only when SI-unit
 /// functions are called with physical masses and distances.
 const G_SI: f64 = 6.674e-11;
@@ -239,30 +243,54 @@ pub fn jacobi_to_energy(c: f64) -> f64 {
 /// length and velocity.  Times are rescaled from nondimensional to seconds.
 ///
 /// Returns `(dimensional_states, dimensional_times)`.
+///
+/// # Errors
+///
+/// Returns an error when the state/time counts differ, the series is empty,
+/// non-finite, or not strictly time-ordered, a scale is not positive and
+/// finite, or conversion overflows to a non-finite value.
 pub fn dimensionalize_trajectory(
     states: &[[f64; 6]],
     times: &[f64],
     distance_km: f64,
     velocity_km_s: f64,
     time_scale_s: f64,
-) -> (Vec<[f64; 6]>, Vec<f64>) {
-    let mut out_states = Vec::with_capacity(states.len());
-    let mut out_times = Vec::with_capacity(times.len());
+) -> LeibnizResult<(Vec<[f64; 6]>, Vec<f64>)> {
+    validate_dimensionalization_scales(distance_km, velocity_km_s, time_scale_s)?;
+    let series = SampledSeries::new(times.to_vec(), states.to_vec(), "CR3BP trajectory")?;
+    let mut out_states = Vec::with_capacity(series.len());
+    let mut out_times = Vec::with_capacity(series.len());
 
-    for (state, &t) in states.iter().zip(times.iter()) {
+    for index in 0..series.len() {
+        let state = series
+            .samples()
+            .get(index)
+            .ok_or_else(|| LeibnizError::runtime("validated CR3BP state series lost a sample"))?;
+        let t = *series
+            .times()
+            .get(index)
+            .ok_or_else(|| LeibnizError::runtime("validated CR3BP time series lost a sample"))?;
         let inertial = rotating_to_inertial(state, t);
-        out_states.push([
+        let dimensional_state = [
             inertial[0] * distance_km,
             inertial[1] * distance_km,
             inertial[2] * distance_km,
             inertial[3] * velocity_km_s,
             inertial[4] * velocity_km_s,
             inertial[5] * velocity_km_s,
-        ]);
-        out_times.push(t * time_scale_s);
+        ];
+        let dimensional_time = t * time_scale_s;
+        if dimensional_state.iter().any(|value| !value.is_finite()) || !dimensional_time.is_finite()
+        {
+            return Err(LeibnizError::runtime(format!(
+                "CR3BP dimensionalization produced a non-finite sample at index {index}"
+            )));
+        }
+        out_states.push(dimensional_state);
+        out_times.push(dimensional_time);
     }
 
-    (out_states, out_times)
+    Ok((out_states, out_times))
 }
 
 /// Convert a nondimensional CR3BP synodic trajectory to dimensional synodic
@@ -271,29 +299,70 @@ pub fn dimensionalize_trajectory(
 /// This is used when the target frame is still the CR3BP rotating frame. It
 /// intentionally does not apply [`rotating_to_inertial`]; it only changes the
 /// unit system.
+///
+/// # Errors
+///
+/// Returns an error when the state/time counts differ, the series is empty,
+/// non-finite, or not strictly time-ordered, a scale is not positive and
+/// finite, or conversion overflows to a non-finite value.
 pub fn dimensionalize_synodic_trajectory(
     states: &[[f64; 6]],
     times: &[f64],
     distance_km: f64,
     velocity_km_s: f64,
     time_scale_s: f64,
-) -> (Vec<[f64; 6]>, Vec<f64>) {
-    let mut out_states = Vec::with_capacity(states.len());
-    let mut out_times = Vec::with_capacity(times.len());
+) -> LeibnizResult<(Vec<[f64; 6]>, Vec<f64>)> {
+    validate_dimensionalization_scales(distance_km, velocity_km_s, time_scale_s)?;
+    let series = SampledSeries::new(times.to_vec(), states.to_vec(), "CR3BP synodic trajectory")?;
+    let mut out_states = Vec::with_capacity(series.len());
+    let mut out_times = Vec::with_capacity(series.len());
 
-    for (state, &t) in states.iter().zip(times.iter()) {
-        out_states.push([
+    for index in 0..series.len() {
+        let state = series.samples().get(index).ok_or_else(|| {
+            LeibnizError::runtime("validated CR3BP synodic state series lost a sample")
+        })?;
+        let t = *series.times().get(index).ok_or_else(|| {
+            LeibnizError::runtime("validated CR3BP synodic time series lost a sample")
+        })?;
+        let dimensional_state = [
             state[0] * distance_km,
             state[1] * distance_km,
             state[2] * distance_km,
             state[3] * velocity_km_s,
             state[4] * velocity_km_s,
             state[5] * velocity_km_s,
-        ]);
-        out_times.push(t * time_scale_s);
+        ];
+        let dimensional_time = t * time_scale_s;
+        if dimensional_state.iter().any(|value| !value.is_finite()) || !dimensional_time.is_finite()
+        {
+            return Err(LeibnizError::runtime(format!(
+                "CR3BP synodic dimensionalization produced a non-finite sample at index {index}"
+            )));
+        }
+        out_states.push(dimensional_state);
+        out_times.push(dimensional_time);
     }
 
-    (out_states, out_times)
+    Ok((out_states, out_times))
+}
+
+fn validate_dimensionalization_scales(
+    distance_km: f64,
+    velocity_km_s: f64,
+    time_scale_s: f64,
+) -> LeibnizResult<()> {
+    for (label, value) in [
+        ("distance_km", distance_km),
+        ("velocity_km_s", velocity_km_s),
+        ("time_scale_s", time_scale_s),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "CR3BP dimensionalization {label} must be finite and greater than zero"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Maximum relative deviation of the Jacobi constant along a trajectory.

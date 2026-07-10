@@ -31,8 +31,8 @@ pub(crate) const OMEGA_EARTH_RAD_S: f64 = 7.2921150e-5;
 /// UNITS NOTE — named unit-conversion point: coefficients are nT, fields are
 /// returned in tesla.
 pub(crate) const NT_TO_TESLA: f64 = 1.0e-9;
-/// Fail-soft radius floor (km): positions closer to the geocenter than this
-/// return a zero field instead of blowing up the 1/r^(n+2) kernel.
+/// Radius floor (km) below which the field kernels reject the evaluation
+/// instead of interpreting invalid geocentric geometry as a real zero field.
 pub(crate) const MIN_RADIUS_KM: f64 = 1.0;
 
 /// GMST-only J2000 <-> ECEF frame rotation shared by every field strategy.
@@ -80,10 +80,11 @@ impl GmstFrame {
 ///
 /// `b_field_i_t` returns the magnetic-field vector in tesla on J2000 inertial
 /// axes at inertial position `r_i_km` (km); `t_s` is seconds since the model
-/// epoch.
+/// epoch. Invalid time/position geometry is an error, never a physical zero
+/// field.
 pub trait MagneticFieldModel: Send + Sync {
     fn model_id(&self) -> &'static str;
-    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> [f64; 3];
+    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> LeibnizResult<[f64; 3]>;
 }
 
 /// Pure-data magnetic-field model configuration.

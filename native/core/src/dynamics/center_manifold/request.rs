@@ -2,10 +2,13 @@ use super::types::{
     CenterEnergySolveOptions, CenterManifoldMapSpec, CenterManifoldSeedingOptions,
     CenterManifoldSeedingStrategy, CenterSectionCoord, CenterStepMethod,
 };
-use crate::runtime::{
-    errors::{LeibnizError, LeibnizResult},
-    validation::{
-        Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
+use crate::{
+    dynamics::integrators::symplectic::SymplecticOrder,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{
+            Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
+        },
     },
 };
 
@@ -30,8 +33,9 @@ pub struct CenterManifoldMapRequest {
 
 impl CenterManifoldMapRequest {
     pub fn from_spec(spec: CenterManifoldMapSpec) -> LeibnizResult<Self> {
+        let seeding_strategy = resolve_seeding_strategy(spec.section_coord, &spec.seeding)?;
         let request = Self {
-            seeding_strategy: resolve_seeding_strategy(spec.section_coord, &spec.seeding),
+            seeding_strategy,
             spec,
         };
         Self::validate(&request)?;
@@ -40,6 +44,13 @@ impl CenterManifoldMapRequest {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_seeding(&self.spec.seeding)?;
+        let resolved_seeding_strategy =
+            resolve_seeding_strategy(self.spec.section_coord, &self.spec.seeding)?;
+        if resolved_seeding_strategy != self.seeding_strategy {
+            return Err(LeibnizError::validation(
+                "center-manifold seeding configuration changed after request preparation",
+            ));
+        }
         validate_integration(
             self.spec.integration.method,
             self.spec.integration.dt,
@@ -71,16 +82,16 @@ impl Validatable for CenterManifoldMapRequest {
 fn resolve_seeding_strategy(
     section_coord: CenterSectionCoord,
     seeding: &CenterManifoldSeedingOptions,
-) -> ResolvedSeedingStrategy {
-    match seeding.strategy {
+) -> LeibnizResult<ResolvedSeedingStrategy> {
+    Ok(match seeding.strategy {
         CenterManifoldSeedingStrategy::SingleAxis { axis } => ResolvedSeedingStrategy::SingleAxis {
-            axis: section_coord.resolve_plane_axis(axis),
+            axis: section_coord.resolve_plane_axis(axis)?,
         },
         CenterManifoldSeedingStrategy::AxisAligned => ResolvedSeedingStrategy::AxisAligned,
         CenterManifoldSeedingStrategy::LevelSets => ResolvedSeedingStrategy::LevelSets,
         CenterManifoldSeedingStrategy::Radial => ResolvedSeedingStrategy::Radial,
         CenterManifoldSeedingStrategy::Random { seed } => ResolvedSeedingStrategy::Random { seed },
-    }
+    })
 }
 
 fn validate_seeding(seeding: &CenterManifoldSeedingOptions) -> LeibnizResult<()> {
@@ -100,12 +111,9 @@ fn validate_integration(method: CenterStepMethod, dt: f64, max_steps: usize) -> 
         )));
     }
     if let CenterStepMethod::Symplectic { order, c_omega } = method {
-        if order == 0 {
-            return Err(LeibnizError::validation(
-                "symplectic integration order must be > 0",
-            ));
-        }
-        require_positive_finite(c_omega, "symplectic c_omega")?;
+        let order = SymplecticOrder::new(order)?;
+        order.checked_stage_work(max_steps)?;
+        order.validate_frequency(dt, c_omega)?;
     }
     Ok(())
 }
@@ -143,17 +151,19 @@ mod tests {
     }
 
     #[test]
-    fn resolves_single_axis_to_plane_axis() {
+    fn incompatible_center_manifold_single_axis_is_rejected_not_rewritten() {
         let mut spec = CenterManifoldMapSpec::new(sample_runtime(), 0.1, CenterSectionCoord::Q3);
         spec.seeding.strategy = CenterManifoldSeedingStrategy::SingleAxis {
             axis: CenterSectionCoord::Q3,
         };
-        let request = CenterManifoldMapRequest::from_spec(spec).unwrap();
-        assert_eq!(
-            request.seeding_strategy,
-            ResolvedSeedingStrategy::SingleAxis {
-                axis: CenterSectionCoord::Q2
-            }
-        );
+        let error = CenterManifoldMapRequest::from_spec(spec)
+            .expect_err("an explicit axis outside the selected section plane must be rejected");
+
+        assert!(matches!(
+            error,
+            LeibnizError::Validation(message)
+                if message
+                    == "single-axis seeding coordinate 'q3' is not in the 'q3' section plane; expected 'q2' or 'p2'"
+        ));
     }
 }

@@ -17,6 +17,7 @@ from collections import defaultdict
 
 import pytest
 
+import leibniz._native as _native
 from leibniz.api import (
     CommsAnalyzer,
     Context,
@@ -43,9 +44,23 @@ HIGH_PRIORITY_ID = "sat-high"
 LOW_PRIORITY_ID = "sat-low"
 
 
+def test_python_comms_preflight_runs_before_native_entry_conversion():
+    class MustNotLower:
+        def to_native(self):
+            raise AssertionError("oversized contact entries must not be lowered")
+
+    oversized = [MustNotLower()] * (int(_native.MAX_CONTACT_BATCH_SIZE) + 1)
+    analyzer = CommsAnalyzer()
+
+    with pytest.raises(ValueError, match="contact batch size"):
+        analyzer.contacts(None, oversized, None, None, ctx=None)
+    with pytest.raises(ValueError, match="contact batch size"):
+        analyzer.schedule(oversized, [MustNotLower()], None, ctx=None)
+
+
 @pytest.fixture(scope="module")
 def ctx():
-    return Context()
+    return Context.spice()
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +76,9 @@ def contention_case(ctx):
     v = math.sqrt(earth.mu / r)
     inc = math.radians(51.6)
     period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
-    scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    scenario = (
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    )
 
     def circular_state(raan_deg, arg_lat_deg):
         raan, u = math.radians(raan_deg), math.radians(arg_lat_deg)
@@ -79,7 +96,9 @@ def contention_case(ctx):
 
     def trajectory(sat_id, raan_deg, arg_lat_deg):
         sc = Spacecraft(sat_id, mass_kg=250, area_m2=4)
-        state = SpacecraftState.translational(circular_state(raan_deg, arg_lat_deg), epoch=0.0)
+        state = SpacecraftState.translational(
+            circular_state(raan_deg, arg_lat_deg), epoch=0.0
+        )
         return run_simulation(
             scenario,
             [(sc, state)],
@@ -110,12 +129,16 @@ def contention_case(ctx):
     )
     spacecraft = [
         ScheduleSpacecraft(
-            id=HIGH_PRIORITY_ID, trajectory=trajectory(HIGH_PRIORITY_ID, 0.0, 0.0),
-            comms=comms, priority=5.0,
+            id=HIGH_PRIORITY_ID,
+            trajectory=trajectory(HIGH_PRIORITY_ID, 0.0, 0.0),
+            comms=comms,
+            priority=5.0,
         ),
         ScheduleSpacecraft(
-            id=LOW_PRIORITY_ID, trajectory=trajectory(LOW_PRIORITY_ID, 90.0, -70.0),
-            comms=comms, priority=1.0,
+            id=LOW_PRIORITY_ID,
+            trajectory=trajectory(LOW_PRIORITY_ID, 90.0, -70.0),
+            comms=comms,
+            priority=1.0,
         ),
     ]
     terminal = dataclasses.replace(
@@ -172,7 +195,9 @@ def test_contention_priority_and_no_overlap(ctx, contention_case):
 
     # The higher-priority spacecraft keeps (at least) its contested pass.
     high_ids = [c.spacecraft_id for c in scheduled]
-    assert HIGH_PRIORITY_ID in high_ids, "the high-priority spacecraft must be scheduled"
+    assert HIGH_PRIORITY_ID in high_ids, (
+        "the high-priority spacecraft must be scheduled"
+    )
 
     # The loser lost the contested overlap: it shows up rejected with a
     # stable reason, or survives only trimmed.
@@ -210,7 +235,9 @@ def schedule_entry(ctx):
     r = earth.radius_km + 550.0
     v = math.sqrt(earth.mu / r)
     period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
-    scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    scenario = (
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    )
     sc = Spacecraft("factory-sat", mass_kg=250, area_m2=4)
     state = SpacecraftState.translational([r, 0.0, 0.0, 0.0, v, 0.0], epoch=0.0)
     trajectory = run_simulation(
@@ -232,13 +259,19 @@ def schedule_entry(ctx):
         ),
         transmitters=(
             Transmitter(
-                name="x-tx", frequency_hz=8.425e9, rf_power_w=20.0, antenna="hga", line_loss_db=1.0
+                name="x-tx",
+                frequency_hz=8.425e9,
+                rf_power_w=20.0,
+                antenna="hga",
+                line_loss_db=1.0,
             ),
         ),
     )
 
     def make(entry_id, priority=1.0):
-        return ScheduleSpacecraft(id=entry_id, trajectory=trajectory, comms=comms, priority=priority)
+        return ScheduleSpacecraft(
+            id=entry_id, trajectory=trajectory, comms=comms, priority=priority
+        )
 
     return make
 
@@ -265,7 +298,11 @@ def test_schedule_rejects_bad_spacecraft_entries(ctx, contention_case, schedule_
         )
     with pytest.raises(ValueError, match="priority must be finite"):
         CommsAnalyzer().schedule(
-            [schedule_entry("sat", float("nan"))], terminals, link, ctx=ctx, sample_step_s=30.0
+            [schedule_entry("sat", float("nan"))],
+            terminals,
+            link,
+            ctx=ctx,
+            sample_step_s=30.0,
         )
 
 

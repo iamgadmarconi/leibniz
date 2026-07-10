@@ -1,29 +1,155 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::{
-    analysis::coverage::{
-        sensor::{FovGeometry, PointingMode, SensorSpec},
-        types::{Footprint, FootprintSeries, SurfacePoint, SwathStrip},
+    analysis::{
+        budget::AnalysisBudget,
+        coverage::{
+            sample_series::CoverageSampleSeries,
+            sensor::{FovGeometry, PointingMode, SensorSpec, ValidatedSensorSpec},
+            types::{Footprint, FootprintSeries, GeodeticPoint, SwathStrip},
+        },
     },
-    environment::frames::rsw_basis_from_rv,
-    math::numerics::math::{cross3, dot3, mul_mat3_vec3, norm3, scale3, sub3, transpose3},
+    environment::frames::LocalOrbitalBasis,
+    math::numerics::math::{add3, cross3, dot3, mul_mat3_vec3, norm3, scale3, sub3, transpose3},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Configuration for footprint boundary resolution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FootprintConfig {
     /// Number of boundary points for a circular FOV footprint.
-    pub n_circular_boundary: usize,
+    n_circular_boundary: usize,
     /// Number of interpolation points per edge for a rectangular FOV footprint.
-    pub n_rect_edge: usize,
+    n_rect_edge: usize,
+}
+
+impl FootprintConfig {
+    /// Construct a bounded footprint-resolution configuration.
+    pub fn new(n_circular_boundary: usize, n_rect_edge: usize) -> LeibnizResult<Self> {
+        let budget = AnalysisBudget::default();
+        if n_circular_boundary < 3 {
+            return Err(LeibnizError::validation(
+                "circular footprint boundary requires at least 3 points",
+            ));
+        }
+        budget.validate_footprint_boundary_count(
+            "circular footprint boundary point count",
+            n_circular_boundary,
+        )?;
+        let rectangular_boundary_points = n_rect_edge.checked_mul(4).ok_or_else(|| {
+            LeibnizError::validation(
+                "rectangular footprint boundary point-count arithmetic overflow",
+            )
+        })?;
+        budget.validate_footprint_boundary_count(
+            "rectangular footprint boundary point count",
+            rectangular_boundary_points,
+        )?;
+        Ok(Self {
+            n_circular_boundary,
+            n_rect_edge,
+        })
+    }
+
+    /// Construct the public `n_boundary` spelling used by transport adapters.
+    pub fn from_boundary_points(n_boundary: usize) -> LeibnizResult<Self> {
+        if n_boundary < 4 {
+            return Err(LeibnizError::validation(
+                "footprint n_boundary must be at least 4",
+            ));
+        }
+        Self::new(n_boundary, n_boundary / 4)
+    }
+
+    pub const fn n_circular_boundary(&self) -> usize {
+        self.n_circular_boundary
+    }
+
+    pub const fn n_rect_edge(&self) -> usize {
+        self.n_rect_edge
+    }
+
+    /// Preflight the maximum retained vertices for a sampled footprint series.
+    pub fn checked_series_vertices(
+        &self,
+        sample_count: usize,
+        stride: usize,
+    ) -> LeibnizResult<usize> {
+        let budget = AnalysisBudget::default();
+        budget.validate_sample_count(sample_count)?;
+        if stride == 0 {
+            return Err(LeibnizError::validation(
+                "footprint stride must be greater than zero",
+            ));
+        }
+        let output_rows = footprint_output_row_count(sample_count, stride)?;
+        budget.checked_footprint_vertices(output_rows, self.max_boundary_points())
+    }
+
+    const fn max_boundary_points(&self) -> usize {
+        let rectangular = self.n_rect_edge * 4;
+        if self.n_circular_boundary > rectangular {
+            self.n_circular_boundary
+        } else {
+            rectangular
+        }
+    }
 }
 
 impl Default for FootprintConfig {
     fn default() -> Self {
-        Self {
-            n_circular_boundary: 64,
-            n_rect_edge: 16,
-        }
+        Self::new(64, 16).expect("default footprint configuration is valid")
+    }
+}
+
+fn footprint_output_row_count(sample_count: usize, stride: usize) -> LeibnizResult<usize> {
+    let last = sample_count.saturating_sub(1);
+    sample_count
+        .div_ceil(stride)
+        .checked_add(usize::from(!last.is_multiple_of(stride)))
+        .ok_or_else(|| LeibnizError::validation("footprint output-row arithmetic overflow"))
+}
+
+fn require_body_radius(body_radius_km: f64) -> LeibnizResult<()> {
+    if !body_radius_km.is_finite() || body_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(
+            "body_radius_km must be finite and greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+/// Validated request for one aligned footprint-series evaluation.
+#[derive(Debug)]
+pub struct FootprintSeriesRequest<'a> {
+    sensor: &'a ValidatedSensorSpec,
+    samples: &'a CoverageSampleSeries,
+    body_radius_km: f64,
+    stride: usize,
+    config: &'a FootprintConfig,
+    output_capacity: usize,
+}
+
+impl<'a> FootprintSeriesRequest<'a> {
+    /// Validate all scalar work controls before footprint allocation begins.
+    pub fn new(
+        sensor: &'a ValidatedSensorSpec,
+        samples: &'a CoverageSampleSeries,
+        body_radius_km: f64,
+        stride: usize,
+        config: &'a FootprintConfig,
+    ) -> LeibnizResult<Self> {
+        require_body_radius(body_radius_km)?;
+        config.checked_series_vertices(samples.len(), stride)?;
+        let output_capacity = footprint_output_row_count(samples.len(), stride)?;
+        Ok(Self {
+            sensor,
+            samples,
+            body_radius_km,
+            stride,
+            config,
+            output_capacity,
+        })
     }
 }
 
@@ -35,8 +161,7 @@ impl Default for FootprintConfig {
 ///
 /// Nadir boresight is `[-1, 0, 0]` (opposite to R̂).
 pub(crate) fn boresight_lvlh(pointing: PointingMode) -> [f64; 3] {
-    let rot = pointing.rotation_matrix();
-    mul_mat3_vec3(rot, [-1.0, 0.0, 0.0])
+    pointing.sensor_to_lvlh().apply([-1.0, 0.0, 0.0])
 }
 
 // ---------------------------------------------------------------------------
@@ -66,18 +191,14 @@ fn ray_sphere_intersect(origin: [f64; 3], dir: [f64; 3], radius: f64) -> Option<
 }
 
 /// Convert a Cartesian position on a sphere to geodetic lat/lon (spherical model).
-fn cartesian_to_geodetic(pos: [f64; 3]) -> SurfacePoint {
+fn cartesian_to_geodetic(pos: [f64; 3]) -> LeibnizResult<GeodeticPoint> {
     let r = norm3(pos);
-    if r < 1e-15 {
-        return SurfacePoint {
-            lat_rad: 0.0,
-            lon_rad: 0.0,
-        };
+    if !r.is_finite() || r < 1e-15 {
+        return Err(LeibnizError::validation(
+            "Cartesian surface point must be finite and have non-zero radius",
+        ));
     }
-    SurfacePoint {
-        lat_rad: (pos[2] / r).asin(),
-        lon_rad: pos[1].atan2(pos[0]),
-    }
+    GeodeticPoint::new((pos[2] / r).clamp(-1.0, 1.0).asin(), pos[1].atan2(pos[0]))
 }
 
 /// Spherical linear interpolation between two unit vectors.
@@ -150,9 +271,9 @@ fn circular_footprint_boundary(
     center_unit: [f64; 3],
     angular_radius_rad: f64,
     n_points: usize,
-) -> Vec<SurfacePoint> {
+) -> LeibnizResult<Vec<GeodeticPoint>> {
     if n_points == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Find a perpendicular vector to center_unit
@@ -164,7 +285,7 @@ fn circular_footprint_boundary(
     let perp = cross3(center_unit, ref_axis);
     let perp_mag = norm3(perp);
     if perp_mag < 1e-15 {
-        return vec![cartesian_to_geodetic(center_unit); n_points];
+        return Ok(vec![cartesian_to_geodetic(center_unit)?; n_points]);
     }
     let perp_hat = scale3(perp, 1.0 / perp_mag);
 
@@ -188,9 +309,9 @@ fn circular_footprint_boundary(
             initial[1] * cos_a + c_cross[1] * sin_a + center_unit[1] * d * (1.0 - cos_a),
             initial[2] * cos_a + c_cross[2] * sin_a + center_unit[2] * d * (1.0 - cos_a),
         ];
-        boundary.push(cartesian_to_geodetic(pt));
+        boundary.push(cartesian_to_geodetic(pt)?);
     }
-    boundary
+    Ok(boundary)
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +330,7 @@ fn rectangular_corner_rays(sensor: &SensorSpec) -> [[f64; 3]; 4] {
         FovGeometry::Circular { .. } => (0.0, 0.0),
     };
 
-    let rot = sensor.pointing.rotation_matrix();
+    let sensor_to_lvlh = sensor.pointing.sensor_to_lvlh();
     let inv_norm = 1.0 / (1.0 + at * at + ct * ct).sqrt();
 
     // Corner directions in the body frame (nadir = -R̂ = [-1, 0, 0])
@@ -223,7 +344,7 @@ fn rectangular_corner_rays(sensor: &SensorSpec) -> [[f64; 3]; 4] {
     let mut corners = [[0.0; 3]; 4];
     for (i, r) in raw.iter().enumerate() {
         let scaled = [r[0] * inv_norm, r[1] * inv_norm, r[2] * inv_norm];
-        corners[i] = mul_mat3_vec3(rot, scaled);
+        corners[i] = sensor_to_lvlh.apply(scaled);
     }
     corners
 }
@@ -237,7 +358,7 @@ fn rectangular_footprint_boundary(
     rsw_t: [[f64; 3]; 3],
     body_radius: f64,
     n_edge: usize,
-) -> Option<Vec<SurfacePoint>> {
+) -> LeibnizResult<Option<Vec<GeodeticPoint>>> {
     let n_edge = n_edge.max(1);
     let mut boundary = Vec::with_capacity(4 * n_edge);
 
@@ -247,12 +368,14 @@ fn rectangular_footprint_boundary(
             let t = k as f64 / n_edge as f64;
             let dir_lvlh = slerp(corners_lvlh[edge], corners_lvlh[next], t);
             let dir_bf = mul_mat3_vec3(rsw_t, dir_lvlh);
-            let pt = ray_sphere_intersect(origin, dir_bf, body_radius)?;
-            boundary.push(cartesian_to_geodetic(pt));
+            let Some(pt) = ray_sphere_intersect(origin, dir_bf, body_radius) else {
+                return Ok(None);
+            };
+            boundary.push(cartesian_to_geodetic(pt)?);
         }
     }
 
-    Some(boundary)
+    Ok(Some(boundary))
 }
 
 // ---------------------------------------------------------------------------
@@ -271,22 +394,27 @@ fn rectangular_footprint_boundary(
 ///
 /// Returns `None` if the sensor boresight does not intersect the body surface.
 pub fn compute_footprint(
-    sensor: &SensorSpec,
+    sensor: &ValidatedSensorSpec,
     sat_pos_bf: [f64; 3],
     sat_vel_bf: [f64; 3],
     body_radius_km: f64,
     epoch_s: f64,
     config: &FootprintConfig,
-) -> Option<Footprint> {
-    let rsw = rsw_basis_from_rv(sat_pos_bf, sat_vel_bf);
-    let rsw_t = transpose3(rsw);
+) -> LeibnizResult<Option<Footprint>> {
+    require_body_radius(body_radius_km)?;
+    if !epoch_s.is_finite() {
+        return Err(LeibnizError::validation("footprint epoch_s must be finite"));
+    }
+    let basis = LocalOrbitalBasis::rsw(sat_pos_bf, sat_vel_bf)?;
     let altitude = norm3(sat_pos_bf) - body_radius_km;
 
     // Compute boresight intersection (footprint center)
     let boresight = boresight_lvlh(sensor.pointing);
-    let boresight_bf = mul_mat3_vec3(rsw_t, boresight);
-    let center_pos = ray_sphere_intersect(sat_pos_bf, boresight_bf, body_radius_km)?;
-    let center = cartesian_to_geodetic(center_pos);
+    let boresight_bf = basis.local_to_source(boresight);
+    let Some(center_pos) = ray_sphere_intersect(sat_pos_bf, boresight_bf, body_radius_km) else {
+        return Ok(None);
+    };
+    let center = cartesian_to_geodetic(center_pos)?;
     let center_unit = scale3(center_pos, 1.0 / body_radius_km);
 
     match sensor.fov {
@@ -294,122 +422,78 @@ pub fn compute_footprint(
             let lambda =
                 circular_footprint_angular_radius(half_angle_rad, altitude, body_radius_km);
             let boundary =
-                circular_footprint_boundary(center_unit, lambda, config.n_circular_boundary);
+                circular_footprint_boundary(center_unit, lambda, config.n_circular_boundary)?;
             let area = TAU * body_radius_km * body_radius_km * (1.0 - lambda.cos());
-            Some(Footprint {
+            Ok(Some(Footprint {
                 epoch_s,
                 center,
                 boundary,
                 area_km2: area,
-            })
+            }))
         }
         FovGeometry::Rectangular { .. } => {
             let corners = rectangular_corner_rays(sensor);
-            let boundary = rectangular_footprint_boundary(
+            let Some(boundary) = rectangular_footprint_boundary(
                 sat_pos_bf,
                 &corners,
-                rsw_t,
+                transpose3(basis.rows()),
                 body_radius_km,
                 config.n_rect_edge,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             // Compute area via solid angle of the boundary polygon
             let unit_verts: Vec<[f64; 3]> = boundary
                 .iter()
                 .map(|sp| {
-                    let (slat, clat) = sp.lat_rad.sin_cos();
-                    let (slon, clon) = sp.lon_rad.sin_cos();
+                    let (slat, clat) = sp.lat_rad().sin_cos();
+                    let (slon, clon) = sp.lon_rad().sin_cos();
                     [clat * clon, clat * slon, slat]
                 })
                 .collect();
             let area = spherical_polygon_area(&unit_verts, body_radius_km);
-            Some(Footprint {
+            Ok(Some(Footprint {
                 epoch_s,
                 center,
                 boundary,
                 area_km2: area,
-            })
+            }))
         }
     }
 }
 
-/// Compute sensor footprints at regular intervals over a trajectory.
-///
-/// Returns all valid footprints as a batch result.  Timesteps where the
-/// boresight misses the body surface are silently skipped.
-pub fn compute_footprint_series(
-    sensor: &SensorSpec,
-    positions_bf: &[[f64; 3]],
-    velocities_bf: &[[f64; 3]],
-    times: &[f64],
-    body_radius_km: f64,
-    stride: usize,
-    config: &FootprintConfig,
-) -> Vec<Footprint> {
-    let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
-    let stride = stride.max(1);
-    let last = n.saturating_sub(1);
-    let cap = n.div_ceil(stride) + 1;
-    let mut results = Vec::with_capacity(cap);
-
-    for i in (0..n)
-        .step_by(stride)
-        .chain((!last.is_multiple_of(stride) && n > 0).then_some(last))
-    {
-        if let Some(fp) = compute_footprint(
-            sensor,
-            positions_bf[i],
-            velocities_bf[i],
-            body_radius_km,
-            times[i],
-            config,
-        ) {
-            results.push(fp);
-        }
-    }
-
-    results
-}
-
-/// Convert a `SurfacePoint` (lat/lon radians) to body-fixed Cartesian on a sphere.
+/// Convert a `GeodeticPoint` (lat/lon radians) to body-fixed Cartesian on a sphere.
 ///
 /// Convention: x = cos(lat)cos(lon), y = cos(lat)sin(lon), z = sin(lat).
-fn surface_point_to_cartesian(sp: &SurfacePoint, radius: f64) -> [f64; 3] {
-    let (slat, clat) = sp.lat_rad.sin_cos();
-    let (slon, clon) = sp.lon_rad.sin_cos();
+fn surface_point_to_cartesian(sp: &GeodeticPoint, radius: f64) -> [f64; 3] {
+    let (slat, clat) = sp.lat_rad().sin_cos();
+    let (slon, clon) = sp.lon_rad().sin_cos();
     [radius * clat * clon, radius * clat * slon, radius * slat]
 }
 
 /// Rotate a body-fixed Cartesian point to ecliptic (inertial) orientation.
 ///
-/// The result is body-centred ecliptic: same orientation as ECLIPJ2000 but with the
-/// origin at the body centre.  The frontend positions the footprint group at the
-/// body mesh's world position, so this stays aligned in any reference frame.
+/// The result is an absolute ECLIPJ2000 point: the basis supplies orientation
+/// and `body_center_ecl` supplies the translation to the ecliptic origin.
 #[inline]
-fn bf_to_ecliptic_centered(bf: [f64; 3], basis: &[[f64; 3]; 3]) -> [f64; 3] {
-    mul_mat3_vec3(transpose3(*basis), bf)
+fn bf_to_ecliptic(bf: [f64; 3], basis: &[[f64; 3]; 3], body_center_ecl: [f64; 3]) -> [f64; 3] {
+    add3(body_center_ecl, mul_mat3_vec3(transpose3(*basis), bf))
 }
 
-/// Compute footprint series with optional ecliptic coordinate transform.
+/// Compute one columnar footprint series from a validated request.
 ///
-/// When `frame_basis` and `body_center_ecl` are provided (one entry per trajectory
-/// sample, same length as `positions_bf`), the returned [`FootprintSeries`] includes
-/// `boundaries_ecl_km` — boundary vertices in ecliptic Cartesian coordinates.
-pub fn compute_footprint_series_ecl(
-    sensor: &SensorSpec,
-    positions_bf: &[[f64; 3]],
-    velocities_bf: &[[f64; 3]],
-    times: &[f64],
-    body_radius_km: f64,
-    stride: usize,
-    config: &FootprintConfig,
-    frame_basis: Option<&[[[f64; 3]; 3]]>,
-    body_center_ecl: Option<&[[f64; 3]]>,
-) -> FootprintSeries {
-    let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
-    let stride = stride.max(1);
-    let last = n.saturating_sub(1);
-    let cap = n.div_ceil(stride) + 1;
-    let has_ecl = frame_basis.is_some() && body_center_ecl.is_some();
+/// When the request's sample series includes its all-or-none ecliptic
+/// projection inputs, `boundaries_ecl_km` contains one absolute ecliptic
+/// boundary row for every emitted footprint row.
+pub fn compute_footprint_series(
+    request: &FootprintSeriesRequest<'_>,
+) -> LeibnizResult<FootprintSeries> {
+    let samples = request.samples;
+    let n = samples.len();
+    let last = n - 1;
+    let cap = request.output_capacity;
+    let has_ecl = samples.frame_basis().is_some();
 
     let mut series = FootprintSeries {
         epochs: Vec::with_capacity(cap),
@@ -427,48 +511,62 @@ pub fn compute_footprint_series_ecl(
     };
 
     for i in (0..n)
-        .step_by(stride)
-        .chain((!last.is_multiple_of(stride) && n > 0).then_some(last))
+        .step_by(request.stride)
+        .chain((!last.is_multiple_of(request.stride)).then_some(last))
     {
         let Some(fp) = compute_footprint(
-            sensor,
-            positions_bf[i],
-            velocities_bf[i],
-            body_radius_km,
-            times[i],
-            config,
-        ) else {
+            request.sensor,
+            samples.positions_bf()[i],
+            samples.velocities_bf()[i],
+            request.body_radius_km,
+            samples.times()[i],
+            request.config,
+        )?
+        else {
             continue;
         };
 
+        let ecliptic_boundary = samples.ecliptic_projection_at(i).map(|(basis, center)| {
+            fp.boundary
+                .iter()
+                .map(|point| {
+                    let bf = surface_point_to_cartesian(point, request.body_radius_km);
+                    bf_to_ecliptic(bf, &basis, center)
+                })
+                .collect::<Vec<_>>()
+        });
+
         series.epochs.push(fp.epoch_s);
-        series.centers_lat_deg.push(fp.center.lat_rad.to_degrees());
-        series.centers_lon_deg.push(fp.center.lon_rad.to_degrees());
+        series
+            .centers_lat_deg
+            .push(fp.center.lat_rad().to_degrees());
+        series
+            .centers_lon_deg
+            .push(fp.center.lon_rad().to_degrees());
         series.areas_km2.push(fp.area_km2);
-        series
-            .boundaries_lat_deg
-            .push(fp.boundary.iter().map(|p| p.lat_rad.to_degrees()).collect());
-        series
-            .boundaries_lon_deg
-            .push(fp.boundary.iter().map(|p| p.lon_rad.to_degrees()).collect());
+        series.boundaries_lat_deg.push(
+            fp.boundary
+                .iter()
+                .map(|p| p.lat_rad().to_degrees())
+                .collect(),
+        );
+        series.boundaries_lon_deg.push(
+            fp.boundary
+                .iter()
+                .map(|p| p.lon_rad().to_degrees())
+                .collect(),
+        );
         series.source_indices.push(i);
 
-        if let (Some(basis_arr), Some(_center_arr)) = (frame_basis, body_center_ecl)
-            && i < basis_arr.len()
+        if let (Some(column), Some(boundary)) =
+            (series.boundaries_ecl_km.as_mut(), ecliptic_boundary)
         {
-            let ecl_pts: Vec<[f64; 3]> = fp
-                .boundary
-                .iter()
-                .map(|sp| {
-                    let bf = surface_point_to_cartesian(sp, body_radius_km);
-                    bf_to_ecliptic_centered(bf, &basis_arr[i])
-                })
-                .collect();
-            series.boundaries_ecl_km.as_mut().unwrap().push(ecl_pts);
+            column.push(boundary);
         }
     }
 
-    series
+    series.validate_alignment()?;
+    Ok(series)
 }
 
 /// Compute the sensor swath strip over a trajectory time series.
@@ -476,13 +574,13 @@ pub fn compute_footprint_series_ecl(
 /// For each timestep, computes the footprint center and the cross-track edges.
 /// Timesteps where the boresight misses the body surface are skipped.
 pub fn compute_swath(
-    sensor: &SensorSpec,
-    positions_bf: &[[f64; 3]],
-    velocities_bf: &[[f64; 3]],
-    times: &[f64],
+    sensor: &ValidatedSensorSpec,
+    samples: &CoverageSampleSeries,
     body_radius_km: f64,
-) -> SwathStrip {
-    let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
+) -> LeibnizResult<SwathStrip> {
+    require_body_radius(body_radius_km)?;
+    let n = samples.len();
+    AnalysisBudget::default().validate_sample_count(n)?;
     let mut strip = SwathStrip {
         epochs: Vec::with_capacity(n),
         center_lat: Vec::with_capacity(n),
@@ -495,18 +593,17 @@ pub fn compute_swath(
     };
 
     for i in 0..n {
-        let pos = positions_bf[i];
-        let vel = velocities_bf[i];
-        let rsw = rsw_basis_from_rv(pos, vel);
-        let rsw_t = transpose3(rsw);
+        let pos = samples.positions_bf()[i];
+        let vel = samples.velocities_bf()[i];
+        let basis = LocalOrbitalBasis::rsw(pos, vel)?;
         let altitude = norm3(pos) - body_radius_km;
 
         let boresight = boresight_lvlh(sensor.pointing);
-        let boresight_bf = mul_mat3_vec3(rsw_t, boresight);
+        let boresight_bf = basis.local_to_source(boresight);
         let Some(center_pos) = ray_sphere_intersect(pos, boresight_bf, body_radius_km) else {
             continue;
         };
-        let center = cartesian_to_geodetic(center_pos);
+        let center = cartesian_to_geodetic(center_pos)?;
 
         // Compute cross-track edges
         let (left, right, width) = match sensor.fov {
@@ -515,7 +612,7 @@ pub fn compute_swath(
                     circular_footprint_angular_radius(half_angle_rad, altitude, body_radius_km);
                 let center_unit = scale3(center_pos, 1.0 / body_radius_km);
                 // Cross-track direction = W-hat in body-fixed
-                let w_hat_bf = mul_mat3_vec3(rsw_t, [0.0, 0.0, 1.0]);
+                let w_hat_bf = basis.local_to_source([0.0, 0.0, 1.0]);
                 let (sin_l, cos_l) = lambda.sin_cos();
                 let left_pt = [
                     center_unit[0] * cos_l + w_hat_bf[0] * sin_l,
@@ -528,8 +625,8 @@ pub fn compute_swath(
                     center_unit[2] * cos_l - w_hat_bf[2] * sin_l,
                 ];
                 (
-                    cartesian_to_geodetic(left_pt),
-                    cartesian_to_geodetic(right_pt),
+                    cartesian_to_geodetic(left_pt)?,
+                    cartesian_to_geodetic(right_pt)?,
                     2.0 * body_radius_km * lambda,
                 )
             }
@@ -537,51 +634,108 @@ pub fn compute_swath(
                 cross_track_rad, ..
             } => {
                 // Left/right are the cross-track edge midpoints
-                let rot = sensor.pointing.rotation_matrix();
-                let left_dir = mul_mat3_vec3(rot, {
+                let sensor_to_lvlh = sensor.pointing.sensor_to_lvlh();
+                let left_dir = sensor_to_lvlh.apply({
                     let n = (1.0 + cross_track_rad.tan().powi(2)).sqrt();
                     [-1.0 / n, 0.0, cross_track_rad.tan() / n]
                 });
-                let right_dir = mul_mat3_vec3(rot, {
+                let right_dir = sensor_to_lvlh.apply({
                     let n = (1.0 + cross_track_rad.tan().powi(2)).sqrt();
                     [-1.0 / n, 0.0, -cross_track_rad.tan() / n]
                 });
-                let left_bf = mul_mat3_vec3(rsw_t, left_dir);
-                let right_bf = mul_mat3_vec3(rsw_t, right_dir);
+                let left_bf = basis.local_to_source(left_dir);
+                let right_bf = basis.local_to_source(right_dir);
                 match (
                     ray_sphere_intersect(pos, left_bf, body_radius_km),
                     ray_sphere_intersect(pos, right_bf, body_radius_km),
                 ) {
                     (Some(lp), Some(rp)) => {
                         let dist = norm3(sub3(lp, rp));
-                        (cartesian_to_geodetic(lp), cartesian_to_geodetic(rp), dist)
+                        (cartesian_to_geodetic(lp)?, cartesian_to_geodetic(rp)?, dist)
                     }
                     _ => continue,
                 }
             }
         };
 
-        strip.epochs.push(times[i]);
-        strip.center_lat.push(center.lat_rad);
-        strip.center_lon.push(center.lon_rad);
-        strip.left_lat.push(left.lat_rad);
-        strip.left_lon.push(left.lon_rad);
-        strip.right_lat.push(right.lat_rad);
-        strip.right_lon.push(right.lon_rad);
+        strip.epochs.push(samples.times()[i]);
+        strip.center_lat.push(center.lat_rad());
+        strip.center_lon.push(center.lon_rad());
+        strip.left_lat.push(left.lat_rad());
+        strip.left_lon.push(left.lon_rad());
+        strip.right_lat.push(right.lat_rad());
+        strip.right_lon.push(right.lon_rad());
         strip.swath_width_km.push(width);
     }
 
-    strip
+    Ok(strip)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
-
     use super::*;
+    use crate::{
+        analysis::budget::{MAX_FOOTPRINT_BOUNDARY_POINTS, MAX_FOOTPRINT_VERTICES},
+        runtime::validation::Validatable,
+    };
 
     const TOL: f64 = 1e-6;
     const EARTH_R: f64 = 6378.137;
+
+    #[test]
+    fn footprint_config_rejects_unbounded_boundary_counts() {
+        FootprintConfig::from_boundary_points(MAX_FOOTPRINT_BOUNDARY_POINTS)
+            .expect("exact footprint boundary limit should be accepted");
+        for invalid in [0, 3, MAX_FOOTPRINT_BOUNDARY_POINTS + 1, usize::MAX] {
+            let error = FootprintConfig::from_boundary_points(invalid)
+                .expect_err("invalid or unbounded footprint boundary must fail")
+                .to_string();
+            assert!(
+                error.contains("boundary"),
+                "error '{error}' should name the boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn footprint_series_rejects_aggregate_vertices_before_geometry() {
+        let config = FootprintConfig::from_boundary_points(MAX_FOOTPRINT_BOUNDARY_POINTS)
+            .expect("exact boundary limit should build");
+        let sample_count = MAX_FOOTPRINT_VERTICES / MAX_FOOTPRINT_BOUNDARY_POINTS + 1;
+        let positions = vec![[EARTH_R + 500.0, 0.0, 0.0]; sample_count];
+        let velocities = vec![[0.0, 7.5, 0.0]; sample_count];
+        let times = (0..sample_count).map(|index| index as f64).collect();
+        let samples = CoverageSampleSeries::without_projection(positions, velocities, times)
+            .expect("test samples should be valid");
+        let sensor = SensorSpec::circular("bounded", 0.1).validate().unwrap();
+
+        let error = FootprintSeriesRequest::new(&sensor, &samples, EARTH_R, 1, &config)
+            .expect_err("aggregate footprint vertices above the ceiling must fail preflight")
+            .to_string();
+
+        assert!(error.contains("vertex count"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn footprint_apis_reject_invalid_radius_and_epoch() {
+        let sensor = SensorSpec::circular("camera", 0.2).validate().unwrap();
+        let position = [EARTH_R + 500.0, 0.0, 0.0];
+        let velocity = [0.0, 7.5, 0.0];
+        let config = FootprintConfig::from_boundary_points(32).unwrap();
+        let samples =
+            CoverageSampleSeries::without_projection(vec![position], vec![velocity], vec![0.0])
+                .unwrap();
+
+        for radius in [0.0, -EARTH_R, f64::NAN] {
+            assert!(compute_footprint(&sensor, position, velocity, radius, 0.0, &config).is_err());
+            assert!(compute_swath(&sensor, &samples, radius).is_err());
+            assert!(FootprintSeriesRequest::new(&sensor, &samples, radius, 1, &config).is_err());
+        }
+        assert!(
+            compute_footprint(&sensor, position, velocity, EARTH_R, f64::INFINITY, &config,)
+                .is_err()
+        );
+    }
 
     // --- Geometric primitives ---
 
@@ -596,31 +750,23 @@ mod tests {
     }
 
     #[test]
-    fn ray_sphere_miss_tangent() {
-        // Ray from above, pointing sideways (parallel to surface)
-        let origin = [EARTH_R + 500.0, 0.0, 0.0];
-        let dir = [0.0, 1.0, 0.0]; // perpendicular to nadir, not pointing at Earth
-        // This ray actually intersects the sphere since the origin is far above.
-        // Let's use a truly tangent direction.
+    fn ray_sphere_miss_radially_outward() {
         let origin2 = [0.0, EARTH_R + 500.0, 0.0];
-        let dir2 = [1.0, 0.0, 0.0]; // tangent to orbit, not toward center
-        // At this position, a horizontal ray should intersect since we're above sphere
-        // To truly miss, point upward
-        let dir_up = [0.0, 1.0, 0.0]; // radially outward
+        let dir_up = [0.0, 1.0, 0.0];
         assert!(ray_sphere_intersect(origin2, dir_up, EARTH_R).is_none());
     }
 
     #[test]
     fn cartesian_to_geodetic_equator() {
-        let sp = cartesian_to_geodetic([EARTH_R, 0.0, 0.0]);
-        assert!(sp.lat_rad.abs() < TOL);
-        assert!(sp.lon_rad.abs() < TOL);
+        let sp = cartesian_to_geodetic([EARTH_R, 0.0, 0.0]).unwrap();
+        assert!(sp.lat_rad().abs() < TOL);
+        assert!(sp.lon_rad().abs() < TOL);
     }
 
     #[test]
     fn cartesian_to_geodetic_pole() {
-        let sp = cartesian_to_geodetic([0.0, 0.0, EARTH_R]);
-        assert!((sp.lat_rad - FRAC_PI_2).abs() < TOL);
+        let sp = cartesian_to_geodetic([0.0, 0.0, EARTH_R]).unwrap();
+        assert!((sp.lat_rad() - FRAC_PI_2).abs() < TOL);
     }
 
     #[test]
@@ -639,7 +785,7 @@ mod tests {
         // Satellite at [R+500, 0, 0] moving in +Y direction → equatorial orbit
         let pos = [EARTH_R + 500.0, 0.0, 0.0];
         let vel = [0.0, 7.5, 0.0];
-        let basis = rsw_basis_from_rv(pos, vel);
+        let basis = LocalOrbitalBasis::rsw(pos, vel).unwrap().rows();
         // R̂ should be along +X
         assert!((basis[0][0] - 1.0).abs() < TOL);
         // Ŝ should be along +Y
@@ -680,7 +826,7 @@ mod tests {
     #[test]
     fn circular_boundary_has_correct_count() {
         let center = [1.0, 0.0, 0.0];
-        let boundary = circular_footprint_boundary(center, 0.05, 32);
+        let boundary = circular_footprint_boundary(center, 0.05, 32).unwrap();
         assert_eq!(boundary.len(), 32);
     }
 
@@ -688,10 +834,10 @@ mod tests {
     fn circular_boundary_at_correct_angular_distance() {
         let center = [1.0, 0.0, 0.0];
         let lambda = 0.05; // ~2.9°
-        let boundary = circular_footprint_boundary(center, lambda, 32);
+        let boundary = circular_footprint_boundary(center, lambda, 32).unwrap();
         for sp in &boundary {
-            let (slat, clat) = sp.lat_rad.sin_cos();
-            let (slon, clon) = sp.lon_rad.sin_cos();
+            let (slat, clat) = sp.lat_rad().sin_cos();
+            let (slon, clon) = sp.lon_rad().sin_cos();
             let pt = [clat * clon, clat * slon, slat];
             let ang_dist = dot3(center, pt).clamp(-1.0, 1.0).acos();
             assert!(
@@ -703,11 +849,14 @@ mod tests {
 
     #[test]
     fn circular_footprint_area_matches_cap_formula() {
-        let sensor = SensorSpec::circular("cam", 30.0_f64.to_radians());
+        let sensor = SensorSpec::circular("cam", 30.0_f64.to_radians())
+            .validate()
+            .unwrap();
         let pos = [EARTH_R + 500.0, 0.0, 0.0];
         let vel = [0.0, 7.5, 0.0];
         let fp = compute_footprint(&sensor, pos, vel, EARTH_R, 0.0, &FootprintConfig::default())
-            .unwrap();
+            .expect("footprint evaluation should succeed")
+            .expect("nadir sensor should intersect Earth");
         let lambda = circular_footprint_angular_radius(30.0_f64.to_radians(), 500.0, EARTH_R);
         let expected_area = TAU * EARTH_R * EARTH_R * (1.0 - lambda.cos());
         assert!(
@@ -732,7 +881,7 @@ mod tests {
 
     #[test]
     fn rectangular_nadir_footprint_symmetric() {
-        let sensor = SensorSpec::rectangular("sar", 0.1, 0.2);
+        let sensor = SensorSpec::rectangular("sar", 0.1, 0.2).validate().unwrap();
         let pos = [EARTH_R + 500.0, 0.0, 0.0];
         let vel = [0.0, 7.5, 0.0];
         let fp = compute_footprint(
@@ -741,16 +890,14 @@ mod tests {
             vel,
             EARTH_R,
             0.0,
-            &FootprintConfig {
-                n_circular_boundary: 0,
-                n_rect_edge: 8,
-            },
+            &FootprintConfig::from_boundary_points(32).unwrap(),
         )
-        .unwrap();
+        .expect("footprint evaluation should succeed")
+        .expect("nadir sensor should intersect Earth");
 
         // Center should be near (0, 0) — sub-satellite point
-        assert!(fp.center.lat_rad.abs() < 0.01);
-        assert!(fp.center.lon_rad.abs() < 0.01);
+        assert!(fp.center.lat_rad().abs() < 0.01);
+        assert!(fp.center.lon_rad().abs() < 0.01);
 
         // Boundary should have 4 * 8 = 32 points
         assert_eq!(fp.boundary.len(), 32);
@@ -758,11 +905,13 @@ mod tests {
 
     #[test]
     fn rectangular_off_nadir_shifts_center() {
-        let sensor =
-            SensorSpec::rectangular("sar", 0.1, 0.2).with_pointing(PointingMode::OffNadir {
+        let sensor = SensorSpec::rectangular("sar", 0.1, 0.2)
+            .with_pointing(PointingMode::OffNadir {
                 roll_rad: 0.3,
                 pitch_rad: 0.0,
-            });
+            })
+            .validate()
+            .unwrap();
         let pos = [EARTH_R + 500.0, 0.0, 0.0];
         let vel = [0.0, 7.5, 0.0];
         let fp = compute_footprint(
@@ -771,26 +920,66 @@ mod tests {
             vel,
             EARTH_R,
             0.0,
-            &FootprintConfig {
-                n_circular_boundary: 0,
-                n_rect_edge: 8,
-            },
+            &FootprintConfig::from_boundary_points(32).unwrap(),
         )
-        .unwrap();
+        .expect("footprint evaluation should succeed")
+        .expect("off-nadir sensor should intersect Earth");
 
         // With roll, center should be offset in cross-track (latitude for equatorial orbit)
         assert!(
-            fp.center.lat_rad.abs() > 0.01,
+            fp.center.lat_rad().abs() > 0.01,
             "off-nadir should shift center: lat={}",
-            fp.center.lat_rad
+            fp.center.lat_rad()
         );
+    }
+
+    #[test]
+    fn footprint_series_optional_columns_are_all_or_none_and_row_aligned() {
+        let sensor = SensorSpec::circular("camera", 0.2).validate().unwrap();
+        let radius = EARTH_R + 500.0;
+        let positions = vec![
+            [radius, 0.0, 0.0],
+            [radius * 0.99995, radius * 0.01, 0.0],
+            [radius * 0.9998, radius * 0.02, 0.0],
+        ];
+        let velocities = vec![[0.0, 7.5, 0.0]; 3];
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let center = [100_000.0, -20_000.0, 5_000.0];
+        let samples = CoverageSampleSeries::new(
+            positions,
+            velocities,
+            vec![0.0, 10.0, 20.0],
+            Some(vec![identity; 3]),
+            Some(vec![center; 3]),
+        )
+        .unwrap();
+        let config = FootprintConfig::from_boundary_points(32).unwrap();
+        let request = FootprintSeriesRequest::new(&sensor, &samples, EARTH_R, 2, &config).unwrap();
+        let series = compute_footprint_series(&request).unwrap();
+
+        series.validate_alignment().unwrap();
+        assert_eq!(series.epochs.len(), 2);
+        assert_eq!(series.source_indices, vec![0, 2]);
+        let ecliptic = series
+            .boundaries_ecl_km
+            .as_ref()
+            .expect("projection inputs must enable the optional column");
+        assert_eq!(ecliptic.len(), series.epochs.len());
+        for (row, points) in ecliptic.iter().enumerate() {
+            assert_eq!(points.len(), series.boundaries_lat_deg[row].len());
+            assert!(
+                points
+                    .iter()
+                    .all(|point| { (norm3(sub3(*point, center)) - EARTH_R).abs() <= 1.0e-6 })
+            );
+        }
     }
 
     // --- Swath strip ---
 
     #[test]
     fn swath_strip_lengths_match() {
-        let sensor = SensorSpec::circular("cam", 0.3);
+        let sensor = SensorSpec::circular("cam", 0.3).validate().unwrap();
         let n = 10;
         let mut positions = Vec::with_capacity(n);
         let mut velocities = Vec::with_capacity(n);
@@ -803,7 +992,9 @@ mod tests {
             times.push(i as f64 * 10.0);
         }
 
-        let strip = compute_swath(&sensor, &positions, &velocities, &times, EARTH_R);
+        let samples =
+            CoverageSampleSeries::without_projection(positions, velocities, times).unwrap();
+        let strip = compute_swath(&sensor, &samples, EARTH_R).unwrap();
         assert_eq!(strip.epochs.len(), n);
         assert_eq!(strip.center_lat.len(), n);
         assert_eq!(strip.left_lat.len(), n);
@@ -813,10 +1004,12 @@ mod tests {
 
     #[test]
     fn swath_width_positive_for_circular() {
-        let sensor = SensorSpec::circular("cam", 0.3);
+        let sensor = SensorSpec::circular("cam", 0.3).validate().unwrap();
         let pos = [EARTH_R + 500.0, 0.0, 0.0];
         let vel = [0.0, 7.5, 0.0];
-        let strip = compute_swath(&sensor, &[pos], &[vel], &[0.0], EARTH_R);
+        let samples =
+            CoverageSampleSeries::without_projection(vec![pos], vec![vel], vec![0.0]).unwrap();
+        let strip = compute_swath(&sensor, &samples, EARTH_R).unwrap();
         assert_eq!(strip.epochs.len(), 1);
         assert!(strip.swath_width_km[0] > 0.0);
     }

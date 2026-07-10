@@ -3,12 +3,15 @@
 
 use super::{
     EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
-    RhsCallback,
+    RefinedEventHit, RhsCallback,
     coefficients::{rk4, rk6, rk8},
     utils::{ensure_finite_vec, ensure_positive_finite_step},
 };
 use crate::{
-    dynamics::events::{event_crossed, event_satisfied},
+    dynamics::{
+        events::{event_crossed, event_satisfied},
+        propagation::events::validate_event_tolerances,
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -234,6 +237,8 @@ pub fn integrate_fixed(
     xtol: f64,
     gtol: f64,
 ) -> LeibnizResult<IntegrationResult> {
+    let direction = crate::dynamics::events::CrossingDirection::try_from(direction)?;
+    validate_event_tolerances(xtol, gtol)?;
     let dim = y0.len();
     let n_pts = t_vals.len();
     let max_stages: usize = match order {
@@ -246,6 +251,14 @@ pub fn integrate_fixed(
             ));
         }
     };
+    super::budget::IntegrationWorkBudget.validate_request(
+        y0,
+        t_vals,
+        n_pts.saturating_sub(1).max(1),
+        max_stages,
+        event_fn.is_some(),
+        false,
+    )?;
 
     let mut k_flat = vec![0.0; max_stages * dim];
     let mut y_stage = vec![0.0; dim];
@@ -254,6 +267,7 @@ pub fn integrate_fixed(
 
     let t0 = t_vals[0];
     rhs(t0, y0, &mut f_buf)?;
+    ensure_finite_vec(&f_buf, "Fixed RK produced a non-finite derivative")?;
 
     if let Some(event_cb) = event_fn {
         let mut times = Vec::with_capacity(n_pts);
@@ -268,18 +282,16 @@ pub fn integrate_fixed(
         let mut f_prev = f_buf.clone();
         let mut g_prev = event_cb.eval(t0, &y_curr)?;
 
-        let mut event_hit = false;
-        let mut event_time: Option<f64> = None;
-        let mut event_state: Option<Vec<f64>> = None;
-        let mut event_edge: Option<crate::dynamics::events::EventEdge> = None;
-        let mut event_value: Option<f64> = None;
+        let mut event = None;
 
         if event_satisfied(g_prev, gtol) {
-            event_hit = true;
-            event_time = Some(t0);
-            event_state = Some(y_curr.clone());
-            event_edge = Some(crate::dynamics::events::EventEdge::AtSurface);
-            event_value = Some(g_prev);
+            event = Some(RefinedEventHit::new(
+                dim,
+                t0,
+                y_curr.clone(),
+                crate::dynamics::events::EventEdge::AtSurface,
+                g_prev,
+            )?);
             if terminal {
                 return Ok(IntegrationResult {
                     dim,
@@ -290,11 +302,7 @@ pub fn integrate_fixed(
                     derivatives_flat,
                     accepted_steps: 0,
                     rejected_steps: 0,
-                    event_hit,
-                    event_time,
-                    event_state,
-                    event_edge,
-                    event_value,
+                    event,
                 });
             }
         }
@@ -320,11 +328,9 @@ pub fn integrate_fixed(
                 &mut y_stage,
                 &mut y_out,
             )?;
-            #[cfg(debug_assertions)]
             ensure_finite_vec(&y_out, "Fixed RK produced a non-finite state")?;
 
             rhs(t_n + h, &y_out, &mut f_buf)?;
-            #[cfg(debug_assertions)]
             ensure_finite_vec(&f_buf, "Fixed RK produced a non-finite derivative")?;
 
             let g_new = event_cb.eval(t_n + h, &y_out)?;
@@ -338,19 +344,17 @@ pub fn integrate_fixed(
                     &y_out,
                     &f_buf,
                     h,
-                    direction,
+                    direction.as_i32(),
                     xtol,
                     gtol,
                     &mut y_hit_buf,
                 )?;
-                #[cfg(debug_assertions)]
                 ensure_finite_vec(
                     &y_hit_buf,
                     "Fixed RK event refinement produced a non-finite state",
                 )?;
 
                 rhs(t_hit, &y_hit_buf, &mut f_hit_buf)?;
-                #[cfg(debug_assertions)]
                 ensure_finite_vec(
                     &f_hit_buf,
                     "Fixed RK event refinement produced a non-finite derivative",
@@ -363,12 +367,9 @@ pub fn integrate_fixed(
                     crate::dynamics::events::EventEdge::Falling
                 };
 
-                if !event_hit {
-                    event_hit = true;
-                    event_time = Some(t_hit);
-                    event_state = Some(y_hit_buf.clone());
-                    event_edge = Some(edge);
-                    event_value = Some(g_hit);
+                let refined = RefinedEventHit::new(dim, t_hit, y_hit_buf.clone(), edge, g_hit)?;
+                if event.is_none() {
+                    event = Some(refined);
                 }
 
                 if terminal {
@@ -384,11 +385,7 @@ pub fn integrate_fixed(
                         derivatives_flat,
                         accepted_steps: idx + 1,
                         rejected_steps: 0,
-                        event_hit,
-                        event_time,
-                        event_state,
-                        event_edge,
-                        event_value,
+                        event,
                     });
                 }
             }
@@ -410,11 +407,7 @@ pub fn integrate_fixed(
             derivatives_flat,
             accepted_steps: n_pts - 1,
             rejected_steps: 0,
-            event_hit,
-            event_time,
-            event_state,
-            event_edge,
-            event_value,
+            event,
         });
     }
 
@@ -459,10 +452,6 @@ pub fn integrate_fixed(
         derivatives_flat,
         accepted_steps: n_pts - 1,
         rejected_steps: 0,
-        event_hit: false,
-        event_time: None,
-        event_state: None,
-        event_edge: None,
-        event_value: None,
+        event: None,
     })
 }

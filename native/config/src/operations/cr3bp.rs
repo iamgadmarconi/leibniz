@@ -19,7 +19,7 @@ use native_core::{
             CenterManifoldMapPoint, CenterManifoldMapResult, PreparedCenterManifold,
         },
         cr3bp::{
-            Cr3bpEquilibriumPoint, Cr3bpManifoldRequest, Cr3bpManifoldResult,
+            Cr3bpEquilibriumPoint, Cr3bpManifoldRequest, Cr3bpManifoldResult, NormalFormDegree,
             OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
             service::{
                 Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult,
@@ -31,6 +31,7 @@ use native_core::{
                 Cr3bpStateGeometryResult,
             },
         },
+        events::{CrossingDirection, StateProjection2},
         transfers::{TransferCandidate, TransferKind, TransferResult},
     },
     mission::spacecraft::SpacecraftState,
@@ -46,8 +47,10 @@ use crate::{
         Cr3bpOrbitFamilyDto, Cr3bpStateGeometryDto, libration_point_from_index,
     },
     error::CliError,
-    output::trajectory_dto,
-    registry::OperationOutput,
+    output::{
+        ObjectStateFrameDto, TypedObjectStateDto, frame_semantics_str, time_tag_dto, trajectory_dto,
+    },
+    registry::{OperationOutput, OutputProjection},
 };
 
 // ── DTO -> core request ──────────────────────────────────────────────────────
@@ -85,7 +88,7 @@ fn orbit_family_request_from_dto(
     let system = dto.system.into_core()?;
     let libration_point = libration_point_from_index(dto.libration_point)?;
     let seed = OrbitFamilySeedRequest {
-        mu: system.mu,
+        mu: system.mu.raw(),
         family: dto.family.into_core(),
         libration_point,
         amplitude_x: dto.amplitude_x,
@@ -158,20 +161,23 @@ fn reroot(mut err: CliError, branch: &str) -> CliError {
 fn heteroclinic_request_from_dto(
     dto: Cr3bpHeteroclinicDto,
 ) -> Result<Cr3bpHeteroclinicConnectionsRequest, CliError> {
+    let projection = StateProjection2::new(6, dto.projection)
+        .map_err(|error| CliError::from(error).at("/spec/projection"))?;
+    let section_direction = CrossingDirection::try_from(dto.section_direction.unwrap_or(0))
+        .map_err(|error| CliError::from(error).at("/spec/section_direction"))?;
     // The nested manifold conversions attach their own `/spec/system/...`
     // paths; re-root them under the source / target branch for a precise
     // json-pointer.
     let source = manifold_request_from_dto(dto.source).map_err(|e| reroot(e, "/spec/source"))?;
     let target = manifold_request_from_dto(dto.target).map_err(|e| reroot(e, "/spec/target"))?;
-    // Core stores the section-crossing filter as `Option<i8>`, matching the DTO.
     Ok(Cr3bpHeteroclinicConnectionsRequest {
         source,
         target,
         section_component: dto.section_component,
-        projection: dto.projection,
+        projection,
         section_offset: dto.section_offset,
-        section_direction: dto.section_direction,
-        labels: dto.labels,
+        section_direction,
+        projection_labels: dto.projection_labels,
         delta_v_tol: dto.delta_v_tol,
         ballistic_tol: dto.ballistic_tol,
         eps2d: dto.eps2d,
@@ -183,10 +189,12 @@ fn center_manifold_request_from_dto(
 ) -> Result<Cr3bpCenterManifoldRequest, CliError> {
     let system = dto.system.into_core()?;
     let libration_point = libration_point_from_index(dto.libration_point)?;
+    let degree = NormalFormDegree::new(dto.degree)
+        .map_err(|error| CliError::from(error).at("/spec/degree"))?;
     Ok(Cr3bpCenterManifoldRequest {
         system,
         libration_point,
-        degree: dto.degree,
+        degree,
         energy: dto.energy,
         section_coord: dto.section_coord.into_core(),
     })
@@ -197,10 +205,12 @@ fn center_manifold_map_request_from_dto(
 ) -> Result<Cr3bpCenterManifoldMapRequest, CliError> {
     let system = dto.system.into_core()?;
     let libration_point = libration_point_from_index(dto.libration_point)?;
+    let degree = NormalFormDegree::new(dto.degree)
+        .map_err(|error| CliError::from(error).at("/spec/degree"))?;
     Ok(Cr3bpCenterManifoldMapRequest {
         system,
         libration_point,
-        degree: dto.degree,
+        degree,
         energy: dto.energy,
         section_coord: dto.section_coord.into_core(),
         seeding_strategy: dto.seeding_strategy.map(|s| s.into_core()),
@@ -214,10 +224,12 @@ fn center_manifold_lift_request_from_dto(
 ) -> Result<Cr3bpCenterManifoldLiftRequest, CliError> {
     let system = dto.system.into_core()?;
     let libration_point = libration_point_from_index(dto.libration_point)?;
+    let degree = NormalFormDegree::new(dto.degree)
+        .map_err(|error| CliError::from(error).at("/spec/degree"))?;
     Ok(Cr3bpCenterManifoldLiftRequest {
         system,
         libration_point,
-        degree: dto.degree,
+        degree,
         energy: dto.energy,
         section_coord: dto.section_coord.into_core(),
         point: dto.point,
@@ -245,12 +257,20 @@ pub struct LibrationPointDto {
     /// Collinear-point ratio gamma, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gamma: Option<f64>,
-    /// Linear modes `(optional, real, imag)` characterizing local stability.
-    pub linear_modes: [Option<f64>; 3],
+    /// Linear modes characterizing local stability, when numerically available.
+    pub linear_modes: Option<LibrationPointLinearModesDto>,
+}
+
+/// Available, finite linear modes for one libration point.
+#[derive(Debug, Serialize)]
+pub struct LibrationPointLinearModesDto {
+    /// Real growth/decay rate for a hyperbolic mode, when one exists.
+    pub real: Option<f64>,
+    /// Two signed oscillatory modal frequencies.
+    pub oscillatory: [f64; 2],
 }
 
 fn libration_point_dto(point: &Cr3bpEquilibriumPoint, distance_scale_km: f64) -> LibrationPointDto {
-    let (m0, m1, m2) = point.linear_modes;
     LibrationPointDto {
         label: point.id.label(),
         index: point.id.index(),
@@ -259,27 +279,24 @@ fn libration_point_dto(point: &Cr3bpEquilibriumPoint, distance_scale_km: f64) ->
         jacobi: point.jacobi,
         energy: point.energy,
         gamma: point.gamma,
-        linear_modes: [m0, Some(m1), Some(m2)],
+        linear_modes: point
+            .linear_modes
+            .map(|modes| LibrationPointLinearModesDto {
+                real: modes.real(),
+                oscillatory: modes.oscillatory(),
+            }),
     }
 }
 
-/// A serializable mirror of a [`SpacecraftState`] reduced to its raw state
-/// vector plus display strings for the frame/time.
-#[derive(Debug, Serialize)]
-pub struct StateDto {
-    /// Raw state vector (rotating-frame nondimensional CR3BP coordinates).
-    pub state_vector: Vec<f64>,
-    /// Time tag (debug-rendered).
-    pub time: String,
-    /// Frame spec (debug-rendered).
-    pub frame: String,
-}
-
-fn state_dto(state: &SpacecraftState) -> StateDto {
-    StateDto {
+fn state_dto(state: &SpacecraftState) -> TypedObjectStateDto {
+    TypedObjectStateDto {
+        time: time_tag_dto(state.time()),
+        frame: ObjectStateFrameDto {
+            name: state.frame().name().to_string(),
+            semantics: frame_semantics_str(state.frame().semantics()),
+        },
+        layout: state.state_layout().wire_tag(),
         state_vector: state.to_state_vector(),
-        time: format!("{:?}", state.time()),
-        frame: format!("{:?}", state.frame()),
     }
 }
 
@@ -292,17 +309,21 @@ pub struct OrbitFamilyMemberDto {
     pub period_nd: f64,
     /// Jacobi constant of the member.
     pub jacobi: f64,
+    /// Stable convergence outcome carried by the accepted continuation point.
+    pub convergence: &'static str,
     /// Reshaped member trajectory.
     pub trajectory: crate::output::TrajectoryDto,
 }
 
 fn orbit_family_member_dto(
     member: &Cr3bpOrbitFamilyMember,
+    point: &native_core::dynamics::continuation::ContinuationPoint,
 ) -> Result<OrbitFamilyMemberDto, CliError> {
     Ok(OrbitFamilyMemberDto {
         id: member.id.clone(),
         period_nd: member.period_nd,
         jacobi: member.jacobi,
+        convergence: point.convergence().stable_tag(),
         trajectory: trajectory_dto(&member.trajectory)?,
     })
 }
@@ -312,21 +333,21 @@ fn orbit_family_member_dto(
 fn build_libration_points_output(
     points: &[Cr3bpEquilibriumPoint],
     distance_scale_km: f64,
+    projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
     let rows: Vec<Value> = points
         .iter()
         .map(|p| serde_json::to_value(libration_point_dto(p, distance_scale_km)))
         .collect::<Result<_, _>>()
         .map_err(CliError::from)?;
-    let json = json!({
-        "ok": true,
-        "operation": "cr3bp-libration-points",
-        "distance_scale_km": distance_scale_km,
-        "points": Value::Array(rows.clone()),
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
+    Ok(match projection {
+        OutputProjection::CanonicalJson => OperationOutput::single(json!({
+            "ok": true,
+            "operation": "cr3bp-libration-points",
+            "distance_scale_km": distance_scale_km,
+            "points": Value::Array(rows),
+        })),
+        OutputProjection::NdjsonRows => OperationOutput::row_stream(true, rows),
     })
 }
 
@@ -343,43 +364,60 @@ fn build_initial_condition_output(
     Ok(OperationOutput::single(json))
 }
 
-fn build_orbit_family_output(result: &Cr3bpOrbitFamilyResult) -> Result<OperationOutput, CliError> {
-    let members: Vec<OrbitFamilyMemberDto> = result
-        .members
-        .iter()
-        .map(orbit_family_member_dto)
-        .collect::<Result<_, _>>()?;
-
-    // Per-member rows for ndjson: one compact row per family member (id,
-    // period, Jacobi, and point count). The full trajectories live in the
-    // single JSON object.
-    let rows: Vec<Value> = members
-        .iter()
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "period_nd": m.period_nd,
-                "jacobi": m.jacobi,
-                "n_points": m.trajectory.n_points,
-            })
-        })
-        .collect();
-
-    let members_json: Vec<Value> = members
-        .iter()
-        .map(|m| serde_json::to_value(m).map_err(CliError::from))
-        .collect::<Result<_, _>>()?;
-
-    let json = json!({
-        "ok": true,
-        "operation": "cr3bp-orbit-family",
-        "member_count": members.len(),
-        "members": members_json,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
+fn build_orbit_family_output(
+    result: &Cr3bpOrbitFamilyResult,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    if result.members.len() != result.continuation.points.len() {
+        return Err(CliError::runtime(format!(
+            "CR3BP orbit-family output has {} propagated members for {} accepted continuation points",
+            result.members.len(),
+            result.continuation.points.len()
+        )));
+    }
+    match projection {
+        OutputProjection::CanonicalJson => {
+            let members = result
+                .members
+                .iter()
+                .zip(&result.continuation.points)
+                .map(|(member, point)| orbit_family_member_dto(member, point))
+                .map(|member| {
+                    member.and_then(|member| serde_json::to_value(member).map_err(CliError::from))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(OperationOutput::single(json!({
+                "ok": true,
+                "operation": "cr3bp-orbit-family",
+                "termination": result.continuation.termination().stable_tag(),
+                "accepted_count": result.continuation.accepted_count,
+                "rejected_count": result.continuation.rejected_count,
+                "iterations": result.continuation.iterations,
+                "success_rate": result.continuation.success_rate,
+                "final_step": result.continuation.final_step,
+                "member_count": members.len(),
+                "members": members,
+            })))
+        }
+        OutputProjection::NdjsonRows => Ok(OperationOutput::row_stream(
+            true,
+            result
+                .members
+                .iter()
+                .zip(&result.continuation.points)
+                .map(|(member, point)| {
+                    json!({
+                        "id": member.id,
+                        "period_nd": member.period_nd,
+                        "jacobi": member.jacobi,
+                        "convergence": point.convergence().stable_tag(),
+                        "termination": result.continuation.termination().stable_tag(),
+                        "n_points": member.trajectory.n_points(),
+                    })
+                })
+                .collect(),
+        )),
+    }
 }
 
 // ── cr3bp-manifold output ────────────────────────────────────────────────────
@@ -420,45 +458,49 @@ fn time_direction_str(
     }
 }
 
-fn build_manifold_output(result: &Cr3bpManifoldResult) -> Result<OperationOutput, CliError> {
-    let trajectories: Vec<crate::output::TrajectoryDto> = result
-        .trajectories
-        .iter()
-        .map(trajectory_dto)
-        .collect::<Result<_, _>>()?;
-
-    // One compact row per manifold branch for ndjson; the full state histories
-    // live in the single JSON object.
-    let rows: Vec<Value> = trajectories
-        .iter()
-        .enumerate()
-        .map(|(idx, traj)| {
-            json!({
-                "branch": idx,
-                "n_points": traj.n_points,
-                "dim": traj.dim,
-            })
-        })
-        .collect();
-
-    let trajectories_json: Vec<Value> = trajectories
-        .iter()
-        .map(|t| serde_json::to_value(t).map_err(CliError::from))
-        .collect::<Result<_, _>>()?;
-
-    let json = json!({
-        "ok": true,
-        "operation": "cr3bp-manifold",
-        "corrected_orbit": corrected_orbit_dto(result),
-        "time_direction": time_direction_str(result.time_direction),
-        "success_rate": result.success_rate,
-        "branch_count": trajectories.len(),
-        "trajectories": trajectories_json,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
+fn build_manifold_output(
+    result: &Cr3bpManifoldResult,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    match projection {
+        OutputProjection::CanonicalJson => {
+            let trajectories = result
+                .trajectories
+                .iter()
+                .map(trajectory_dto)
+                .map(|trajectory| {
+                    trajectory.and_then(|trajectory| {
+                        serde_json::to_value(trajectory).map_err(CliError::from)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(OperationOutput::single(json!({
+                "ok": true,
+                "operation": "cr3bp-manifold",
+                "corrected_orbit": corrected_orbit_dto(result),
+                "time_direction": time_direction_str(result.time_direction),
+                "integrator": result.integrator.as_str(),
+                "success_rate": result.success_rate,
+                "branch_count": trajectories.len(),
+                "trajectories": trajectories,
+            })))
+        }
+        OutputProjection::NdjsonRows => Ok(OperationOutput::row_stream(
+            true,
+            result
+                .trajectories
+                .iter()
+                .enumerate()
+                .map(|(branch, trajectory)| {
+                    json!({
+                        "branch": branch,
+                        "n_points": trajectory.n_points(),
+                        "dim": trajectory.dim(),
+                    })
+                })
+                .collect(),
+        )),
+    }
 }
 
 // ── cr3bp-state-geometry output ──────────────────────────────────────────────
@@ -489,7 +531,7 @@ fn build_state_geometry_output(
 #[derive(Debug, Serialize)]
 pub struct TransferArcSummaryDto {
     /// State at the connection point.
-    pub state: StateDto,
+    pub state: TypedObjectStateDto,
     /// Index of the source/target branch trajectory.
     pub trajectory_index: usize,
     /// Sample index within that trajectory, when resolved to a sample.
@@ -540,55 +582,53 @@ fn heteroclinic_connection_dto(candidate: &TransferCandidate) -> HeteroclinicCon
     }
 }
 
-fn build_heteroclinic_output(result: &TransferResult) -> Result<OperationOutput, CliError> {
-    let connections: Vec<HeteroclinicConnectionDto> = result
-        .candidates
-        .iter()
-        .map(heteroclinic_connection_dto)
-        .collect();
-
-    // One row per connection for ndjson.
-    let rows: Vec<Value> = connections
-        .iter()
-        .enumerate()
-        .map(|(idx, c)| {
-            json!({
-                "index": idx,
-                "kind": c.kind,
-                "delta_v": c.delta_v,
-                "point2d": c.point2d,
-            })
-        })
-        .collect();
-
-    let connections_json: Vec<Value> = connections
-        .iter()
-        .map(|c| serde_json::to_value(c).map_err(CliError::from))
-        .collect::<Result<_, _>>()?;
-
-    // The synodic-section diagnostics counters are a natural key/value bag.
-    let diagnostics: serde_json::Map<String, Value> = result
-        .diagnostics
-        .metadata
-        .iter()
-        .map(|(k, v)| (k.clone(), json!(v)))
-        .collect();
-
-    let json = json!({
-        "ok": true,
-        "operation": "cr3bp-heteroclinic",
-        "strategy": result.strategy.as_str(),
-        "connection_count": connections.len(),
-        "connections": connections_json,
-        "source_points2d": result.source_points2d,
-        "target_points2d": result.target_points2d,
-        "projection_labels": result.projection_labels,
-        "diagnostics": Value::Object(diagnostics),
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
+fn build_heteroclinic_output(
+    result: &TransferResult,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    match projection {
+        OutputProjection::CanonicalJson => {
+            let connections = result
+                .candidates
+                .iter()
+                .map(heteroclinic_connection_dto)
+                .map(|connection| serde_json::to_value(connection).map_err(CliError::from))
+                .collect::<Result<Vec<_>, _>>()?;
+            let diagnostics: serde_json::Map<String, Value> = result
+                .diagnostics
+                .metadata
+                .iter()
+                .map(|(key, value)| (key.clone(), json!(value)))
+                .collect();
+            Ok(OperationOutput::single(json!({
+                "ok": true,
+                "operation": "cr3bp-heteroclinic",
+                "strategy": result.strategy.as_str(),
+                "connection_count": connections.len(),
+                "connections": connections,
+                "source_points2d": result.source_points2d,
+                "target_points2d": result.target_points2d,
+                "projection_labels": result.projection_labels,
+                "diagnostics": Value::Object(diagnostics),
+            })))
+        }
+        OutputProjection::NdjsonRows => Ok(OperationOutput::row_stream(
+            true,
+            result
+                .candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    json!({
+                        "index": index,
+                        "kind": transfer_kind_str(candidate.kind),
+                        "delta_v": candidate.delta_v,
+                        "point2d": candidate.point2d,
+                    })
+                })
+                .collect(),
+        )),
+    }
 }
 
 // ── cr3bp-center-manifold* output (chunk C) ──────────────────────────────────
@@ -655,34 +695,28 @@ fn center_manifold_map_point_dto(point: &CenterManifoldMapPoint) -> CenterManifo
 
 fn build_center_manifold_map_output(
     result: &Cr3bpCenterManifoldMapResult,
+    projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
     let map: &CenterManifoldMapResult = &result.map;
-    let points: Vec<CenterManifoldMapPointDto> = map
+    let points: Vec<Value> = map
         .points
         .iter()
         .map(center_manifold_map_point_dto)
-        .collect();
-
-    // One row per map point for ndjson — the natural array result.
-    let rows: Vec<Value> = points
-        .iter()
-        .map(|p| serde_json::to_value(p).map_err(CliError::from))
+        .map(|point| serde_json::to_value(point).map_err(CliError::from))
         .collect::<Result<_, _>>()?;
-
-    let json = json!({
-        "ok": true,
-        "operation": "cr3bp-center-manifold-map",
-        "normal_form": normal_form_summary_dto(&result.prepared),
-        "section_coord": map.section_coord.section_label(),
-        "plane_labels": map.labels,
-        "seed_count": map.seed_count,
-        "iterations": map.iterations,
-        "point_count": points.len(),
-        "points": Value::Array(rows.clone()),
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
+    Ok(match projection {
+        OutputProjection::CanonicalJson => OperationOutput::single(json!({
+            "ok": true,
+            "operation": "cr3bp-center-manifold-map",
+            "normal_form": normal_form_summary_dto(&result.prepared),
+            "section_coord": map.section_coord.section_label(),
+            "plane_labels": map.labels,
+            "seed_count": map.seed_count,
+            "iterations": map.iterations,
+            "point_count": points.len(),
+            "points": Value::Array(points),
+        })),
+        OutputProjection::NdjsonRows => OperationOutput::row_stream(true, points),
     })
 }
 
@@ -706,7 +740,7 @@ struct Cr3bpOperation {
     /// Full catalog name (`cr3bp-<sub>`).
     name: &'static str,
     /// Deserialize, lower, run, and shape the operation.
-    run: fn(Value, Context<'_>) -> Result<OperationOutput, CliError>,
+    run: fn(Value, Context<'_>, OutputProjection) -> Result<OperationOutput, CliError>,
     /// Deserialize + lower without invoking the (expensive) service.
     validate: fn(Value) -> Result<(), CliError>,
     /// Canonical example envelope.
@@ -776,70 +810,122 @@ fn find(operation: &str) -> Option<&'static Cr3bpOperation> {
     CR3BP_OPERATIONS.iter().find(|op| op.name == operation)
 }
 
-/// Deserialize an operation `spec` into its mirror DTO, rooting errors at
-/// `/spec`.
+/// Deserialize an operation `spec` into its mirror DTO with an exact nested
+/// JSON Pointer on failure.
 fn spec_dto<T: serde::de::DeserializeOwned>(spec: Value) -> Result<T, CliError> {
-    serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))
+    crate::error::deserialize_spec(spec)
 }
 
 // ── Per-sub-operation run handlers ───────────────────────────────────────────
 
-fn run_libration_points(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_libration_points(
+    spec: Value,
+    _ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = libration_points_request_from_dto(spec_dto(spec)?)?;
     // Capture the distance scale before the request is consumed so the
     // output can dimensionalize the libration-point positions.
     let distance_scale_km = request.system.distance_scale_km;
     let result = Cr3bpService::generate_libration_points(request).map_err(CliError::from)?;
-    build_libration_points_output(&result.points, distance_scale_km)
+    build_libration_points_output(&result.points, distance_scale_km, projection)
 }
 
-fn run_initial_condition(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_initial_condition(
+    spec: Value,
+    _ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = initial_condition_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::generate_initial_condition(request).map_err(CliError::from)?;
-    build_initial_condition_output(&result)
+    match projection {
+        OutputProjection::CanonicalJson | OutputProjection::NdjsonRows => {
+            build_initial_condition_output(&result)
+        }
+    }
 }
 
-fn run_orbit_family(spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_orbit_family(
+    spec: Value,
+    ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = orbit_family_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::generate_orbit_family(request, ctx).map_err(CliError::from)?;
-    build_orbit_family_output(&result)
+    build_orbit_family_output(&result, projection)
 }
 
-fn run_manifold(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_manifold(
+    spec: Value,
+    _ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = manifold_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::run_manifold(request).map_err(CliError::from)?;
-    build_manifold_output(&result)
+    build_manifold_output(&result, projection)
 }
 
-fn run_state_geometry(spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_state_geometry(
+    spec: Value,
+    ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = state_geometry_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::state_geometry(request, ctx).map_err(CliError::from)?;
-    build_state_geometry_output(&result)
+    match projection {
+        OutputProjection::CanonicalJson | OutputProjection::NdjsonRows => {
+            build_state_geometry_output(&result)
+        }
+    }
 }
 
-fn run_heteroclinic(spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_heteroclinic(
+    spec: Value,
+    ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = heteroclinic_request_from_dto(spec_dto(spec)?)?;
     let result =
         Cr3bpService::generate_heteroclinic_connections(request, ctx).map_err(CliError::from)?;
-    build_heteroclinic_output(&result)
+    build_heteroclinic_output(&result, projection)
 }
 
-fn run_center_manifold(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_center_manifold(
+    spec: Value,
+    _ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = center_manifold_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::generate_center_manifold(request).map_err(CliError::from)?;
-    build_center_manifold_output(&result)
+    match projection {
+        OutputProjection::CanonicalJson | OutputProjection::NdjsonRows => {
+            build_center_manifold_output(&result)
+        }
+    }
 }
 
-fn run_center_manifold_map(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_center_manifold_map(
+    spec: Value,
+    _ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = center_manifold_map_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::generate_center_manifold_map(request).map_err(CliError::from)?;
-    build_center_manifold_map_output(&result)
+    build_center_manifold_map_output(&result, projection)
 }
 
-fn run_center_manifold_lift(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+fn run_center_manifold_lift(
+    spec: Value,
+    _ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let request = center_manifold_lift_request_from_dto(spec_dto(spec)?)?;
     let result = Cr3bpService::lift_center_manifold_point(request).map_err(CliError::from)?;
-    build_center_manifold_lift_output(&result)
+    match projection {
+        OutputProjection::CanonicalJson | OutputProjection::NdjsonRows => {
+            build_center_manifold_lift_output(&result)
+        }
+    }
 }
 
 // ── Per-sub-operation validate handlers ──────────────────────────────────────
@@ -887,8 +973,18 @@ fn validate_center_manifold_lift(spec: Value) -> Result<(), CliError> {
 /// The concrete sub-operation is the full catalog name (`cr3bp-<sub>`) the CLI
 /// selected. All Chunk A operations run under the analytic backend.
 pub fn run(operation: &str, spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    run_with_projection(operation, spec, ctx, OutputProjection::CanonicalJson)
+}
+
+/// Run a CR3BP operation while constructing only the selected output.
+pub(crate) fn run_with_projection(
+    operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     match find(operation) {
-        Some(op) => (op.run)(spec, ctx),
+        Some(op) => (op.run)(spec, ctx, projection),
         None => Err(unsupported(operation)),
     }
 }
@@ -1020,7 +1116,7 @@ fn heteroclinic_example() -> Value {
             "section_component": 0,
             "projection": [1, 4],
             "section_offset": 0.8369,
-            "labels": ["unstable", "stable"],
+            "projection_labels": ["y", "vy"],
             "delta_v_tol": 1.0e-3,
             "ballistic_tol": 1.0e-6,
             "eps2d": 1.0e-2
@@ -1076,9 +1172,22 @@ fn center_manifold_lift_example() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use native_core::dynamics::cr3bp::Cr3bpManifoldIntegrator;
+    use native_core::{
+        dynamics::cr3bp::Cr3bpManifoldIntegrator,
+        mission::spacecraft::{FrameSpec, TimeTag},
+    };
 
     use super::*;
+
+    fn combine_projection_outputs(
+        mut canonical: OperationOutput,
+        rows: OperationOutput,
+    ) -> OperationOutput {
+        assert!(canonical.rows.is_none());
+        assert_eq!(rows.json, json!({ "ok": true }));
+        canonical.rows = rows.rows;
+        canonical
+    }
 
     fn libration_spec() -> Value {
         libration_points_example()["spec"].clone()
@@ -1097,8 +1206,8 @@ mod tests {
         let dto: Cr3bpLibrationPointsDto =
             serde_json::from_value(libration_spec()).expect("spec should deserialize");
         let request = libration_points_request_from_dto(dto).expect("named system should lower");
-        assert_eq!(request.system.primary, "earth");
-        assert_eq!(request.system.secondary, "moon");
+        assert_eq!(request.system.primary.as_str(), "earth");
+        assert_eq!(request.system.secondary.as_str(), "moon");
     }
 
     #[test]
@@ -1115,7 +1224,7 @@ mod tests {
         let dto: Cr3bpLibrationPointsDto =
             serde_json::from_value(spec).expect("typed spec should deserialize");
         let request = libration_points_request_from_dto(dto).expect("typed system should lower");
-        assert!((request.system.mu - 0.012150585).abs() < 1e-6);
+        assert!((request.system.mu.raw() - 0.012150585).abs() < 1e-6);
         assert_eq!(request.system.named_id, None);
     }
 
@@ -1172,7 +1281,7 @@ mod tests {
         assert_eq!(request.propagation_steps, 32);
         assert_eq!(request.seed.amplitude_x, Some(0.01));
         // The seed mu is derived from the resolved system.
-        assert!((request.seed.mu - request.system.mu).abs() < 1e-15);
+        assert!((request.seed.mu - request.system.mu.raw()).abs() < 1e-15);
     }
 
     #[test]
@@ -1190,13 +1299,71 @@ mod tests {
         let request = libration_points_request_from_dto(dto).expect("lower");
         let distance_scale_km = request.system.distance_scale_km;
         let result = Cr3bpService::generate_libration_points(request).expect("service");
-        let out = build_libration_points_output(&result.points, distance_scale_km).expect("build");
+        let out = combine_projection_outputs(
+            build_libration_points_output(
+                &result.points,
+                distance_scale_km,
+                OutputProjection::CanonicalJson,
+            )
+            .expect("canonical output"),
+            build_libration_points_output(
+                &result.points,
+                distance_scale_km,
+                OutputProjection::NdjsonRows,
+            )
+            .expect("row output"),
+        );
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "cr3bp-libration-points");
         let rows = out.rows.expect("libration points emit rows");
         assert_eq!(rows.len(), 5, "five libration points");
         assert_eq!(rows[0]["label"], "L1");
         assert_eq!(rows[4]["label"], "L5");
+        for row in rows {
+            if let Some(modes) = row["linear_modes"].as_object() {
+                assert!(modes["real"].is_null() || modes["real"].as_f64().unwrap().is_finite());
+                assert!(
+                    modes["oscillatory"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|value| value.as_f64().unwrap().is_finite())
+                );
+            } else {
+                assert!(row["linear_modes"].is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn cr3bp_state_outputs_use_explicit_stable_time_frame_and_layout_wire_tags() {
+        let state = SpacecraftState::translational(
+            TimeTag::Nondimensional(0.25),
+            FrameSpec::rotating_nondimensional("earth_moon_rotating"),
+            [0.8, 0.0, 0.0],
+            [0.0, 0.2, 0.0],
+        )
+        .expect("representative CR3BP state should validate");
+        let value = serde_json::to_value(state_dto(&state)).expect("state DTO should serialize");
+
+        assert_eq!(
+            value["time"],
+            json!({ "kind": "nondimensional", "value": 0.25 })
+        );
+        assert_eq!(
+            value["frame"],
+            json!({
+                "name": "earth_moon_rotating",
+                "semantics": "rotating_nondimensional"
+            })
+        );
+        assert_eq!(value["layout"], "translational6");
+        assert_eq!(value["state_vector"].as_array().unwrap().len(), 6);
+
+        let encoded = serde_json::to_string(&value).unwrap();
+        assert!(!encoded.contains("Nondimensional"));
+        assert!(!encoded.contains("FrameSpec"));
+        assert!(!encoded.contains("Translational6"));
     }
 
     // ── Chunk B (manifolds + geometry) ───────────────────────────────────────
@@ -1268,11 +1435,49 @@ mod tests {
     }
 
     #[test]
+    fn orbit_family_output_preserves_continuation_convergence_and_termination_tags() {
+        use native_core::{environment::bodies::BodyRegistry, runtime::context::Context};
+
+        let dto: Cr3bpOrbitFamilyDto = serde_json::from_value(family_spec()).expect("deserialize");
+        let request = orbit_family_request_from_dto(dto).expect("lower");
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let result = Cr3bpService::generate_orbit_family(request, Context::new(&spice, &bodies))
+            .expect("orbit-family service");
+        let output = combine_projection_outputs(
+            build_orbit_family_output(&result, OutputProjection::CanonicalJson)
+                .expect("canonical orbit family"),
+            build_orbit_family_output(&result, OutputProjection::NdjsonRows)
+                .expect("orbit-family rows"),
+        );
+
+        assert_eq!(
+            output.json["termination"],
+            result.continuation.termination().stable_tag()
+        );
+        assert_eq!(
+            output.json["accepted_count"],
+            result.continuation.accepted_count
+        );
+        assert_eq!(
+            output.json["members"][0]["convergence"],
+            "corrector_converged"
+        );
+        for row in output.rows.expect("orbit-family rows") {
+            assert_eq!(row["convergence"], "corrector_converged");
+            assert_eq!(
+                row["termination"],
+                result.continuation.termination().stable_tag()
+            );
+        }
+    }
+
+    #[test]
     fn manifold_request_lowers_from_example() {
         let dto: Cr3bpManifoldDto =
             serde_json::from_value(manifold_spec()).expect("spec should deserialize");
         let request = manifold_request_from_dto(dto).expect("manifold spec should lower");
-        assert_eq!(request.system.primary, "earth");
+        assert_eq!(request.system.primary.as_str(), "earth");
         assert!(!request.stable);
         assert_eq!(request.method, Cr3bpManifoldIntegrator::Adaptive);
         assert_eq!(request.eigenvector_index, 1);
@@ -1300,11 +1505,16 @@ mod tests {
         let dto: Cr3bpManifoldDto = serde_json::from_value(manifold_spec()).expect("deserialize");
         let request = manifold_request_from_dto(dto).expect("lower");
         let result = Cr3bpService::run_manifold(request).expect("manifold service");
-        let out = build_manifold_output(&result).expect("build output");
+        let out = combine_projection_outputs(
+            build_manifold_output(&result, OutputProjection::CanonicalJson)
+                .expect("canonical output"),
+            build_manifold_output(&result, OutputProjection::NdjsonRows).expect("row output"),
+        );
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "cr3bp-manifold");
         assert!(out.json["branch_count"].as_u64().unwrap() >= 1);
         assert_eq!(out.json["time_direction"], "forward");
+        assert_eq!(out.json["integrator"], "dop853");
         let rows = out.rows.expect("manifold emits per-branch rows");
         assert!(!rows.is_empty());
         assert!(rows[0]["n_points"].as_u64().unwrap() >= 2);
@@ -1319,7 +1529,7 @@ mod tests {
         let request =
             state_geometry_request_from_dto(dto).expect("state-geometry spec should lower");
         assert_eq!(request.state[0], 0.8);
-        assert_eq!(request.system.primary, "earth");
+        assert_eq!(request.system.primary.as_str(), "earth");
     }
 
     #[test]
@@ -1335,7 +1545,7 @@ mod tests {
         let dto: Cr3bpStateGeometryDto =
             serde_json::from_value(state_geometry_spec()).expect("deserialize");
         let mut request = state_geometry_request_from_dto(dto).expect("lower");
-        let mu = request.system.mu;
+        let mu = request.system.mu.raw();
         request.state = [1.0 - mu, 0.0, 0.0, 0.0, 0.0, 0.0];
 
         let result = Cr3bpService::state_geometry(request, ctx).expect("state-geometry service");
@@ -1357,11 +1567,25 @@ mod tests {
         assert!(!request.source.stable, "source is the unstable branch");
         assert!(request.target.stable, "target is the stable branch");
         assert_eq!(request.section_component, 0);
-        assert_eq!(request.projection, [1, 4]);
+        assert_eq!(request.projection.axes(), [1, 4]);
         assert_eq!(
-            request.labels,
-            ("unstable".to_string(), "stable".to_string())
+            request.projection_labels,
+            ("y".to_string(), "vy".to_string())
         );
+    }
+
+    #[test]
+    fn heteroclinic_rejects_removed_labels_alias() {
+        let mut spec = heteroclinic_spec();
+        let object = spec
+            .as_object_mut()
+            .expect("heteroclinic fixture must be an object");
+        object.remove("projection_labels");
+        object.insert("labels".to_string(), json!(["legacy_u", "legacy_v"]));
+
+        let error = serde_json::from_value::<Cr3bpHeteroclinicDto>(spec)
+            .expect_err("removed labels alias must not bypass the canonical field name");
+        assert!(error.to_string().contains("unknown field `labels`"));
     }
 
     #[test]
@@ -1374,6 +1598,26 @@ mod tests {
             .expect_err("mixed named/typed source system must fail");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/source/system"));
+    }
+
+    #[test]
+    fn heteroclinic_projection_is_validated_during_lowering() {
+        let mut spec = heteroclinic_spec();
+        spec["projection"] = json!([1, 1]);
+        let error = validate("cr3bp-heteroclinic", spec)
+            .expect_err("duplicate projection axes must fail validation");
+
+        assert_eq!(error.path.as_deref(), Some("/spec/projection"));
+    }
+
+    #[test]
+    fn heteroclinic_direction_is_validated_during_lowering() {
+        let mut spec = heteroclinic_spec();
+        spec["section_direction"] = json!(2);
+        let error = validate("cr3bp-heteroclinic", spec)
+            .expect_err("unknown crossing direction must fail validation");
+
+        assert_eq!(error.path.as_deref(), Some("/spec/section_direction"));
     }
 
     #[test]
@@ -1425,13 +1669,24 @@ mod tests {
         let dto: Cr3bpCenterManifoldDto =
             serde_json::from_value(center_manifold_spec()).expect("spec should deserialize");
         let request = center_manifold_request_from_dto(dto).expect("cm spec should lower");
-        assert_eq!(request.system.primary, "earth");
-        assert_eq!(request.degree, 4);
+        assert_eq!(request.system.primary.as_str(), "earth");
+        assert_eq!(request.degree.get(), 4);
         assert_eq!(request.energy, 0.01);
         assert!(matches!(
             request.section_coord,
             native_core::dynamics::center_manifold::CenterSectionCoord::Q3
         ));
+    }
+
+    #[test]
+    fn center_manifold_degree_is_validated_during_lowering() {
+        let mut spec = center_manifold_spec();
+        spec["degree"] = json!(13);
+        let error = validate("cr3bp-center-manifold", spec)
+            .expect_err("unsupported degree must fail before normal-form allocation");
+
+        assert_eq!(error.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(error.path.as_deref(), Some("/spec/degree"));
     }
 
     #[test]
@@ -1456,7 +1711,7 @@ mod tests {
             serde_json::from_value(center_manifold_lift_spec()).expect("spec should deserialize");
         let request = center_manifold_lift_request_from_dto(dto).expect("lift spec should lower");
         assert_eq!(request.point, [0.0, 0.0]);
-        assert_eq!(request.degree, 4);
+        assert_eq!(request.degree.get(), 4);
     }
 
     #[test]
@@ -1514,7 +1769,12 @@ mod tests {
         let request = center_manifold_map_request_from_dto(dto).expect("lower");
         let result = Cr3bpService::generate_center_manifold_map(request)
             .expect("center-manifold-map service");
-        let out = build_center_manifold_map_output(&result).expect("build output");
+        let out = combine_projection_outputs(
+            build_center_manifold_map_output(&result, OutputProjection::CanonicalJson)
+                .expect("canonical output"),
+            build_center_manifold_map_output(&result, OutputProjection::NdjsonRows)
+                .expect("row output"),
+        );
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "cr3bp-center-manifold-map");
         assert_eq!(out.json["section_coord"], "q3");

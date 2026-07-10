@@ -18,7 +18,7 @@ pub struct PropagationOptionsDto {
     /// Optional terminal/locating event.
     #[serde(default)]
     pub event: Option<EventConfigDto>,
-    /// Optional acceleration diagnostics.
+    /// Optional propagation diagnostics.
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsOptionsDto>,
     /// Optional output sampling mode override.
@@ -106,6 +106,9 @@ pub struct DiagnosticsOptionsDto {
     /// Whether to collect per-term acceleration diagnostics.
     #[serde(default)]
     pub return_accel_diagnostics: bool,
+    /// Whether to collect per-term body-frame rigid-body torque diagnostics.
+    #[serde(default)]
+    pub return_torque_diagnostics: bool,
     /// Maximum number of diagnostic sample points.
     #[serde(default)]
     pub max_points: Option<usize>,

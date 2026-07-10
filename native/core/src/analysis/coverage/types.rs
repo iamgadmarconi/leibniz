@@ -1,34 +1,77 @@
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
+
 /// A geodetic point on a body's surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SurfacePoint {
-    pub lat_rad: f64,
-    pub lon_rad: f64,
+pub struct GeodeticPoint {
+    lat_rad: f64,
+    lon_rad: f64,
 }
 
-/// A single ground station visibility pass for a spacecraft.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AccessWindow {
-    pub station_id: String,
-    /// Acquisition of signal epoch (seconds from propagation t0).
-    pub aos_epoch_s: f64,
-    /// Loss of signal epoch (seconds from propagation t0).
-    pub los_epoch_s: f64,
-    /// Time of closest approach / maximum elevation epoch.
-    pub tca_epoch_s: f64,
-    /// Peak elevation angle during the pass.
-    pub max_elevation_rad: f64,
-    /// Azimuth at acquisition of signal.
-    pub aos_azimuth_rad: f64,
-    /// Azimuth at loss of signal.
-    pub los_azimuth_rad: f64,
-    /// Slant range at time of closest approach.
-    pub tca_range_km: f64,
+impl GeodeticPoint {
+    /// Create a normalized geodetic point in radians.
+    pub fn new(lat_rad: f64, lon_rad: f64) -> LeibnizResult<Self> {
+        if !lat_rad.is_finite() || !(-FRAC_PI_2..=FRAC_PI_2).contains(&lat_rad) {
+            return Err(LeibnizError::validation(
+                "geodetic latitude must be finite and in [-PI/2, PI/2]",
+            ));
+        }
+        if !lon_rad.is_finite() || !(-PI..=PI).contains(&lon_rad) {
+            return Err(LeibnizError::validation(
+                "geodetic longitude must be finite and in [-PI, PI]",
+            ));
+        }
+        Ok(Self {
+            lat_rad,
+            lon_rad: if lon_rad == PI { -PI } else { lon_rad },
+        })
+    }
+
+    /// Geodetic latitude in radians.
+    pub fn lat_rad(self) -> f64 {
+        self.lat_rad
+    }
+
+    /// Canonical geodetic longitude in radians, in `[-PI, PI)`.
+    pub fn lon_rad(self) -> f64 {
+        self.lon_rad
+    }
 }
 
-impl AccessWindow {
-    /// Duration of the access window in seconds.
-    pub fn duration_s(&self) -> f64 {
-        self.los_epoch_s - self.aos_epoch_s
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geodetic_point_rejects_nonfinite_or_out_of_domain_coordinates() {
+        for latitude in [
+            f64::NEG_INFINITY,
+            -FRAC_PI_2 - 1.0e-12,
+            FRAC_PI_2 + 1.0e-12,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert!(GeodeticPoint::new(latitude, 0.0).is_err());
+        }
+        for longitude in [
+            f64::NEG_INFINITY,
+            -PI - 1.0e-12,
+            PI + 1.0e-12,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert!(GeodeticPoint::new(0.0, longitude).is_err());
+        }
+    }
+
+    #[test]
+    fn geodetic_point_accepts_closed_latitude_bounds_and_canonicalizes_positive_pi() {
+        assert_eq!(
+            GeodeticPoint::new(-FRAC_PI_2, -PI).unwrap(),
+            GeodeticPoint::new(-FRAC_PI_2, PI).unwrap()
+        );
+        assert_eq!(GeodeticPoint::new(FRAC_PI_2, PI).unwrap().lon_rad(), -PI);
     }
 }
 
@@ -38,9 +81,9 @@ pub struct Footprint {
     /// Epoch of this footprint snapshot (seconds from propagation t0).
     pub epoch_s: f64,
     /// Sub-sensor ground point.
-    pub center: SurfacePoint,
+    pub center: GeodeticPoint,
     /// Footprint boundary polygon vertices.
-    pub boundary: Vec<SurfacePoint>,
+    pub boundary: Vec<GeodeticPoint>,
     /// Ground area covered by the footprint.
     pub area_km2: f64,
 }
@@ -63,8 +106,9 @@ pub struct SwathStrip {
 
 /// Columnar result from a footprint series computation.
 ///
-/// Each index `i` corresponds to one valid footprint.  Ecliptic boundary
-/// coordinates are optionally populated when a frame basis is supplied.
+/// Each index `i` corresponds to one valid footprint. Ecliptic boundary
+/// coordinates are populated only when aligned frame-basis and body-center
+/// samples are both supplied.
 #[derive(Debug, Clone)]
 pub struct FootprintSeries {
     pub epochs: Vec<f64>,
@@ -74,29 +118,57 @@ pub struct FootprintSeries {
     /// Per-footprint boundary in body-fixed lat/lon (degrees).
     pub boundaries_lat_deg: Vec<Vec<f64>>,
     pub boundaries_lon_deg: Vec<Vec<f64>>,
-    /// Per-footprint boundary in ecliptic (inertial) Cartesian km.
-    /// Absent when no frame basis was provided.
+    /// Per-footprint boundary in absolute ecliptic (inertial) Cartesian km.
+    /// Absent when no aligned frame-basis/body-center series was provided.
     pub boundaries_ecl_km: Option<Vec<Vec<[f64; 3]>>>,
     /// Original trajectory indices for each footprint (for frame basis lookup).
     pub source_indices: Vec<usize>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn access_window_duration_returns_los_minus_aos() {
-        let w = AccessWindow {
-            station_id: "DSS-14".into(),
-            aos_epoch_s: 100.0,
-            los_epoch_s: 700.0,
-            tca_epoch_s: 400.0,
-            max_elevation_rad: 0.5,
-            aos_azimuth_rad: 1.0,
-            los_azimuth_rad: 2.0,
-            tca_range_km: 500.0,
-        };
-        assert!((w.duration_s() - 600.0).abs() < 1e-12);
+impl FootprintSeries {
+    /// Validate the columnar row contract before transport serialization.
+    pub fn validate_alignment(&self) -> LeibnizResult<()> {
+        let expected = self.epochs.len();
+        for (label, actual) in [
+            ("centers_lat_deg", self.centers_lat_deg.len()),
+            ("centers_lon_deg", self.centers_lon_deg.len()),
+            ("areas_km2", self.areas_km2.len()),
+            ("boundaries_lat_deg", self.boundaries_lat_deg.len()),
+            ("boundaries_lon_deg", self.boundaries_lon_deg.len()),
+            ("source_indices", self.source_indices.len()),
+        ] {
+            if actual != expected {
+                return Err(LeibnizError::dimension_mismatch(label, expected, actual));
+            }
+        }
+        if let Some(ecliptic) = &self.boundaries_ecl_km
+            && ecliptic.len() != expected
+        {
+            return Err(LeibnizError::dimension_mismatch(
+                "boundaries_ecl_km",
+                expected,
+                ecliptic.len(),
+            ));
+        }
+        for row in 0..expected {
+            let vertices = self.boundaries_lat_deg[row].len();
+            if self.boundaries_lon_deg[row].len() != vertices {
+                return Err(LeibnizError::dimension_mismatch(
+                    format!("boundaries_lon_deg[{row}]"),
+                    vertices,
+                    self.boundaries_lon_deg[row].len(),
+                ));
+            }
+            if let Some(ecliptic) = &self.boundaries_ecl_km
+                && ecliptic[row].len() != vertices
+            {
+                return Err(LeibnizError::dimension_mismatch(
+                    format!("boundaries_ecl_km[{row}]"),
+                    vertices,
+                    ecliptic[row].len(),
+                ));
+            }
+        }
+        Ok(())
     }
 }

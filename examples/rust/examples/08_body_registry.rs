@@ -9,7 +9,10 @@
 //!
 //! Run with: `cargo run --example 08_body_registry`
 
-use native_core::environment::bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource};
+use native_core::environment::bodies::{
+    BodyPhysicalData, BodyRegistry, BodyRegistryKey, CelestialBody, EphemerisSource,
+    RegistrationPolicy,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = BodyRegistry::default_solar_system();
@@ -80,20 +83,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  Semi-major axis: {:.1} km",
         moon.physical.semi_major_axis_km
     );
-    println!("  SOI: {:.1} km", moon.soi_km(earth));
+    println!("  SOI: {:.1} km", moon.soi_km(earth)?);
     println!("  Min flyby radius: {:.1} km", moon.min_flyby_radius_km());
 
     // ── 5. Sphere of influence ─────────────────────────────────────────
     println!("\n--- Sphere of Influence (via registry) ---");
     let soi_bodies = ["mercury", "venus", "earth", "mars", "jupiter", "saturn"];
     for name in &soi_bodies {
-        let soi = registry.soi_km(name);
-        println!(
-            "  {:10} SOI = {:>12.1} km ({:.4} AU)",
-            name,
-            soi,
-            soi / 149597870.7
-        );
+        match registry.soi_km(*name)? {
+            Some(soi) => println!(
+                "  {:10} SOI = {:>12.1} km ({:.4} AU)",
+                name,
+                soi,
+                soi / 149597870.7
+            ),
+            None => println!("  {name:10} SOI = unavailable (no orbital parent)"),
+        }
     }
 
     // ── 6. Central body inference for transfers ────────────────────────
@@ -106,32 +111,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("mars", "phobos"),
     ];
     for (dep, arr) in &pairs {
-        let central = registry.infer_central_body(dep, arr);
+        let departure = BodyRegistryKey::new(dep)?;
+        let arrival = BodyRegistryKey::new(arr)?;
+        let central = registry.infer_central_body(&departure, &arrival);
         println!("  {} → {} : central body = {}", dep, arr, central);
     }
 
     // ── 7. Register a custom body ──────────────────────────────────────
     println!("\n--- Custom body registration ---");
     let mut custom_registry = registry.clone();
-    custom_registry.register(CelestialBody {
-        key: "apophis".to_string(),
-        name: "99942 Apophis".to_string(),
-        naif_id: 2099942,
-        mu_km3_s2: 1.96e-9,
-        radius_km: 0.185,
-        physical: BodyPhysicalData {
-            semi_major_axis_km: 137_990_000.0, // ~0.922 AU
-            orbital_parent_key: Some("sun".to_string()),
-            ..Default::default()
+    custom_registry.register(
+        CelestialBody {
+            key: BodyRegistryKey::from_static("apophis"),
+            name: "99942 Apophis".to_string(),
+            naif_id: 2099942,
+            mu_km3_s2: 1.96e-9,
+            radius_km: 0.185,
+            physical: BodyPhysicalData {
+                semi_major_axis_km: 137_990_000.0, // ~0.922 AU
+                orbital_parent_key: Some(BodyRegistryKey::from_static("sun")),
+                ..Default::default()
+            },
+            ephemeris: EphemerisSource::Spice,
         },
-        ephemeris: EphemerisSource::Spice,
-    });
+        RegistrationPolicy::RejectExisting,
+    )?;
     let apophis = custom_registry.get("apophis").unwrap();
     println!(
         "  Registered '{}' (NAIF {}): mu={:.2e} km³/s², R={:.3} km",
         apophis.name, apophis.naif_id, apophis.mu_km3_s2, apophis.radius_km
     );
-    println!("  SOI: {:.6} km", custom_registry.soi_km("apophis"));
+    match custom_registry.soi_km("apophis")? {
+        Some(soi) => println!("  SOI: {soi:.6} km"),
+        None => println!("  SOI: unavailable (no orbital parent)"),
+    }
     println!("  Catalog now has {} bodies", custom_registry.len());
 
     Ok(())

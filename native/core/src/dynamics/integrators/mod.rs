@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub(crate) mod adaptive;
+pub mod budget;
 pub(crate) mod coefficients;
 pub(crate) mod common;
 pub mod dop853;
@@ -44,7 +45,7 @@ pub enum EventFn<'a> {
     /// Callback event function (e.g. from Python). Returns a scalar whose zero-crossings
     /// define events.
     Custom(&'a mut dyn FnMut(f64, &[f64]) -> LeibnizResult<f64>),
-    /// Infallible event function (e.g. from maneuver event conditions).
+    /// Infallible event function for callers whose scalar expression cannot fail.
     /// Like `Custom` but the closure cannot fail, so no `Result` wrapping is needed.
     Infallible(&'a dyn Fn(f64, &[f64]) -> f64),
 }
@@ -52,11 +53,99 @@ pub enum EventFn<'a> {
 impl EventFn<'_> {
     #[inline]
     pub fn eval(&mut self, t: f64, y: &[f64]) -> LeibnizResult<f64> {
-        match self {
-            EventFn::Surface(ev) => Ok(ev.eval(t, y)),
+        let value = match self {
+            EventFn::Surface(ev) => ev.eval(t, y),
             EventFn::Custom(f) => f(t, y),
             EventFn::Infallible(f) => Ok(f(t, y)),
+        }?;
+        if !value.is_finite() {
+            return Err(LeibnizError::integration(format!(
+                "event function returned non-finite value {value} at epoch {t}"
+            )));
         }
+        Ok(value)
+    }
+}
+
+/// One complete, finite event-refinement result.
+///
+/// Construction validates the refined epoch, exact state dimension, every
+/// state component, and the switching-function value. Consumers therefore
+/// cannot observe a hit with independently missing metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefinedEventHit {
+    epoch: f64,
+    state: Vec<f64>,
+    edge: crate::dynamics::events::EventEdge,
+    value: f64,
+}
+
+impl RefinedEventHit {
+    pub(crate) fn new(
+        expected_dim: usize,
+        epoch: f64,
+        state: Vec<f64>,
+        edge: crate::dynamics::events::EventEdge,
+        value: f64,
+    ) -> LeibnizResult<Self> {
+        if expected_dim == 0 {
+            return Err(LeibnizError::integration(
+                "refined event state dimension must be positive",
+            ));
+        }
+        if !epoch.is_finite() {
+            return Err(LeibnizError::integration(format!(
+                "refined event epoch must be finite, got {epoch}"
+            )));
+        }
+        if state.len() != expected_dim {
+            return Err(LeibnizError::dimension_mismatch(
+                "refined event state",
+                expected_dim,
+                state.len(),
+            ));
+        }
+        if let Some((index, component)) = state
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, component)| !component.is_finite())
+        {
+            return Err(LeibnizError::integration(format!(
+                "refined event state component {index} must be finite, got {component}"
+            )));
+        }
+        if !value.is_finite() {
+            return Err(LeibnizError::integration(format!(
+                "refined event switching value must be finite, got {value}"
+            )));
+        }
+        Ok(Self {
+            epoch,
+            state,
+            edge,
+            value,
+        })
+    }
+
+    pub fn epoch(&self) -> f64 {
+        self.epoch
+    }
+
+    pub fn state(&self) -> &[f64] {
+        &self.state
+    }
+
+    pub fn edge(&self) -> crate::dynamics::events::EventEdge {
+        self.edge
+    }
+
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+
+    pub(crate) fn into_state(self) -> Vec<f64> {
+        self.state
     }
 }
 
@@ -75,11 +164,33 @@ pub struct IntegrationResult {
     pub internal_states_flat: Option<Vec<f64>>,
     pub accepted_steps: usize,
     pub rejected_steps: usize,
-    pub event_hit: bool,
-    pub event_time: Option<f64>,
-    pub event_state: Option<Vec<f64>>,
-    pub event_edge: Option<crate::dynamics::events::EventEdge>,
-    pub event_value: Option<f64>,
+    pub(crate) event: Option<RefinedEventHit>,
+}
+
+impl IntegrationResult {
+    pub fn event(&self) -> Option<&RefinedEventHit> {
+        self.event.as_ref()
+    }
+
+    pub fn event_hit(&self) -> bool {
+        self.event.is_some()
+    }
+
+    pub fn event_time(&self) -> Option<f64> {
+        self.event.as_ref().map(RefinedEventHit::epoch)
+    }
+
+    pub fn event_state(&self) -> Option<&[f64]> {
+        self.event.as_ref().map(RefinedEventHit::state)
+    }
+
+    pub fn event_edge(&self) -> Option<crate::dynamics::events::EventEdge> {
+        self.event.as_ref().map(RefinedEventHit::edge)
+    }
+
+    pub fn event_value(&self) -> Option<f64> {
+        self.event.as_ref().map(RefinedEventHit::value)
+    }
 }
 
 /// Selects which numerical integrator [`dispatch`] runs.
@@ -133,6 +244,28 @@ impl IntegratorMethod {
             .find(|descriptor| descriptor.method == self)
             .expect("integrator descriptor must exist for every integrator method")
     }
+
+    pub fn stages_per_step(self, configured_order: u8) -> LeibnizResult<usize> {
+        match self {
+            Self::Fixed => match configured_order {
+                4 => Ok(4),
+                6 => Ok(7),
+                8 => Ok(13),
+                _ => Err(LeibnizError::validation(
+                    "fixed integrator order must be 4, 6, or 8",
+                )),
+            },
+            Self::Rk4 => Ok(4),
+            Self::Rk6 => Ok(7),
+            Self::Rk8 => Ok(13),
+            Self::Rk45 => Ok(7),
+            Self::Dop853 => Ok(16),
+        }
+    }
+
+    const fn is_fixed_step(self) -> bool {
+        matches!(self, Self::Fixed | Self::Rk4 | Self::Rk6 | Self::Rk8)
+    }
 }
 
 /// Parameter bundle controlling an integration run: the chosen [`IntegratorMethod`],
@@ -164,7 +297,7 @@ impl IntegratorConfig {
         min_step: f64,
         max_steps: usize,
     ) -> LeibnizResult<Self> {
-        Ok(Self {
+        let config = Self {
             method: IntegratorMethod::parse(method)
                 .ok_or_else(|| LeibnizError::ValueError(format!("unknown method: '{method}'")))?,
             order,
@@ -173,7 +306,50 @@ impl IntegratorConfig {
             max_step,
             min_step,
             max_steps,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        self.method.stages_per_step(self.order)?;
+        validate_tol(self.rtol, self.atol)?;
+        validate_steps(self.max_step, self.min_step, self.max_steps)?;
+        if self.max_steps > budget::MAX_INTEGRATION_STEPS {
+            return Err(LeibnizError::validation(format!(
+                "max_steps must not exceed {}",
+                budget::MAX_INTEGRATION_STEPS
+            )));
+        }
+        Ok(())
+    }
+
+    /// Maximum integration steps the dispatcher can execute for this grid.
+    pub(crate) fn maximum_steps_for_grid(&self, requested_points: usize) -> usize {
+        if self.method.is_fixed_step() {
+            requested_points.saturating_sub(1).max(1)
+        } else {
+            self.max_steps
+        }
+    }
+}
+
+impl Default for IntegratorConfig {
+    fn default() -> Self {
+        Self {
+            method: IntegratorMethod::Dop853,
+            order: 4,
+            rtol: 1.0e-9,
+            atol: 1.0e-9,
+            max_step: 1.0e300,
+            min_step: 1.0e-12,
+            // Unified simulation may execute one bounded integration per
+            // requested-grid interval. Keep the default compatible with the
+            // aggregate force-stage and maneuver budgets for ordinary
+            // multi-sample runs; callers can still opt into the larger hard
+            // ceiling explicitly for direct integrations.
+            max_steps: 100_000,
+        }
     }
 }
 
@@ -235,6 +411,18 @@ pub fn dispatch(
     event_fn: Option<&mut EventFn<'_>>,
     event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
+    config.validate()?;
+    event_options.validate()?;
+    let stages_per_step = config.method.stages_per_step(config.order)?;
+    let maximum_steps = config.maximum_steps_for_grid(t_vec.len());
+    budget::IntegrationWorkBudget.validate_request(
+        y0,
+        t_vec,
+        maximum_steps,
+        stages_per_step,
+        event_fn.is_some(),
+        retain_internal_history,
+    )?;
     let input = IntegratorInput {
         config,
         y0,
@@ -256,4 +444,62 @@ pub fn descriptors() -> &'static [IntegratorDescriptor] {
         dop853::descriptor(),
     ];
     &INTEGRATOR_DESCRIPTORS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrator_config_owns_numeric_and_method_invariants() {
+        assert!(
+            IntegratorConfig::from_method_str("dop853", 0, f64::NAN, 1.0e-12, 1.0, 1.0e-12, 100,)
+                .is_err()
+        );
+        assert!(IntegratorConfig::from_method_str("fixed", 5, 1.0, 1.0, 1.0, 1.0, 1,).is_err());
+        assert!(
+            IntegratorConfig::from_method_str(
+                "dop853",
+                0,
+                1.0e-9,
+                1.0e-12,
+                1.0,
+                1.0e-12,
+                budget::MAX_INTEGRATION_STEPS + 1,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fixed_integrator_rejects_empty_grid_without_rhs_or_allocation() {
+        let mut calls = 0_usize;
+        let mut rhs = |_: f64, _: &[f64], _: &mut [f64]| {
+            calls += 1;
+            Ok(())
+        };
+        let config = IntegratorConfig {
+            method: IntegratorMethod::Fixed,
+            order: 4,
+            rtol: 1.0,
+            atol: 1.0,
+            max_step: 1.0,
+            min_step: 1.0,
+            max_steps: 1,
+        };
+
+        let error = dispatch(
+            config,
+            &mut rhs,
+            &[0.0],
+            &[],
+            false,
+            None,
+            &EventOptions::default(),
+        )
+        .expect_err("empty fixed grid must be rejected at dispatch");
+
+        assert!(error.to_string().contains("point count"));
+        assert_eq!(calls, 0);
+    }
 }

@@ -9,8 +9,9 @@ pub mod request;
 mod service;
 pub mod telemetry;
 
+pub(crate) use request::RpoComponentRunRequest;
 pub use request::{
-    RpoChaserConfig, RpoComponentRunRequest, RpoTargetAttitudeConfig, RpoTargetConfig,
+    RpoChaserConfig, RpoTargetAttitudeConfig, RpoTargetAttitudeProvenance, RpoTargetConfig,
 };
-pub(crate) use service::{RpoComponentCompiler, RpoFswRuntime};
+pub(crate) use service::{PreparedRpoComponentRun, RpoComponentCompiler, RpoFswRuntime};
 pub use telemetry::{RpoComponentRunResponse, RpoRunOutcome, RpoTelemetry};

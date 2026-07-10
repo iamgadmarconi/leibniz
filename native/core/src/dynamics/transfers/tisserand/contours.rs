@@ -15,6 +15,13 @@
 /// for each periapsis radius r_p, find the corresponding apoapsis radius r_a
 /// that satisfies the Tisserand constraint.
 use super::types::{TisserandBodySpec, TisserandContour, TisserandGrid};
+use crate::{
+    dynamics::transfers::budget::TransferWorkBudget,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::require_all_finite,
+    },
+};
 
 const AU_KM: f64 = 149_597_870.7;
 const MU_SUN: f64 = 132_712_440_041.94;
@@ -42,7 +49,20 @@ pub fn compute_tisserand_grid(
     v_inf_range: [f64; 2],
     n_vinf: usize,
     n_points: usize,
-) -> TisserandGrid {
+) -> LeibnizResult<TisserandGrid> {
+    validate_tisserand_work(1, n_vinf, n_points)?;
+    body.validate()?;
+    require_all_finite(&v_inf_range, "Tisserand v_inf_range")?;
+    if v_inf_range[0] < 0.0 {
+        return Err(LeibnizError::validation(
+            "Tisserand v_inf_range lower bound must be nonnegative",
+        ));
+    }
+    if v_inf_range[1] <= v_inf_range[0] {
+        return Err(LeibnizError::validation(
+            "Tisserand v_inf_range upper bound must exceed lower bound",
+        ));
+    }
     let a_p = body.semi_major_axis_km;
     let v_p = (MU_SUN / a_p).sqrt();
 
@@ -60,13 +80,33 @@ pub fn compute_tisserand_grid(
         contour_lines.push(contour);
     }
 
-    TisserandGrid {
+    Ok(TisserandGrid {
         body_id: body.body_id.clone(),
         v_inf_values: (0..n_vinf)
             .map(|i| v_inf_range[0] + i as f64 * v_inf_step)
             .collect(),
         contour_lines,
-    }
+    })
+}
+
+fn validate_tisserand_work(body_count: usize, n_vinf: usize, n_points: usize) -> LeibnizResult<()> {
+    let budget = TransferWorkBudget::default();
+    let cells = budget.checked_grid_cells(
+        "Tisserand contour grid",
+        &[
+            ("Tisserand body count", body_count, 0),
+            ("Tisserand contour count", n_vinf, 1),
+            ("Tisserand points per contour", n_points, 1),
+        ],
+    )?;
+    budget.checked_solver_evaluations(
+        "Tisserand Newton solve",
+        &[
+            ("contour grid cells", cells),
+            ("Newton iteration limit", NEWTON_MAX_ITER),
+        ],
+    )?;
+    Ok(())
 }
 
 /// Compute a single contour of constant v-infinity.
@@ -190,7 +230,8 @@ pub fn compute_multi_body_grids(
     v_inf_range: [f64; 2],
     n_vinf: usize,
     n_points: usize,
-) -> Vec<TisserandGrid> {
+) -> LeibnizResult<Vec<TisserandGrid>> {
+    validate_tisserand_work(bodies.len(), n_vinf, n_points)?;
     bodies
         .iter()
         .map(|body| compute_tisserand_grid(body, v_inf_range, n_vinf, n_points))
@@ -200,16 +241,33 @@ pub fn compute_multi_body_grids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::transfers::MAX_TRANSFER_AXIS_SAMPLES;
+
+    #[test]
+    fn rejects_limit_plus_one_before_contour_solver() {
+        let invalid_body = TisserandBodySpec {
+            body_id: crate::environment::bodies::BodyRegistryKey::from_static("earth"),
+            semi_major_axis_km: -1.0,
+            mu_body: -1.0,
+            radius_km: -1.0,
+        };
+        let error =
+            compute_tisserand_grid(&invalid_body, [1.0, 10.0], 1, MAX_TRANSFER_AXIS_SAMPLES + 1)
+                .expect_err("unbounded contour work must fail before body or solver work");
+
+        assert!(error.to_string().contains("supported limit"));
+    }
 
     #[test]
     fn earth_contours_are_non_empty() {
         let earth = TisserandBodySpec {
-            body_id: "earth".into(),
+            body_id: crate::environment::bodies::BodyRegistryKey::from_static("earth"),
             semi_major_axis_km: 149_597_870.7,
             mu_body: 398_600.435507,
             radius_km: 6378.137,
         };
-        let grid = compute_tisserand_grid(&earth, [1.0, 10.0], 5, 50);
+        let grid = compute_tisserand_grid(&earth, [1.0, 10.0], 5, 50)
+            .expect("bounded Earth grid should compute");
         assert_eq!(grid.contour_lines.len(), 5);
         for contour in &grid.contour_lines {
             assert!(
@@ -221,14 +279,29 @@ mod tests {
     }
 
     #[test]
+    fn rejects_negative_v_infinity_range() {
+        let earth = TisserandBodySpec {
+            body_id: crate::environment::bodies::BodyRegistryKey::from_static("earth"),
+            semi_major_axis_km: 149_597_870.7,
+            mu_body: 398_600.435507,
+            radius_km: 6378.137,
+        };
+
+        let error = compute_tisserand_grid(&earth, [-1.0, 10.0], 5, 50)
+            .expect_err("v-infinity is a magnitude and cannot be negative");
+        assert!(error.to_string().contains("nonnegative"));
+    }
+
+    #[test]
     fn contours_have_ra_ge_rp() {
         let venus = TisserandBodySpec {
-            body_id: "venus".into(),
+            body_id: crate::environment::bodies::BodyRegistryKey::from_static("venus"),
             semi_major_axis_km: 108_208_000.0,
             mu_body: 324_858.592,
             radius_km: 6051.8,
         };
-        let grid = compute_tisserand_grid(&venus, [3.0, 8.0], 3, 30);
+        let grid = compute_tisserand_grid(&venus, [3.0, 8.0], 3, 30)
+            .expect("bounded Venus grid should compute");
         for contour in &grid.contour_lines {
             for (rp, ra) in contour.r_p_au.iter().zip(&contour.r_a_au) {
                 assert!(

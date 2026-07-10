@@ -1,13 +1,17 @@
 """Regression checks for canonical native trajectory history surfaces."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 import leibniz._native as _native
+from leibniz.api.analysis.results import LambertPorkchopResult
 from leibniz.api.runtime.context import Context
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
+from leibniz.core.errors import NativeError
 
 
 MU_EARTH = 398600.4418
@@ -38,12 +42,71 @@ def _harmonic_oscillator_trajectory() -> _native.Trajectory:
     )
 
 
+def _porkchop_result(**native_overrides: object) -> LambertPorkchopResult:
+    native_values: dict[str, object] = {
+        "c3_departure_grid": np.asarray([[1.0]], dtype=np.float64),
+        "v_inf_arrival_grid": np.asarray([[2.0]], dtype=np.float64),
+        "tof_days_grid": np.asarray([[3.0]], dtype=np.float64),
+        "feasible_count": 1,
+        "best_departure_index": 0,
+        "best_arrival_index": 0,
+        "best_c3_departure": 1.0,
+        "best_v_inf_arrival": 2.0,
+        "best_tof_days": 3.0,
+    }
+    native_values.update(native_overrides)
+    return LambertPorkchopResult(
+        SimpleNamespace(**native_values),
+        dep_key="earth",
+        arr_key="mars",
+        cb_key="sun",
+        dep_epoch=0.0,
+        arr_epoch=1.0,
+        direction="prograde",
+        path="short",
+        branch="lower",
+        revolutions=0,
+        departure_window_days=1.0,
+        arrival_window_days=1.0,
+        departure_grid_size=1,
+        arrival_grid_size=1,
+        dep_epochs_et=np.asarray([0.0], dtype=np.float64),
+        arr_epochs_et=np.asarray([1.0], dtype=np.float64),
+    )
+
+
+def test_porkchop_best_metrics_preserve_legitimate_absence() -> None:
+    result = _porkchop_result(
+        best_c3_departure=None,
+        best_v_inf_arrival=None,
+        best_tof_days=None,
+    )
+
+    assert (
+        result.best_c3_departure,
+        result.best_v_inf_arrival,
+        result.best_tof_days,
+    ) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["best_c3_departure", "best_v_inf_arrival", "best_tof_days"],
+)
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
+def test_porkchop_best_metrics_reject_native_nonfinite_invariant_breach(
+    field: str, invalid: float
+) -> None:
+    result = _porkchop_result(**{field: invalid})
+
+    with pytest.raises(NativeError, match=field):
+        getattr(result, field)
+
+
 @pytest.fixture(scope="module")
 def leo_trajectory() -> _native.Trajectory:
     scenario = (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
     spacecraft = Spacecraft("sat", mass_kg=500.0)
     run = run_simulation(
@@ -136,7 +199,9 @@ class TestTrajectoryInterpolation:
         t0 = float(leo_trajectory.times[0])
         state_interp = leo_trajectory.state_at(t0)
         state_direct = leo_trajectory.initial_state()
-        np.testing.assert_allclose(state_interp.state_vector, state_direct.state_vector, atol=1e-6)
+        np.testing.assert_allclose(
+            state_interp.state_vector, state_direct.state_vector, atol=1e-6
+        )
 
 
 class TestTrajectoryTypedStateQueries:
@@ -161,7 +226,9 @@ class TestTrajectoryTypedStateQueries:
         with pytest.raises(ValueError, match="Hamiltonian6"):
             _ = state.position
 
-    def test_initial_and_final_state_return_typed_spacecraft_states(self, leo_trajectory):
+    def test_initial_and_final_state_return_typed_spacecraft_states(
+        self, leo_trajectory
+    ):
         initial_state = leo_trajectory.initial_state()
         final_state = leo_trajectory.final_state()
 
@@ -173,7 +240,9 @@ class TestTrajectoryTypedStateQueries:
 
 
 class TestTrajectoryLayoutMatrix:
-    def test_variational42_position_and_velocity_queries_use_explicit_translational_projection(self):
+    def test_variational42_position_and_velocity_queries_use_explicit_translational_projection(
+        self,
+    ):
         trajectory = _native.Trajectory(
             np.asarray([0.0, 1.0], dtype=np.float64),
             np.asarray(
@@ -188,8 +257,12 @@ class TestTrajectoryLayoutMatrix:
             state_layout="variational42",
         )
 
-        np.testing.assert_allclose(trajectory.position_at(0.5), [7050.0, 10.5, 20.5], atol=1e-9)
-        np.testing.assert_allclose(trajectory.velocity_at(0.5), [1.25, 7.25, 0.375], atol=1e-9)
+        np.testing.assert_allclose(
+            trajectory.position_at(0.5), [7050.0, 10.5, 20.5], atol=1e-9
+        )
+        np.testing.assert_allclose(
+            trajectory.velocity_at(0.5), [1.25, 7.25, 0.375], atol=1e-9
+        )
 
     def test_state_at_uses_explicit_translational6_layout(self):
         trajectory = _native.Trajectory(
@@ -227,8 +300,12 @@ class TestTrajectoryLayoutMatrix:
         radius = trajectory.radius()
         speed = trajectory.speed()
 
-        np.testing.assert_allclose(radius, [np.sqrt(7000.0**2 + 10.0**2 + 20.0**2)], atol=1e-9)
-        np.testing.assert_allclose(speed, [np.sqrt(1.0**2 + 7.5**2 + 0.5**2)], atol=1e-9)
+        np.testing.assert_allclose(
+            radius, [np.sqrt(7000.0**2 + 10.0**2 + 20.0**2)], atol=1e-9
+        )
+        np.testing.assert_allclose(
+            speed, [np.sqrt(1.0**2 + 7.5**2 + 0.5**2)], atol=1e-9
+        )
 
     def test_constructor_rejects_public_arbitrary_layout(self):
         with pytest.raises(ValueError, match="arbitrary"):
@@ -244,7 +321,9 @@ class TestTrajectoryLayoutMatrix:
         with pytest.raises(ValueError, match="state_layout|required|supported"):
             _native.Trajectory(
                 np.asarray([0.0], dtype=np.float64),
-                np.asarray([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]], dtype=np.float64),
+                np.asarray(
+                    [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]], dtype=np.float64
+                ),
                 central_body="earth",
                 epoch_et=0.0,
             )
@@ -291,6 +370,10 @@ class TestTrajectoryResampling:
         assert via_alias.n_points == 50
         np.testing.assert_allclose(via_alias.times, direct.times)
         np.testing.assert_allclose(via_alias.states, direct.states)
+
+    def test_sample_at_rejects_unordered_target_grid(self, leo_trajectory):
+        with pytest.raises(ValueError, match="strictly increasing"):
+            leo_trajectory.sample_at(np.asarray([1.0, 0.5], dtype=np.float64))
 
 
 class TestTrajectorySlicing:

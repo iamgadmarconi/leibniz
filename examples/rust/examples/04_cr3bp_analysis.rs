@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mars_phobos = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0)
         .expect("Mars-Phobos CR3BP system should be valid");
     println!("\n--- Mars-Phobos (from registry) ---");
-    println!("  mu = {:.12e}", mars_phobos.mu);
+    println!("  mu = {:.12e}", mars_phobos.mu.raw());
     println!("  L* = {:.1} km", mars_phobos.distance_scale_km);
     println!("  T* = {:.4} s", mars_phobos.time_scale_s());
 
@@ -68,16 +68,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let em_from_registry = Cr3bpDynamicSystem::from_registry("earth", "moon", &ctx)?;
     println!(
         "\nEarth-Moon from_registry matches named: {}",
-        (em_from_registry.mu - em.mu).abs() < 1e-12
+        (em_from_registry.mu.raw() - em.mu).abs() < 1e-12
     );
 
     // ── 5. Generate a Lyapunov orbit family around L1 ──────────────────
     println!("\n--- L1 Lyapunov orbit family ---");
-    let system = Cr3bpDynamicSystem::from_static(&em);
+    let system = Cr3bpDynamicSystem::from_static(&em)?;
     let request = Cr3bpOrbitFamilyRequest {
         system: system.clone(),
         seed: OrbitFamilySeedRequest {
-            mu: system.mu,
+            mu: system.mu.raw(),
             family: Cr3bpPeriodicOrbitFamily::Lyapunov,
             libration_point: Cr3bpLibrationPointId::L1,
             amplitude_x: Some(0.01),

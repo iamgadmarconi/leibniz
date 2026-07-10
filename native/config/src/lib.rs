@@ -7,9 +7,10 @@
 //! string-enum parsing; all structural validation is delegated to core
 //! `::new()` constructors (the `Validatable`/`Validated<T>` pattern).
 //!
-//! The two public entry points are [`registry::operations`] (the static
-//! catalog) and [`registry::dispatch`] (run one operation against a
-//! [`Context`](native_core::runtime::context::Context)).
+//! The public application entry points are [`registry::operations`] (the
+//! static catalog), [`registry::dispatch`] (run one operation), and
+//! [`registry::validate`] (perform executable preparation against the same
+//! [`Context`](native_core::runtime::context::Context) and capabilities).
 
 pub mod dto;
 pub mod error;
@@ -20,8 +21,19 @@ pub mod registry;
 pub mod schema;
 pub mod translate;
 
+/// Maximum UTF-8 JSON input accepted by the CLI before envelope/spec staging.
+///
+/// Operation DTOs apply finer per-field and aggregate work budgets. This
+/// process-wide ingress ceiling bounds the raw byte buffer and `serde_json::Value`
+/// that necessarily exist before an operation-specific DTO can be selected.
+pub const MAX_OPERATION_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
 pub use error::{CliError, ErrorKind};
-pub use registry::{Backend, OperationInfo, OperationOutput, dispatch, operations};
+pub use registry::{
+    Backend, BackendRequirement, ExecutableValidation, OperationAvailability, OperationInfo,
+    OperationOutput, OutputPolicy, OutputProjection, ValidationLevel, dispatch,
+    dispatch_with_projection, operations,
+};
 
 /// Emit the JSON Schema (draft 2020-12) for an operation spec, or the envelope
 /// when `operation` is `None`.
@@ -55,9 +67,10 @@ use serde::{Deserialize, Serialize};
 /// (and later phases) deserialize it into the appropriate mirror DTO.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct OperationEnvelope {
-    /// Schema version of this envelope (e.g. `"1"`).
-    pub schema_version: String,
+    /// Strictly supported schema version of this envelope.
+    pub schema_version: SchemaVersion,
     /// The operation to run (must appear in [`operations`]).
     pub operation: String,
     /// Operation-specific specification, deserialized later by `dispatch`.
@@ -72,15 +85,46 @@ pub struct OperationEnvelope {
     pub environment: dto::EnvironmentSetupDto,
 }
 
-/// Output shaping options controlling which result fields are emitted and in
-/// what trajectory representation.
+/// Reserved output-shaping options.
+///
+/// V1 catalog entries use `canonical_only` output and reject either field when
+/// authored. Keeping the typed object in the envelope reserves a strict,
+/// forward-compatible location for a future operation that explicitly
+/// advertises and implements shaping.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct OutputOptions {
-    /// Optional allow-list of result field names to include.
+    /// Reserved field allow-list; unsupported under `canonical_only`.
     pub include: Option<Vec<String>>,
-    /// Optional trajectory serialization format hint.
+    /// Reserved trajectory format; unsupported under `canonical_only`.
     pub trajectory_format: Option<String>,
+}
+
+/// Supported operation-envelope schema versions.
+///
+/// Deserialization rejects every value other than `"1"`; callers therefore
+/// cannot accidentally run a document under an unknown compatibility contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum SchemaVersion {
+    /// The initial operation-envelope contract.
+    #[serde(rename = "1")]
+    V1,
+}
+
+impl Default for SchemaVersion {
+    fn default() -> Self {
+        Self::V1
+    }
+}
+
+impl std::fmt::Display for SchemaVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::V1 => f.write_str("1"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -91,7 +135,7 @@ mod tests {
     fn envelope_defaults_spec_and_output() {
         let env: OperationEnvelope =
             serde_json::from_str(r#"{"schema_version":"1","operation":"simulate"}"#).unwrap();
-        assert_eq!(env.schema_version, "1");
+        assert_eq!(env.schema_version, SchemaVersion::V1);
         assert_eq!(env.operation, "simulate");
         assert!(env.spec.is_null());
         assert!(env.output.include.is_none());
@@ -106,5 +150,36 @@ mod tests {
         .unwrap();
         assert_eq!(env.spec["k"], 1);
         assert_eq!(env.output.include.unwrap(), vec!["trajectory".to_string()]);
+    }
+
+    #[test]
+    fn envelope_rejects_unsupported_schema_version_explicitly() {
+        let error = serde_json::from_str::<OperationEnvelope>(
+            r#"{"schema_version":"2","operation":"simulate"}"#,
+        )
+        .expect_err("unknown schema versions must be rejected");
+
+        let message = error.to_string();
+        assert!(message.contains("unknown variant `2`"), "{message}");
+        assert!(message.contains("expected `1`"), "{message}");
+    }
+
+    #[test]
+    fn envelope_and_output_options_reject_unknown_fields() {
+        let envelope_error = serde_json::from_str::<OperationEnvelope>(
+            r#"{"schema_version":"1","operation":"simulate","mystery":true}"#,
+        )
+        .expect_err("unknown envelope fields must be rejected");
+        assert!(
+            envelope_error
+                .to_string()
+                .contains("unknown field `mystery`")
+        );
+
+        let output_error = serde_json::from_str::<OperationEnvelope>(
+            r#"{"schema_version":"1","operation":"simulate","output":{"mystery":true}}"#,
+        )
+        .expect_err("unknown output fields must be rejected");
+        assert!(output_error.to_string().contains("unknown field `mystery`"));
     }
 }

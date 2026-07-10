@@ -5,26 +5,26 @@ use native_core::{
         dynamics::context::UnitSystem,
         events::EventEdge,
         integrators::{EventFn, IntegrationResult, IntegratorConfig, IntegratorMethod, dispatch},
-        propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
-        },
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         trajectory::{Trajectory, TrajectoryMetadata},
         transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath},
     },
     environment::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
         state_layout::StateLayout,
+    },
+    simulation::{
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationSpec,
     },
 };
 
@@ -52,6 +52,11 @@ impl ValidationSpice {
 }
 
 impl SpiceBackend for ValidationSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::EphemerisStates)
+            .with(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -246,8 +251,8 @@ fn earth_two_body_scenario() -> native_core::runtime::validation::Validated<Scen
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth body id should build")),
-        vec![BodyId::new("earth").expect("earth body id should build")],
+        Some(BodyRegistryKey::new("earth").expect("earth body id should build")),
+        vec![BodyRegistryKey::new("earth").expect("earth body id should build")],
         Vec::new(),
     )
     .expect("validation two-body scenario should build")
@@ -402,23 +407,30 @@ fn orekit_style_two_body_one_period_closure_closes_on_analytic_period() {
         [0.0, circular_speed, 0.0],
     )
     .expect("validation initial state should build");
-    let request = PropagationRequest::new(
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("validation-spacecraft").expect("object id should build"),
         spacecraft(),
         initial,
+        LaneDynamicsSpec::scenario(),
+    )
+    .expect("validation simulation lane should build");
+    let spec = SimulationSpec::new(
         earth_two_body_scenario(),
+        vec![object],
         propagation_options((0..=240).map(|idx| period * idx as f64 / 240.0).collect()),
     )
-    .expect("validation propagation request should build");
+    .expect("validation simulation spec should build");
 
-    let response =
-        PropagationService::propagate(request, ctx).expect("validation propagation should succeed");
-    let initial = response
-        .trajectory
+    let run = Simulation::run(spec, ctx, None).expect("validation propagation should succeed");
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory("validation-spacecraft")
+        .expect("validation trajectory should exist");
+    let initial = trajectory
         .state_at_index(0)
         .expect("trajectory should have an initial state");
-    let final_state = response
-        .trajectory
-        .state_at_index(response.trajectory.n_points() - 1)
+    let final_state = trajectory
+        .state_at_index(trajectory.n_points() - 1)
         .expect("trajectory should have a final state");
     let position_error = [
         final_state[0] - initial[0],
@@ -524,17 +536,17 @@ fn event_plane_crossing_refinement_refines_linear_root_to_reference_time() {
     )
     .expect("linear event validation integration should succeed");
 
-    assert!(result.event_hit, "plane-crossing event should be detected");
-    assert_eq!(result.event_edge, Some(EventEdge::Rising));
     assert!(
-        (result.event_time.expect("event time should be present") - 1.0).abs() < 1.0e-12,
+        result.event_hit(),
+        "plane-crossing event should be detected"
+    );
+    assert_eq!(result.event_edge(), Some(EventEdge::Rising));
+    assert!(
+        (result.event_time().expect("event time should be present") - 1.0).abs() < 1.0e-12,
         "event time should match the analytic root"
     );
     assert_state_abs_close(
-        result
-            .event_state
-            .as_deref()
-            .expect("event state should be present"),
+        result.event_state().expect("event state should be present"),
         &[0.0],
         1.0e-12,
     );
@@ -555,7 +567,7 @@ fn lambert_vallado_single_revolution_matches_departure_and_arrival_velocities() 
     .expect("Lambert Vallado validation case should converge");
 
     assert_state_abs_close(
-        &solution.v1,
+        &solution.v1(),
         &[
             -5.992_495_020_058_077,
             1.925_366_714_190_401_8,
@@ -564,7 +576,7 @@ fn lambert_vallado_single_revolution_matches_departure_and_arrival_velocities() 
         1.0e-9,
     );
     assert_state_abs_close(
-        &solution.v2,
+        &solution.v2(),
         &[
             -3.312_458_502_994_089_4,
             -4.196_619_007_811_476,

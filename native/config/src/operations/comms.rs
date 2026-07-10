@@ -28,41 +28,39 @@ use std::sync::Arc;
 
 use native_core::{
     analysis::{
-        access::{AccessConstraint, AccessWindow, OcclusionConstraint},
+        access::{AccessConfig, AccessConstraint, AccessPass, OcclusionConstraint, StateProvider},
         adcs::{AttitudeSource, TelemetryAttitudeSource},
+        budget::SampleGrid,
         comms::{AchievedContactReport, PairStatus, achieved_vs_geometric},
         coverage::GroundStationSpec,
     },
     comms::{
-        AcmConfig, ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactRequest,
-        ContactResult, ContactSamplePoint, ContactScheduler, ContactService, CrosslinkSamplePoint,
-        DopplerTrackableConstraint, GainPattern, GreedyPriorityScheduler, GroundTerminalSpec,
-        LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd, LinkSpec,
-        MAX_CONTACT_BATCH_SIZE, ModemConfig, RejectedOpportunity, RelayContactRequest,
+        AcmConfig, CommsInputBudget, ContactBatchItem, ContactBatchItemResult, ContactBatchService,
+        ContactBatchShape, ContactRequest, ContactResult, ContactSamplePoint, ContactScheduler,
+        ContactService, CrosslinkSamplePoint, DopplerTrackableConstraint, GainPattern,
+        GreedyPriorityScheduler, GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest,
+        LinkDirection, LinkEnd, LinkSpec, ModemConfig, RejectedOpportunity, RelayContactRequest,
         RelayContactResult, RelayContactService, RelayEndToEndSample, RelayLegContact, RelayPath,
         Schedule, ScheduleMetrics, ScheduledContact, StationCapacity, TrackingLimits,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
-    dynamics::{propagation::PropagationService, trajectory::Trajectory},
-    environment::{
-        bodies::global_body_registry,
-        rf::{RainPolarization, RfPropagationConfig},
-    },
+    dynamics::trajectory::Trajectory,
+    environment::rf::{RainPolarization, RfPropagationConfig},
     mission::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
             TransmitterSpec, TransponderSpec,
         },
-        scenario::{BodyId, ScenarioSpec},
+        scenario::BodyRegistryKey,
     },
-    runtime::{context::Context, validation::Validated},
+    runtime::context::Context,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
     dto::{
-        analysis::{AccessConfigDto, AnalysisPropagationDto},
+        analysis::AccessConstraintDto,
         comms::{
             AcmDto, AntennaDto, AttitudeTelemetryDto, CommsContactsDto, CommsLinkBudgetDto,
             CommsScheduleDto, CommsSubsystemDto, GainPatternDto, GroundTerminalDto,
@@ -71,2257 +69,38 @@ use crate::{
             ScheduleSpacecraftDto, TrackingLimitsDto, TransmitterDto, TransponderDto,
         },
     },
-    error::CliError,
+    error::{CliError, deserialize_spec},
     operations::analysis::{
-        GroundedEndpoint, absolute_trajectory_span, access_config_into_core,
-        check_grounded_endpoint_grazing, constraint_into_core, propagate_trajectory,
+        GroundedEndpoint, LoweredAccessConstraint, absolute_trajectory_span,
+        access_config_into_core, check_grounded_endpoint_grazing, lower_access_constraint,
+        resolve_lowered_constraint_into_core, run_lowered_simulation_trajectory,
     },
-    registry::{Backend, OperationOutput},
-    translate::analysis_propagation_into_core,
+    registry::{Backend, OperationOutput, OutputProjection},
+    translate::{LoweredAnalysisSimulation, analysis_simulation_into_core},
 };
 
-// ── Backend guard ────────────────────────────────────────────────────────────
-
-/// Reject the analytic backend for comms operations, which resolve real
-/// body rotations for station geometry.
-fn require_full_backend(operation: &str, backend: Backend) -> Result<(), CliError> {
-    if backend.is_full() {
-        return Ok(());
-    }
-    Err(CliError::config(format!(
-        "operation '{operation}' resolves body rotations for station geometry and requires a \
-         real SPICE backend; the analytic backend cannot supply this. Pass --cspice \
-         <cspice-dll> together with --kernels-dir (or set LEIBNIZ_KERNELS / LEIBNIZ_DATA)"
-    ))
-    .at("/spec"))
-}
-
-// ── RF chain lowering ────────────────────────────────────────────────────────
-
-/// Lower a gain pattern, converting DTO degrees to core radians (FROZEN
-/// deg-in convention), and surface the core pattern validation eagerly.
-fn gain_pattern_into_core(dto: GainPatternDto, path: &str) -> Result<GainPattern, CliError> {
-    let pattern = match dto {
-        GainPatternDto::Isotropic => GainPattern::Isotropic,
-        GainPatternDto::Gaussian {
-            peak_gain_dbi,
-            half_power_beamwidth_deg,
-        } => GainPattern::Gaussian {
-            peak_gain_dbi,
-            half_power_beamwidth_rad: half_power_beamwidth_deg.to_radians(),
-        },
-        GainPatternDto::Parabolic {
-            diameter_m,
-            aperture_efficiency,
-        } => GainPattern::Parabolic {
-            diameter_m,
-            aperture_efficiency,
-        },
-        GainPatternDto::Tabulated { points } => GainPattern::Tabulated {
-            points: points
-                .into_iter()
-                .map(|(off_boresight_deg, gain_dbi)| (off_boresight_deg.to_radians(), gain_dbi))
-                .collect(),
-        },
-    };
-    pattern.validate().map_err(|e| CliError::from(e).at(path))?;
-    Ok(pattern)
-}
-
-/// Lower a polarization sense (infallible string-enum mapping).
-fn polarization_into_core(dto: PolarizationDto) -> Polarization {
-    match dto {
-        PolarizationDto::Rhcp => Polarization::Rhcp,
-        PolarizationDto::Lhcp => Polarization::Lhcp,
-        PolarizationDto::Linear => Polarization::Linear,
-    }
-}
-
-/// Lower an antenna through the core validated constructor.
-fn antenna_into_core(dto: AntennaDto, path: &str) -> Result<AntennaSpec, CliError> {
-    let pattern = gain_pattern_into_core(dto.pattern, &format!("{path}/pattern"))?;
-    let polarization = polarization_into_core(dto.polarization);
-    AntennaSpec::new(
-        dto.name,
-        dto.position_b,
-        dto.boresight_b,
-        dto.reference_b,
-        pattern,
-        polarization,
-    )
-    .map_err(|e| CliError::from(e).at(path))
-}
-
-/// Lower a transmitter through the core validated constructor.
-fn transmitter_into_core(dto: TransmitterDto, path: &str) -> Result<TransmitterSpec, CliError> {
-    TransmitterSpec::new(
-        dto.name,
-        dto.frequency_hz,
-        dto.rf_power_w,
-        dto.line_loss_db,
-        dto.antenna,
-    )
-    .map_err(|e| CliError::from(e).at(path))
-}
-
-/// Lower a receiver noise characterization (infallible enum mapping; the
-/// parameters are validated by `ReceiverSpec::new`).
-fn receiver_noise_into_core(dto: ReceiverNoiseDto) -> ReceiverNoise {
-    match dto {
-        ReceiverNoiseDto::SystemNoiseTemperature { temp_k } => {
-            ReceiverNoise::SystemNoiseTemperature { temp_k }
-        }
-        ReceiverNoiseDto::GOverT { g_over_t_db_k } => ReceiverNoise::GOverT { g_over_t_db_k },
-    }
-}
-
-/// Lower a receiver through the core validated constructor.
-fn receiver_into_core(dto: ReceiverDto, path: &str) -> Result<ReceiverSpec, CliError> {
-    let noise = receiver_noise_into_core(dto.noise);
-    ReceiverSpec::new(dto.name, dto.antenna, noise, dto.line_loss_db)
-        .map_err(|e| CliError::from(e).at(path))
-}
-
-/// Lower an antenna list, threading per-element JSON-pointer paths.
-fn antennas_into_core(
-    dtos: Vec<AntennaDto>,
-    base_path: &str,
-) -> Result<Vec<AntennaSpec>, CliError> {
-    dtos.into_iter()
-        .enumerate()
-        .map(|(i, dto)| antenna_into_core(dto, &format!("{base_path}/antennas/{i}")))
-        .collect()
-}
-
-/// Lower a transmitter list, threading per-element JSON-pointer paths.
-fn transmitters_into_core(
-    dtos: Vec<TransmitterDto>,
-    base_path: &str,
-) -> Result<Vec<TransmitterSpec>, CliError> {
-    dtos.into_iter()
-        .enumerate()
-        .map(|(i, dto)| transmitter_into_core(dto, &format!("{base_path}/transmitters/{i}")))
-        .collect()
-}
-
-/// Lower a receiver list, threading per-element JSON-pointer paths.
-fn receivers_into_core(
-    dtos: Vec<ReceiverDto>,
-    base_path: &str,
-) -> Result<Vec<ReceiverSpec>, CliError> {
-    dtos.into_iter()
-        .enumerate()
-        .map(|(i, dto)| receiver_into_core(dto, &format!("{base_path}/receivers/{i}")))
-        .collect()
-}
-
-/// Lower a transponder through the core validated constructor (C5).
-fn transponder_into_core(dto: TransponderDto, path: &str) -> Result<TransponderSpec, CliError> {
-    TransponderSpec::new(
-        dto.name,
-        dto.receive_antenna,
-        dto.transmit_antenna,
-        dto.translation_frequency_hz,
-        dto.gain_db,
-    )
-    .map_err(|e| CliError::from(e).at(path))
-}
-
-/// Lower a transponder list, threading per-element JSON-pointer paths.
-fn transponders_into_core(
-    dtos: Vec<TransponderDto>,
-    base_path: &str,
-) -> Result<Vec<TransponderSpec>, CliError> {
-    dtos.into_iter()
-        .enumerate()
-        .map(|(i, dto)| transponder_into_core(dto, &format!("{base_path}/transponders/{i}")))
-        .collect()
-}
-
-/// Lower a ground terminal: station geometry (degrees in, per the frozen
-/// convention) plus the ground RF chain through the re-validating
-/// builders, plus the C8 scheduling-capacity fields (`antenna_count` via
-/// `with_antenna_count`, `setup_s` / `teardown_s` via
-/// `with_setup_teardown_s`; the DTO defaults `1` / `0.0` / `0.0`
-/// preserve the pre-C8 behavior, and core validation bubbles for bad
-/// values).
-fn ground_terminal_into_core(
-    dto: GroundTerminalDto,
-    path: &str,
-) -> Result<GroundTerminalSpec, CliError> {
-    let station = GroundStationSpec::new(dto.station.id, dto.station.lat_deg, dto.station.lon_deg)
-        .with_altitude(dto.station.alt_km)
-        .with_min_elevation_deg(dto.station.min_elevation_deg)
-        .with_body(dto.station.body, dto.station.body_radius_km);
-    let antennas = antennas_into_core(dto.antennas, path)?;
-    let transmitters = transmitters_into_core(dto.transmitters, path)?;
-    let receivers = receivers_into_core(dto.receivers, path)?;
-    // Every `with_*` builder re-validates the whole terminal (station
-    // geometry included), so even an empty RF chain validates the station.
-    GroundTerminalSpec::new(station)
-        .with_antennas(antennas)
-        .and_then(|t| t.with_transmitters(transmitters))
-        .and_then(|t| t.with_receivers(receivers))
-        .and_then(|t| t.with_antenna_count(dto.antenna_count))
-        .and_then(|t| t.with_setup_teardown_s(dto.setup_s, dto.teardown_s))
-        .map_err(|e| CliError::from(e).at(path))
-}
-
-/// Lower the spacecraft RF chain through the re-validating builders
-/// (C5: including the transponder list — empty for pre-C5 specs, so
-/// station-mode lowering is unchanged).
-fn comms_subsystem_into_core(
-    dto: CommsSubsystemDto,
-    path: &str,
-) -> Result<CommsSubsystem, CliError> {
-    let antennas = antennas_into_core(dto.antennas, path)?;
-    let transmitters = transmitters_into_core(dto.transmitters, path)?;
-    let receivers = receivers_into_core(dto.receivers, path)?;
-    let transponders = transponders_into_core(dto.transponders, path)?;
-    CommsSubsystem::new()
-        .with_antennas(antennas)
-        .and_then(|s| s.with_transmitters(transmitters))
-        .and_then(|s| s.with_receivers(receivers))
-        .and_then(|s| s.with_transponders(transponders))
-        .map_err(|e| CliError::from(e).at(path))
-}
-
-/// Lower a link direction (infallible string-enum mapping; FROZEN: uplink =
-/// ground to space, downlink = space to ground).
-fn direction_into_core(dto: &LinkDirectionDto) -> LinkDirection {
-    match dto {
-        LinkDirectionDto::Uplink => LinkDirection::Uplink,
-        LinkDirectionDto::Downlink => LinkDirection::Downlink,
-    }
-}
-
-/// Lower a rain polarization selector (infallible string-enum mapping).
-fn rain_polarization_into_core(dto: RainPolarizationDto) -> RainPolarization {
-    match dto {
-        RainPolarizationDto::Horizontal => RainPolarization::Horizontal,
-        RainPolarizationDto::Vertical => RainPolarization::Vertical,
-        RainPolarizationDto::Circular => RainPolarization::Circular,
-    }
-}
-
-/// Lower the optional RF propagation block (C3). An absent block and an
-/// explicit `free_space_only` both give
-/// [`RfPropagationConfig::FreeSpaceOnly`] (the C1/C2 free-space behavior,
-/// bit-identically); `itu_analytic` maps its fields one-to-one.
-///
-/// Infallible by design: the numeric validation windows are core's job
-/// (reached through `LinkBudgetRequest::validate` at run time and through
-/// [`validate_rf_propagation`] at validate time), not duplicated here.
-fn rf_propagation_into_core(dto: Option<RfPropagationDto>) -> RfPropagationConfig {
-    match dto {
-        None | Some(RfPropagationDto::FreeSpaceOnly) => RfPropagationConfig::FreeSpaceOnly,
-        Some(RfPropagationDto::ItuAnalytic {
-            water_vapor_density_g_m3,
-            rain_rate_mm_h,
-            rain_exceedance_percent,
-            rain_height_km,
-            rain_polarization,
-        }) => RfPropagationConfig::ItuAnalytic {
-            water_vapor_density_g_m3,
-            rain_rate_mm_h,
-            rain_exceedance_percent,
-            rain_height_km,
-            rain_polarization: rain_polarization_into_core(rain_polarization),
-        },
-    }
-}
-
-/// Structurally check the optional RF propagation block by lowering it and
-/// running the core numeric-window validation
-/// (`RfPropagationConfig::validate`) — cheap and `Context`-free, so
-/// `validate` rejects bad configs up front. Returns the lowered config so
-/// the caller can cross-check it against the resolved transmitter carrier
-/// ([`validate_rf_carrier`]).
-fn validate_rf_propagation(dto: Option<RfPropagationDto>) -> Result<RfPropagationConfig, CliError> {
-    let config = rf_propagation_into_core(dto);
-    config
-        .validate()
-        .map_err(|e| CliError::from(e).at("/spec/rf_propagation"))?;
-    Ok(config)
-}
-
-/// Cross-check the lowered RF propagation config against a resolved
-/// transmitter carrier frequency (core single source:
-/// [`RfPropagationConfig::validate_carrier_frequency_hz`]), so `validate`
-/// rejects e.g. a 94 GHz carrier under `itu_analytic` up front instead of
-/// letting the run silently evaluate a flat-clamped model.
-fn validate_rf_carrier(config: &RfPropagationConfig, carrier_hz: f64) -> Result<(), CliError> {
-    config
-        .validate_carrier_frequency_hz(carrier_hz)
-        .map_err(|e| CliError::from(e).at("/spec/rf_propagation"))
-}
-
-/// Cross-check every DIRECTION-RESOLVED transmitting carrier against
-/// the lowered RF propagation model's frequency-validity windows — the
-/// ONE validate-time rule body shared by `comms-link-budget`,
-/// `comms-contacts`, `comms-schedule`, and the network ground edges:
-/// downlink resolves `transmitter` in each spacecraft chain, uplink in
-/// each terminal (an unresolved name is NOT an error here — the
-/// link-end resolution rules own that rejection). Carrier-window
-/// errors re-anchor at `rf_path`; the defensive crosslink arm
-/// (unreachable from JSON — `LinkDirectionDto` has only
-/// uplink/downlink) says `{operation} link.direction must be 'uplink'
-/// or 'downlink'` anchored at `direction_path` (labels and paths kept
-/// byte-identical to the four pre-extraction copies).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one parameter per per-surface anchor (operation label, direction pointer, RF pointer); the four frozen call shapes pin every argument"
-)]
-fn validate_direction_carrier(
-    rf_config: &RfPropagationConfig,
-    direction: LinkDirection,
-    transmitter: &str,
-    spacecraft: &[&CommsSubsystem],
-    terminals: &[GroundTerminalSpec],
-    operation: &str,
-    direction_path: &str,
-    rf_path: &str,
-) -> Result<(), CliError> {
-    match direction {
-        LinkDirection::Downlink => {
-            for comms in spacecraft {
-                if let Some(tx) = comms.transmitter(transmitter) {
-                    validate_rf_carrier(rf_config, tx.frequency_hz()).map_err(|e| e.at(rf_path))?;
-                }
-            }
-        }
-        LinkDirection::Uplink => {
-            for terminal in terminals {
-                if let Some(tx) = terminal.transmitter(transmitter) {
-                    validate_rf_carrier(rf_config, tx.frequency_hz()).map_err(|e| e.at(rf_path))?;
-                }
-            }
-        }
-        LinkDirection::Crosslink => {
-            return Err(CliError::validation(format!(
-                "{operation} link.direction must be 'uplink' or 'downlink'"
-            ))
-            .at(direction_path));
-        }
-    }
-    Ok(())
-}
-
-// ── Modem / Doppler lowering (C4) ────────────────────────────────────────────
-
-/// Lower the modem block one-to-one onto the core [`ModemConfig`] /
-/// [`AcmConfig`] and run the CORE `ModemConfig::validate` as the single
-/// numeric source (symbol rate, ladder resolution against the embedded
-/// `ModCodRegistry`, ladder order, ACM thresholds, policy dry run);
-/// errors anchor at `path` (`/spec/modem` on the single-link
-/// operations, the per-edge `/spec/edges/<k>/ground/modem` /
-/// `/spec/edges/<k>/crosslink/modem` on the network surface).
-fn modem_into_core(dto: ModemDto, path: &str) -> Result<ModemConfig, CliError> {
-    let acm = match dto.acm {
-        AcmDto::FixedModCod { modcod } => AcmConfig::FixedModCod { modcod_id: modcod },
-        AcmDto::ThresholdHysteresis {
-            up_threshold_db,
-            down_threshold_db,
-            initial_modcod,
-        } => AcmConfig::ThresholdHysteresis {
-            up_threshold_db,
-            down_threshold_db,
-            initial_modcod_id: initial_modcod,
-        },
-    };
-    let config = ModemConfig {
-        symbol_rate_hz: dto.symbol_rate_hz,
-        modcod_ids: dto.modcods,
-        acm,
-    };
-    config.validate().map_err(|e| CliError::from(e).at(path))?;
-    Ok(config)
-}
-
-/// Lower the tracking-limits block onto the core modem
-/// [`TrackingLimits`] and run its core `validate` (each present bound
-/// finite and strictly positive, at least one present); errors anchor at
-/// `/spec/tracking_limits`.
-fn tracking_limits_into_core(dto: TrackingLimitsDto) -> Result<TrackingLimits, CliError> {
-    let limits = TrackingLimits {
-        max_abs_doppler_hz: dto.max_abs_doppler_hz,
-        max_abs_doppler_rate_hz_s: dto.max_abs_doppler_rate_hz_s,
-    };
-    limits
-        .validate()
-        .map_err(|e| CliError::from(e).at("/spec/tracking_limits"))?;
-    Ok(limits)
-}
-
-/// Lower the optional C9 attitude-telemetry block onto a shared
-/// [`AttitudeSource`] (an [`Arc`], because station mode hands one clone
-/// per terminal to the achieved contact search). Core is the SINGLE
-/// validation source: channel lengths, strictly increasing times, unit
-/// quaternions (within 1e-9), and the finite epoch all reject inside
-/// [`TelemetryAttitudeSource::from_samples`] with field-naming messages;
-/// errors anchor at `path` (`/spec/attitude` on both operations).
-fn attitude_into_core(
-    dto: AttitudeTelemetryDto,
-    path: &str,
-) -> Result<Arc<dyn AttitudeSource>, CliError> {
-    let source = TelemetryAttitudeSource::from_samples(dto.times_s, dto.q_true_bi, dto.epoch_et_s)
-        .map_err(|e| CliError::from(e).at(path))?;
-    Ok(Arc::new(source))
-}
-
-/// Reject the C9 attitude block in relay mode (FROZEN v1 scope: the
-/// relay ground legs are ideal-pointing). Both `run` and `validate` call
-/// this BEFORE dispatching to the relay path.
-fn validate_relay_attitude_rejection(dto: &CommsContactsDto) -> Result<(), CliError> {
-    if dto.relay.is_some() && dto.attitude.is_some() {
-        return Err(CliError::validation(
-            "comms-contacts relay mode does not support attitude in v1; the relay ground legs \
-             are frozen ideal-pointing",
-        )
-        .at("/spec/attitude"));
-    }
-    Ok(())
-}
-
-/// Check an explicit `central_mu_km3_s2` DTO value: it must be finite and
-/// at least 0.0 (`0.0` = force-free); errors anchor at
-/// `/spec/central_mu_km3_s2`.
-fn validate_explicit_central_mu(mu_km3_s2: f64) -> Result<(), CliError> {
-    if !mu_km3_s2.is_finite() || mu_km3_s2 < 0.0 {
-        return Err(CliError::validation(format!(
-            "central_mu_km3_s2 must be finite and >= 0 (0.0 = force-free), got {mu_km3_s2}"
-        ))
-        .at("/spec/central_mu_km3_s2"));
-    }
-    Ok(())
-}
-
-/// Resolve the two-body `mu` (km^3/s^2) for the analytic Doppler-rate
-/// spacecraft acceleration. FROZEN precedence: (1) an explicit DTO value
-/// (validated finite and at least 0.0); else (2) the scenario central
-/// body looked up in the core `global_body_registry()`, taking its
-/// `mu_km3_s2`; else (3) `0.0` — force-free, so the `doppler_rate_hz_s`
-/// column carries only the station-rotation term.
-fn resolve_central_mu(
-    explicit_mu_km3_s2: Option<f64>,
-    central_body: Option<&str>,
-) -> Result<f64, CliError> {
-    if let Some(mu_km3_s2) = explicit_mu_km3_s2 {
-        validate_explicit_central_mu(mu_km3_s2)?;
-        return Ok(mu_km3_s2);
-    }
-    Ok(central_body
-        .and_then(|name| global_body_registry().get(name))
-        .map_or(0.0, |body| body.mu_km3_s2))
-}
-
-// ── Link-selection structural checks ─────────────────────────────────────────
-
-/// Enforce direction-based name resolution against the lowered specs:
-/// downlink resolves the transmitter in the spacecraft subsystem and the
-/// receiver in the ground terminal; uplink the reverse.
-fn validate_link_ends(
-    link: &LinkSelectionDto,
-    direction: LinkDirection,
-    terminal: &GroundTerminalSpec,
-    spacecraft_comms: &CommsSubsystem,
-) -> Result<(), CliError> {
-    let (tx_resolved, rx_resolved, tx_end, rx_end) = match direction {
-        LinkDirection::Downlink => (
-            spacecraft_comms.transmitter(&link.transmitter).is_some(),
-            terminal.receiver(&link.receiver).is_some(),
-            "spacecraft_comms",
-            "ground_terminal",
-        ),
-        LinkDirection::Uplink => (
-            terminal.transmitter(&link.transmitter).is_some(),
-            spacecraft_comms.receiver(&link.receiver).is_some(),
-            "ground_terminal",
-            "spacecraft_comms",
-        ),
-        // Defensive: LinkDirectionDto has only uplink/downlink, so this
-        // arm is unreachable from JSON (crosslinks use the C5 relay
-        // surface, not the single-terminal link operations).
-        LinkDirection::Crosslink => {
-            return Err(CliError::validation(
-                "comms-contacts link.direction must be 'uplink' or 'downlink'",
-            )
-            .at("/spec/link/direction"));
-        }
-    };
-    if !tx_resolved {
-        return Err(CliError::validation(format!(
-            "link transmitter '{}' does not resolve in {tx_end} (the transmitting end for \
-             direction '{}')",
-            link.transmitter,
-            direction.as_str()
-        ))
-        .at("/spec/link/transmitter"));
-    }
-    if !rx_resolved {
-        return Err(CliError::validation(format!(
-            "link receiver '{}' does not resolve in {rx_end} (the receiving end for \
-             direction '{}')",
-            link.receiver,
-            direction.as_str()
-        ))
-        .at("/spec/link/receiver"));
-    }
-    Ok(())
-}
-
-/// Enforce direction-based name resolution for the multi-terminal contact
-/// search: the spacecraft-side element resolves once against
-/// `spacecraft_comms`, while the ground-side element must resolve in EVERY
-/// terminal (per-index error paths naming the element, the terminal's
-/// station id, and the direction).
-///
-/// This deliberately does not reuse [`validate_link_ends`], which assumes
-/// a single terminal and `/spec/ground_terminal`-anchored paths.
-fn validate_contact_link_ends(
-    link: &LinkSelectionDto,
-    direction: LinkDirection,
-    terminals: &[GroundTerminalSpec],
-    spacecraft_comms: &CommsSubsystem,
-) -> Result<(), CliError> {
-    // Spacecraft end, checked once.
-    let spacecraft_end_resolved = match direction {
-        LinkDirection::Downlink => spacecraft_comms.transmitter(&link.transmitter).is_some(),
-        LinkDirection::Uplink => spacecraft_comms.receiver(&link.receiver).is_some(),
-        // Defensive: unreachable from JSON (LinkDirectionDto has only
-        // uplink/downlink).
-        LinkDirection::Crosslink => {
-            return Err(CliError::validation(
-                "comms-contacts link.direction must be 'uplink' or 'downlink'",
-            )
-            .at("/spec/link/direction"));
-        }
-    };
-    if !spacecraft_end_resolved {
-        let (what, name, end, path) = match direction {
-            LinkDirection::Downlink => (
-                "transmitter",
-                &link.transmitter,
-                "transmitting",
-                "/spec/link/transmitter",
-            ),
-            LinkDirection::Uplink => (
-                "receiver",
-                &link.receiver,
-                "receiving",
-                "/spec/link/receiver",
-            ),
-            // Defensive: unreachable from JSON (LinkDirectionDto has only
-            // uplink/downlink).
-            LinkDirection::Crosslink => {
-                return Err(CliError::validation(
-                    "comms-contacts link.direction must be 'uplink' or 'downlink'",
-                )
-                .at("/spec/link/direction"));
-            }
-        };
-        return Err(CliError::validation(format!(
-            "link {what} '{name}' does not resolve in spacecraft_comms (the {end} end for \
-             direction '{}')",
-            direction.as_str()
-        ))
-        .at(path));
-    }
-    // Ground end, checked in every terminal.
-    for (i, terminal) in terminals.iter().enumerate() {
-        let (what, name, end, resolved) = match direction {
-            LinkDirection::Downlink => (
-                "receiver",
-                &link.receiver,
-                "receiving",
-                terminal.receiver(&link.receiver).is_some(),
-            ),
-            LinkDirection::Uplink => (
-                "transmitter",
-                &link.transmitter,
-                "transmitting",
-                terminal.transmitter(&link.transmitter).is_some(),
-            ),
-            // Defensive: unreachable from JSON (LinkDirectionDto has only
-            // uplink/downlink).
-            LinkDirection::Crosslink => {
-                return Err(CliError::validation(
-                    "comms-contacts link.direction must be 'uplink' or 'downlink'",
-                )
-                .at("/spec/link/direction"));
-            }
-        };
-        if !resolved {
-            return Err(CliError::validation(format!(
-                "link {what} '{name}' does not resolve in ground terminal '{}' (the {end} end \
-                 for direction '{}')",
-                terminal.station().id,
-                direction.as_str()
-            ))
-            .at(&format!("/spec/ground_terminals/{i}")));
-        }
-    }
-    Ok(())
-}
-
-/// Check a link's numeric rate parameters (finite, direction-agnostic
-/// bounds) — the ONE rule body shared by the `link` selections and the
-/// network crosslink edges: messages name `{label} bit_rate_bps` /
-/// `{label} required_ebn0_db` and anchor at `{base}/bit_rate_bps` /
-/// `{base}/required_ebn0_db`.
-fn validate_link_rate_numbers(
-    label: &str,
-    bit_rate_bps: f64,
-    required_ebn0_db: f64,
-    base: &str,
-) -> Result<(), CliError> {
-    if !bit_rate_bps.is_finite() || bit_rate_bps <= 0.0 {
-        return Err(CliError::validation(format!(
-            "{label} bit_rate_bps must be finite and strictly positive, got {bit_rate_bps}"
-        ))
-        .at(&format!("{base}/bit_rate_bps")));
-    }
-    if !required_ebn0_db.is_finite() {
-        return Err(CliError::validation(format!(
-            "{label} required_ebn0_db must be finite, got {required_ebn0_db}"
-        ))
-        .at(&format!("{base}/required_ebn0_db")));
-    }
-    Ok(())
-}
-
-/// Check the link's numeric parameters (finite, direction-agnostic bounds).
-fn validate_link_numbers(link: &LinkSelectionDto) -> Result<(), CliError> {
-    validate_link_rate_numbers(
-        "link",
-        link.bit_rate_bps,
-        link.required_ebn0_db,
-        "/spec/link",
-    )
-}
-
-/// Check the sampling parameters: strictly positive finite step and, when
-/// present, a finite absolute time span with `start < end`.
-fn validate_sampling(sample_step_s: f64, time_span_et_s: Option<[f64; 2]>) -> Result<(), CliError> {
-    if !sample_step_s.is_finite() || sample_step_s <= 0.0 {
-        return Err(CliError::validation(format!(
-            "sample_step_s must be finite and strictly positive, got {sample_step_s}"
-        ))
-        .at("/spec/sample_step_s"));
-    }
-    if let Some([start, end]) = time_span_et_s
-        && (!start.is_finite() || !end.is_finite() || start >= end)
-    {
-        return Err(CliError::validation(format!(
-            "time_span_et_s must be finite with start < end, got [{start}, {end}]"
-        ))
-        .at("/spec/time_span_et_s"));
-    }
-    Ok(())
-}
-
-/// Check the closure threshold is finite (FROZEN margin rule: the link
-/// closes iff `margin_db >= closure_threshold_db`).
-fn validate_closure_threshold(closure_threshold_db: f64) -> Result<(), CliError> {
-    if !closure_threshold_db.is_finite() {
-        return Err(CliError::validation(format!(
-            "closure_threshold_db must be finite, got {closure_threshold_db}"
-        ))
-        .at("/spec/closure_threshold_db"));
-    }
-    Ok(())
-}
-
-/// Reject duplicate station ids across the lowered ground terminals: every
-/// contact and sample row is attributed solely by `station_id` (as is the
-/// per-station summary in `build_comms_contacts_output`), so two terminals
-/// sharing an id — e.g. both left at the `"station"` default — would make
-/// the streamed rows for two physical sites silently indistinguishable.
-fn validate_unique_station_ids(terminals: &[GroundTerminalSpec]) -> Result<(), CliError> {
-    let mut seen = std::collections::HashSet::new();
-    for terminal in terminals {
-        let id = &terminal.station().id;
-        if !seen.insert(id.clone()) {
-            return Err(CliError::validation(format!(
-                "duplicate ground terminal station id '{id}': contact/sample rows and the \
-                 per-station summary are attributed by station id, so every terminal needs a \
-                 unique one (set station.id explicitly)"
-            ))
-            .at("/spec/ground_terminals"));
-        }
-    }
-    Ok(())
-}
-
-/// Describe the lowered ground terminals as grazing-guard endpoints and
-/// reject `occlusion` / `line_of_sight` extra constraints whose blocking
-/// sphere reaches a station on the same body (a zero-altitude station
-/// against its own parent-body occluder sits exactly ON the sphere, which
-/// silently empties or noise-fragments every contact window).
-fn check_terminal_grazing(
-    terminals: &[GroundTerminalSpec],
-    extra_constraints: &[crate::dto::analysis::AccessConstraintDto],
-) -> Result<(), CliError> {
-    let grounded: Vec<GroundedEndpoint> = terminals
-        .iter()
-        .enumerate()
-        .filter_map(|(i, terminal)| {
-            let station = terminal.station();
-            let id = BodyId::new(station.body_name.clone()).ok()?;
-            Some(GroundedEndpoint {
-                body_key: id.as_str().to_string(),
-                radius_from_center_km: station.body_radius_km + station.alt_km,
-                label: format!(
-                    "/spec/ground_terminals/{i} (station '{}' on '{}' at alt_km {})",
-                    station.id,
-                    id.as_str(),
-                    station.alt_km
-                ),
-            })
-        })
-        .collect();
-    for (i, constraint) in extra_constraints.iter().enumerate() {
-        check_grounded_endpoint_grazing(
-            constraint,
-            &grounded,
-            &format!("/spec/extra_constraints/{i}"),
-        )?;
-    }
-    Ok(())
-}
-
-// ── Relay mode (C5) ──────────────────────────────────────────────────────────
-
-/// Mode exclusivity (C5): exactly one of `link` (station mode) / `relay`
-/// (relay mode) must be present. Both present anchors at `/spec/link`;
-/// neither anchors at `/spec`.
-fn validate_mode_exclusivity(dto: &CommsContactsDto) -> Result<(), CliError> {
-    match (&dto.link, &dto.relay) {
-        (Some(_), Some(_)) => Err(CliError::validation(
-            "provide exactly one of link or relay: both are present",
-        )
-        .at("/spec/link")),
-        (None, None) => Err(CliError::validation(
-            "provide exactly one of link or relay: neither is present",
-        )
-        .at("/spec")),
-        _ => Ok(()),
-    }
-}
-
-/// Reject the station-mode-only blocks in relay mode (v1): `modem`,
-/// `tracking_limits`, and non-empty `extra_constraints`.
-fn validate_relay_v1_rejections(dto: &CommsContactsDto) -> Result<(), CliError> {
-    if dto.modem.is_some() {
-        return Err(
-            CliError::validation("modem is not supported in relay mode (v1)").at("/spec/modem"),
-        );
-    }
-    if dto.tracking_limits.is_some() {
-        return Err(
-            CliError::validation("tracking_limits is not supported in relay mode (v1)")
-                .at("/spec/tracking_limits"),
-        );
-    }
-    if !dto.extra_constraints.is_empty() {
-        return Err(
-            CliError::validation("extra_constraints are not supported in relay mode (v1)")
-                .at("/spec/extra_constraints"),
-        );
-    }
-    Ok(())
-}
-
-/// Structural pre-checks on the relay block: at least 2 legs and exactly
-/// one junction transponder per junction (the core `RelayPath`
-/// re-validates both at run time).
-fn validate_relay_structure(relay: &RelayDto) -> Result<(), CliError> {
-    if relay.legs.len() < 2 {
-        return Err(CliError::validation(format!(
-            "relay mode requires at least 2 legs (a relay has at least one junction), got {}",
-            relay.legs.len()
-        ))
-        .at("/spec/relay/legs"));
-    }
-    if relay.transponders.len() != relay.legs.len() - 1 {
-        return Err(CliError::validation(format!(
-            "relay mode with {} legs must name exactly {} junction transponders (one per \
-             junction), got {}",
-            relay.legs.len(),
-            relay.legs.len() - 1,
-            relay.transponders.len()
-        ))
-        .at("/spec/relay/transponders"));
-    }
-    Ok(())
-}
-
-/// End-kind label of a relay end (for junction sanity messages).
-fn relay_end_kind(end: &RelayEndDto) -> &'static str {
-    match end {
-        RelayEndDto::Ground { .. } => "ground",
-        RelayEndDto::Relay => "relay",
-        RelayEndDto::User => "user",
-    }
-}
-
-/// Compact end descriptor of a relay end for the leg rows:
-/// `ground:<station-id>`, `relay`, or `user`.
-fn relay_end_descriptor(end: &RelayEndDto) -> String {
-    match end {
-        RelayEndDto::Ground { station_id } => format!("ground:{station_id}"),
-        RelayEndDto::Relay => "relay".to_string(),
-        RelayEndDto::User => "user".to_string(),
-    }
-}
-
-/// Structural end-kind sanity (validate-time mirror of the core
-/// `RelayPath` junction rules, which need built `LinkSpec`s): no
-/// ground-to-ground leg, and at junction `i` leg `i`'s receive end and
-/// leg `i + 1`'s transmit end must be the SAME non-ground end kind (the
-/// junction spacecraft).
-fn validate_relay_junctions(relay: &RelayDto) -> Result<(), CliError> {
-    for (i, leg) in relay.legs.iter().enumerate() {
-        if matches!(leg.tx, RelayEndDto::Ground { .. })
-            && matches!(leg.rx, RelayEndDto::Ground { .. })
-        {
-            return Err(CliError::validation(format!(
-                "relay leg {i} has a ground end at both the transmit and receive ends: \
-                 ground-to-ground legs are not supported"
-            ))
-            .at(&format!("/spec/relay/legs/{i}")));
-        }
-    }
-    for (junction, pair) in relay.legs.windows(2).enumerate() {
-        let rx_kind = relay_end_kind(&pair[0].rx);
-        let tx_kind = relay_end_kind(&pair[1].tx);
-        if rx_kind == "ground" {
-            return Err(CliError::validation(format!(
-                "relay junction {junction}: leg {junction}'s receive end must be a spacecraft \
-                 end (relay or user), got ground"
-            ))
-            .at(&format!("/spec/relay/legs/{junction}/rx")));
-        }
-        if rx_kind != tx_kind {
-            return Err(CliError::validation(format!(
-                "relay junction {junction}: leg {junction}'s receive end kind '{rx_kind}' and \
-                 leg {}'s transmit end kind '{tx_kind}' must be the same non-ground end kind \
-                 (the junction spacecraft)",
-                junction + 1
-            ))
-            .at(&format!("/spec/relay/legs/{}/tx", junction + 1)));
-        }
-    }
-    Ok(())
-}
-
-/// Every `Ground` leg end's `station_id` must match a lowered ground
-/// terminal (errors anchored at the offending end).
-fn resolve_relay_ground_ends(
-    relay: &RelayDto,
-    terminals: &[GroundTerminalSpec],
-) -> Result<(), CliError> {
-    for (i, leg) in relay.legs.iter().enumerate() {
-        for (end, side) in [(&leg.tx, "tx"), (&leg.rx, "rx")] {
-            if let RelayEndDto::Ground { station_id } = end
-                && !terminals.iter().any(|t| &t.station().id == station_id)
-            {
-                return Err(CliError::validation(format!(
-                    "relay leg {i} {side} ground end station_id '{station_id}' does not match \
-                     any ground terminal"
-                ))
-                .at(&format!("/spec/relay/legs/{i}/{side}")));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether any leg end references the `user` spacecraft.
-fn relay_has_user_end(relay: &RelayDto) -> bool {
-    relay
-        .legs
-        .iter()
-        .any(|leg| matches!(leg.tx, RelayEndDto::User) || matches!(leg.rx, RelayEndDto::User))
-}
-
-/// Whether any leg end references the relay spacecraft.
-fn relay_has_relay_end(relay: &RelayDto) -> bool {
-    relay
-        .legs
-        .iter()
-        .any(|leg| matches!(leg.tx, RelayEndDto::Relay) || matches!(leg.rx, RelayEndDto::Relay))
-}
-
-/// A `user` leg end requires BOTH `user_propagation` and `user_comms`.
-fn validate_relay_user_blocks(relay: &RelayDto) -> Result<(), CliError> {
-    if !relay_has_user_end(relay) {
-        return Ok(());
-    }
-    if relay.user_propagation.is_none() {
-        return Err(CliError::validation(
-            "a relay leg references the user end, so user_propagation is required",
-        )
-        .at("/spec/relay/user_propagation"));
-    }
-    if relay.user_comms.is_none() {
-        return Err(CliError::validation(
-            "a relay leg references the user end, so user_comms is required",
-        )
-        .at("/spec/relay/user_comms"));
-    }
-    Ok(())
-}
-
-/// Lower the relay occluder body keys and resolve them against the
-/// global body registry, so an unknown body is a loud rejection on BOTH
-/// the run and validate paths — even for relay paths with no crosslink
-/// leg, which never forward occluders to a per-leg sub-request.
-fn relay_occluders_into_core(occluders: &[String]) -> Result<Vec<BodyId>, CliError> {
-    let ids: Vec<BodyId> = occluders
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            BodyId::new(name.clone())
-                .map_err(|e| CliError::from(e).at(&format!("/spec/relay/occluders/{i}")))
-        })
-        .collect::<Result<_, _>>()?;
-    OcclusionConstraint::new(&ids).map_err(|e| CliError::from(e).at("/spec/relay/occluders"))?;
-    Ok(ids)
-}
-
-/// Lower the user `propagation` block and run it (the second spacecraft
-/// of a relay path) with lowering errors anchored at
-/// `/spec/relay/user_propagation`.
-fn propagate_user_trajectory(
-    dto: AnalysisPropagationDto,
-    ctx: Context<'_>,
-) -> Result<(Trajectory, Validated<ScenarioSpec>), CliError> {
-    let (request, scenario) = analysis_propagation_into_core(dto, "/spec/relay/user_propagation")?;
-    let response = PropagationService::propagate(request, ctx).map_err(CliError::from)?;
-    Ok((response.trajectory, Arc::unwrap_or_clone(scenario)))
-}
-
-/// Lower one relay leg end onto a core [`LinkEnd`]: `Ground` clones the
-/// matched terminal, `Relay` the relay trajectory/chain, `User` the user
-/// pair. The ground/user resolutions were checked up front
-/// ([`resolve_relay_ground_ends`] / [`validate_relay_user_blocks`]);
-/// failures here are defensive.
-fn relay_end_into_core(
-    end: &RelayEndDto,
-    leg_index: usize,
-    side: &str,
-    terminals: &[GroundTerminalSpec],
-    relay_trajectory: &Trajectory,
-    relay_comms: &CommsSubsystem,
-    user: Option<&(Trajectory, CommsSubsystem)>,
-) -> Result<LinkEnd, CliError> {
-    match end {
-        RelayEndDto::Ground { station_id } => {
-            let terminal = terminals
-                .iter()
-                .find(|t| &t.station().id == station_id)
-                .ok_or_else(|| {
-                    CliError::validation(format!(
-                        "relay leg {leg_index} {side} ground end station_id '{station_id}' does \
-                         not match any ground terminal"
-                    ))
-                    .at(&format!("/spec/relay/legs/{leg_index}/{side}"))
-                })?;
-            Ok(LinkEnd::GroundTerminal {
-                terminal: terminal.clone(),
-            })
-        }
-        RelayEndDto::Relay => Ok(LinkEnd::SpacecraftAntenna {
-            trajectory: relay_trajectory.clone(),
-            comms: relay_comms.clone(),
-        }),
-        RelayEndDto::User => {
-            let (trajectory, comms) = user.ok_or_else(|| {
-                CliError::validation(
-                    "a relay leg references the user end, so user_propagation and user_comms \
-                     are required",
-                )
-                .at("/spec/relay/user_propagation")
-            })?;
-            Ok(LinkEnd::SpacecraftAntenna {
-                trajectory: trajectory.clone(),
-                comms: comms.clone(),
-            })
-        }
-    }
-}
-
-/// Deserialize-free relay-mode runner (C5): called by
-/// [`run_comms_contacts`] once mode exclusivity has selected relay mode.
-///
-/// Order: v1 rejections and structural pre-checks first (all
-/// `ErrorKind::Validation` with json-pointer paths), then the chain/
-/// terminal lowering, then the relay (main) propagation — the main
-/// `propagation` block IS the relay spacecraft — plus the user
-/// propagation when any leg references `user`; one core [`LinkSpec`] per
-/// leg (`rf_propagation` on ground legs only, crosslink legs frozen
-/// `FreeSpaceOnly`, `modem` `None`), assembled into a [`RelayPath`] and
-/// dispatched to [`RelayContactService`].
-fn run_comms_contacts_relay(
-    mut dto: CommsContactsDto,
-    ctx: Context<'_>,
-) -> Result<OperationOutput, CliError> {
-    let relay = dto
-        .relay
-        .take()
-        .ok_or_else(|| CliError::validation("relay block is required in relay mode").at("/spec"))?;
-
-    // (1) v1 rejections and structural pre-checks FIRST — including the
-    //     end-kind junction sanity: run must reject everything validate
-    //     rejects (a mis-joined path whose junction subsystems happen to
-    //     be JSON-identical would otherwise pass the core RelayPath
-    //     equality proxy and compute physically meaningless windows).
-    validate_relay_v1_rejections(&dto)?;
-    validate_relay_structure(&relay)?;
-    validate_relay_junctions(&relay)?;
-
-    // (2) Lower the terminals and the relay spacecraft chain.
-    let terminals: Vec<GroundTerminalSpec> = dto
-        .ground_terminals
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
-        .collect::<Result<_, _>>()?;
-    validate_unique_station_ids(&terminals)?;
-    let spacecraft_comms =
-        comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
-
-    // (3) Structural relay resolutions: ground ends, user blocks,
-    //     occluders; shared numeric checks.
-    resolve_relay_ground_ends(&relay, &terminals)?;
-    validate_relay_user_blocks(&relay)?;
-    let occluders = relay_occluders_into_core(&relay.occluders)?;
-    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
-    validate_closure_threshold(dto.closure_threshold_db)?;
-    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
-
-    // (4) Propagate the relay spacecraft (the main propagation block IS
-    //     the relay) and resolve the central mu with the FROZEN
-    //     precedence (explicit DTO value, else the RELAY scenario central
-    //     body's registry mu, else 0.0).
-    let (relay_trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
-    let central: Option<String> = scenario
-        .central_body()
-        .map(|body| body.as_str().to_string());
-    drop(scenario);
-    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
-
-    // (5) The user spacecraft, when any leg references it.
-    let user: Option<(Trajectory, CommsSubsystem)> = if relay_has_user_end(&relay) {
-        // Presence of both blocks was checked by
-        // `validate_relay_user_blocks`; the unwraps here are defensive.
-        let user_propagation = relay.user_propagation.clone().ok_or_else(|| {
-            CliError::validation("user_propagation is required").at("/spec/relay/user_propagation")
-        })?;
-        let (user_trajectory, user_scenario) = propagate_user_trajectory(user_propagation, ctx)?;
-        drop(user_scenario);
-        let user_comms_dto = relay.user_comms.clone().ok_or_else(|| {
-            CliError::validation("user_comms is required").at("/spec/relay/user_comms")
-        })?;
-        let user_comms = comms_subsystem_into_core(user_comms_dto, "/spec/relay/user_comms")?;
-        Some((user_trajectory, user_comms))
-    } else {
-        None
-    };
-
-    // (6) Time span: an explicit window wins; otherwise the intersection
-    //     of the absolute spans of every DISTINCT trajectory used by the
-    //     legs (max of starts, min of ends).
-    let time_span = match dto.time_span_et_s {
-        Some([start, end]) => (start, end),
-        None => {
-            let mut span: Option<(f64, f64)> = None;
-            let mut fold = |candidate: (f64, f64)| {
-                span = Some(match span {
-                    None => candidate,
-                    Some((start, end)) => (start.max(candidate.0), end.min(candidate.1)),
-                });
-            };
-            if relay_has_relay_end(&relay) {
-                fold(absolute_trajectory_span(&relay_trajectory)?);
-            }
-            if let Some((user_trajectory, _)) = &user {
-                fold(absolute_trajectory_span(user_trajectory)?);
-            }
-            let Some((start, end)) = span else {
-                // Unreachable past the junction rules (every junction end
-                // is a spacecraft), but never panic in transport code.
-                return Err(CliError::validation(
-                    "relay legs reference no spacecraft end; cannot derive a time span",
-                )
-                .at("/spec/relay/legs"));
-            };
-            if start >= end {
-                return Err(CliError::validation(format!(
-                    "derived relay time span [{start}, {end}] is empty: the leg trajectories do \
-                     not overlap; set time_span_et_s explicitly"
-                ))
-                .at("/spec/time_span_et_s"));
-            }
-            (start, end)
-        }
-    };
-
-    // (7) One core LinkSpec per leg. FROZEN v1 rules: the shared
-    //     end-to-end bit_rate_bps / required_ebn0_db pair is copied into
-    //     every leg; `rf_propagation` applies to ground-ended legs only
-    //     (crosslink legs are FreeSpaceOnly); modem stays None.
-    let mut leg_specs: Vec<LinkSpec> = Vec::with_capacity(relay.legs.len());
-    for (i, leg) in relay.legs.iter().enumerate() {
-        let tx = relay_end_into_core(
-            &leg.tx,
-            i,
-            "tx",
-            &terminals,
-            &relay_trajectory,
-            &spacecraft_comms,
-            user.as_ref(),
-        )?;
-        let rx = relay_end_into_core(
-            &leg.rx,
-            i,
-            "rx",
-            &terminals,
-            &relay_trajectory,
-            &spacecraft_comms,
-            user.as_ref(),
-        )?;
-        let ground_ended = matches!(leg.tx, RelayEndDto::Ground { .. })
-            || matches!(leg.rx, RelayEndDto::Ground { .. });
-        leg_specs.push(LinkSpec {
-            tx,
-            transmitter: leg.transmitter.clone(),
-            rx,
-            receiver: leg.receiver.clone(),
-            bit_rate_bps: relay.bit_rate_bps,
-            required_ebn0_db: relay.required_ebn0_db,
-            rf_propagation: if ground_ended {
-                rf_propagation
-            } else {
-                RfPropagationConfig::FreeSpaceOnly
-            },
-            modem: None,
-        });
-    }
-
-    // (8) Assemble, validate (the core RelayPath junction/transponder/
-    //     translation rules), and run.
-    let path = RelayPath::new(leg_specs, relay.transponders.clone())
-        .map_err(|e| CliError::from(e).at("/spec/relay"))?;
-    let request = RelayContactRequest {
-        path,
-        occluders,
-        skimming_altitude_km: relay.skimming_altitude_km,
-        closure_threshold_db: dto.closure_threshold_db,
-        time_span,
-        sample_step_s: dto.sample_step_s,
-        central_mu_km3_s2,
-        access_config: access_config_into_core(dto.config.clone()),
-    };
-    let result = RelayContactService::compute(request, ctx).map_err(CliError::from)?;
-    build_relay_contacts_output(&relay.legs, &result)
-}
-
-/// Cheap structural validate-time mirror of [`run_comms_contacts_relay`]
-/// (no `Context`, no propagation): mode-internal v1 rejections,
-/// leg/transponder counts, end-kind junction sanity (no ground-to-ground
-/// leg; junction ends the same non-ground kind — `run` performs the SAME
-/// check in its step (1)), station-id resolution against the lowered
-/// terminals, user-block presence, occluder `BodyId` lowering plus
-/// registry resolution, the shared numeric checks, and the structural
-/// constructor lowering of both propagation blocks and both RF chains.
-///
-/// It CANNOT build a [`LinkSpec`] or [`RelayPath`] — those carry
-/// propagated trajectories — so transmitter/receiver resolution on the
-/// leg ends, transponder wiring, carrier translation consistency, and
-/// the carrier/RF-window cross-check are core checks reached only at run
-/// time (`run` repeats every check here implicitly).
-fn validate_comms_contacts_relay(mut dto: CommsContactsDto) -> Result<(), CliError> {
-    let relay = dto
-        .relay
-        .take()
-        .ok_or_else(|| CliError::validation("relay block is required in relay mode").at("/spec"))?;
-    validate_relay_v1_rejections(&dto)?;
-    validate_relay_structure(&relay)?;
-    validate_relay_junctions(&relay)?;
-    let terminals: Vec<GroundTerminalSpec> = dto
-        .ground_terminals
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
-        .collect::<Result<_, _>>()?;
-    validate_unique_station_ids(&terminals)?;
-    comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
-    resolve_relay_ground_ends(&relay, &terminals)?;
-    validate_relay_user_blocks(&relay)?;
-    relay_occluders_into_core(&relay.occluders)?;
-    validate_closure_threshold(dto.closure_threshold_db)?;
-    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
-    // The RF numeric windows are Context-free; the carrier cross-check
-    // needs resolved leg ends and stays a run-time core check.
-    validate_rf_propagation(dto.rf_propagation)?;
-    if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
-        validate_explicit_central_mu(mu_km3_s2)?;
-    }
-    if let Some(user_comms) = relay.user_comms {
-        comms_subsystem_into_core(user_comms, "/spec/relay/user_comms")?;
-    }
-    if let Some(user_propagation) = relay.user_propagation {
-        analysis_propagation_into_core(user_propagation, "/spec/relay/user_propagation")?;
-    }
-    // Lower the scenario / options / spacecraft / state constructors of
-    // the relay (main) propagation block.
-    analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
-    Ok(())
-}
-
-// ── Output shaping ───────────────────────────────────────────────────────────
-
-/// Flat per-sample mirror of [`LinkBudgetSamplePoint`]: topocentric geometry,
-/// the C4 Doppler/modem columns, plus the full dB chain. One ndjson row per
-/// evaluated instant.
-///
-/// The two modem columns serialize as EXPLICIT nulls when the modem block
-/// is absent (no `skip_serializing_if`): rows stay self-describing with a
-/// fixed column set — a deliberate contrast with the `max_elevation_rad`
-/// contact-window field, which omits its key when absent.
-#[derive(Debug, Serialize)]
-pub struct LinkBudgetRowDto {
-    /// Sample time, absolute TDB seconds past J2000.
-    pub t_et_s: f64,
-    /// Azimuth from North toward East, rad, in `[0, 2*pi)`.
-    pub azimuth_rad: f64,
-    /// Elevation above the station's local horizon, rad.
-    pub elevation_rad: f64,
-    /// Slant range, km.
-    pub range_km: f64,
-    /// Range rate, km/s (FROZEN sign: positive = opening).
-    pub range_rate_km_s: f64,
-    /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
-    /// `f_rx = f_tx * (1 - range_rate/c)`).
-    pub doppler_hz: f64,
-    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s (the exact analytic time
-    /// derivative of the shift).
-    pub doppler_rate_hz_s: f64,
-    /// MODCOD table id selected at this instant; null when the modem
-    /// block is absent.
-    pub selected_modcod: Option<String>,
-    /// Achieved information rate `rate * (1 - FER)`, bit/s; null when the
-    /// modem block is absent.
-    pub achieved_info_rate_bps: Option<f64>,
-    /// Whether the sample sits at or above the station's minimum
-    /// elevation mask (below it the link can never count as closed).
-    pub above_min_elevation: bool,
-    /// Transmit power, dBW.
-    pub tx_power_dbw: f64,
-    /// Transmit line loss, dB.
-    pub tx_line_loss_db: f64,
-    /// Transmit antenna gain at the sample angle, dBi.
-    pub tx_gain_dbi: f64,
-    /// Effective isotropic radiated power, dBW.
-    pub eirp_dbw: f64,
-    /// Free-space path loss, dB.
-    pub fspl_db: f64,
-    /// Atmospheric loss, dB.
-    pub atmospheric_db: f64,
-    /// Polarization mismatch loss, dB.
-    pub polarization_db: f64,
-    /// Receive antenna gain at the sample angle, dBi.
-    pub rx_gain_dbi: f64,
-    /// Receive line loss, dB.
-    pub rx_line_loss_db: f64,
-    /// Receive figure of merit G/T, dB/K.
-    pub g_over_t_db_k: f64,
-    /// Carrier-to-noise-density ratio, dB-Hz.
-    pub cn0_dbhz: f64,
-    /// Achieved Eb/N0, dB.
-    pub ebn0_db: f64,
-    /// Required Eb/N0, dB (echoed input).
-    pub required_ebn0_db: f64,
-    /// `margin_db = achieved - required` (FROZEN sign).
-    pub margin_db: f64,
-}
-
-fn link_budget_row(sample: &LinkBudgetSamplePoint) -> LinkBudgetRowDto {
-    let b = &sample.breakdown;
-    LinkBudgetRowDto {
-        t_et_s: sample.t_et_s,
-        azimuth_rad: sample.azimuth_rad,
-        elevation_rad: sample.elevation_rad,
-        range_km: sample.range_km,
-        range_rate_km_s: sample.range_rate_km_s,
-        doppler_hz: sample.doppler_hz,
-        doppler_rate_hz_s: sample.doppler_rate_hz_s,
-        selected_modcod: sample.selected_modcod.map(str::to_string),
-        achieved_info_rate_bps: sample.achieved_info_rate_bps,
-        above_min_elevation: sample.above_min_elevation,
-        tx_power_dbw: b.tx_power_dbw,
-        tx_line_loss_db: b.tx_line_loss_db,
-        tx_gain_dbi: b.tx_gain_dbi,
-        eirp_dbw: b.eirp_dbw,
-        fspl_db: b.fspl_db,
-        atmospheric_db: b.atmospheric_db,
-        polarization_db: b.polarization_db,
-        rx_gain_dbi: b.rx_gain_dbi,
-        rx_line_loss_db: b.rx_line_loss_db,
-        g_over_t_db_k: b.g_over_t_db_k,
-        cn0_dbhz: b.cn0_dbhz,
-        ebn0_db: b.ebn0_db,
-        required_ebn0_db: b.required_ebn0_db,
-        margin_db: b.margin_db,
-    }
-}
-
-/// Build the `comms-link-budget` output. Each evaluated sample becomes an
-/// ndjson row; the top-level json carries only counts and the margin summary
-/// (no duplicated row vector), mirroring `build_access_output`.
-///
-/// The margin summary covers only samples at or above the station's
-/// elevation mask (below-mask geometry — including through-the-planet
-/// lines of sight — is physically meaningless for the free-space chain);
-/// when the pass never rises above the mask both margin fields are null.
-fn build_link_budget_output(
-    direction: LinkDirection,
-    modem_enabled: bool,
-    series: &LinkBudgetSeries,
-) -> Result<OperationOutput, CliError> {
-    let rows: Vec<Value> = series
-        .samples
-        .iter()
-        .map(|s| serde_json::to_value(link_budget_row(s)).map_err(CliError::from))
-        .collect::<Result<_, _>>()?;
-    let visible_sample_count = series.visible_sample_count();
-    // Single home for the above-mask margin fold: the core
-    // `LinkBudgetSeries::margin_summary_db` (None = no visible sample).
-    let (min_margin_db, max_margin_db) = match series.margin_summary_db() {
-        Some((lo, hi)) => (json!(lo), json!(hi)),
-        None => (Value::Null, Value::Null),
-    };
-    let json = json!({
-        "ok": true,
-        "operation": "comms-link-budget",
-        "direction": direction.as_str(),
-        "modem_enabled": modem_enabled,
-        "sample_count": series.len(),
-        "visible_sample_count": visible_sample_count,
-        "closed_sample_count": series.closed_sample_count(),
-        "min_margin_db": min_margin_db,
-        "max_margin_db": max_margin_db,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
-}
-
-/// One RF-feasible contact window (`kind = "contact"`), tagged with the
-/// terminal's station id. Mirror of the access engine's [`AccessWindow`];
-/// one ndjson row per Brent-refined window.
-#[derive(Debug, Serialize)]
-pub struct ContactRowDto {
-    /// Row discriminator, always `"contact"`.
-    pub kind: String,
-    /// Station id of the terminal this contact belongs to.
-    pub station_id: String,
-    /// Window start epoch (TDB seconds past J2000).
-    pub start_epoch_et_s: f64,
-    /// Window end epoch (TDB seconds past J2000).
-    pub end_epoch_et_s: f64,
-    /// Window duration (seconds).
-    pub duration_s: f64,
-    /// Epoch of closest approach within the window (TDB seconds past J2000).
-    pub tca_epoch_et_s: f64,
-    /// Slant range at closest approach (km).
-    pub tca_range_km: f64,
-    /// Maximum observed elevation over the window (radians), when populated.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_elevation_rad: Option<f64>,
-}
-
-/// One evaluated contact instant (`kind = "sample"`), tagged with the
-/// terminal's station id. Mirror of [`ContactSamplePoint`]: topocentric
-/// geometry, the C4 Doppler/modem columns, the C9 pointing columns, and
-/// the link margin.
-///
-/// The two modem columns serialize as EXPLICIT nulls when the modem block
-/// is absent (no `skip_serializing_if`): rows stay self-describing with a
-/// fixed column set — a deliberate contrast with the `max_elevation_rad`
-/// contact-window field, which omits its key when absent. The two C9
-/// pointing columns (`off_boresight_rad`, `pointing_loss_db`) follow the
-/// same explicit-null precedent when the attitude block is absent.
-#[derive(Debug, Serialize)]
-pub struct ContactSampleRowDto {
-    /// Row discriminator, always `"sample"`.
-    pub kind: String,
-    /// Station id of the terminal this sample belongs to.
-    pub station_id: String,
-    /// Sample time, absolute TDB seconds past J2000.
-    pub t_et_s: f64,
-    /// Azimuth from North toward East, rad, in `[0, 2*pi)`.
-    pub azimuth_rad: f64,
-    /// Elevation above the station's local horizon, rad.
-    pub elevation_rad: f64,
-    /// Slant range, km.
-    pub range_km: f64,
-    /// Range rate, km/s (FROZEN sign: positive = opening).
-    pub range_rate_km_s: f64,
-    /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
-    /// `f_rx = f_tx * (1 - range_rate/c)`).
-    pub doppler_hz: f64,
-    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s (the exact analytic time
-    /// derivative of the shift).
-    pub doppler_rate_hz_s: f64,
-    /// MODCOD table id selected at this instant; null when the modem
-    /// block is absent.
-    pub selected_modcod: Option<String>,
-    /// Achieved information rate `rate * (1 - FER)`, bit/s; null when the
-    /// modem block is absent.
-    pub achieved_info_rate_bps: Option<f64>,
-    /// `margin_db = achieved - required` (FROZEN sign).
-    pub margin_db: f64,
-    /// Atmospheric loss, dB (elevation and frequency dependent; 0.0 under
-    /// `free_space_only`).
-    pub atmospheric_db: f64,
-    /// Spacecraft-antenna off-boresight angle, rad (C9); null when the
-    /// run carried no attitude block (ideal pointing — the pre-C9
-    /// behavior).
-    pub off_boresight_rad: Option<f64>,
-    /// Pointing loss applied at this instant, dB (C9); null when the run
-    /// carried no attitude block.
-    pub pointing_loss_db: Option<f64>,
-    /// Whether the sample sits at or above the station's minimum
-    /// elevation mask (below it the free-space margin is physically
-    /// meaningless — e.g. through-the-planet geometry — and the link can
-    /// never count as closed), mirroring the C1 link-budget rows.
-    pub above_min_elevation: bool,
-}
-
-fn contact_row(station_id: &str, w: &AccessWindow) -> ContactRowDto {
-    ContactRowDto {
-        kind: "contact".to_string(),
-        station_id: station_id.to_string(),
-        start_epoch_et_s: w.start_epoch_et,
-        end_epoch_et_s: w.end_epoch_et,
-        duration_s: w.duration_s,
-        tca_epoch_et_s: w.tca_epoch_et,
-        tca_range_km: w.tca_range_km,
-        max_elevation_rad: w.max_elevation_rad,
-    }
-}
-
-fn contact_sample_row(station_id: &str, s: &ContactSamplePoint) -> ContactSampleRowDto {
-    ContactSampleRowDto {
-        kind: "sample".to_string(),
-        station_id: station_id.to_string(),
-        t_et_s: s.t_et_s,
-        azimuth_rad: s.azimuth_rad,
-        elevation_rad: s.elevation_rad,
-        range_km: s.range_km,
-        range_rate_km_s: s.range_rate_km_s,
-        doppler_hz: s.doppler_hz,
-        doppler_rate_hz_s: s.doppler_rate_hz_s,
-        selected_modcod: s.selected_modcod.map(str::to_string),
-        achieved_info_rate_bps: s.achieved_info_rate_bps,
-        margin_db: s.margin_db,
-        atmospheric_db: s.atmospheric_db,
-        off_boresight_rad: s.off_boresight_rad,
-        pointing_loss_db: s.pointing_loss_db,
-        above_min_elevation: s.above_min_elevation,
-    }
-}
-
-/// One ideal-pointing contact window of an attitude-enabled run
-/// (`kind = "geometric_contact"`): the exact [`ContactRowDto`] field set
-/// with the `kind` discriminator swapped. Only emitted when the run
-/// carried an attitude block.
-fn geometric_contact_row(station_id: &str, w: &AccessWindow) -> ContactRowDto {
-    ContactRowDto {
-        kind: "geometric_contact".to_string(),
-        ..contact_row(station_id, w)
-    }
-}
-
-/// One interval of geometric contact lost to pointing
-/// (`kind = "lost_interval"`), from the achieved-vs-geometric report's
-/// set difference (strictly positive length only, time order). Only
-/// emitted when the run carried an attitude block.
-#[derive(Debug, Serialize)]
-pub struct LostIntervalRowDto {
-    /// Row discriminator, always `"lost_interval"`.
-    pub kind: String,
-    /// Station id of the terminal this lost interval belongs to.
-    pub station_id: String,
-    /// Interval start epoch (TDB seconds past J2000).
-    pub start_epoch_et_s: f64,
-    /// Interval end epoch (TDB seconds past J2000).
-    pub end_epoch_et_s: f64,
-    /// Interval duration (seconds).
-    pub duration_s: f64,
-}
-
-/// The C9 attitude-comparison block of one station: the ideal-pointing
-/// GEOMETRIC windows (the `attitude: None` baseline run) plus the
-/// [`achieved_vs_geometric`] report pairing the attitude-driven windows
-/// against them.
-struct StationAttitudeReport {
-    /// Ideal-pointing contact windows, in window order.
-    geometric_windows: Vec<AccessWindow>,
-    /// Report over `geometric_windows` vs the achieved windows.
-    report: AchievedContactReport,
-}
-
-/// Per-station input to [`build_comms_contacts_output`]: the station id,
-/// the contact result whose windows and samples the rows ALWAYS carry
-/// (the ACHIEVED attitude-driven result when the run carried an attitude
-/// block; the plain single-run result otherwise), and the optional C9
-/// attitude-comparison block (present iff attitude was enabled).
-struct StationContactData {
-    station_id: String,
-    result: ContactResult,
-    attitude: Option<StationAttitudeReport>,
-}
-
-/// Build the `comms-contacts` output from the per-terminal results (input
-/// order preserved). Row order: for each terminal, all contact rows
-/// (window order), then — attitude-enabled runs only — all
-/// `geometric_contact` rows (window order) and all `lost_interval` rows
-/// (time order), then all sample rows (time order); the `kind` field
-/// discriminates. Contact and sample rows ALWAYS carry the achieved
-/// (attitude-driven) result. The top-level json carries only counts, the
-/// `attitude_enabled` flag, and the per-station summary (no duplicated
-/// row vectors), mirroring `build_access_output`; the top-level
-/// `contact_count` / `sample_count` stay achieved-only. When attitude is
-/// enabled, each per-station summary gains `geometric_contact_count`,
-/// `geometric_total_duration_s`, `achieved_total_duration_s`,
-/// `efficiency`, and the `degraded_count` / `lost_count` pair-status
-/// counts from the report.
-fn build_comms_contacts_output(
-    direction: LinkDirection,
-    modem_enabled: bool,
-    tracking_limits_enabled: bool,
-    attitude_enabled: bool,
-    station_results: &[StationContactData],
-) -> Result<OperationOutput, CliError> {
-    let mut rows: Vec<Value> = Vec::new();
-    let mut stations: Vec<Value> = Vec::with_capacity(station_results.len());
-    let mut contact_count = 0usize;
-    let mut sample_count = 0usize;
-    for station in station_results {
-        let station_id = &station.station_id;
-        let result = &station.result;
-        for window in &result.windows {
-            rows.push(
-                serde_json::to_value(contact_row(station_id, window)).map_err(CliError::from)?,
-            );
-        }
-        if let Some(attitude) = &station.attitude {
-            for window in &attitude.geometric_windows {
-                rows.push(
-                    serde_json::to_value(geometric_contact_row(station_id, window))
-                        .map_err(CliError::from)?,
-                );
-            }
-            for &(start_et_s, end_et_s) in &attitude.report.lost_intervals {
-                rows.push(
-                    serde_json::to_value(LostIntervalRowDto {
-                        kind: "lost_interval".to_string(),
-                        station_id: station_id.clone(),
-                        start_epoch_et_s: start_et_s,
-                        end_epoch_et_s: end_et_s,
-                        duration_s: end_et_s - start_et_s,
-                    })
-                    .map_err(CliError::from)?,
-                );
-            }
-        }
-        for sample in &result.series {
-            rows.push(
-                serde_json::to_value(contact_sample_row(station_id, sample))
-                    .map_err(CliError::from)?,
-            );
-        }
-        contact_count += result.windows.len();
-        sample_count += result.series.len();
-        let total_contact_duration_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
-        let mut summary = json!({
-            "station_id": station_id,
-            "contact_count": result.windows.len(),
-            "total_contact_duration_s": total_contact_duration_s,
-        });
-        if let Some(attitude) = &station.attitude {
-            let report = &attitude.report;
-            let degraded_count = report
-                .pairs
-                .iter()
-                .filter(|p| p.status == PairStatus::Degraded)
-                .count();
-            let lost_count = report
-                .pairs
-                .iter()
-                .filter(|p| p.status == PairStatus::Lost)
-                .count();
-            let entries = summary
-                .as_object_mut()
-                .expect("the station summary literal is an object");
-            entries.insert(
-                "geometric_contact_count".to_string(),
-                json!(attitude.geometric_windows.len()),
-            );
-            entries.insert(
-                "geometric_total_duration_s".to_string(),
-                json!(report.geometric_total_s),
-            );
-            entries.insert(
-                "achieved_total_duration_s".to_string(),
-                json!(report.achieved_total_s),
-            );
-            entries.insert("efficiency".to_string(), json!(report.efficiency));
-            entries.insert("degraded_count".to_string(), json!(degraded_count));
-            entries.insert("lost_count".to_string(), json!(lost_count));
-        }
-        stations.push(summary);
-    }
-    let json = json!({
-        "ok": true,
-        "operation": "comms-contacts",
-        "direction": direction.as_str(),
-        "modem_enabled": modem_enabled,
-        "tracking_limits_enabled": tracking_limits_enabled,
-        "attitude_enabled": attitude_enabled,
-        "station_count": station_results.len(),
-        "contact_count": contact_count,
-        "sample_count": sample_count,
-        "stations": stations,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
-}
-
-/// One per-leg contact window of a relay run (`kind = "leg_contact"`),
-/// tagged with the leg index and the compact end descriptors
-/// (`ground:<station-id>`, `relay`, `user`). Ground-leg windows carry the
-/// C2 max-elevation enrichment; crosslink windows never populate it, and
-/// the absent value omits the key (mirroring `ContactRowDto`).
-#[derive(Debug, Serialize)]
-pub struct RelayLegContactRowDto {
-    /// Row discriminator, always `"leg_contact"`.
-    pub kind: String,
-    /// Index of the leg in signal order.
-    pub leg_index: usize,
-    /// Compact transmit-end descriptor.
-    pub tx: String,
-    /// Compact receive-end descriptor.
-    pub rx: String,
-    /// Window start epoch (TDB seconds past J2000).
-    pub start_epoch_et_s: f64,
-    /// Window end epoch (TDB seconds past J2000).
-    pub end_epoch_et_s: f64,
-    /// Window duration (seconds).
-    pub duration_s: f64,
-    /// Epoch of closest approach within the window (TDB seconds past
-    /// J2000).
-    pub tca_epoch_et_s: f64,
-    /// Slant range at closest approach (km).
-    pub tca_range_km: f64,
-    /// Maximum observed elevation over the window (radians), when
-    /// populated (ground legs only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_elevation_rad: Option<f64>,
-}
-
-/// One evaluated per-leg sample of a relay run (`kind = "leg_sample"`).
-///
-/// Fixed self-describing column set (the C4 explicit-null precedent):
-/// the ground-leg columns (`azimuth_rad`, `elevation_rad`,
-/// `above_min_elevation`, `atmospheric_db`) serialize as EXPLICIT nulls
-/// on crosslink legs, and the crosslink column (`occluded`) as an
-/// EXPLICIT null on ground legs — every `leg_sample` row carries the
-/// same keys regardless of leg kind. Modem columns are deliberately
-/// absent: relay legs carry no modem (frozen v1).
-#[derive(Debug, Serialize)]
-pub struct RelayLegSampleRowDto {
-    /// Row discriminator, always `"leg_sample"`.
-    pub kind: String,
-    /// Index of the leg in signal order.
-    pub leg_index: usize,
-    /// Sample time, absolute TDB seconds past J2000.
-    pub t_et_s: f64,
-    /// Azimuth from North toward East, rad, in `[0, 2*pi)`; null on
-    /// crosslink legs.
-    pub azimuth_rad: Option<f64>,
-    /// Elevation above the station's local horizon, rad; null on
-    /// crosslink legs.
-    pub elevation_rad: Option<f64>,
-    /// Whether the sample sits at or above the station's minimum
-    /// elevation mask; null on crosslink legs.
-    pub above_min_elevation: Option<bool>,
-    /// Atmospheric loss, dB; null on crosslink legs (frozen
-    /// `FreeSpaceOnly`).
-    pub atmospheric_db: Option<f64>,
-    /// Whether an occluder blocks the line of sight; null on ground legs.
-    pub occluded: Option<bool>,
-    /// Slant range, km.
-    pub range_km: f64,
-    /// Range rate, km/s (FROZEN sign: positive = opening).
-    pub range_rate_km_s: f64,
-    /// First-order Doppler shift `f_rx - f_tx`, Hz.
-    pub doppler_hz: f64,
-    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s.
-    pub doppler_rate_hz_s: f64,
-    /// Per-leg `margin_db = achieved - required` (FROZEN sign).
-    pub margin_db: f64,
-}
-
-/// One end-to-end relay window (`kind = "path_contact"`): the per-leg
-/// window intersection gated on the composed end-to-end margin (the
-/// frozen closure rule applied end to end — every instant inside the
-/// window closes). NO tca fields — the tca of an intersected interval
-/// is meaningless (the interval inherits stale a-side values in core,
-/// which are deliberately not surfaced).
-#[derive(Debug, Serialize)]
-pub struct RelayPathContactRowDto {
-    /// Row discriminator, always `"path_contact"`.
-    pub kind: String,
-    /// Window start epoch (TDB seconds past J2000).
-    pub start_epoch_et_s: f64,
-    /// Window end epoch (TDB seconds past J2000).
-    pub end_epoch_et_s: f64,
-    /// Window duration (seconds).
-    pub duration_s: f64,
-}
-
-/// One end-to-end relay sample (`kind = "path_sample"`): the
-/// transparent-transponder composed chain values. The `margin_db` /
-/// `closed` columns and the `path_contact` windows gate on the SAME
-/// composed margin (frozen closure rule), so samples inside a window
-/// are closed.
-#[derive(Debug, Serialize)]
-pub struct RelayPathSampleRowDto {
-    /// Row discriminator, always `"path_sample"`.
-    pub kind: String,
-    /// Sample time, absolute TDB seconds past J2000.
-    pub t_et_s: f64,
-    /// End-to-end C/N0, dB-Hz (single-home `combined_cn0_dbhz`
-    /// composition).
-    pub cn0_dbhz: f64,
-    /// End-to-end Eb/N0, dB.
-    pub ebn0_db: f64,
-    /// End-to-end `margin_db = achieved - required` (FROZEN sign).
-    pub margin_db: f64,
-    /// Whether the end-to-end link closes
-    /// (`margin_db >= closure_threshold_db`).
-    pub closed: bool,
-    /// Whether EVERY leg is geometrically feasible at this instant
-    /// (above-mask ground legs AND unoccluded crosslink legs); composed
-    /// chain values on infeasible rows are physically meaningless.
-    pub all_legs_feasible: bool,
-}
-
-fn relay_leg_contact_row(
-    leg_index: usize,
-    tx: &str,
-    rx: &str,
-    w: &AccessWindow,
-) -> RelayLegContactRowDto {
-    RelayLegContactRowDto {
-        kind: "leg_contact".to_string(),
-        leg_index,
-        tx: tx.to_string(),
-        rx: rx.to_string(),
-        start_epoch_et_s: w.start_epoch_et,
-        end_epoch_et_s: w.end_epoch_et,
-        duration_s: w.duration_s,
-        tca_epoch_et_s: w.tca_epoch_et,
-        tca_range_km: w.tca_range_km,
-        max_elevation_rad: w.max_elevation_rad,
-    }
-}
-
-fn relay_ground_leg_sample_row(leg_index: usize, s: &ContactSamplePoint) -> RelayLegSampleRowDto {
-    RelayLegSampleRowDto {
-        kind: "leg_sample".to_string(),
-        leg_index,
-        t_et_s: s.t_et_s,
-        azimuth_rad: Some(s.azimuth_rad),
-        elevation_rad: Some(s.elevation_rad),
-        above_min_elevation: Some(s.above_min_elevation),
-        atmospheric_db: Some(s.atmospheric_db),
-        occluded: None,
-        range_km: s.range_km,
-        range_rate_km_s: s.range_rate_km_s,
-        doppler_hz: s.doppler_hz,
-        doppler_rate_hz_s: s.doppler_rate_hz_s,
-        margin_db: s.margin_db,
-    }
-}
-
-fn relay_crosslink_leg_sample_row(
-    leg_index: usize,
-    s: &CrosslinkSamplePoint,
-) -> RelayLegSampleRowDto {
-    RelayLegSampleRowDto {
-        kind: "leg_sample".to_string(),
-        leg_index,
-        t_et_s: s.t_et_s,
-        azimuth_rad: None,
-        elevation_rad: None,
-        above_min_elevation: None,
-        atmospheric_db: None,
-        occluded: Some(s.occluded),
-        range_km: s.range_km,
-        range_rate_km_s: s.range_rate_km_s,
-        doppler_hz: s.doppler_hz,
-        doppler_rate_hz_s: s.doppler_rate_hz_s,
-        margin_db: s.margin_db,
-    }
-}
-
-fn relay_path_contact_row(w: &AccessWindow) -> RelayPathContactRowDto {
-    RelayPathContactRowDto {
-        kind: "path_contact".to_string(),
-        start_epoch_et_s: w.start_epoch_et,
-        end_epoch_et_s: w.end_epoch_et,
-        duration_s: w.duration_s,
-    }
-}
-
-fn relay_path_sample_row(s: &RelayEndToEndSample) -> RelayPathSampleRowDto {
-    RelayPathSampleRowDto {
-        kind: "path_sample".to_string(),
-        t_et_s: s.t_et_s,
-        cn0_dbhz: s.cn0_dbhz,
-        ebn0_db: s.ebn0_db,
-        margin_db: s.margin_db,
-        closed: s.closed,
-        all_legs_feasible: s.all_legs_feasible,
-    }
-}
-
-/// Leg direction label from the DTO ends (ground-to-ground is rejected
-/// before lowering, so the remaining combinations are total).
-fn relay_leg_direction(leg: &RelayLegDto) -> &'static str {
-    let tx_ground = matches!(leg.tx, RelayEndDto::Ground { .. });
-    let rx_ground = matches!(leg.rx, RelayEndDto::Ground { .. });
-    match (tx_ground, rx_ground) {
-        (true, false) => LinkDirection::Uplink.as_str(),
-        (false, true) => LinkDirection::Downlink.as_str(),
-        (false, false) => LinkDirection::Crosslink.as_str(),
-        // Unreachable: ground-to-ground legs are rejected before any
-        // output is shaped; never panic in transport code.
-        (true, true) => "invalid",
-    }
-}
-
-/// Build the relay-mode `comms-contacts` output. Row order: for each leg
-/// in path order, all `leg_contact` rows (window order) then all
-/// `leg_sample` rows (time order); then all `path_contact` rows; then
-/// all `path_sample` rows. The top-level json carries only counts plus
-/// the per-leg summary (no duplicated row vectors); `sample_count` is
-/// the shared deterministic per-series grid length (every leg and the
-/// end-to-end series share it).
-fn build_relay_contacts_output(
-    leg_dtos: &[RelayLegDto],
-    result: &RelayContactResult,
-) -> Result<OperationOutput, CliError> {
-    let mut rows: Vec<Value> = Vec::new();
-    let mut legs_summary: Vec<Value> = Vec::with_capacity(result.legs.len());
-    for (leg_index, (leg_dto, leg)) in leg_dtos.iter().zip(&result.legs).enumerate() {
-        let tx = relay_end_descriptor(&leg_dto.tx);
-        let rx = relay_end_descriptor(&leg_dto.rx);
-        let (kind, windows) = match leg {
-            RelayLegContact::Ground(ground) => {
-                for window in &ground.windows {
-                    rows.push(
-                        serde_json::to_value(relay_leg_contact_row(leg_index, &tx, &rx, window))
-                            .map_err(CliError::from)?,
-                    );
-                }
-                for sample in &ground.series {
-                    rows.push(
-                        serde_json::to_value(relay_ground_leg_sample_row(leg_index, sample))
-                            .map_err(CliError::from)?,
-                    );
-                }
-                ("ground", &ground.windows)
-            }
-            RelayLegContact::Crosslink(crosslink) => {
-                for window in &crosslink.windows {
-                    rows.push(
-                        serde_json::to_value(relay_leg_contact_row(leg_index, &tx, &rx, window))
-                            .map_err(CliError::from)?,
-                    );
-                }
-                for sample in &crosslink.series {
-                    rows.push(
-                        serde_json::to_value(relay_crosslink_leg_sample_row(leg_index, sample))
-                            .map_err(CliError::from)?,
-                    );
-                }
-                ("crosslink", &crosslink.windows)
-            }
-        };
-        let total_contact_duration_s: f64 = windows.iter().map(|w| w.duration_s).sum();
-        legs_summary.push(json!({
-            "leg_index": leg_index,
-            "kind": kind,
-            "direction": relay_leg_direction(leg_dto),
-            "contact_count": windows.len(),
-            "total_contact_duration_s": total_contact_duration_s,
-        }));
-    }
-    for window in &result.end_to_end_windows {
-        rows.push(serde_json::to_value(relay_path_contact_row(window)).map_err(CliError::from)?);
-    }
-    for sample in &result.series {
-        rows.push(serde_json::to_value(relay_path_sample_row(sample)).map_err(CliError::from)?);
-    }
-    let path_total_contact_duration_s: f64 =
-        result.end_to_end_windows.iter().map(|w| w.duration_s).sum();
-    let json = json!({
-        "ok": true,
-        "operation": "comms-contacts",
-        "mode": "relay",
-        "leg_count": result.legs.len(),
-        "legs": legs_summary,
-        "path_contact_count": result.end_to_end_windows.len(),
-        "path_total_contact_duration_s": path_total_contact_duration_s,
-        "sample_count": result.series.len(),
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
-}
-
-// ── Run ──────────────────────────────────────────────────────────────────────
-
-/// Deserialize, lower, run, and shape the `comms-link-budget` operation.
-///
-/// C4: the optional `modem` block lowers through the core
-/// `ModemConfig::validate` and the Doppler-rate spacecraft acceleration
-/// uses the two-body `mu` resolved with the FROZEN precedence — (1) the
-/// explicit `central_mu_km3_s2` DTO value (must be finite and at least
-/// 0.0, error at `/spec/central_mu_km3_s2`); else (2) the scenario
-/// central body looked up in the core `global_body_registry()`, taking
-/// its `mu_km3_s2`; else (3) `0.0` (force-free fallback — the
-/// `doppler_rate_hz_s` column then carries only the station-rotation
-/// term).
-pub fn run_comms_link_budget(
-    spec: Value,
-    ctx: Context<'_>,
-    backend: Backend,
-) -> Result<OperationOutput, CliError> {
-    require_full_backend("comms-link-budget", backend)?;
-    let dto: CommsLinkBudgetDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-
-    let terminal = ground_terminal_into_core(dto.ground_terminal, "/spec/ground_terminal")?;
-    let spacecraft_comms =
-        comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
-    let LinkSelectionDto {
-        direction,
-        transmitter,
-        receiver,
-        bit_rate_bps,
-        required_ebn0_db,
-    } = dto.link;
-    let direction = direction_into_core(&direction);
-    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
-    let modem = dto
-        .modem
-        .map(|modem| modem_into_core(modem, "/spec/modem"))
-        .transpose()?;
-    let modem_enabled = modem.is_some();
-
-    // The link budget needs the trajectory and — for the C4 central-mu
-    // resolution — the scenario's central body name.
-    let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
-    let central: Option<String> = scenario
-        .central_body()
-        .map(|body| body.as_str().to_string());
-    drop(scenario);
-    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
-    let time_span = match dto.time_span_et_s {
-        Some([start, end]) => (start, end),
-        None => absolute_trajectory_span(&trajectory)?,
-    };
-
-    let request = LinkBudgetRequest {
-        trajectory,
-        terminal,
-        spacecraft_comms,
-        direction,
-        transmitter,
-        receiver,
-        bit_rate_bps,
-        required_ebn0_db,
-        time_span,
-        sample_step_s: dto.sample_step_s,
-        rf_propagation,
-        central_mu_km3_s2,
-        modem,
-    };
-
-    let series = LinkAnalysisService::compute(request, ctx).map_err(CliError::from)?;
-    build_link_budget_output(direction, modem_enabled, &series)
-}
-
-/// Deserialize, lower, run, and shape the `comms-contacts` operation: one
-/// contact search per ground terminal (input order preserved), sharing the
-/// propagated trajectory, link selection, closure threshold, and the
-/// lowered extra constraints.
-///
-/// C4: the optional `modem` block lowers through the core
-/// `ModemConfig::validate`, and the Doppler-rate spacecraft acceleration
-/// uses the two-body `mu` resolved with the FROZEN precedence — (1) the
-/// explicit `central_mu_km3_s2` DTO value (must be finite and at least
-/// 0.0, error at `/spec/central_mu_km3_s2`); else (2) the scenario
-/// central body looked up in the core `global_body_registry()`, taking
-/// its `mu_km3_s2`; else (3) `0.0` (force-free fallback — the
-/// `doppler_rate_hz_s` column then carries only the station-rotation
-/// term). When `tracking_limits` is present, ONE
-/// [`DopplerTrackableConstraint`] per terminal — at that terminal's
-/// resolved transmitting carrier (downlink: the spacecraft transmitter,
-/// the same for every terminal; uplink: that terminal's own transmitter),
-/// with the resolved `mu` and the terminal station's parent body — is
-/// appended AFTER the shared lowered extra constraints for that
-/// terminal's compute call.
-///
-/// C9: relay mode rejects the `attitude` block up front (frozen v1). In
-/// station mode the block lowers ONCE onto a shared
-/// [`TelemetryAttitudeSource`]; when present, EACH terminal runs
-/// [`ContactService::compute`] TWICE — once with `attitude: None` (the
-/// GEOMETRIC ideal-pointing baseline) and once with a clone of the
-/// shared source (the ACHIEVED result the rows carry) — and the window
-/// lists pair through [`achieved_vs_geometric`] with the access config
-/// `brent_tol_s` as the edge tolerance.
-pub fn run_comms_contacts(
-    spec: Value,
-    ctx: Context<'_>,
-    backend: Backend,
-) -> Result<OperationOutput, CliError> {
-    require_full_backend("comms-contacts", backend)?;
-    let dto: CommsContactsDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    // C5 mode selection FIRST: exactly one of `link` (station mode) /
-    // `relay` (relay mode) must be present. C9: relay mode rejects the
-    // attitude block (frozen v1) BEFORE dispatching to the relay path.
-    validate_mode_exclusivity(&dto)?;
-    validate_relay_attitude_rejection(&dto)?;
-    if dto.relay.is_some() {
-        return run_comms_contacts_relay(dto, ctx);
-    }
-    // Station mode from here on: `link` is present (mode exclusivity);
-    // the guard is defensive, never a panic.
-    let Some(link) = dto.link.clone() else {
-        return Err(CliError::validation("provide exactly one of link or relay").at("/spec"));
-    };
-    if dto.ground_terminals.is_empty() {
-        return Err(
-            CliError::validation("comms-contacts requires at least one ground terminal")
-                .at("/spec/ground_terminals"),
-        );
-    }
-
-    let spacecraft_comms =
-        comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
-    let terminals: Vec<GroundTerminalSpec> = dto
-        .ground_terminals
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
-        .collect::<Result<_, _>>()?;
-    validate_unique_station_ids(&terminals)?;
-    check_terminal_grazing(&terminals, &dto.extra_constraints)?;
-
-    let direction = direction_into_core(&link.direction);
-    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
-    validate_link_numbers(&link)?;
-    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
-    validate_closure_threshold(dto.closure_threshold_db)?;
-    validate_contact_link_ends(&link, direction, &terminals, &spacecraft_comms)?;
-    let modem = dto
-        .modem
-        .map(|modem| modem_into_core(modem, "/spec/modem"))
-        .transpose()?;
-    let modem_enabled = modem.is_some();
-    // `TrackingLimits` is `Copy`: the one lowered block is reused by every
-    // per-terminal constraint below.
-    let tracking_limits = dto
-        .tracking_limits
-        .map(tracking_limits_into_core)
-        .transpose()?;
-    let tracking_limits_enabled = tracking_limits.is_some();
-    // C9: lower the attitude block ONCE onto a shared source; each
-    // terminal's achieved run clones the `Arc`.
-    let attitude: Option<Arc<dyn AttitudeSource>> = dto
-        .attitude
-        .map(|a| attitude_into_core(a, "/spec/attitude"))
-        .transpose()?;
-    let attitude_enabled = attitude.is_some();
-    // One lowered access config shared by every per-terminal request; its
-    // `brent_tol_s` doubles as the achieved-vs-geometric edge tolerance
-    // (window edges are Brent-refined to exactly that tolerance).
-    let access_config = access_config_into_core(dto.config.clone());
-    let edge_tol_s = access_config.brent_tol_s;
-
-    let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
-    // Extract the central-body name before dropping the scenario: the
-    // extra-constraint lowering needs it for default source frames, and
-    // the C4 central-mu resolution needs it for the registry fallback.
-    let central: Option<String> = scenario
-        .central_body()
-        .map(|body| body.as_str().to_string());
-    drop(scenario);
-    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
-    let time_span = match dto.time_span_et_s {
-        Some([start, end]) => (start, end),
-        None => absolute_trajectory_span(&trajectory)?,
-    };
-
-    // Lower the extra constraints once, shared by every terminal. The owned
-    // boxes must outlive the per-terminal compute loop: `ContactService`
-    // borrows a slice of references, so the owned vector and the reference
-    // vector are kept as two separate live bindings.
-    let owned_constraints: Vec<Box<dyn AccessConstraint>> = dto
-        .extra_constraints
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| {
-            constraint_into_core(
-                c,
-                central.as_deref(),
-                &format!("/spec/extra_constraints/{i}"),
-            )
-        })
-        .collect::<Result<_, _>>()?;
-    let constraint_refs: Vec<&dyn AccessConstraint> =
-        owned_constraints.iter().map(|c| c.as_ref()).collect();
-
-    let mut station_results: Vec<StationContactData> = Vec::with_capacity(terminals.len());
-    for terminal in terminals {
-        let station_id = terminal.station().id.clone();
-        // C4 tracking-limits gate: ONE per-terminal constraint at that
-        // terminal's resolved transmitting carrier (downlink: the
-        // spacecraft transmitter, same for all terminals; uplink: that
-        // terminal's own transmitter — already resolved by
-        // `validate_contact_link_ends`), with the resolved central mu and
-        // the terminal station's parent body. The owned constraint must
-        // stay alive across the compute call (the owned-then-refs
-        // lifetime dance, per terminal).
-        let doppler_constraint: Option<DopplerTrackableConstraint> = match tracking_limits {
-            Some(limits) => {
-                let carrier = match direction {
-                    LinkDirection::Downlink => spacecraft_comms.transmitter(&link.transmitter),
-                    LinkDirection::Uplink => terminal.transmitter(&link.transmitter),
-                    // Defensive: unreachable from JSON (LinkDirectionDto
-                    // has only uplink/downlink).
-                    LinkDirection::Crosslink => {
-                        return Err(CliError::validation(
-                            "comms-contacts link.direction must be 'uplink' or 'downlink'",
-                        )
-                        .at("/spec/link/direction"));
-                    }
-                };
-                let frequency_hz = carrier.map(|tx| tx.frequency_hz()).ok_or_else(|| {
-                    CliError::validation(format!(
-                        "link transmitter '{}' does not resolve on the transmitting end for \
-                             station '{station_id}' (unreachable: checked by link-end validation)",
-                        link.transmitter
-                    ))
-                    .at("/spec/link/transmitter")
-                })?;
-                Some(
-                    DopplerTrackableConstraint::new(frequency_hz, limits)
-                        .map_err(|e| CliError::from(e).at("/spec/tracking_limits"))?
-                        .with_central_mu(central_mu_km3_s2)
-                        .map_err(|e| CliError::from(e).at("/spec/central_mu_km3_s2"))?
-                        .with_station_body(terminal.station().body_name.clone()),
-                )
-            }
-            None => None,
-        };
-        let mut per_terminal_refs: Vec<&dyn AccessConstraint> = constraint_refs.clone();
-        if let Some(constraint) = &doppler_constraint {
-            per_terminal_refs.push(constraint);
-        }
-        let request = ContactRequest {
-            link: LinkBudgetRequest {
-                trajectory: trajectory.clone(),
-                terminal,
-                spacecraft_comms: spacecraft_comms.clone(),
-                direction,
-                transmitter: link.transmitter.clone(),
-                receiver: link.receiver.clone(),
-                bit_rate_bps: link.bit_rate_bps,
-                required_ebn0_db: link.required_ebn0_db,
-                time_span,
-                sample_step_s: dto.sample_step_s,
-                // `RfPropagationConfig` is `Copy`: the one lowered config is
-                // shared by every per-terminal request.
-                rf_propagation,
-                central_mu_km3_s2,
-                modem: modem.clone(),
-            },
-            closure_threshold_db: dto.closure_threshold_db,
-            access_config: access_config.clone(),
-            // The GEOMETRIC ideal-pointing baseline; the C9 achieved run
-            // below overrides this with a clone of the shared source.
-            attitude: None,
-        };
-        match &attitude {
-            // No attitude block: the single ideal-pointing run (the exact
-            // C1-C8 behavior, regression-locked).
-            None => {
-                let result = ContactService::compute(request, &per_terminal_refs, ctx)
-                    .map_err(CliError::from)?;
-                station_results.push(StationContactData {
-                    station_id,
-                    result,
-                    attitude: None,
-                });
-            }
-            // C9: TWO runs per terminal — the ideal-pointing GEOMETRIC
-            // baseline, then the attitude-driven ACHIEVED result the rows
-            // carry — paired through the achieved-vs-geometric report.
-            Some(source) => {
-                let geometric = ContactService::compute(request.clone(), &per_terminal_refs, ctx)
-                    .map_err(CliError::from)?;
-                let mut achieved_request = request;
-                achieved_request.attitude = Some(Arc::clone(source));
-                let achieved = ContactService::compute(achieved_request, &per_terminal_refs, ctx)
-                    .map_err(CliError::from)?;
-                let report =
-                    achieved_vs_geometric(&geometric.windows, &achieved.windows, edge_tol_s);
-                station_results.push(StationContactData {
-                    station_id,
-                    result: achieved,
-                    attitude: Some(StationAttitudeReport {
-                        geometric_windows: geometric.windows,
-                        report,
-                    }),
-                });
-            }
-        }
-    }
-    build_comms_contacts_output(
-        direction,
-        modem_enabled,
-        tracking_limits_enabled,
-        attitude_enabled,
-        &station_results,
-    )
-}
-
-// ── Dispatch entry point// ── Dispatch entry point ──────────────────────────────────────────────────────
+mod contacts;
+mod examples;
+mod link_budget;
+mod lowering;
+mod output;
+mod schedule;
+mod validation;
+
+pub use contacts::run_comms_contacts;
+use contacts::run_comms_contacts_with_projection;
+pub use examples::example;
+pub use link_budget::run_comms_link_budget;
+use link_budget::run_comms_link_budget_with_projection;
+pub use output::{
+    ContactRowDto, ContactSampleRowDto, LinkBudgetRowDto, LostIntervalRowDto,
+    RelayLegContactRowDto, RelayLegSampleRowDto, RelayPathContactRowDto, RelayPathSampleRowDto,
+};
+use schedule::run_comms_schedule_with_projection;
+pub use schedule::{RejectedOpportunityRowDto, ScheduledContactRowDto};
+pub use validation::validate;
+
+// ── Dispatch entry point ──────────────────────────────────────────────────────
 
 /// Route a comms operation by name.
 pub fn run(
@@ -2330,1065 +109,33 @@ pub fn run(
     ctx: Context<'_>,
     backend: Backend,
 ) -> Result<OperationOutput, CliError> {
-    match operation {
-        "comms-link-budget" => run_comms_link_budget(spec, ctx, backend),
-        "comms-contacts" => run_comms_contacts(spec, ctx, backend),
-        "comms-schedule" => run_comms_schedule(spec, ctx, backend),
-        other => Err(CliError::unsupported(format!(
-            "operation '{other}' is not a comms operation"
-        ))),
-    }
-}
-
-// ── comms-schedule (C8) ──────────────────────────────────────────────────────
-
-/// Check the C8 spacecraft list: at least one entry, unique non-empty
-/// ids (scheduled-contact rows and the per-spacecraft volumes are
-/// attributed by spacecraft id), and finite priorities; per-entry error
-/// paths.
-fn validate_schedule_spacecraft_entries(
-    spacecraft: &[ScheduleSpacecraftDto],
-) -> Result<(), CliError> {
-    if spacecraft.is_empty() {
-        return Err(
-            CliError::validation("comms-schedule requires at least one spacecraft")
-                .at("/spec/spacecraft"),
-        );
-    }
-    let mut seen = std::collections::HashSet::new();
-    for (i, sc) in spacecraft.iter().enumerate() {
-        if sc.id.trim().is_empty() {
-            return Err(CliError::validation(
-                "spacecraft id must be non-empty (scheduled-contact rows are attributed by \
-                 spacecraft id)",
-            )
-            .at(&format!("/spec/spacecraft/{i}/id")));
-        }
-        if !seen.insert(sc.id.clone()) {
-            return Err(CliError::validation(format!(
-                "duplicate spacecraft id '{}': scheduled-contact rows and the per-spacecraft \
-                 volume summary are attributed by spacecraft id, so every spacecraft needs a \
-                 unique one",
-                sc.id
-            ))
-            .at(&format!("/spec/spacecraft/{i}/id")));
-        }
-        if !sc.priority.is_finite() {
-            return Err(CliError::validation(format!(
-                "spacecraft priority must be finite, got {}",
-                sc.priority
-            ))
-            .at(&format!("/spec/spacecraft/{i}/priority")));
-        }
-    }
-    Ok(())
-}
-
-/// Check an optional minimum-contact floor (the ONE rule body shared
-/// by the C8 `trim_min_contact_s` and the N4 contention
-/// `min_contact_s`): when present it must be finite and strictly
-/// positive; the message names `{label}` and anchors at `path`.
-fn validate_contact_floor(label: &str, floor: Option<f64>, path: &str) -> Result<(), CliError> {
-    if let Some(floor) = floor
-        && (!floor.is_finite() || floor <= 0.0)
-    {
-        return Err(CliError::validation(format!(
-            "{label} must be finite and strictly positive, got {floor}"
-        ))
-        .at(path));
-    }
-    Ok(())
-}
-
-/// Check the optional C8 trimming floor: when present it must be finite
-/// and strictly positive (`None` disables trimming — blocked
-/// opportunities are rejected whole).
-fn validate_trim_floor(trim_min_contact_s: Option<f64>) -> Result<(), CliError> {
-    validate_contact_floor(
-        "trim_min_contact_s",
-        trim_min_contact_s,
-        "/spec/trim_min_contact_s",
+    run_with_projection(
+        operation,
+        spec,
+        ctx,
+        backend,
+        OutputProjection::CanonicalJson,
     )
 }
 
-/// Enforce the shared link selection on EVERY spacecraft-terminal pair
-/// (C8): per spacecraft, [`validate_contact_link_ends`] checks the
-/// spacecraft-side element against that spacecraft's RF chain and the
-/// ground-side element against every terminal. A spacecraft-end failure
-/// (anchored under `/spec/link` by the shared helper) is re-anchored at
-/// the offending spacecraft's comms block, naming the spacecraft id;
-/// per-terminal failures keep their `/spec/ground_terminals/i` paths.
-fn validate_schedule_link_ends(
-    link: &LinkSelectionDto,
-    direction: LinkDirection,
-    terminals: &[GroundTerminalSpec],
-    spacecraft: &[LoweredScheduleSpacecraft],
-) -> Result<(), CliError> {
-    for (i, sc) in spacecraft.iter().enumerate() {
-        validate_contact_link_ends(link, direction, terminals, &sc.comms).map_err(|e| {
-            if e.path
-                .as_deref()
-                .is_some_and(|p| p.starts_with("/spec/link"))
-            {
-                let message = format!("spacecraft '{}': {}", sc.id, e.message);
-                CliError::new(e.kind, message).at(&format!("/spec/spacecraft/{i}/comms"))
-            } else {
-                e
-            }
-        })?;
-    }
-    Ok(())
-}
-
-/// One structurally lowered constellation spacecraft: its id, scheduling
-/// priority, still-raw propagation DTO (propagated only on the run
-/// path), and lowered RF chain.
-struct LoweredScheduleSpacecraft {
-    id: String,
-    priority: f64,
-    propagation: AnalysisPropagationDto,
-    comms: CommsSubsystem,
-}
-
-/// The structurally lowered `comms-schedule` inputs: everything the
-/// Context-free chain shared by `validate` and `run` produces (no
-/// propagation, no contact batch, no scheduling).
-struct LoweredCommsSchedule {
-    spacecraft: Vec<LoweredScheduleSpacecraft>,
-    terminals: Vec<GroundTerminalSpec>,
-    link: LinkSelectionDto,
-    direction: LinkDirection,
-    rf_propagation: RfPropagationConfig,
-    modem: Option<ModemConfig>,
-    central_mu_km3_s2: Option<f64>,
-    closure_threshold_db: f64,
-    time_span_et_s: Option<[f64; 2]>,
-    sample_step_s: f64,
-    config: Option<AccessConfigDto>,
-    trim_min_contact_s: Option<f64>,
-}
-
-/// The shared Context-free structural chain of `comms-schedule` (both
-/// the `validate` surface and the front of `run`): spacecraft-list
-/// checks, the structural contact-batch cap (spacecraft count times
-/// terminal count is exactly the batch item count, so the core
-/// `MAX_CONTACT_BATCH_SIZE` is mirrored here — `validate` and `run`
-/// both reject an oversized product BEFORE any propagation), terminal
-/// lowering (including the C8 capacity fields) with unique station ids,
-/// the shared numeric checks, the trimming floor, per-spacecraft
-/// RF-chain lowering, per-pair link-end resolution, and the modem/RF
-/// lowering with the carrier cross-check exactly as `validate` does for
-/// `comms-contacts`.
-fn lower_comms_schedule(dto: CommsScheduleDto) -> Result<LoweredCommsSchedule, CliError> {
-    validate_schedule_spacecraft_entries(&dto.spacecraft)?;
-    if dto.ground_terminals.is_empty() {
-        return Err(
-            CliError::validation("comms-schedule requires at least one ground terminal")
-                .at("/spec/ground_terminals"),
-        );
-    }
-    // Structural mirror of the core contact-batch cap: the batch item
-    // count is exactly spacecraft x terminals, computable here without
-    // any Context, so an oversized request fails loudly at validate
-    // time (and on the run path BEFORE the expensive constellation
-    // propagation) with an anchored path.
-    let batch_item_count = dto
-        .spacecraft
-        .len()
-        .saturating_mul(dto.ground_terminals.len());
-    if batch_item_count > MAX_CONTACT_BATCH_SIZE {
-        return Err(CliError::validation(format!(
-            "comms-schedule contact batch size ({} spacecraft x {} ground terminals = \
-             {batch_item_count} contact searches) exceeds the supported limit of \
-             {MAX_CONTACT_BATCH_SIZE}",
-            dto.spacecraft.len(),
-            dto.ground_terminals.len()
-        ))
-        .at("/spec/spacecraft"));
-    }
-    let terminals: Vec<GroundTerminalSpec> = dto
-        .ground_terminals
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
-        .collect::<Result<_, _>>()?;
-    validate_unique_station_ids(&terminals)?;
-    validate_link_numbers(&dto.link)?;
-    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
-    validate_closure_threshold(dto.closure_threshold_db)?;
-    validate_trim_floor(dto.trim_min_contact_s)?;
-    let spacecraft: Vec<LoweredScheduleSpacecraft> = dto
-        .spacecraft
-        .into_iter()
-        .enumerate()
-        .map(|(i, sc)| {
-            let comms =
-                comms_subsystem_into_core(sc.comms, &format!("/spec/spacecraft/{i}/comms"))?;
-            Ok(LoweredScheduleSpacecraft {
-                id: sc.id,
-                priority: sc.priority,
-                propagation: sc.propagation,
-                comms,
-            })
-        })
-        .collect::<Result<_, CliError>>()?;
-    let direction = direction_into_core(&dto.link.direction);
-    validate_schedule_link_ends(&dto.link, direction, &terminals, &spacecraft)?;
-    // Modem / RF lowering with the carrier cross-check, exactly as
-    // `validate_comms_contacts` does — every resolved transmitting
-    // carrier is checked against the RF model's frequency-validity
-    // windows (downlink: each spacecraft's transmitter; uplink: each
-    // terminal's own transmitter).
-    let rf_propagation = validate_rf_propagation(dto.rf_propagation)?;
-    let spacecraft_chains: Vec<&CommsSubsystem> = spacecraft.iter().map(|sc| &sc.comms).collect();
-    validate_direction_carrier(
-        &rf_propagation,
-        direction,
-        &dto.link.transmitter,
-        &spacecraft_chains,
-        &terminals,
-        "comms-schedule",
-        "/spec/link/direction",
-        "/spec/rf_propagation",
-    )?;
-    if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
-        validate_explicit_central_mu(mu_km3_s2)?;
-    }
-    let modem = dto
-        .modem
-        .map(|modem| modem_into_core(modem, "/spec/modem"))
-        .transpose()?;
-    Ok(LoweredCommsSchedule {
-        spacecraft,
-        terminals,
-        link: dto.link,
-        direction,
-        rf_propagation,
-        modem,
-        central_mu_km3_s2: dto.central_mu_km3_s2,
-        closure_threshold_db: dto.closure_threshold_db,
-        time_span_et_s: dto.time_span_et_s,
-        sample_step_s: dto.sample_step_s,
-        config: dto.config,
-        trim_min_contact_s: dto.trim_min_contact_s,
-    })
-}
-
-/// One propagated constellation spacecraft on the `run` path.
-struct PropagatedScheduleSpacecraft {
-    id: String,
-    priority: f64,
-    comms: CommsSubsystem,
-    trajectory: Trajectory,
-}
-
-/// One scheduled contact of a `comms-schedule` run
-/// (`kind = "scheduled_contact"`), in schedule order before every
-/// `rejected_opportunity` row. Mirror of the core [`ScheduledContact`].
-#[derive(Debug, Serialize)]
-pub struct ScheduledContactRowDto {
-    /// Row discriminator, always `"scheduled_contact"`.
-    pub kind: String,
-    /// Spacecraft id of the placed opportunity.
-    pub spacecraft_id: String,
-    /// Ground station id of the placed opportunity.
-    pub station_id: String,
-    /// Zero-based antenna index at the station (deterministic first-free
-    /// assignment).
-    pub antenna_index: usize,
-    /// Scheduled contact start, absolute `et` seconds (possibly trimmed).
-    pub start_et_s: f64,
-    /// Scheduled contact end, absolute `et` seconds (possibly trimmed).
-    pub end_et_s: f64,
-    /// Scheduled contact duration, seconds (`end_et_s - start_et_s`).
-    pub duration_s: f64,
-    /// Antenna busy start, `start_et_s - setup_s`.
-    pub busy_start_et_s: f64,
-    /// Antenna busy end, `end_et_s + teardown_s`.
-    pub busy_end_et_s: f64,
-    /// Whether the contact was trimmed from its opportunity window.
-    pub trimmed: bool,
-    /// Scheduling priority of the placed opportunity.
-    pub priority: f64,
-    /// Mean achievable information rate over the opportunity, bit/s.
-    pub mean_rate_bps: f64,
-    /// Peak achievable information rate over the opportunity, bit/s.
-    pub peak_rate_bps: f64,
-    /// Scheduled volume, bits (`mean_rate_bps * (end - start)`).
-    pub scheduled_volume_bits: f64,
-}
-
-/// One rejected opportunity of a `comms-schedule` run
-/// (`kind = "rejected_opportunity"`), in schedule order after every
-/// `scheduled_contact` row. Mirror of the core [`RejectedOpportunity`].
-#[derive(Debug, Serialize)]
-pub struct RejectedOpportunityRowDto {
-    /// Row discriminator, always `"rejected_opportunity"`.
-    pub kind: String,
-    /// Spacecraft id of the rejected opportunity.
-    pub spacecraft_id: String,
-    /// Ground station id of the rejected opportunity.
-    pub station_id: String,
-    /// Opportunity window start, absolute `et` seconds.
-    pub start_et_s: f64,
-    /// Opportunity window end, absolute `et` seconds.
-    pub end_et_s: f64,
-    /// Opportunity window duration, seconds.
-    pub duration_s: f64,
-    /// Scheduling priority of the rejected opportunity.
-    pub priority: f64,
-    /// Mean achievable information rate over the window, bit/s.
-    pub mean_rate_bps: f64,
-    /// Peak achievable information rate over the window, bit/s.
-    pub peak_rate_bps: f64,
-    /// Stable snake_case rejection reason (the core
-    /// `RejectionReason::as_str` value): `"no_free_antenna"`,
-    /// `"spacecraft_busy"`, or `"trim_below_floor"`.
-    pub reason: String,
-}
-
-fn scheduled_contact_row(contact: &ScheduledContact) -> ScheduledContactRowDto {
-    ScheduledContactRowDto {
-        kind: "scheduled_contact".to_string(),
-        spacecraft_id: contact.spacecraft_id.clone(),
-        station_id: contact.station_id.clone(),
-        antenna_index: contact.antenna_index,
-        start_et_s: contact.start_et_s,
-        end_et_s: contact.end_et_s,
-        duration_s: contact.end_et_s - contact.start_et_s,
-        busy_start_et_s: contact.busy_start_et_s,
-        busy_end_et_s: contact.busy_end_et_s,
-        trimmed: contact.trimmed,
-        priority: contact.priority,
-        mean_rate_bps: contact.mean_rate_bps,
-        peak_rate_bps: contact.peak_rate_bps,
-        scheduled_volume_bits: contact.scheduled_volume_bits,
-    }
-}
-
-fn rejected_opportunity_row(rejected: &RejectedOpportunity) -> RejectedOpportunityRowDto {
-    let opportunity = &rejected.opportunity;
-    RejectedOpportunityRowDto {
-        kind: "rejected_opportunity".to_string(),
-        spacecraft_id: opportunity.spacecraft_id.clone(),
-        station_id: opportunity.station_id.clone(),
-        start_et_s: opportunity.start_et_s,
-        end_et_s: opportunity.end_et_s,
-        duration_s: opportunity.duration_s(),
-        priority: opportunity.priority,
-        mean_rate_bps: opportunity.mean_rate_bps,
-        peak_rate_bps: opportunity.peak_rate_bps,
-        reason: rejected.reason.as_str().to_string(),
-    }
-}
-
-/// Build the `comms-schedule` output. Row order: every
-/// `scheduled_contact` row in schedule order, then every
-/// `rejected_opportunity` row in schedule order; the `kind` field
-/// discriminates. The top-level json carries counts, the scalar metrics,
-/// the metrics horizon, and the per-station / per-spacecraft summary
-/// arrays ONLY (no duplicated row vectors — the frozen convention,
-/// mirroring `build_access_output`).
-fn build_comms_schedule_output(
-    spacecraft_count: usize,
-    station_count: usize,
-    schedule: &Schedule,
-    metrics: &ScheduleMetrics,
-    time_span: (f64, f64),
-) -> Result<OperationOutput, CliError> {
-    let mut rows: Vec<Value> =
-        Vec::with_capacity(schedule.contacts.len() + schedule.rejected.len());
-    for contact in &schedule.contacts {
-        rows.push(serde_json::to_value(scheduled_contact_row(contact)).map_err(CliError::from)?);
-    }
-    for rejected in &schedule.rejected {
-        rows.push(
-            serde_json::to_value(rejected_opportunity_row(rejected)).map_err(CliError::from)?,
-        );
-    }
-    let total_scheduled_volume_bits: f64 = schedule
-        .contacts
-        .iter()
-        .map(|c| c.scheduled_volume_bits)
-        .sum();
-    let station_utilization: Vec<Value> = metrics
-        .station_utilization
-        .iter()
-        .map(|s| {
-            json!({
-                "station_id": s.station_id,
-                "scheduled_contacts": s.scheduled_contacts,
-                "busy_s": s.busy_s,
-                "utilization": s.utilization,
-            })
-        })
-        .collect();
-    let spacecraft_volume: Vec<Value> = metrics
-        .spacecraft_volume
-        .iter()
-        .map(|s| {
-            json!({
-                "spacecraft_id": s.spacecraft_id,
-                "scheduled_contacts": s.scheduled_contacts,
-                "scheduled_volume_bits": s.scheduled_volume_bits,
-            })
-        })
-        .collect();
-    let json = json!({
-        "ok": true,
-        "operation": "comms-schedule",
-        "spacecraft_count": spacecraft_count,
-        "station_count": station_count,
-        "opportunity_count": schedule.contacts.len() + schedule.rejected.len(),
-        "scheduled_count": metrics.scheduled_count,
-        "rejected_count": metrics.rejected_count,
-        "conflict_count": metrics.conflict_count,
-        "satisfied_fraction": metrics.satisfied_fraction,
-        "total_scheduled_volume_bits": total_scheduled_volume_bits,
-        "time_span_et_s": [time_span.0, time_span.1],
-        "station_utilization": station_utilization,
-        "spacecraft_volume": spacecraft_volume,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
-}
-
-/// Deserialize, lower, run, and shape the `comms-schedule` operation
-/// (C8): one C2/C4 contact search per spacecraft-terminal pair through
-/// the rayon [`ContactBatchService`], then the deterministic
-/// [`GreedyPriorityScheduler`] against per-terminal capacity, then
-/// [`ScheduleMetrics`] over the shared time span.
-///
-/// FROZEN rules: batch items in row-major order — spacecraft OUTER
-/// (input order), terminals INNER (input order); ANY failed batch item
-/// fails the whole operation with the FIRST error in input order
-/// (partial schedules from failed engines are never emitted); every
-/// spacecraft scenario must share ONE central body (the C4 central-mu
-/// precedence then resolves once from the shared body); the default
-/// time span is the INTERSECTION of the per-spacecraft absolute
-/// trajectory spans.
-fn run_comms_schedule(
+/// Route a comms operation while constructing only the selected output.
+pub(crate) fn run_with_projection(
+    operation: &str,
     spec: Value,
     ctx: Context<'_>,
     backend: Backend,
+    projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
-    require_full_backend("comms-schedule", backend)?;
-    let dto: CommsScheduleDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    let lowered = lower_comms_schedule(dto)?;
-
-    // Propagate each spacecraft in input order; every scenario must
-    // share ONE central body (the pairwise contact grid shares a single
-    // resolved Doppler-rate mu).
-    let describe = |central: &Option<String>| {
-        central.clone().map_or_else(
-            || "no central body".to_string(),
-            |b| format!("central body '{b}'"),
-        )
-    };
-    let mut propagated: Vec<PropagatedScheduleSpacecraft> =
-        Vec::with_capacity(lowered.spacecraft.len());
-    let mut shared_central: Option<(String, Option<String>)> = None;
-    for sc in lowered.spacecraft {
-        let (trajectory, scenario) = propagate_trajectory(sc.propagation, ctx)?;
-        let central: Option<String> = scenario
-            .central_body()
-            .map(|body| body.as_str().to_string());
-        drop(scenario);
-        match &shared_central {
-            None => shared_central = Some((sc.id.clone(), central)),
-            Some((first_id, first_central)) => {
-                if &central != first_central {
-                    return Err(CliError::validation(format!(
-                        "comms-schedule requires every spacecraft scenario to share one central \
-                         body: spacecraft '{first_id}' has {}, but spacecraft '{}' has {}",
-                        describe(first_central),
-                        sc.id,
-                        describe(&central)
-                    ))
-                    .at("/spec/spacecraft"));
-                }
-            }
-        }
-        propagated.push(PropagatedScheduleSpacecraft {
-            id: sc.id,
-            priority: sc.priority,
-            comms: sc.comms,
-            trajectory,
-        });
-    }
-    // Defensive: the structural chain rejected an empty spacecraft list.
-    let Some((_, central)) = shared_central else {
-        return Err(
-            CliError::validation("comms-schedule requires at least one spacecraft")
-                .at("/spec/spacecraft"),
-        );
-    };
-    let central_mu_km3_s2 = resolve_central_mu(lowered.central_mu_km3_s2, central.as_deref())?;
-
-    // Time span: an explicit window wins; otherwise the INTERSECTION of
-    // the per-spacecraft absolute trajectory spans (max of starts, min
-    // of ends).
-    let time_span = match lowered.time_span_et_s {
-        Some([start, end]) => (start, end),
-        None => {
-            let mut span: Option<(f64, f64)> = None;
-            for sc in &propagated {
-                let candidate = absolute_trajectory_span(&sc.trajectory)?;
-                span = Some(match span {
-                    None => candidate,
-                    Some((start, end)) => (start.max(candidate.0), end.min(candidate.1)),
-                });
-            }
-            // Defensive: the structural chain rejected an empty list.
-            let Some((start, end)) = span else {
-                return Err(CliError::validation(
-                    "comms-schedule requires at least one spacecraft",
-                )
-                .at("/spec/spacecraft"));
-            };
-            if start >= end {
-                return Err(CliError::validation(format!(
-                    "derived schedule time span [{start}, {end}] is empty: the spacecraft \
-                     trajectory spans do not intersect; set time_span_et_s explicitly"
-                ))
-                .at("/spec/time_span_et_s"));
-            }
-            (start, end)
-        }
-    };
-
-    // Batch items in the FROZEN row-major order: spacecraft OUTER (input
-    // order), terminals INNER (input order); each item wraps one C2/C4
-    // contact request exactly as `run_comms_contacts` builds per
-    // terminal.
-    let mut items: Vec<ContactBatchItem> =
-        Vec::with_capacity(propagated.len() * lowered.terminals.len());
-    for sc in &propagated {
-        for terminal in &lowered.terminals {
-            items.push(ContactBatchItem {
-                spacecraft_id: sc.id.clone(),
-                priority: sc.priority,
-                request: ContactRequest {
-                    link: LinkBudgetRequest {
-                        trajectory: sc.trajectory.clone(),
-                        terminal: terminal.clone(),
-                        spacecraft_comms: sc.comms.clone(),
-                        direction: lowered.direction,
-                        transmitter: lowered.link.transmitter.clone(),
-                        receiver: lowered.link.receiver.clone(),
-                        bit_rate_bps: lowered.link.bit_rate_bps,
-                        required_ebn0_db: lowered.link.required_ebn0_db,
-                        time_span,
-                        sample_step_s: lowered.sample_step_s,
-                        // `RfPropagationConfig` is `Copy`: the one lowered
-                        // config is shared by every pair.
-                        rf_propagation: lowered.rf_propagation,
-                        central_mu_km3_s2,
-                        modem: lowered.modem.clone(),
-                    },
-                    closure_threshold_db: lowered.closure_threshold_db,
-                    access_config: access_config_into_core(lowered.config.clone()),
-                    // C9 documented deferral: comms-schedule carries no
-                    // attitude block (opportunities stay ideal-pointing
-                    // in v1).
-                    attitude: None,
-                },
-            });
-        }
-    }
-
-    // Run the batch; FROZEN: any failed item fails the whole operation
-    // with the FIRST error in input order (partial schedules from failed
-    // engines are not emitted). Opportunities flatten in item order.
-    let response = ContactBatchService::run(items, ctx).map_err(CliError::from)?;
-    let mut opportunities = Vec::new();
-    for result in response.results {
-        match result {
-            ContactBatchItemResult::Ok(item) => opportunities.extend(item.opportunities),
-            ContactBatchItemResult::Err(e) => return Err(CliError::from(e)),
-        }
-    }
-
-    // Deterministic greedy scheduling against per-terminal capacity
-    // (input order), then the metrics over the shared horizon.
-    let scheduler = match lowered.trim_min_contact_s {
-        Some(floor) => GreedyPriorityScheduler::with_trimming(floor)
-            .map_err(|e| CliError::from(e).at("/spec/trim_min_contact_s"))?,
-        None => GreedyPriorityScheduler::new(),
-    };
-    let capacities: Vec<StationCapacity> = lowered
-        .terminals
-        .iter()
-        .map(StationCapacity::from_terminal)
-        .collect();
-    let schedule = scheduler
-        .schedule(&opportunities, &capacities)
-        .map_err(CliError::from)?;
-    let metrics =
-        ScheduleMetrics::compute(&schedule, &capacities, time_span).map_err(CliError::from)?;
-
-    build_comms_schedule_output(
-        propagated.len(),
-        lowered.terminals.len(),
-        &schedule,
-        &metrics,
-        time_span,
-    )
-}
-
-/// Cheap structural validate-time mirror of [`run_comms_schedule`] (no
-/// `Context`, no propagation, no batch, no scheduling): the full
-/// [`lower_comms_schedule`] chain, then the structural constructor
-/// lowering of every spacecraft's propagation block. `run` repeats these
-/// checks implicitly through the shared chain and the core request
-/// validation.
-fn validate_comms_schedule(spec: Value) -> Result<(), CliError> {
-    let dto: CommsScheduleDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    let lowered = lower_comms_schedule(dto)?;
-    for (i, sc) in lowered.spacecraft.into_iter().enumerate() {
-        analysis_propagation_into_core(
-            sc.propagation,
-            &format!("/spec/spacecraft/{i}/propagation"),
-        )?;
-    }
-    Ok(())
-}
-
-// ── Validation
-// ── Validation ────────────────────────────────────────────────────────────────
-
-/// Validate a comms spec by running the cheap part of the lowering chain
-/// (deserialization + structural constructors + direction-based link-end
-/// resolution) *without* propagating or resolving the environment. `run`
-/// repeats these checks implicitly through the core request validation.
-pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
     match operation {
         "comms-link-budget" => {
-            let dto: CommsLinkBudgetDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let terminal = ground_terminal_into_core(dto.ground_terminal, "/spec/ground_terminal")?;
-            let spacecraft_comms =
-                comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
-            let direction = direction_into_core(&dto.link.direction);
-            validate_link_ends(&dto.link, direction, &terminal, &spacecraft_comms)?;
-            validate_link_numbers(&dto.link)?;
-            validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
-            let rf_config = validate_rf_propagation(dto.rf_propagation)?;
-            // The transmitter resolved above (validate_link_ends), so the
-            // carrier is known here: cross-check it against the RF model's
-            // frequency-validity windows. (The defensive-arm label stays
-            // the pre-extraction "comms-contacts" byte-for-byte.)
-            validate_direction_carrier(
-                &rf_config,
-                direction,
-                &dto.link.transmitter,
-                &[&spacecraft_comms],
-                std::slice::from_ref(&terminal),
-                "comms-contacts",
-                "/spec/link/direction",
-                "/spec/rf_propagation",
-            )?;
-            // C4 blocks (Context-free): the explicit central mu when
-            // present (the registry fallback needs no check — resolution
-            // happens at run time) and the lowered modem block.
-            if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
-                validate_explicit_central_mu(mu_km3_s2)?;
-            }
-            if let Some(modem) = dto.modem {
-                modem_into_core(modem, "/spec/modem")?;
-            }
-            // Lower the scenario / options / spacecraft / state constructors.
-            analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
-            Ok(())
+            run_comms_link_budget_with_projection(spec, ctx, backend, projection)
         }
-        "comms-contacts" => {
-            let dto: CommsContactsDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            // C5 mode selection FIRST: exactly one of `link` (station
-            // mode) / `relay` (relay mode) must be present. C9: relay
-            // mode rejects the attitude block (frozen v1) BEFORE
-            // dispatching to the relay path.
-            validate_mode_exclusivity(&dto)?;
-            validate_relay_attitude_rejection(&dto)?;
-            if dto.relay.is_some() {
-                return validate_comms_contacts_relay(dto);
-            }
-            // Station mode from here on: `link` is present (mode
-            // exclusivity); the guard is defensive, never a panic.
-            let Some(link) = dto.link.clone() else {
-                return Err(
-                    CliError::validation("provide exactly one of link or relay").at("/spec")
-                );
-            };
-            if dto.ground_terminals.is_empty() {
-                return Err(CliError::validation(
-                    "comms-contacts requires at least one ground terminal",
-                )
-                .at("/spec/ground_terminals"));
-            }
-            let spacecraft_comms =
-                comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
-            let terminals: Vec<GroundTerminalSpec> = dto
-                .ground_terminals
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
-                .collect::<Result<_, _>>()?;
-            validate_unique_station_ids(&terminals)?;
-            check_terminal_grazing(&terminals, &dto.extra_constraints)?;
-            let direction = direction_into_core(&link.direction);
-            validate_contact_link_ends(&link, direction, &terminals, &spacecraft_comms)?;
-            validate_link_numbers(&link)?;
-            validate_closure_threshold(dto.closure_threshold_db)?;
-            validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
-            let rf_config = validate_rf_propagation(dto.rf_propagation)?;
-            // The transmitting end resolved above (validate_contact_link_
-            // ends): cross-check every resolved carrier against the RF
-            // model's frequency-validity windows (uplink terminals may
-            // carry different transmitter frequencies).
-            validate_direction_carrier(
-                &rf_config,
-                direction,
-                &link.transmitter,
-                &[&spacecraft_comms],
-                &terminals,
-                "comms-contacts",
-                "/spec/link/direction",
-                "/spec/rf_propagation",
-            )?;
-            // C4 blocks (Context-free): the explicit central mu when
-            // present (the registry fallback needs no check — resolution
-            // happens at run time), the lowered modem block, and the
-            // lowered tracking limits.
-            if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
-                validate_explicit_central_mu(mu_km3_s2)?;
-            }
-            if let Some(modem) = dto.modem {
-                modem_into_core(modem, "/spec/modem")?;
-            }
-            if let Some(limits) = dto.tracking_limits {
-                tracking_limits_into_core(limits)?;
-            }
-            // C9: the structural attitude lowering (cheap, no Context;
-            // core is the single validation source).
-            if let Some(attitude) = dto.attitude {
-                attitude_into_core(attitude, "/spec/attitude")?;
-            }
-            // Cheaply lower every extra constraint so unknown-registry-body
-            // and empty-occluder-list errors surface at validate time; the
-            // central-body *name* comes straight from the raw DTO (no
-            // Context needed).
-            let central: Option<String> = dto.propagation.scenario.central_body.clone();
-            for (i, constraint) in dto.extra_constraints.into_iter().enumerate() {
-                constraint_into_core(
-                    constraint,
-                    central.as_deref(),
-                    &format!("/spec/extra_constraints/{i}"),
-                )?;
-            }
-            // Lower the scenario / options / spacecraft / state constructors.
-            analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
-            Ok(())
-        }
-        "comms-schedule" => validate_comms_schedule(spec),
+        "comms-contacts" => run_comms_contacts_with_projection(spec, ctx, backend, projection),
+        "comms-schedule" => run_comms_schedule_with_projection(spec, ctx, backend, projection),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
     }
-}
-
-// ── Examples ──────────────────────────────────────────────────────────────────
-
-/// Canonical example envelopes for the comms operations.
-pub fn example(operation: &str) -> Option<Value> {
-    match operation {
-        "comms-link-budget" => Some(comms_link_budget_example()),
-        "comms-contacts" => Some(comms_contacts_example()),
-        "comms-schedule" => Some(comms_schedule_example()),
-        _ => None,
-    }
-}
-
-/// Canonical `comms-contacts` example: the C1 X-band LEO downlink searched
-/// for RF-feasible contact windows over one DSS-14-like terminal. The 3 dB
-/// closure threshold illustrates scheduling conservatism (contacts count
-/// only where the margin clears 3 dB), and the explicit Earth-occlusion
-/// extra constraint exercises the C2 constraint-DTO gap closure
-/// end-to-end. The explicit `free_space_only` RF propagation block (C3)
-/// spells out the default zero-atmosphere chain, and the C4
-/// `tracking_limits` block gates each terminal's contact search on a
-/// 250 kHz receiver Doppler tracking bound. The C9 `attitude` block is a
-/// minimal two-sample inline telemetry channel (identity attitude,
-/// `epoch_et_s` 0.0) exercising the attitude-driven pointing path
-/// through the validate chain (and the `roundtrip_examples` auto-test).
-/// Its `times_s` MUST cover the full propagation `t_eval_s` span
-/// (0..5400 s): with no explicit `time_span_et_s` the run defaults the
-/// link span to the trajectory span, and `ContactRequest::validate`
-/// rejects any span not contained in the attitude time bounds (a test
-/// pins this containment so the shipped example never fails at run
-/// time).
-fn comms_contacts_example() -> Value {
-    json!({
-        "schema_version": "1",
-        "operation": "comms-contacts",
-        "spec": {
-            "propagation": crate::operations::analysis::leo_propagation_block(),
-            "ground_terminals": [{
-                "station": {
-                    "id": "dss-14",
-                    "lat_deg": 35.426,
-                    "lon_deg": -116.89,
-                    "alt_km": 1.002,
-                    "min_elevation_deg": 6.0
-                },
-                "antennas": [{
-                    "name": "dish-34m",
-                    "boresight_b": [0.0, 0.0, 1.0],
-                    "reference_b": [1.0, 0.0, 0.0],
-                    "pattern": {
-                        "type": "parabolic",
-                        "diameter_m": 34.0,
-                        "aperture_efficiency": 0.7
-                    },
-                    "polarization": "rhcp"
-                }],
-                "receivers": [{
-                    "name": "x-down",
-                    "antenna": "dish-34m",
-                    "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
-                    "line_loss_db": 0.2
-                }]
-            }],
-            "spacecraft_comms": {
-                "antennas": [{
-                    "name": "hga",
-                    "boresight_b": [0.0, 0.0, 1.0],
-                    "reference_b": [1.0, 0.0, 0.0],
-                    "pattern": {
-                        "type": "gaussian",
-                        "peak_gain_dbi": 27.0,
-                        "half_power_beamwidth_deg": 4.0
-                    },
-                    "polarization": "rhcp"
-                }],
-                "transmitters": [{
-                    "name": "x-tx",
-                    "frequency_hz": 8.425e9,
-                    "rf_power_w": 20.0,
-                    "line_loss_db": 1.5,
-                    "antenna": "hga"
-                }]
-            },
-            "link": {
-                "direction": "downlink",
-                "transmitter": "x-tx",
-                "receiver": "x-down",
-                "bit_rate_bps": 1.0e6,
-                "required_ebn0_db": 4.4
-            },
-            "rf_propagation": { "type": "free_space_only" },
-            "tracking_limits": { "max_abs_doppler_hz": 250000.0 },
-            "closure_threshold_db": 3.0,
-            "extra_constraints": [{ "type": "occlusion", "bodies": ["earth"] }],
-            "attitude": {
-                "times_s": [0.0, 5400.0],
-                "q_true_bi": [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
-                "epoch_et_s": 0.0
-            },
-            "sample_step_s": 60.0
-        }
-    })
-}
-
-/// Canonical `comms-link-budget` example: an X-band LEO downlink to a
-/// DSS-14-like 34 m ground terminal, with the C3 `itu_analytic`
-/// atmospheric RF propagation model (ITU reference water vapor plus a
-/// light 5 mm/h rain) in the chain, and the C4 modem block — a 2 Msym/s
-/// channel over the 4-rung DVB-S2 ladder (most-robust first) under
-/// threshold-hysteresis ACM (up 3.0 dB, down 1.0 dB).
-fn comms_link_budget_example() -> Value {
-    json!({
-        "schema_version": "1",
-        "operation": "comms-link-budget",
-        "spec": {
-            "propagation": crate::operations::analysis::leo_propagation_block(),
-            "ground_terminal": {
-                "station": {
-                    "id": "dss-14",
-                    "lat_deg": 35.426,
-                    "lon_deg": -116.89,
-                    "alt_km": 1.002,
-                    "min_elevation_deg": 6.0
-                },
-                "antennas": [{
-                    "name": "dish-34m",
-                    "boresight_b": [0.0, 0.0, 1.0],
-                    "reference_b": [1.0, 0.0, 0.0],
-                    "pattern": {
-                        "type": "parabolic",
-                        "diameter_m": 34.0,
-                        "aperture_efficiency": 0.7
-                    },
-                    "polarization": "rhcp"
-                }],
-                "receivers": [{
-                    "name": "x-down",
-                    "antenna": "dish-34m",
-                    "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
-                    "line_loss_db": 0.2
-                }]
-            },
-            "spacecraft_comms": {
-                "antennas": [{
-                    "name": "hga",
-                    "boresight_b": [0.0, 0.0, 1.0],
-                    "reference_b": [1.0, 0.0, 0.0],
-                    "pattern": {
-                        "type": "gaussian",
-                        "peak_gain_dbi": 27.0,
-                        "half_power_beamwidth_deg": 4.0
-                    },
-                    "polarization": "rhcp"
-                }],
-                "transmitters": [{
-                    "name": "x-tx",
-                    "frequency_hz": 8.425e9,
-                    "rf_power_w": 20.0,
-                    "line_loss_db": 1.5,
-                    "antenna": "hga"
-                }]
-            },
-            "link": {
-                "direction": "downlink",
-                "transmitter": "x-tx",
-                "receiver": "x-down",
-                "bit_rate_bps": 1.0e6,
-                "required_ebn0_db": 4.4
-            },
-            "rf_propagation": {
-                "type": "itu_analytic",
-                "water_vapor_density_g_m3": 7.5,
-                "rain_rate_mm_h": 5.0,
-                "rain_exceedance_percent": 0.01,
-                "rain_height_km": 4.0,
-                "rain_polarization": "circular"
-            },
-            "modem": {
-                "symbol_rate_hz": 2.0e6,
-                "modcods": [
-                    "dvbs2-qpsk-1/2",
-                    "dvbs2-qpsk-3/4",
-                    "dvbs2-8psk-3/4",
-                    "dvbs2-16apsk-3/4"
-                ],
-                "acm": {
-                    "type": "threshold_hysteresis",
-                    "up_threshold_db": 3.0,
-                    "down_threshold_db": -1.0
-                }
-            },
-            "sample_step_s": 60.0
-        }
-    })
-}
-
-/// Canonical `comms-schedule` example (C8):/// Canonical `comms-schedule` example (C8): a two-spacecraft
-/// constellation contending for one DSS-14-like terminal with a single
-/// antenna, 120 s / 60 s setup/teardown gaps, and a 120 s trimming
-/// floor; sat-a (priority 2.0) wins contested opportunities over sat-b
-/// (priority 1.0) under the deterministic greedy priority scheduler.
-/// The two spacecraft share the scenario content (the required shared
-/// central body) and differ only in initial state — sat-b flies the
-/// same circular LEO a quarter orbit ahead.
-fn comms_schedule_example() -> Value {
-    let spacecraft_comms = json!({
-        "antennas": [{
-            "name": "hga",
-            "boresight_b": [0.0, 0.0, 1.0],
-            "reference_b": [1.0, 0.0, 0.0],
-            "pattern": {
-                "type": "gaussian",
-                "peak_gain_dbi": 27.0,
-                "half_power_beamwidth_deg": 4.0
-            },
-            "polarization": "rhcp"
-        }],
-        "transmitters": [{
-            "name": "x-tx",
-            "frequency_hz": 8.425e9,
-            "rf_power_w": 20.0,
-            "line_loss_db": 1.5,
-            "antenna": "hga"
-        }]
-    });
-    // sat-b: identical scenario/options blocks, phase-shifted initial
-    // state (same circular orbit, a quarter orbit ahead).
-    let mut propagation_b = crate::operations::analysis::leo_propagation_block();
-    propagation_b["initial_state"]["layout"]["position_km"] = json!([0.0, 6678.0, 0.0]);
-    propagation_b["initial_state"]["layout"]["velocity_kms"] = json!([-7.72585, 0.0, 0.0]);
-    json!({
-        "schema_version": "1",
-        "operation": "comms-schedule",
-        "spec": {
-            "spacecraft": [
-                {
-                    "id": "sat-a",
-                    "priority": 2.0,
-                    "propagation": crate::operations::analysis::leo_propagation_block(),
-                    "comms": spacecraft_comms
-                },
-                {
-                    "id": "sat-b",
-                    "priority": 1.0,
-                    "propagation": propagation_b,
-                    "comms": spacecraft_comms
-                }
-            ],
-            "ground_terminals": [{
-                "station": {
-                    "id": "dss-14",
-                    "lat_deg": 35.426,
-                    "lon_deg": -116.89,
-                    "alt_km": 1.002,
-                    "min_elevation_deg": 6.0
-                },
-                "antennas": [{
-                    "name": "dish-34m",
-                    "boresight_b": [0.0, 0.0, 1.0],
-                    "reference_b": [1.0, 0.0, 0.0],
-                    "pattern": {
-                        "type": "parabolic",
-                        "diameter_m": 34.0,
-                        "aperture_efficiency": 0.7
-                    },
-                    "polarization": "rhcp"
-                }],
-                "receivers": [{
-                    "name": "x-down",
-                    "antenna": "dish-34m",
-                    "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
-                    "line_loss_db": 0.2
-                }],
-                "antenna_count": 1,
-                "setup_s": 120.0,
-                "teardown_s": 60.0
-            }],
-            "link": {
-                "direction": "downlink",
-                "transmitter": "x-tx",
-                "receiver": "x-down",
-                "bit_rate_bps": 1.0e6,
-                "required_ebn0_db": 4.4
-            },
-            "closure_threshold_db": 3.0,
-            "sample_step_s": 60.0,
-            "trim_min_contact_s": 120.0
-        }
-    })
 }
 
 #[cfg(test)]
@@ -3398,8 +145,18 @@ mod tests {
         runtime::errors::LeibnizResult,
     };
 
-    use super::*;
+    use super::{examples::*, lowering::*, output::*, schedule::*, validation::*, *};
     use crate::error::ErrorKind;
+
+    fn combine_projection_outputs(
+        mut canonical: OperationOutput,
+        rows: OperationOutput,
+    ) -> OperationOutput {
+        assert!(canonical.rows.is_none());
+        assert_eq!(rows.json, json!({ "ok": true }));
+        canonical.rows = rows.rows;
+        canonical
+    }
 
     /// Analytic backend: identity frames, zero ephemeris. Only used to
     /// exercise the dispatch wildcard (never a real link evaluation).
@@ -3504,7 +261,7 @@ mod tests {
             let err = validate("comms-link-budget", spec)
                 .expect_err("degenerate body radius must be rejected");
             assert_eq!(err.kind, ErrorKind::Validation);
-            assert_eq!(err.path.as_deref(), Some("/spec/ground_terminal"));
+            assert_eq!(err.path.as_deref(), Some("/spec/ground_terminal/station"));
             assert!(
                 err.message.contains("body_radius_km"),
                 "message should name body_radius_km, got: {}",
@@ -3640,8 +397,22 @@ mod tests {
                 summary_sample(60.0, -0.5, false, 80.0),
             ],
         };
-        let out = build_link_budget_output(LinkDirection::Downlink, false, &series)
-            .expect("output should build");
+        let out = combine_projection_outputs(
+            build_link_budget_output(
+                LinkDirection::Downlink,
+                false,
+                &series,
+                OutputProjection::CanonicalJson,
+            )
+            .expect("canonical output should build"),
+            build_link_budget_output(
+                LinkDirection::Downlink,
+                false,
+                &series,
+                OutputProjection::NdjsonRows,
+            )
+            .expect("row output should build"),
+        );
         assert_eq!(out.json["modem_enabled"], json!(false));
         assert_eq!(out.json["sample_count"], json!(2));
         assert_eq!(out.json["visible_sample_count"], json!(1));
@@ -3661,28 +432,17 @@ mod tests {
         let none_visible = LinkBudgetSeries {
             samples: vec![summary_sample(0.0, -0.5, false, 80.0)],
         };
-        let out = build_link_budget_output(LinkDirection::Downlink, false, &none_visible)
-            .expect("output should build");
+        let out = build_link_budget_output(
+            LinkDirection::Downlink,
+            false,
+            &none_visible,
+            OutputProjection::CanonicalJson,
+        )
+        .expect("output should build");
         assert_eq!(out.json["visible_sample_count"], json!(0));
         assert_eq!(out.json["closed_sample_count"], json!(0));
         assert!(out.json["min_margin_db"].is_null());
         assert!(out.json["max_margin_db"].is_null());
-    }
-
-    #[test]
-    fn analytic_backend_is_rejected() {
-        for operation in ["comms-link-budget", "comms-contacts", "comms-schedule"] {
-            let err = require_full_backend(operation, Backend::AnalyticOnly)
-                .expect_err("analytic backend must be rejected");
-            assert_eq!(err.kind, ErrorKind::Config);
-            assert_eq!(err.path.as_deref(), Some("/spec"));
-            assert!(
-                err.message.contains(operation),
-                "message must name the operation, got: {}",
-                err.message
-            );
-            require_full_backend(operation, Backend::Full).expect("full backend must be accepted");
-        }
     }
 
     #[test]
@@ -3760,6 +520,18 @@ mod tests {
              effective link time span ({span_start}, {span_end}): ContactRequest::validate \
              rejects the run otherwise"
         );
+    }
+
+    #[test]
+    fn comms_contacts_rejects_aggregate_terminal_sample_work_during_lowering() {
+        let mut spec = contacts_example_spec();
+        spec["time_span_et_s"] = json!([0.0, 600_000.0]);
+        spec["sample_step_s"] = json!(1.0);
+
+        let error = validate("comms-contacts", spec)
+            .expect_err("attitude-aware contact work must be bounded before terminal lowering");
+        assert_eq!(error.path.as_deref(), Some("/spec/ground_terminals"));
+        assert!(error.message.contains("aggregate sample work"));
     }
 
     #[test]
@@ -3844,21 +616,21 @@ mod tests {
             "unexpected path {path}"
         );
 
-        // Unknown registry body fails with the name in the message.
+        // A canonical unknown identity is structurally valid; catalog
+        // membership is resolved against the caller's runtime context.
         let mut spec = contacts_example_spec();
         spec["extra_constraints"] = json!([{ "type": "occlusion", "bodies": ["krypton"] }]);
-        let err =
-            validate("comms-contacts", spec).expect_err("unknown occluder body must be rejected");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        let path = err.path.as_deref().expect("error should carry a path");
+        validate("comms-contacts", spec).expect("static validation has no catalog context");
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let id = BodyRegistryKey::new("krypton").expect("identity should canonicalize");
+        let err = OcclusionConstraint::validate_bodies_in(&[id], &ctx)
+            .map(|_| ())
+            .expect_err("runtime context does not contain krypton");
         assert!(
-            path.starts_with("/spec/extra_constraints/0"),
-            "unexpected path {path}"
-        );
-        assert!(
-            err.message.contains("krypton"),
-            "message must name the unknown body, got: {}",
-            err.message
+            err.to_string().contains("krypton"),
+            "message must name the unknown body, got: {err}"
         );
     }
 
@@ -3921,13 +693,39 @@ mod tests {
     /// GRAZING GUARD (comms surface): a zero-altitude station paired with
     /// an occlusion of its own parent body sits exactly ON the blocking
     /// sphere; the search would silently return empty or noise-fragmented
-    /// contact windows, so validate must reject the pairing. The canonical
-    /// example only clears the knife edge because dss-14 sits at 1.002 km.
+    /// contact windows, so the context-bearing runtime guard rejects the
+    /// pairing. The canonical example only clears the knife edge because
+    /// dss-14 sits at 1.002 km.
     #[test]
     fn validate_rejects_grazing_station_occluder() {
         let mut spec = contacts_example_spec();
         spec["ground_terminals"][0]["station"]["alt_km"] = json!(0.0);
-        let err = validate("comms-contacts", spec)
+        validate("comms-contacts", spec.clone())
+            .expect("static validation has no catalog context for the grazing guard");
+        let dto: CommsContactsDto =
+            serde_json::from_value(spec).expect("contact spec should deserialize");
+        let terminals: Vec<GroundTerminalSpec> = dto
+            .ground_terminals
+            .into_iter()
+            .enumerate()
+            .map(|(i, terminal)| {
+                ground_terminal_into_core(terminal, &format!("/spec/ground_terminals/{i}"))
+            })
+            .collect::<Result<_, _>>()
+            .expect("terminals should lower");
+        let constraints: Vec<LoweredAccessConstraint> = dto
+            .extra_constraints
+            .into_iter()
+            .enumerate()
+            .map(|(i, constraint)| {
+                lower_access_constraint(constraint, &format!("/spec/extra_constraints/{i}"))
+            })
+            .collect::<Result<_, _>>()
+            .expect("constraints should lower");
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let err = check_terminal_grazing(&terminals, &constraints, &ctx)
             .expect_err("zero-altitude station + same-body occluder must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/extra_constraints/0"));
@@ -3951,17 +749,19 @@ mod tests {
             .expect("a zero-altitude station without a same-body occluder must validate");
     }
 
-    fn synthetic_window(start: f64, end: f64, max_elevation_rad: Option<f64>) -> AccessWindow {
-        AccessWindow {
-            start_epoch_et: start,
-            end_epoch_et: end,
-            duration_s: end - start,
-            tca_epoch_et: 0.5 * (start + end),
-            tca_range_km: 1234.5,
-            max_elevation_rad,
-            observer_id: None,
-            target_id: None,
-        }
+    fn synthetic_window(start: f64, end: f64, max_elevation_rad: Option<f64>) -> AccessPass {
+        AccessPass::new(
+            native_core::analysis::interval::EphemerisInterval::new(start, end).unwrap(),
+            Some(
+                native_core::analysis::access::AccessCharacterization::new(
+                    0.5 * (start + end),
+                    1234.5,
+                    max_elevation_rad,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
     }
 
     fn synthetic_sample(t_et_s: f64, margin_db: f64) -> ContactSamplePoint {
@@ -4028,14 +828,26 @@ mod tests {
                 },
             ),
         ];
-        let out = build_comms_contacts_output(
-            LinkDirection::Downlink,
-            false,
-            false,
-            false,
-            &station_results,
-        )
-        .expect("output should build");
+        let out = combine_projection_outputs(
+            build_comms_contacts_output(
+                LinkDirection::Downlink,
+                false,
+                false,
+                false,
+                &station_results,
+                OutputProjection::CanonicalJson,
+            )
+            .expect("canonical output should build"),
+            build_comms_contacts_output(
+                LinkDirection::Downlink,
+                false,
+                false,
+                false,
+                &station_results,
+                OutputProjection::NdjsonRows,
+            )
+            .expect("row output should build"),
+        );
 
         assert_eq!(out.json["ok"], json!(true));
         assert_eq!(out.json["operation"], json!("comms-contacts"));
@@ -4279,7 +1091,7 @@ mod tests {
         let err = validate("comms-link-budget", spec)
             .expect_err("unknown rf_propagation field must fail deserialization");
         assert_eq!(err.kind, ErrorKind::Parse);
-        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert_eq!(err.path.as_deref(), Some("/spec/rf_propagation/bogus_knob"));
     }
 
     /// The contact sample rows pass the per-instant atmospheric loss
@@ -4300,6 +1112,7 @@ mod tests {
             false,
             false,
             &station_results,
+            OutputProjection::NdjsonRows,
         )
         .expect("output should build");
         let rows = out.rows.expect("rows should stream");
@@ -4451,33 +1264,35 @@ mod tests {
 
     /// FROZEN central-mu precedence at the resolution helper: an explicit
     /// value wins over the registry body; an absent value resolves the
-    /// scenario central body from `global_body_registry()`; no central
-    /// body (or an unknown one) falls back to 0.0 (force-free).
+    /// scenario central body from the caller's context. Force-free operation
+    /// requires an explicit zero, and missing body metadata is rejected.
     #[test]
     fn central_mu_resolution_precedence() {
-        let earth_mu = global_body_registry()
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let earth_mu = ctx
+            .bodies()
             .get("earth")
             .expect("registry has earth")
             .mu_km3_s2;
         // (1) Explicit wins, even over a resolvable central body.
         assert_eq!(
-            resolve_central_mu(Some(1.0), Some("earth")).expect("explicit mu resolves"),
+            resolve_central_mu(Some(1.0), Some("earth"), &ctx).expect("explicit mu resolves"),
             1.0
         );
         // (2) Registry fallback takes the central body's mu.
         assert_eq!(
-            resolve_central_mu(None, Some("earth")).expect("registry mu resolves"),
+            resolve_central_mu(None, Some("earth"), &ctx).expect("registry mu resolves"),
             earth_mu
         );
-        // (3) Force-free fallback: no central body or an unknown one.
+        // (3) Force-free is explicit, never inferred from missing metadata.
         assert_eq!(
-            resolve_central_mu(None, None).expect("no-body fallback resolves"),
+            resolve_central_mu(Some(0.0), None, &ctx).expect("explicit force-free mu resolves"),
             0.0
         );
-        assert_eq!(
-            resolve_central_mu(None, Some("no-such-body")).expect("unknown-body fallback"),
-            0.0
-        );
+        assert!(resolve_central_mu(None, None, &ctx).is_err());
+        assert!(resolve_central_mu(None, Some("no-such-body"), &ctx).is_err());
     }
 
     /// Omitted C4 blocks keep the C3 behavior: the specs still validate,
@@ -4805,13 +1620,11 @@ mod tests {
         expect_relay_rejection(spec, "/spec/relay/legs/1", "ground-to-ground");
     }
 
-    /// An occluder key that fails `BodyId::new` (empty string) is
+    /// An occluder key that fails `BodyRegistryKey::new` (empty string) is
     /// rejected at its index at validate time, and an occluder that
-    /// lowers but resolves against NO registry body is rejected at the
-    /// list path naming the body — even though the bent-pipe fixture has
-    /// no crosslink leg (ground legs never forward occluders, so without
-    /// the registry resolution here the misspelled body would be
-    /// silently discarded).
+    /// lowers but resolves against no caller-context body is rejected by the
+    /// runtime constraint — even though the bent-pipe fixture has no
+    /// crosslink leg.
     #[test]
     fn validate_rejects_bad_relay_occluder() {
         let mut spec = relay_spec();
@@ -4820,7 +1633,15 @@ mod tests {
 
         let mut spec = relay_spec();
         spec["relay"]["occluders"] = json!(["mun"]);
-        expect_relay_rejection(spec, "/spec/relay/occluders", "mun");
+        validate("comms-contacts", spec).expect("static validation has no catalog context");
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let id = BodyRegistryKey::new("mun").expect("identity should canonicalize");
+        let err = OcclusionConstraint::validate_bodies_in(&[id], &ctx)
+            .map(|_| ())
+            .expect_err("runtime context does not contain mun");
+        assert!(err.to_string().contains("mun"));
     }
 
     /// The end-kind junction rules are enforced by RUN exactly like
@@ -5008,8 +1829,14 @@ mod tests {
                 all_legs_feasible: false,
             }],
         };
-        let out =
-            build_relay_contacts_output(&leg_dtos, &result).expect("relay output should build");
+        let lowered_legs: Vec<contacts::LoweredRelayLeg> =
+            leg_dtos.into_iter().map(Into::into).collect();
+        let out = combine_projection_outputs(
+            build_relay_contacts_output(&lowered_legs, &result, OutputProjection::CanonicalJson)
+                .expect("canonical relay output should build"),
+            build_relay_contacts_output(&lowered_legs, &result, OutputProjection::NdjsonRows)
+                .expect("relay row output should build"),
+        );
 
         // Top-level json: mode, per-leg summary, counts — no row vectors.
         assert_eq!(out.json["ok"], json!(true));
@@ -5162,7 +1989,7 @@ mod tests {
         let err = validate("comms-schedule", spec)
             .expect_err("a stray key inside a spacecraft entry must fail deserialization");
         assert_eq!(err.kind, ErrorKind::Parse);
-        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/0/thruster"));
         assert!(
             err.message.contains("thruster"),
             "message must name the unknown field, got: {}",
@@ -5325,6 +2152,18 @@ mod tests {
         validate("comms-schedule", spec).expect("a product at the limit should validate");
     }
 
+    #[test]
+    fn comms_schedule_rejects_aggregate_pair_sample_work_during_lowering() {
+        let mut spec = schedule_example_spec();
+        spec["time_span_et_s"] = json!([0.0, 600_000.0]);
+        spec["sample_step_s"] = json!(1.0);
+
+        let error = validate("comms-schedule", spec)
+            .expect_err("schedule pair grids must share one aggregate work ceiling");
+        assert_eq!(error.path.as_deref(), Some("/spec/spacecraft"));
+        assert!(error.message.contains("aggregate sample work"));
+    }
+
     /// Per-spacecraft link-end resolution: the shared link's transmitter
     /// resolves for sat-a but NOT for sat-b, so the error is re-anchored
     /// at sat-b's comms block (the path names the spacecraft index) and
@@ -5434,8 +2273,26 @@ mod tests {
                 },
             ],
         };
-        let out = build_comms_schedule_output(2, 1, &schedule, &metrics, (0.0, 3600.0))
-            .expect("output should build");
+        let out = combine_projection_outputs(
+            build_comms_schedule_output(
+                2,
+                1,
+                &schedule,
+                &metrics,
+                (0.0, 3600.0),
+                OutputProjection::CanonicalJson,
+            )
+            .expect("canonical output should build"),
+            build_comms_schedule_output(
+                2,
+                1,
+                &schedule,
+                &metrics,
+                (0.0, 3600.0),
+                OutputProjection::NdjsonRows,
+            )
+            .expect("row output should build"),
+        );
 
         // Row order and exact shape: contacts (schedule order) before
         // rejected opportunities (schedule order); whole-object equality
@@ -5583,32 +2440,6 @@ mod tests {
         }
     }
 
-    /// The `require_full_backend` idiom holds on the `comms-schedule`
-    /// The `require_full_backend` idiom holds on the `comms-schedule`
-    /// run path: the analytic backend is rejected with
-    /// `ErrorKind::Config` at `/spec` before any deserialization or
-    /// lowering.
-    #[test]
-    fn comms_schedule_run_requires_full_backend() {
-        let spice = NullSpice;
-        let bodies = BodyRegistry::new();
-        let ctx = Context::new(&spice, &bodies);
-        let err = run(
-            "comms-schedule",
-            schedule_example_spec(),
-            ctx,
-            Backend::AnalyticOnly,
-        )
-        .expect_err("the analytic backend must be rejected");
-        assert_eq!(err.kind, ErrorKind::Config);
-        assert_eq!(err.path.as_deref(), Some("/spec"));
-        assert!(
-            err.message.contains("comms-schedule"),
-            "message must name the operation, got: {}",
-            err.message
-        );
-    }
-
     // ── attitude coupling (C9) ───────────────────────────────────────────────
 
     /// A well-formed minimal attitude block (two identity-quaternion
@@ -5635,13 +2466,13 @@ mod tests {
     #[test]
     fn attitude_dto_rejections() {
         // serde: an unknown field inside the attitude block fails the
-        // deserialization of the whole spec (Parse at /spec, naming it).
+        // deserialization of the whole spec at the exact offending pointer.
         let mut spec = contacts_example_spec();
         spec["attitude"]["bogus"] = json!(1.0);
         let err = validate("comms-contacts", spec)
             .expect_err("an unknown attitude field must be rejected");
         assert_eq!(err.kind, ErrorKind::Parse);
-        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert_eq!(err.path.as_deref(), Some("/spec/attitude/bogus"));
         assert!(
             err.message.contains("bogus"),
             "message must name the unknown field, got: {}",
@@ -5767,14 +2598,26 @@ mod tests {
                 series: vec![synthetic_sample(100.0, 3.5), synthetic_sample(160.0, 4.1)],
             },
         )];
-        let out = build_comms_contacts_output(
-            LinkDirection::Downlink,
-            false,
-            false,
-            false,
-            &station_results,
-        )
-        .expect("output should build");
+        let out = combine_projection_outputs(
+            build_comms_contacts_output(
+                LinkDirection::Downlink,
+                false,
+                false,
+                false,
+                &station_results,
+                OutputProjection::CanonicalJson,
+            )
+            .expect("canonical output should build"),
+            build_comms_contacts_output(
+                LinkDirection::Downlink,
+                false,
+                false,
+                false,
+                &station_results,
+                OutputProjection::NdjsonRows,
+            )
+            .expect("row output should build"),
+        );
 
         assert_eq!(out.json["attitude_enabled"], json!(false));
         let station = out.json["stations"][0]
@@ -5859,14 +2702,26 @@ mod tests {
                 report,
             }),
         }];
-        let out = build_comms_contacts_output(
-            LinkDirection::Downlink,
-            false,
-            false,
-            true,
-            &station_results,
-        )
-        .expect("output should build");
+        let out = combine_projection_outputs(
+            build_comms_contacts_output(
+                LinkDirection::Downlink,
+                false,
+                false,
+                true,
+                &station_results,
+                OutputProjection::CanonicalJson,
+            )
+            .expect("canonical output should build"),
+            build_comms_contacts_output(
+                LinkDirection::Downlink,
+                false,
+                false,
+                true,
+                &station_results,
+                OutputProjection::NdjsonRows,
+            )
+            .expect("row output should build"),
+        );
 
         assert_eq!(out.json["attitude_enabled"], json!(true));
         // Row-count arithmetic: 1 achieved contact + 2 geometric + 2 lost

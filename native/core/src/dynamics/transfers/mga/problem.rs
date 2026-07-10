@@ -76,10 +76,11 @@ impl MgaEvaluationWorkspace {
 
 #[derive(Clone)]
 pub struct MgaProblemDefinition {
-    pub kernel: MgaKernelProblem,
-    pub variable_bounds: MgaVariableBounds,
-    pub constraints: MgaConstraintDefinition,
-    pub provider: SharedStateProvider,
+    pub(crate) kernel: MgaKernelProblem,
+    pub(crate) variable_bounds: MgaVariableBounds,
+    pub(crate) constraints: MgaConstraintDefinition,
+    pub(crate) provider: SharedStateProvider,
+    variable_layout: MgaVariableLayout,
 }
 
 impl MgaProblemDefinition {
@@ -116,40 +117,70 @@ impl MgaProblemDefinition {
                 )));
             }
         }
+        let variable_layout = variable_bounds.layout(kernel.sequence.n_legs())?;
         Ok(Self {
             kernel,
             variable_bounds,
             constraints,
             provider,
+            variable_layout,
         })
     }
 
     pub fn n_variables(&self) -> usize {
-        MgaVariables::n_variables_with_layout(self.variable_layout())
+        self.variable_layout.n_variables()
+    }
+
+    pub fn kernel(&self) -> &MgaKernelProblem {
+        &self.kernel
+    }
+
+    pub fn variable_bounds(&self) -> &MgaVariableBounds {
+        &self.variable_bounds
+    }
+
+    pub fn constraints(&self) -> &MgaConstraintDefinition {
+        &self.constraints
+    }
+
+    pub fn provider(&self) -> &SharedStateProvider {
+        &self.provider
     }
 
     pub fn variable_layout(&self) -> MgaVariableLayout {
-        self.variable_bounds.layout(self.kernel.sequence.n_legs())
+        self.variable_layout
     }
 
     pub fn flat_bounds(&self) -> Vec<Bounds> {
-        self.variable_bounds.as_flat_bounds()
+        self.variable_bounds.as_flat_bounds(self.variable_layout)
     }
 
     pub fn initial_guess(&self) -> Vec<f64> {
-        self.variable_bounds.build_initial_guess()
+        self.variable_bounds
+            .build_initial_guess(self.variable_layout)
     }
 
-    pub fn evaluate_flat(&self, x: &[f64]) -> MgaResult {
-        let vars = MgaVariables::from_flat_with_layout(x, self.variable_layout());
+    pub fn evaluate_flat(&self, x: &[f64]) -> LeibnizResult<MgaResult> {
+        let vars = MgaVariables::from_flat_with_layout(x, self.variable_layout())?;
+        let bounds = self.flat_bounds();
+        if let Some((index, value)) =
+            x.iter().copied().enumerate().find(|(index, value)| {
+                *value < bounds[*index].lower || *value > bounds[*index].upper
+            })
+        {
+            return Err(LeibnizError::validation(format!(
+                "MGA decision {index}={value} lies outside [{}, {}]",
+                bounds[index].lower, bounds[index].upper
+            )));
+        }
         let mut workspace = MgaEvaluationWorkspace::for_problem(&self.kernel);
-        model::evaluate(
+        Ok(model::evaluate(
             &vars,
             &self.kernel,
             self.provider.as_ref(),
             &mut workspace,
             Some(self.variable_bounds.launch_vinf.upper),
-        )
+        ))
     }
 }
 
@@ -167,9 +198,16 @@ impl OptimizationProblem for MgaProblemDefinition {
     }
 
     fn objective(&self, x: &[f64]) -> f64 {
-        let result = Self::evaluate_flat(self, x);
+        let Ok(result) = Self::evaluate_flat(self, x) else {
+            return f64::INFINITY;
+        };
         if result.is_feasible() {
-            result.total_delta_v() + self.constraints.penalty_cost(&result)
+            let objective = result.total_delta_v() + self.constraints.penalty_cost(&result);
+            if objective.is_finite() {
+                objective
+            } else {
+                f64::INFINITY
+            }
         } else {
             1.0e8
         }
@@ -180,7 +218,10 @@ impl OptimizationProblem for MgaProblemDefinition {
     }
 
     fn inequality_constraints(&self, x: &[f64]) -> Vec<f64> {
-        self.constraints.values(&Self::evaluate_flat(self, x))
+        match Self::evaluate_flat(self, x) {
+            Ok(result) => self.constraints.values(&result),
+            Err(_) => vec![f64::INFINITY; self.n_inequality_constraints()],
+        }
     }
 }
 

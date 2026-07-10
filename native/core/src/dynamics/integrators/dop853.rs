@@ -9,7 +9,10 @@ use super::{
     common::compute_stages_sparse,
     validate_steps, validate_tol,
 };
-use crate::runtime::errors::LeibnizResult;
+use crate::{
+    dynamics::propagation::events::validate_event_tolerances,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 const S: usize = dop853_coeff::N_STAGES; // 12
 const S1: usize = S + 1; // 13
@@ -451,7 +454,12 @@ fn dop853_refine_in_step(
         alpha_tol,
         128,
     )?
-    .unwrap_or(1.0);
+    .ok_or_else(|| {
+        LeibnizError::integration(format!(
+            "DOP853 event refinement failed to converge inside bracket [{t0}, {}]",
+            t0 + h
+        ))
+    })?;
 
     dop853_eval_dense(y0, f_cache, dim, alpha, y_buf);
     Ok(t0 + alpha * h)
@@ -557,22 +565,14 @@ impl AdaptiveKernel for Dop853Kernel {
         )
     }
 
-    fn check_trial_debug(&self) -> LeibnizResult<()> {
-        #[cfg(debug_assertions)]
-        {
-            super::utils::ensure_finite_vec(
-                &self.y_high,
-                "DOP853 produced a non-finite trial state",
-            )?;
-            super::utils::ensure_finite_vec(
-                &self.err5,
-                "DOP853 produced a non-finite error estimate",
-            )?;
-            super::utils::ensure_finite_vec(
-                &self.err3,
-                "DOP853 produced a non-finite error estimate",
-            )?;
-        }
+    fn validate_trial(&self) -> LeibnizResult<()> {
+        super::utils::ensure_finite_vec(&self.y_high, "DOP853 produced a non-finite trial state")?;
+        super::utils::ensure_finite_vec(&self.err5, "DOP853 produced a non-finite error estimate")?;
+        super::utils::ensure_finite_vec(&self.err3, "DOP853 produced a non-finite error estimate")?;
+        super::utils::ensure_finite_vec(
+            &self.k_flat[S * self.dim..S1 * self.dim],
+            Self::MSG_NONFINITE_DERIV,
+        )?;
         Ok(())
     }
 
@@ -648,7 +648,7 @@ impl AdaptiveKernel for Dop853Kernel {
             seg.h,
             &self.k_flat[..S1 * self.dim],
             self.dim,
-            opts.direction,
+            opts.direction.as_i32(),
             opts.xtol,
             opts.gtol,
             &mut self.kext_flat,
@@ -689,6 +689,17 @@ pub fn integrate_dop853(
     xtol: f64,
     gtol: f64,
 ) -> LeibnizResult<IntegrationResult> {
+    validate_tol(rtol, atol)?;
+    validate_steps(max_step, min_step, max_steps)?;
+    validate_event_tolerances(xtol, gtol)?;
+    super::budget::IntegrationWorkBudget.validate_request(
+        y0,
+        t_eval,
+        max_steps,
+        N_EXT,
+        event_fn.is_some(),
+        retain_internal_history,
+    )?;
     let mut kernel = Dop853Kernel::new(y0.len());
     let opts = AdaptiveOptions {
         rtol,
@@ -697,7 +708,7 @@ pub fn integrate_dop853(
         min_step,
         max_steps,
         retain_internal_history,
-        direction,
+        direction: crate::dynamics::events::CrossingDirection::try_from(direction)?,
         terminal,
         xtol,
         gtol,

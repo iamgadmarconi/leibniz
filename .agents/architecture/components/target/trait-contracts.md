@@ -15,9 +15,9 @@ frameworks:
   (provides `getFrames()`, `getCelestialBodies()`, `getGravityFields()`) and
   Nyx's `Arc<Almanac>` single-injection-point DI. Both decouple consumers
   from the concrete resolution backend.
-- **FrameEngine dispatch** follows Orekit's `TransformProvider` Strategy
-  (each `Frame` node holds its own provider), replacing GMAT's hub-and-spoke
-  MJ2000Eq dispatch. Per-engine traits eliminate central match maintenance.
+- **FrameEngine basis dispatch** follows the Strategy pattern used by GMAT
+  axis systems while keeping any-to-any state transformation in one
+  `FrameTransformService` authority.
 - **TimeReversal<M> composition** follows Nyx's generic `Dynamics` trait
   approach where wrappers compose over any `Dynamics` implementor rather
   than duplicating concrete types.
@@ -36,12 +36,12 @@ These targets have implicit dependencies. Execute in this order:
 1. Add `model_spec()` to `DynamicsModel` trait (section 1)
 2. Add `TimeReversal<M>` to dynamics mod (section 2)
 3. Define the 4 facet traits + supertrait (section 3)
-4. Define `FrameEngine` trait + `FrameEngineRegistry` (section 4)
+4. Define the basis-only `FrameEngine` trait + registry (section 4)
 
 **Phase 2 — Implement traits on existing types:**
 5. `ResolvedEnvironment` implements all 5 environment traits
 6. Each concrete dynamics model implements `model_spec()`
-7. Each frame engine module implements `FrameEngine`
+7. Each frame-basis module implements `FrameEngine`
 
 **Phase 3 — Migrate consumers (one module at a time):**
 
@@ -61,7 +61,8 @@ on other Phase 3 groups.
 **Phase 4 — Cleanup:**
 15. Replace `TimeReversedCr3bp` with `TimeReversal<Cr3bp>`
 16. Replace `registered_model_spec()` downcast chain
-17. Replace `transform_frame_data()` match with registry
+17. Delete the registry's duplicate state-transform half after consumers use
+    `FrameTransformService`
 
 **Rollback rule:** Each phase is independently revertible. If Phase 3
 breaks tests for a consumer group, revert that group only and re-examine.
@@ -259,7 +260,7 @@ across 15 distinct module groups:
 - `dynamics/dynamics/perturbations/registry.rs`
 - `dynamics/dynamics/perturbations/drag.rs`
 - `dynamics/dynamics/perturbations/gravity.rs`
-- `dynamics/dynamics/perturbations/gravity_egm2008.rs`
+- `dynamics/dynamics/perturbations/gravity_spherical_harmonic.rs`
 - `dynamics/dynamics/perturbations/srp.rs`
 
 **Exempt** (construction/resolution sites):
@@ -403,146 +404,36 @@ do so — only the field type changes.
 
 ---
 
-## 4. FrameEngine: Trait-Dispatched Frame Transforms
+## 4. FrameEngine: Trait-Dispatched Basis Strategies
 
-### Current
-
-`transform_frame_data()` in
-`native/core/src/environment/frames/engines/mod.rs` is a monolithic match
-dispatching on `(FrameOrigin, FrameAxes)` pairs to 6 private engine modules.
-Adding a frame type requires editing this function.
-
-The match arms and their priority (specific before general):
-
-| Priority | Match pattern | Module |
-|----------|--------------|--------|
-| 1 | `(Sun, Inertial(J2000))` | `sun_inertial` |
-| 2 | `(_, Inertial(_))` | `body_inertial` |
-| 3 | `(SystemBarycenter, Synodic)` | `cr3bp_rotating` |
-| 4 | `(_, Synodic)` | `body_orbital_rotating` |
-| 5 | `(_, BodyFixed)` | `body_fixed_rotating` |
-| 6 | `(_, LocalOrbital(Lvlh/Rtn/Qsw))` | `local_orbital` with `rsw_basis_from_rv` |
-| 7 | `(_, LocalOrbital(Vnb/Tnw))` | `local_orbital` with `vnb_basis_from_rv` |
-| 8 | `(_, Unknown)` | error |
-
-### Target
-
-New trait and registry in
-`native/core/src/environment/frames/engines/mod.rs`:
+The frame registry is intentionally narrower than an Orekit-style transform
+provider. It selects basis algorithms; `FrameTransformService` remains the
+sole any-to-any state-transform authority.
 
 ```rust
 pub(crate) trait FrameEngine: Send + Sync {
-    /// Return true if this engine handles the given frame.
     fn accepts(&self, frame: &Frame) -> bool;
 
-    fn transform(
+    fn basis(
         &self,
         ctx: &Context<'_>,
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult>;
-}
-
-pub(crate) struct FrameEngineRegistry {
-    engines: Vec<Box<dyn FrameEngine>>,
-}
-
-impl FrameEngineRegistry {
-    pub(crate) fn new() -> Self {
-        let mut reg = Self { engines: Vec::new() };
-        // Registration order = match priority. Specific before general.
-        reg.engines.push(Box::new(sun_inertial::SunInertialEngine));
-        reg.engines.push(Box::new(body_inertial::BodyInertialEngine));
-        reg.engines.push(Box::new(cr3bp_rotating::Cr3bpRotatingEngine));
-        reg.engines.push(Box::new(body_orbital_rotating::BodyOrbitalRotatingEngine));
-        reg.engines.push(Box::new(body_fixed_rotating::BodyFixedRotatingEngine));
-        reg.engines.push(Box::new(local_orbital::LocalOrbitalEngine));
-        reg
-    }
-
-    pub(crate) fn transform(
-        &self,
-        ctx: &Context<'_>,
-        frame: &Frame,
-        frame_ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult> {
-        for engine in &self.engines {
-            if engine.accepts(frame) {
-                return engine.transform(ctx, frame, frame_ctx);
-            }
-        }
-        Err(LeibnizError::validation(
-            format!("no frame engine accepts frame axes {:?}", frame.axes),
-        ))
-    }
+    ) -> LeibnizResult<Vec<Basis3>>;
 }
 ```
 
-Each existing private module wraps its `transform()` function in a unit
-struct implementing `FrameEngine`. Example for `sun_inertial`:
-
-```rust
-// native/core/src/environment/frames/engines/sun_inertial.rs
-
-pub(super) struct SunInertialEngine;
-
-impl FrameEngine for SunInertialEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
-        matches!(
-            (&frame.origin, &frame.axes),
-            (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000))
-        )
-    }
-
-    fn transform(
-        &self,
-        ctx: &Context<'_>,
-        frame: &Frame,
-        frame_ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult> {
-        transform(ctx, frame, frame_ctx) // existing function
-    }
-}
-```
-
-`LocalOrbitalEngine` handles both Lvlh/Rtn/Qsw and Vnb/Tnw by selecting
-the basis function inside its `transform()` impl, matching the current
-inline match on `LocalOrbitalType`.
-
-### Replacement
-
-`transform_frame_data()` becomes:
-
-```rust
-pub(crate) fn transform_frame_data(
-    ctx: &Context<'_>,
-    frame: &Frame,
-    frame_ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    FrameEngineRegistry::new().transform(ctx, frame, frame_ctx)
-}
-```
-
-Use `LazyLock` to cache the registry. Constructing 6 `Box` allocations
-per frame transform call is wasteful in batch propagation hot paths:
-
-```rust
-use std::sync::LazyLock;
-
-static FRAME_ENGINES: LazyLock<FrameEngineRegistry> = LazyLock::new(FrameEngineRegistry::new);
-
-pub(crate) fn transform_frame_data(
-    ctx: &Context<'_>,
-    frame: &Frame,
-    frame_ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    FRAME_ENGINES.transform(ctx, frame, frame_ctx)
-}
-```
+The registry is initialized once and preserves specific-before-general
+selection. Epoch-only strategies share the authoritative rotation provider;
+the local-orbital strategy overrides `basis` to consume explicit trajectory
+and reference geometry. No strategy transforms trajectory buffers or owns a
+parallel output type.
 
 ### Acceptance
 
-- `transform_frame_data()` has zero match arms.
-- Each engine module contains a unit struct implementing `FrameEngine`.
-- Adding a new frame type requires: (1) new module, (2) one `push` line.
-- All frame transformation tests pass.
+- `FrameEngine` exposes only `accepts` and `basis`.
+- `FrameTransformResult`, `transform_frame_data`, and per-engine transform
+  implementations are absent.
+- Each frame family has one basis strategy registered once.
+- State-transform callers use `FrameTransformService`.
+- Basis and transformation regression suites pass independently.

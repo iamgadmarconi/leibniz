@@ -1,11 +1,17 @@
+use std::{fs, path::Path};
+
 use native_core::{
     analysis::coverage::{CoverageService, GroundTrackRequest},
     dynamics::{
         dynamics::context::{StateLayout, UnitSystem},
         trajectory::{Trajectory, TrajectoryMetadata},
     },
-    environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
-    mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    environment::{
+        bodies::BodyRegistry,
+        frames::Frame,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
+    mission::scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -34,6 +40,11 @@ impl MockSpice {
 }
 
 impl SpiceBackend for MockSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::EphemerisStates)
+            .with(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -90,8 +101,8 @@ impl SpiceBackend for MockSpice {
     }
 }
 
-fn body(id: &str) -> BodyId {
-    BodyId::new(id).expect("body id should build")
+fn body(id: &str) -> BodyRegistryKey {
+    BodyRegistryKey::new(id).expect("body id should build")
 }
 
 fn test_context() -> Context<'static> {
@@ -131,6 +142,66 @@ fn sample_trajectory() -> Trajectory {
         None,
     )
     .expect("trajectory should build")
+}
+
+fn visit_rust_sources(root: &Path, visit: &mut impl FnMut(&Path, &str)) {
+    for entry in fs::read_dir(root).expect("production source directory should be readable") {
+        let path = entry
+            .expect("source directory entry should be readable")
+            .path();
+        if path.is_dir() {
+            visit_rust_sources(&path, visit);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = fs::read_to_string(&path).expect("Rust source should be readable");
+            visit(&path, &source);
+        }
+    }
+}
+
+#[test]
+fn production_sources_have_no_body_id_compatibility_alias() {
+    let native_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("native/core should have the native workspace as its parent");
+    for package in ["core", "config", "bindings", "cli"] {
+        visit_rust_sources(
+            &native_dir.join(package).join("src"),
+            &mut |path, source| {
+                assert!(
+                    !source.contains("BodyId"),
+                    "obsolete BodyId spelling survives in {}",
+                    path.display()
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn core_transfer_specs_have_no_raw_body_identity_storage() {
+    let core_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let spec_source = fs::read_to_string(core_src.join("dynamics/transfers/types.rs"))
+        .expect("transfer spec source should be readable");
+    for obsolete in [
+        "departure_body: String",
+        "arrival_body: String",
+        "central_body: Option<String>",
+        "body_names: Vec<String>",
+        "flyby_candidates: Vec<String>",
+        "sequence: Vec<String>",
+    ] {
+        assert!(
+            !spec_source.contains(obsolete),
+            "core transfer domain still stores raw body identity via `{obsolete}`"
+        );
+    }
+
+    let request_source = fs::read_to_string(core_src.join("dynamics/transfers/request.rs"))
+        .expect("transfer request source should be readable");
+    assert!(
+        !request_source.contains("fn parse_body_key"),
+        "typed transfer specs must not be re-normalized inside the core request"
+    );
 }
 
 #[test]

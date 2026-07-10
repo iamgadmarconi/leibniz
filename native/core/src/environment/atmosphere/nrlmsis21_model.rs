@@ -1,6 +1,9 @@
 use super::{
-    exponential::ExponentialAtmosphere,
-    models::{AtmosphereConfig, AtmosphereModel, Nrlmsis21Config},
+    fallback::FallbackAtmosphere,
+    models::{
+        AtmosphereConfig, AtmosphereError, AtmosphereModel, DensitySample, DensitySource,
+        Nrlmsis21Config,
+    },
     registry::AtmosphereDescriptor,
 };
 use crate::environment::atmosphere::nrlmsis21_ffi::Nrlmsis21Backend;
@@ -17,7 +20,7 @@ fn supports(config: &AtmosphereConfig) -> bool {
     matches!(config, AtmosphereConfig::Nrlmsis21(_))
 }
 
-fn build(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
+fn build(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, AtmosphereError> {
     let AtmosphereConfig::Nrlmsis21(config) = config else {
         unreachable!("nrlmsis21 descriptor received non-nrlmsis21 config")
     };
@@ -29,34 +32,39 @@ struct Nrlmsis21PrimaryAtmosphere {
 }
 
 impl AtmosphereModel for Nrlmsis21PrimaryAtmosphere {
-    fn density_kg_m3(&self, t: f64, altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64 {
+    fn source(&self) -> DensitySource {
+        DensitySource::Nrlmsis21
+    }
+
+    fn density_sample(
+        &self,
+        t: f64,
+        altitude_km: f64,
+        lat_rad: f64,
+        lon_rad: f64,
+    ) -> Result<DensitySample, AtmosphereError> {
         let lat_deg = lat_rad.to_degrees();
         let lon_deg = lon_rad.to_degrees();
-        self.backend
+        let density = self
+            .backend
             .density_kg_m3(t, altitude_km, lat_deg, lon_deg)
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .unwrap_or(0.0)
+            .map_err(|error| AtmosphereError::model_failure(DensitySource::Nrlmsis21, error))?;
+        DensitySample::primary(density, DensitySource::Nrlmsis21)
     }
 }
 
 pub struct Nrlmsis21Atmosphere {
-    primary: Option<Nrlmsis21PrimaryAtmosphere>,
-    allow_fallback: bool,
-    fallback: ExponentialAtmosphere,
+    inner: FallbackAtmosphere,
 }
 
 impl Nrlmsis21Atmosphere {
-    pub fn from_config(config: Nrlmsis21Config) -> Result<Self, String> {
-        let primary = match Self::build_primary(&config) {
-            Ok(primary) => Some(primary),
-            Err(_) if config.allow_fallback => None,
-            Err(err) => return Err(err),
-        };
+    pub fn from_config(config: Nrlmsis21Config) -> Result<Self, AtmosphereError> {
+        let policy = config.fallback_policy().clone();
+        let primary = Self::build_primary(&config)
+            .map(|primary| Box::new(primary) as Box<dyn AtmosphereModel>)
+            .map_err(|error| AtmosphereError::model_failure(DensitySource::Nrlmsis21, error));
         Ok(Self {
-            primary,
-            allow_fallback: config.allow_fallback,
-            fallback: ExponentialAtmosphere::new(config.fallback),
+            inner: FallbackAtmosphere::new(DensitySource::Nrlmsis21, primary, policy)?,
         })
     }
 
@@ -68,68 +76,81 @@ impl Nrlmsis21Atmosphere {
 }
 
 impl AtmosphereModel for Nrlmsis21Atmosphere {
-    fn density_kg_m3(&self, t: f64, altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64 {
-        if let Some(primary) = &self.primary {
-            let value = primary.density_kg_m3(t, altitude_km, lat_rad, lon_rad);
-            if value.is_finite() && value > 0.0 {
-                return value;
-            }
-        }
-        if self.allow_fallback || self.primary.is_none() {
-            self.fallback
-                .density_kg_m3(t, altitude_km, lat_rad, lon_rad)
-        } else {
-            0.0
-        }
+    fn source(&self) -> DensitySource {
+        DensitySource::Nrlmsis21
+    }
+
+    fn density_sample(
+        &self,
+        t: f64,
+        altitude_km: f64,
+        lat_rad: f64,
+        lon_rad: f64,
+    ) -> Result<DensitySample, AtmosphereError> {
+        self.inner.density_sample(t, altitude_km, lat_rad, lon_rad)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Nrlmsis21Atmosphere, Nrlmsis21Config};
-    use crate::environment::atmosphere::{AtmosphereModel, ExponentialAtmosphereConfig};
+    use crate::environment::atmosphere::{
+        AtmosphereFallbackPolicy, AtmosphereModel, Nrlmsis21Config as CoreNrlmsis21Config,
+    };
 
     fn sample_config() -> Nrlmsis21Config {
-        Nrlmsis21Config {
-            f107: 150.0,
-            f107a: 150.0,
-            ap: 4.0,
-            ap_history: None,
-            epoch_day: 1.0,
-            epoch_utsec: 0.0,
-            weather_sample_times: None,
-            f107_series: None,
-            f107a_series: None,
-            ap_series_flat: None,
-            allow_fallback: false,
-            fallback: ExponentialAtmosphereConfig {
-                rho0: 1.225,
-                h0: 0.0,
-                scale_height: 8.5,
-            },
-        }
+        CoreNrlmsis21Config::from_inputs(
+            150.0,
+            150.0,
+            4.0,
+            None,
+            1.0,
+            0.0,
+            None,
+            None,
+            None,
+            None,
+            AtmosphereFallbackPolicy::Forbidden,
+        )
+        .expect("sample weather should be valid")
     }
 
     #[test]
     fn nrlmsis_instances_do_not_share_weather_state() {
         let atmosphere_a = match Nrlmsis21Atmosphere::from_config(sample_config()) {
             Ok(atmosphere) => atmosphere,
-            Err(err) if err.contains("msis21.parm") => return,
+            Err(err) if err.to_string().contains("msis21.parm") => return,
             Err(err) => panic!("backend should initialize: {err}"),
         };
-        let mut config_b = sample_config();
-        config_b.f107 = 220.0;
-        config_b.f107a = 215.0;
-        config_b.ap = 20.0;
+        let config_b = CoreNrlmsis21Config::from_inputs(
+            220.0,
+            215.0,
+            20.0,
+            None,
+            1.0,
+            0.0,
+            None,
+            None,
+            None,
+            None,
+            AtmosphereFallbackPolicy::Forbidden,
+        )
+        .expect("second sample weather should be valid");
         let atmosphere_b = match Nrlmsis21Atmosphere::from_config(config_b) {
             Ok(atmosphere) => atmosphere,
-            Err(err) if err.contains("msis21.parm") => return,
+            Err(err) if err.to_string().contains("msis21.parm") => return,
             Err(err) => panic!("backend should initialize with distinct weather: {err}"),
         };
 
-        let first_a = atmosphere_a.density_kg_m3(60.0, 400.0, 0.2, -0.4);
-        let _ = atmosphere_b.density_kg_m3(60.0, 400.0, 0.2, -0.4);
-        let second_a = atmosphere_a.density_kg_m3(60.0, 400.0, 0.2, -0.4);
+        let first_a = atmosphere_a
+            .density_sample(60.0, 400.0, 0.2, -0.4)
+            .expect("first density sample should succeed")
+            .density_kg_m3();
+        let _ = atmosphere_b.density_sample(60.0, 400.0, 0.2, -0.4);
+        let second_a = atmosphere_a
+            .density_sample(60.0, 400.0, 0.2, -0.4)
+            .expect("second density sample should succeed")
+            .density_kg_m3();
 
         assert!((first_a - second_a).abs() < 1e-12);
     }

@@ -2,10 +2,7 @@ use std::sync::Mutex;
 
 use crate::{
     dynamics::dynamics::cache::{CacheSnapshot, CacheStats},
-    environment::atmosphere::{
-        models::Nrlmsis21Config,
-        nrlmsis21::{MsisModel, SpaceWeather},
-    },
+    environment::atmosphere::{models::Nrlmsis21Config, nrlmsis21::MsisModel},
 };
 
 pub struct Nrlmsis21Backend {
@@ -14,28 +11,13 @@ pub struct Nrlmsis21Backend {
 
 impl Nrlmsis21Backend {
     pub fn new(config: &Nrlmsis21Config) -> Result<Self, String> {
-        let weather = match (
-            config.weather_sample_times.as_ref(),
-            config.f107_series.as_ref(),
-            config.f107a_series.as_ref(),
-            config.ap_series_flat.as_ref(),
-        ) {
-            (Some(sample_times), Some(f107), Some(f107a), Some(ap_flat)) => {
-                SpaceWeather::TimeSeries {
-                    sample_times: sample_times.clone(),
-                    f107: f107.clone(),
-                    f107a: f107a.clone(),
-                    ap_flat: ap_flat.clone(),
-                }
-            }
-            _ => SpaceWeather::Constant {
-                f107: config.f107,
-                f107a: config.f107a,
-                ap: config.ap_history.unwrap_or([config.ap; 7]),
-            },
-        };
-        let model = MsisModel::new(None, config.epoch_day, config.epoch_utsec, weather)
-            .map_err(|e| e.to_string())?;
+        let model = MsisModel::new(
+            None,
+            config.epoch_day(),
+            config.epoch_utsec(),
+            config.weather().clone(),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             model: Mutex::new(model),
         })

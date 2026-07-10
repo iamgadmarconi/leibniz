@@ -1,13 +1,17 @@
 use crate::{
-    analysis::access::{
-        AccessConstraint, AccessEndpointSpec, AccessWindow, ScenarioAccessRequest, StateProvider,
-        SurfacePoint, compute_access,
+    analysis::{
+        access::{
+            AccessConstraint, AccessEndpointSpec, AccessPass, BodySurfacePoint, ConstraintWork,
+            ScenarioAccessRequest, StateProvider, compute_access,
+        },
+        budget::{AnalysisBudget, SampleGrid},
     },
     dynamics::dynamics::{
         perturbations::ephemeris::EphemerisProvider,
         providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
     },
-    mission::scenario::{BodyId, ScenarioSpec},
+    environment::frames::Frame,
+    mission::scenario::{BodyRegistryKey, ScenarioSpec},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -21,29 +25,44 @@ pub struct AccessService;
 struct EphemerisStateAdapter {
     provider: std::sync::Arc<EphemerisProvider>,
     time_origin_epoch: f64,
+    frame: Frame,
 }
 
 impl EphemerisStateAdapter {
-    fn body(provider: std::sync::Arc<EphemerisProvider>, time_origin_epoch: f64) -> Self {
+    fn body(
+        provider: std::sync::Arc<EphemerisProvider>,
+        time_origin_epoch: f64,
+        frame: Frame,
+    ) -> Self {
         Self {
             provider,
             time_origin_epoch,
+            frame,
         }
     }
 }
 
 impl StateProvider for EphemerisStateAdapter {
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
-        Ok(self.provider.state_at(epoch_et - self.time_origin_epoch))
+        self.provider
+            .try_state_at(epoch_et - self.time_origin_epoch)
+    }
+
+    fn frame(&self) -> Frame {
+        self.frame.clone()
     }
 
     fn time_bounds(&self) -> (f64, f64) {
-        (f64::NEG_INFINITY, f64::INFINITY)
+        let times = self.provider.sample_times();
+        (
+            self.time_origin_epoch + times[0],
+            self.time_origin_epoch + times[times.len() - 1],
+        )
     }
 }
 
 impl AccessService {
-    /// Resolve the scenario environment and compute access windows between the
+    /// Resolve the scenario environment and compute access passes between the
     /// request's observer and target under the supplied `constraints`.
     ///
     /// # Errors
@@ -58,7 +77,25 @@ impl AccessService {
         request: &ScenarioAccessRequest,
         constraints: &[&dyn AccessConstraint],
         ctx: Context<'_>,
-    ) -> LeibnizResult<Vec<AccessWindow>> {
+    ) -> LeibnizResult<Vec<AccessPass>> {
+        if constraints.is_empty() {
+            return Err(LeibnizError::validation(
+                "at least one constraint is required",
+            ));
+        }
+        let budget = AnalysisBudget::default();
+        let sample_grid =
+            SampleGrid::with_budget(request.time_span, request.sample_step_s, budget)?;
+        let constraint_work = ConstraintWork::sum(constraints.iter().copied())?;
+        budget.checked_total_work(&[
+            ("samples", sample_grid.sample_count()),
+            (
+                "constraint leaf evaluations",
+                constraint_work.leaf_evaluations(),
+            ),
+        ])?;
+        request.config.validate_with_budget(budget)?;
+
         let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
             LeibnizError::validation(
                 "scenario-backed access requires scenario epoch_et to prepare a resolved environment",
@@ -112,7 +149,7 @@ fn access_environment_requirements(
     requirements
 }
 
-fn surface_point_body(spec: &AccessEndpointSpec) -> Option<&BodyId> {
+fn surface_point_body(spec: &AccessEndpointSpec) -> Option<&BodyRegistryKey> {
     match spec {
         AccessEndpointSpec::SurfacePoint { body, .. } => Some(body),
         AccessEndpointSpec::Body(_) | AccessEndpointSpec::Trajectory(_) => None,
@@ -134,9 +171,11 @@ fn resolve_endpoint<E: BodyQuery + ProviderQuery + ?Sized>(
                     body.as_str()
                 ))
             })?;
+            let provider_frame = spec.output_frame(scenario)?;
             Ok(Box::new(EphemerisStateAdapter::body(
                 provider,
                 time_origin_epoch,
+                provider_frame,
             )))
         }
         AccessEndpointSpec::Trajectory(trajectory) => Ok(Box::new(trajectory.clone())),
@@ -169,18 +208,18 @@ fn resolve_endpoint<E: BodyQuery + ProviderQuery + ?Sized>(
                     body.as_str()
                 ))
             })?;
-            Ok(Box::new(SurfacePoint::new(
+            Ok(Box::new(BodySurfacePoint::new(
                 *lat_deg,
                 *lon_deg,
                 *alt_km,
-                body.as_str(),
+                body,
                 resolved_body.radius_km,
-            )))
+            )?))
         }
     }
 }
 
-fn require_body_in_scenario(body: &BodyId, scenario: &ScenarioSpec) -> LeibnizResult<()> {
+fn require_body_in_scenario(body: &BodyRegistryKey, scenario: &ScenarioSpec) -> LeibnizResult<()> {
     if scenario
         .body_ids()
         .iter()
@@ -201,7 +240,7 @@ mod tests {
             AccessConfig, AccessEndpointSpec, AccessService, RangeConstraint, ScenarioAccessRequest,
         },
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
-        mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        mission::scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         runtime::{
             context::Context,
             errors::{LeibnizError, LeibnizResult},
@@ -236,6 +275,12 @@ mod tests {
     struct NoRotationBatchSpice;
 
     impl SpiceBackend for BatchOnlySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -322,6 +367,12 @@ mod tests {
     }
 
     impl SpiceBackend for NoRotationBatchSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -407,6 +458,12 @@ mod tests {
     }
 
     impl SpiceBackend for MockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -461,8 +518,8 @@ mod tests {
         }
     }
 
-    fn body(id: &str) -> BodyId {
-        BodyId::new(id).expect("body id should build")
+    fn body(id: &str) -> BodyRegistryKey {
+        BodyRegistryKey::new(id).expect("body id should build")
     }
 
     fn test_context() -> Context<'static> {
@@ -514,7 +571,7 @@ mod tests {
             sample_step_s: 60.0,
             config: AccessConfig::default(),
         };
-        let range = RangeConstraint::new(1.0e9);
+        let range = RangeConstraint::new(1.0e9).unwrap();
 
         let windows = AccessService::compute(&request, &[&range], ctx)
             .expect("scenario-backed access should compute");
@@ -538,7 +595,7 @@ mod tests {
             sample_step_s: 60.0,
             config: AccessConfig::default(),
         };
-        let range = RangeConstraint::new(1.0e9);
+        let range = RangeConstraint::new(1.0e9).unwrap();
 
         let windows = AccessService::compute(&request, &[&range], ctx)
             .expect("scenario-backed access should resolve once and reuse environment handles");
@@ -557,7 +614,7 @@ mod tests {
             sample_step_s: 60.0,
             config: AccessConfig::default(),
         };
-        let range = RangeConstraint::new(1.0e9);
+        let range = RangeConstraint::new(1.0e9).unwrap();
 
         let windows = AccessService::compute(&request, &[&range], ctx)
             .expect("body-only access should not require resolved rotation handles");

@@ -27,6 +27,7 @@ use native_core::{
     mission::attitude::{
         GyroSpec, MagnetometerSpec, OrbitKnowledgeSpec, StarTrackerSpec, SunSensorSpec,
     },
+    runtime::errors::LeibnizResult,
 };
 
 /// Test double for the frozen `AocsEnvironment` trait: settable sun
@@ -52,12 +53,12 @@ impl AocsEnvironment for MockEnv {
         self.sun_direction_i
     }
 
-    fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
-        self.shadow
+    fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<f64> {
+        Ok(self.shadow)
     }
 
-    fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-        self.b_field_i_t
+    fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+        Ok(self.b_field_i_t)
     }
 }
 
@@ -123,6 +124,7 @@ fn star_tracker_noise_free_roundtrips_mounting() {
     let mut rng = SeededRng::substream(1, "adcs.sensors.st");
     let measurement = sensor
         .sample(&truth, &MockEnv::default(), &mut rng)
+        .expect("sampling should succeed")
         .expect("noise-free sample");
     match measurement.kind {
         MeasurementKind::StarTrackerQuaternion { q_bi, .. } => {
@@ -166,6 +168,7 @@ fn star_tracker_cross_roll_sigma_mapping() {
         let mut rng = SeededRng::substream(2024, &format!("adcs.sensors.st.run{run}"));
         let measurement = sensor
             .sample(&truth, &MockEnv::default(), &mut rng)
+            .expect("sampling should succeed")
             .expect("sample");
         let q_meas = match measurement.kind {
             MeasurementKind::StarTrackerQuaternion { q_bi, .. } => q_bi,
@@ -212,7 +215,12 @@ fn star_tracker_dropouts_consume_zero_draws() {
     };
     let truth = truth_with(QUAT_IDENTITY, [0.0; 3], [7000.0, 0.0, 0.0]);
     let mut rng = SeededRng::substream(41, "adcs.sensors.st");
-    assert!(sensor.sample(&truth, &sun_env, &mut rng).is_none());
+    assert!(
+        sensor
+            .sample(&truth, &sun_env, &mut rng)
+            .expect("sampling should succeed")
+            .is_none()
+    );
     assert_zero_draws(&mut rng, 41, "adcs.sensors.st");
 
     // (b) Earth inside the exclusion cone: nadir-pointing geometry — the
@@ -223,6 +231,7 @@ fn star_tracker_dropouts_consume_zero_draws() {
     assert!(
         sensor
             .sample(&truth, &MockEnv::default(), &mut rng)
+            .expect("sampling should succeed")
             .is_none()
     );
     assert_zero_draws(&mut rng, 43, "adcs.sensors.st");
@@ -233,6 +242,7 @@ fn star_tracker_dropouts_consume_zero_draws() {
     assert!(
         sensor
             .sample(&truth, &MockEnv::default(), &mut rng)
+            .expect("sampling should succeed")
             .is_none()
     );
     assert_zero_draws(&mut rng, 47, "adcs.sensors.st");
@@ -261,6 +271,7 @@ fn star_tracker_r_matrix_rotates_with_mounting() {
     let mut rng = SeededRng::substream(53, "adcs.sensors.st");
     let measurement = sensor
         .sample(&truth, &MockEnv::default(), &mut rng)
+        .expect("sampling should succeed")
         .expect("sample");
     let r_att_rad2 = match measurement.kind {
         MeasurementKind::StarTrackerQuaternion { r_att_rad2, .. } => r_att_rad2,
@@ -313,7 +324,10 @@ fn magnetometer_zero_noise_is_exact() {
     let truth = truth_with(q, [0.0; 3], [7000.0, 0.0, 0.0]);
 
     let mut rng = SeededRng::substream(59, "adcs.sensors.mag");
-    let measurement = sensor.sample(&truth, &env, &mut rng).expect("sample");
+    let measurement = sensor
+        .sample(&truth, &env, &mut rng)
+        .expect("sampling should succeed")
+        .expect("sample");
     let expected = add3(mul_mat3_vec3(mount, quat_rotate_inv(q, field)), bias);
     match measurement.kind {
         MeasurementKind::MagnetometerField {
@@ -350,6 +364,7 @@ fn magnetometer_without_field_model_drops_out() {
     assert!(
         sensor
             .sample(&truth, &MockEnv::default(), &mut rng)
+            .expect("sampling should succeed")
             .is_none(),
         "environment without a field model must drop out"
     );
@@ -374,7 +389,12 @@ fn sun_sensor_eclipse_and_fov_dropouts() {
         ..MockEnv::default()
     };
     let mut rng = SeededRng::substream(67, "adcs.sensors.css");
-    assert!(sensor.sample(&truth, &env, &mut rng).is_none());
+    assert!(
+        sensor
+            .sample(&truth, &env, &mut rng)
+            .expect("sampling should succeed")
+            .is_none()
+    );
     assert_zero_draws(&mut rng, 67, "adcs.sensors.css");
 
     // Sunlit but the sun is outside the field of view.
@@ -384,7 +404,12 @@ fn sun_sensor_eclipse_and_fov_dropouts() {
         ..MockEnv::default()
     };
     let mut rng = SeededRng::substream(71, "adcs.sensors.css");
-    assert!(sensor.sample(&truth, &env, &mut rng).is_none());
+    assert!(
+        sensor
+            .sample(&truth, &env, &mut rng)
+            .expect("sampling should succeed")
+            .is_none()
+    );
     assert_zero_draws(&mut rng, 71, "adcs.sensors.css");
 
     // Penumbra above the frozen 0.5 threshold, sun on the boresight:
@@ -395,7 +420,12 @@ fn sun_sensor_eclipse_and_fov_dropouts() {
         ..MockEnv::default()
     };
     let mut rng = SeededRng::substream(73, "adcs.sensors.css");
-    assert!(sensor.sample(&truth, &env, &mut rng).is_some());
+    assert!(
+        sensor
+            .sample(&truth, &env, &mut rng)
+            .expect("sampling should succeed")
+            .is_some()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +450,10 @@ fn sun_sensor_angular_noise_ensemble() {
     let mut sum_sq_angle = 0.0f64;
     for run in 0..RUNS {
         let mut rng = SeededRng::substream(4242, &format!("adcs.sensors.css.run{run}"));
-        let measurement = sensor.sample(&truth, &env, &mut rng).expect("sample");
+        let measurement = sensor
+            .sample(&truth, &env, &mut rng)
+            .expect("sampling should succeed")
+            .expect("sample");
         let s_b = match measurement.kind {
             MeasurementKind::SunVector { s_b, .. } => s_b,
             other => panic!("expected SunVector, got {other:?}"),
@@ -455,6 +488,7 @@ fn orbit_truth_passthrough_and_gps_noise() {
     let mut rng = SeededRng::substream(79, "adcs.sensors.orbit_knowledge");
     let measurement = sensor
         .sample(&truth, &MockEnv::default(), &mut rng)
+        .expect("sampling should succeed")
         .expect("truth sample");
     match measurement.kind {
         MeasurementKind::OrbitState { r_i_km, v_i_km_s } => {
@@ -482,6 +516,7 @@ fn orbit_truth_passthrough_and_gps_noise() {
         let mut rng = SeededRng::substream(88, &format!("adcs.sensors.orbit.run{run}"));
         let measurement = sensor
             .sample(&truth, &MockEnv::default(), &mut rng)
+            .expect("sampling should succeed")
             .expect("gps sample");
         match measurement.kind {
             MeasurementKind::OrbitState { r_i_km, v_i_km_s } => {
@@ -516,6 +551,7 @@ fn orbit_truth_passthrough_and_gps_noise() {
     let mut replay = rng.clone();
     let measurement = sensor
         .sample(&truth, &MockEnv::default(), &mut rng)
+        .expect("sampling should succeed")
         .expect("gps sample");
     let mut expected_r = truth.position_i_km;
     for component in &mut expected_r {
@@ -631,6 +667,7 @@ fn star_tracker_zero_sigma_sample_still_consumes_three_draws() {
     assert!(
         sensor
             .sample(&truth, &MockEnv::default(), &mut rng)
+            .expect("sampling should succeed")
             .is_some()
     );
 

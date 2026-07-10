@@ -66,16 +66,17 @@ class MgaOptimizeConfig:
     sqp_max_iterations: int = 150
     sqp_finite_diff_step: float = 1e-5
     mbh_stop: int = 5
+    mbh_max_hops: int = 1000
     mbh_perturb: float = 0.01
-    seed: int = 42
+    seed: int = 0
 
     # -- Conversion -----------------------------------------------------------
 
     def tof_upper_seconds(self, sequence_len: int) -> float:
         """Maximum TOF in seconds, used for ephemeris table construction."""
-        if self.total_tof_bounds_days:
+        if self.total_tof_bounds_days is not None:
             return self.total_tof_bounds_days[1] * 86_400.0
-        if self.tof_bounds_per_leg_days:
+        if self.tof_bounds_per_leg_days is not None:
             return sum(b[1] for b in self.tof_bounds_per_leg_days) * 86_400.0
         return 365.25 * 86_400.0 * (sequence_len - 1)
 
@@ -88,22 +89,27 @@ class MgaOptimizeConfig:
         kw["launch_dir_u_bounds"] = list(self.launch_dir_u_bounds)
         kw["launch_dir_v_bounds"] = list(self.launch_dir_v_bounds)
 
-        if self.tof_bounds_per_leg_days:
+        if self.tof_bounds_per_leg_days is not None:
             kw["tof_bounds_per_leg_days"] = self.tof_bounds_per_leg_days
-            kw["tof_bounds_days"] = [
-                min(b[0] for b in self.tof_bounds_per_leg_days),
-                max(b[1] for b in self.tof_bounds_per_leg_days),
-            ]
-        elif self.tof_bounds_days:
+            if self.tof_bounds_per_leg_days:
+                kw["tof_bounds_days"] = [
+                    min(b[0] for b in self.tof_bounds_per_leg_days),
+                    max(b[1] for b in self.tof_bounds_per_leg_days),
+                ]
+            elif self.tof_bounds_days is not None:
+                kw["tof_bounds_days"] = self.tof_bounds_days
+            else:
+                kw["tof_bounds_days"] = [30.0, 365.25 * (sequence_len - 1)]
+        elif self.tof_bounds_days is not None:
             kw["tof_bounds_days"] = self.tof_bounds_days
         else:
             kw["tof_bounds_days"] = [30.0, 365.25 * (sequence_len - 1)]
 
-        if self.alpha_bounds_per_leg:
+        if self.alpha_bounds_per_leg is not None:
             kw["alpha_bounds_per_leg"] = self.alpha_bounds_per_leg
-        if self.rp_bounds_per_flyby:
+        if self.rp_bounds_per_flyby is not None:
             kw["rp_bounds_per_flyby"] = self.rp_bounds_per_flyby
-        if self.gamma_bounds_per_flyby:
+        if self.gamma_bounds_per_flyby is not None:
             kw["gamma_bounds_per_flyby"] = self.gamma_bounds_per_flyby
 
         # Constraints
@@ -111,7 +117,7 @@ class MgaOptimizeConfig:
             kw["max_c3"] = self.max_c3
         if self.max_arrival_vinf is not None:
             kw["max_arrival_vinf"] = self.max_arrival_vinf
-        if self.total_tof_bounds_days:
+        if self.total_tof_bounds_days is not None:
             kw["total_tof_bounds_days"] = list(self.total_tof_bounds_days)
 
         # Algorithm
@@ -123,16 +129,17 @@ class MgaOptimizeConfig:
         kw["sqp_max_iterations"] = self.sqp_max_iterations
         kw["sqp_finite_diff_step"] = self.sqp_finite_diff_step
         kw["mbh_stop"] = self.mbh_stop
+        kw["mbh_max_hops"] = self.mbh_max_hops
         kw["mbh_perturb"] = self.mbh_perturb
         kw["seed"] = self.seed
 
         return kw
 
 
-
 @dataclass
 class MGASequenceEnumeration:
     """Enumeration of valid MGA flyby sequences."""
+
     departure_body: str = ""
     arrival_body: str = ""
     flyby_candidates: list[str] = field(default_factory=list)
@@ -225,71 +232,38 @@ class Transfer:
         self._path = "short"
         self._branch = "right"
         self._revolutions = 0
-        self._cached_lambert = None
-        self._cached_lambert_key: Optional[tuple[object, ...]] = None
-
-    def _invalidate_cache(self) -> None:
-        self._cached_lambert = None
-        self._cached_lambert_key = None
-
-    def _lambert_cache_key(
-        self,
-        ctx: Context,
-    ) -> tuple[object, ...]:
-        return (
-            id(ctx.native),
-            self._dep_key,
-            self._arr_key,
-            self._central_body,
-            self._departure_epoch,
-            self._arrival_epoch,
-            self._direction,
-            self._path,
-            self._branch,
-            self._revolutions,
-        )
 
     # -- Configuration -------------------------------------------------------
 
     def depart_at(self, epoch: float) -> Transfer:
         self._departure_epoch = epoch
-        self._invalidate_cache()
         return self
 
     def arrive_at(self, epoch: float) -> Transfer:
         self._arrival_epoch = epoch
-        self._invalidate_cache()
         return self
 
     def set_direction(self, direction: str) -> Transfer:
         self._direction = direction
-        self._invalidate_cache()
         return self
 
     def set_path(self, path: str) -> Transfer:
         self._path = path
-        self._invalidate_cache()
         return self
 
     def set_branch(self, branch: str) -> Transfer:
         self._branch = branch
-        self._invalidate_cache()
         return self
 
     def set_revolutions(self, revolutions: int) -> Transfer:
         self._revolutions = revolutions
-        self._invalidate_cache()
         return self
 
     # -- Lambert -------------------------------------------------------------
 
     def lambert(self, *, ctx: Context):
         """Solve a single Lambert transfer with the current configuration."""
-        cache_key = self._lambert_cache_key(ctx)
-        if self._cached_lambert is not None and self._cached_lambert_key == cache_key:
-            return self._cached_lambert
-
-        raw = _native.solve_lambert_transfer(
+        return _native.solve_lambert_transfer(
             self._dep_key,
             self._arr_key,
             self._departure_epoch,
@@ -301,10 +275,6 @@ class Transfer:
             branch=self._branch,
             ctx=ctx.native,
         )
-
-        self._cached_lambert = raw
-        self._cached_lambert_key = cache_key
-        return raw
 
     # -- Lambert with rendered arc -------------------------------------------
 
@@ -331,7 +301,7 @@ class Transfer:
             prograde=(self._direction == "prograde"),
             path=self._path,
             branch=self._branch,
-            samples_per_arc=max(int(samples_per_arc), 2),
+            samples_per_arc=samples_per_arc,
             ctx=ctx.native,
         )
 
@@ -347,15 +317,22 @@ class Transfer:
         arrival_grid_size: int = 31,
     ):
         """Compute a porkchop plot over departure/arrival windows."""
+        _native._validate_transfer_porkchop_grid(
+            departure_grid_size,
+            arrival_grid_size,
+        )
         dep = self._departure_epoch
         arr = self._arrival_epoch
 
         dep_offsets = (
-            np.linspace(-departure_window_days, departure_window_days, departure_grid_size)
+            np.linspace(
+                -departure_window_days, departure_window_days, departure_grid_size
+            )
             * 86400.0
         )
         arr_offsets = (
-            np.linspace(-arrival_window_days, arrival_window_days, arrival_grid_size) * 86400.0
+            np.linspace(-arrival_window_days, arrival_window_days, arrival_grid_size)
+            * 86400.0
         )
         deps = dep + dep_offsets
         arrs = arr + arr_offsets
@@ -412,12 +389,16 @@ class Transfer:
         n_points: int = 100,
     ) -> list:
         """Compute Tisserand contour grids for one or more bodies."""
+        _native._validate_transfer_tisserand_grid(len(bodies), n_contours, n_points)
         body_names = [b.strip().lower() for b in bodies]
         # Colors are a presentation concern handled by leibniz-server
         colors = ["#888888"] * len(body_names)
 
         return _native.compute_tisserand_grids_transfer(
-            body_names, [v_inf_min, v_inf_max], n_contours, n_points,
+            body_names,
+            [v_inf_min, v_inf_max],
+            n_contours,
+            n_points,
             ctx=ctx.native,
             colors=colors,
         )
@@ -433,7 +414,12 @@ class Transfer:
         allow_resonant: bool = False,
     ) -> MGASequenceEnumeration:
         """Enumerate valid MGA flyby sequences between departure and arrival bodies."""
-        candidates = flyby_candidates or ["venus", "earth", "mars", "jupiter"]
+        candidates = (
+            ["venus", "earth", "mars", "jupiter"]
+            if flyby_candidates is None
+            else flyby_candidates
+        )
+        _native._validate_mga_sequence_enumeration(len(candidates), max_flybys)
 
         raw = _native.enumerate_mga_sequences_native(
             departure_body=self._dep_key,
@@ -445,11 +431,11 @@ class Transfer:
         )
 
         return MGASequenceEnumeration(
-            departure_body=self._dep_key,
-            arrival_body=self._arr_key,
-            flyby_candidates=candidates,
-            max_flybys=max_flybys,
-            allow_resonant=allow_resonant,
+            departure_body=raw.departure_body,
+            arrival_body=raw.arrival_body,
+            flyby_candidates=raw.flyby_candidates,
+            max_flybys=raw.max_flybys,
+            allow_resonant=raw.allow_resonant,
             sequences=raw.sequences,
             count=raw.count,
         )
@@ -475,7 +461,12 @@ class Transfer:
         allow_left_branch: bool = True,
         max_family_combinations: int = 256,
     ):
-        """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence."""
+        """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence.
+
+        The returned ``best_dv`` is ``None`` when no feasible solution exists;
+        otherwise it is the finite total delta-v of the first ranked solution.
+        """
+        _native._validate_mga_sequence_length(len(sequence))
         normalized = [s.strip().lower() for s in sequence]
 
         # Launch window
@@ -533,6 +524,7 @@ class Transfer:
             sqp_max_iterations=kw["sqp_max_iterations"],
             sqp_finite_diff_step=kw["sqp_finite_diff_step"],
             mbh_stop=kw["mbh_stop"],
+            mbh_max_hops=kw["mbh_max_hops"],
             mbh_perturb=kw["mbh_perturb"],
             seed=kw["seed"],
         )
@@ -560,28 +552,36 @@ class Transfer:
         raw = _native.propagate_mga_transfer_solution(
             solution,
             ctx.native,
-            samples_per_leg=max(samples_per_leg, 20),
+            samples_per_leg=samples_per_leg,
         )
         return MGAPropagation(raw)
 
     # -- Delta-V helpers -----------------------------------------------------
 
-    def departure_dv(self, altitude_km: float = 200.0, *, ctx: Context) -> dict[str, float]:
+    def departure_dv(
+        self, altitude_km: float = 200.0, *, ctx: Context
+    ) -> dict[str, float]:
         """Departure delta-V from a circular parking orbit at the departure body."""
         body = ctx.native.bodies().get(self._dep_key)
         transfer = self.lambert(ctx=ctx)
         orbit_radius = body.radius_km + altitude_km
         return _native.compute_departure_delta_v(
-            transfer.v_inf_departure_mag, orbit_radius, body.mu,
+            transfer.v_inf_departure_mag,
+            orbit_radius,
+            body.mu,
         )
 
-    def arrival_dv(self, altitude_km: float = 300.0, *, ctx: Context) -> dict[str, float]:
+    def arrival_dv(
+        self, altitude_km: float = 300.0, *, ctx: Context
+    ) -> dict[str, float]:
         """Arrival delta-V for capture into a circular orbit at the arrival body."""
         body = ctx.native.bodies().get(self._arr_key)
         transfer = self.lambert(ctx=ctx)
         orbit_radius = body.radius_km + altitude_km
         return _native.compute_arrival_delta_v(
-            transfer.v_inf_arrival_mag, orbit_radius, body.mu,
+            transfer.v_inf_arrival_mag,
+            orbit_radius,
+            body.mu,
         )
 
     # -- Introspection -------------------------------------------------------

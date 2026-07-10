@@ -6,9 +6,13 @@
 
 use super::transform::FrameTransform;
 use crate::{
-    environment::frames::{
-        frame::{FrameAxes, InertialAxes, LocalOrbitalType},
-        rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+    environment::{
+        bodies::BodyRegistryKey,
+        frames::{
+            LocalOrbitalBasis,
+            frame::{FrameAxes, InertialAxes, LocalOrbitalType},
+            synodic_rotation_matrix,
+        },
     },
     math::numerics::math::{mul_mat3, transpose3},
     runtime::{
@@ -47,7 +51,7 @@ pub fn axes_rotation_to_j2000(
         }
         FrameAxes::BodyFixed(body) => {
             let sp = ctx.spice();
-            let fixed_frame = sp.validate_body_fixed_frame(body)?;
+            let fixed_frame = sp.validate_body_fixed_frame(body.as_str())?;
             let m = sp.sxform(&fixed_frame, "J2000", et)?;
             Ok(FrameTransform::from_sxform(&m))
         }
@@ -66,7 +70,7 @@ pub fn axes_rotation_to_j2000(
                     "local orbital frame requires spacecraft_state for axes computation",
                 )
             })?;
-            let r = local_orbital_basis(*lot, sc);
+            let r = local_orbital_basis(*lot, sc)?.rows();
             // Local orbital basis rows are the LOF axes in J2000 (like synodic).
             // R maps J2000->LOF, so LOF->J2000 is R^T.
             Ok(FrameTransform::from_rotation(transpose3(r)))
@@ -108,7 +112,7 @@ pub fn axes_rotation_to_j2000_batch(
     // Body-fixed fast path: pxform_batch under single lock
     if let FrameAxes::BodyFixed(body) = axes {
         let sp = ctx.spice();
-        let fixed_frame = sp.validate_body_fixed_frame(body)?;
+        let fixed_frame = sp.validate_body_fixed_frame(body.as_str())?;
         // pxform(fixed_frame, "J2000") gives body_fixed->J2000
         return sp.pxform_batch(&fixed_frame, "J2000", epochs);
     }
@@ -159,59 +163,6 @@ pub fn rotation_between(
     Ok(mul_mat3(transpose3(tgt_to_j2000), src_to_j2000))
 }
 
-/// Batch variant of [`rotation_between`].
-///
-/// For `BodyFixed` target axes, uses `pxform_batch` internally.
-///
-/// # Errors
-///
-/// Returns [`LeibnizError::validation`] when `spacecraft_states` is `Some` but
-/// its length does not match `epochs.len()`; each epoch index is used to key
-/// into `spacecraft_states`, so a length mismatch must be rejected rather than
-/// indexed out of bounds.
-pub fn rotation_between_batch(
-    source: &FrameAxes,
-    target: &FrameAxes,
-    epochs: &[f64],
-    ctx: &Context<'_>,
-    spacecraft_states: Option<&[&[f64; 6]]>,
-) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-    if let Some(states) = spacecraft_states {
-        if states.len() != epochs.len() {
-            return Err(LeibnizError::validation(format!(
-                "spacecraft_states length {} does not match epochs length {}",
-                states.len(),
-                epochs.len()
-            )));
-        }
-    }
-
-    if source == target {
-        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        return Ok(vec![id; epochs.len()]);
-    }
-
-    // If source is constant (inertial), compute it once
-    let src_to_j2000 = axes_rotation_to_j2000(source, 0.0, ctx, None)?.rotation;
-    let src_is_constant = !source.is_time_dependent();
-
-    let tgt_to_j2000_batch = axes_rotation_to_j2000_batch(target, epochs, ctx, spacecraft_states)?;
-
-    tgt_to_j2000_batch
-        .into_iter()
-        .enumerate()
-        .map(|(i, tgt_to_j2000)| {
-            let s2j = if src_is_constant {
-                src_to_j2000
-            } else {
-                let sc = spacecraft_states.map(|ss| ss[i]);
-                axes_rotation_to_j2000(source, epochs[i], ctx, sc)?.rotation
-            };
-            Ok(mul_mat3(transpose3(tgt_to_j2000), s2j))
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -222,12 +173,12 @@ pub fn rotation_between_batch(
 /// R_dot is computed via finite differencing at +/-dt.
 pub(crate) fn synodic_rotation_at(
     ctx: &Context<'_>,
-    primary: &str,
-    secondary: &str,
+    primary: &BodyRegistryKey,
+    secondary: &BodyRegistryKey,
     et: f64,
 ) -> LeibnizResult<([[f64; 3]; 3], [[f64; 3]; 3])> {
-    let p_up = primary.to_uppercase();
-    let s_up = secondary.to_uppercase();
+    let p_up = primary.as_str().to_ascii_uppercase();
+    let s_up = secondary.as_str().to_ascii_uppercase();
 
     let spice = ctx.spice();
     let p_state = spice.spkezr(&p_up, et, "J2000", "NONE", "SUN")?;
@@ -238,7 +189,7 @@ pub(crate) fn synodic_rotation_at(
     let p_vel = [p_state[3], p_state[4], p_state[5]];
     let s_vel = [s_state[3], s_state[4], s_state[5]];
 
-    let r = synodic_rotation_matrix(p_pos, s_pos, p_vel, s_vel);
+    let r = synodic_rotation_matrix(p_pos, s_pos, p_vel, s_vel)?;
 
     // Finite-difference R_dot: R_dot ~ (R(t+dt) - R(t-dt)) / (2*dt)
     let dt = 60.0; // 60 seconds step for numerical derivative
@@ -249,7 +200,7 @@ pub(crate) fn synodic_rotation_at(
         [s_fwd[0], s_fwd[1], s_fwd[2]],
         [p_fwd[3], p_fwd[4], p_fwd[5]],
         [s_fwd[3], s_fwd[4], s_fwd[5]],
-    );
+    )?;
 
     let p_bwd = spice.spkezr(&p_up, et - dt, "J2000", "NONE", "SUN")?;
     let s_bwd = spice.spkezr(&s_up, et - dt, "J2000", "NONE", "SUN")?;
@@ -258,7 +209,7 @@ pub(crate) fn synodic_rotation_at(
         [s_bwd[0], s_bwd[1], s_bwd[2]],
         [p_bwd[3], p_bwd[4], p_bwd[5]],
         [s_bwd[3], s_bwd[4], s_bwd[5]],
-    );
+    )?;
 
     let inv_2dt = 1.0 / (2.0 * dt);
     let mut r_dot = [[0.0; 3]; 3];
@@ -272,14 +223,17 @@ pub(crate) fn synodic_rotation_at(
 }
 
 /// Compute local orbital basis (rows are LOF axes in J2000).
-fn local_orbital_basis(lot: LocalOrbitalType, sc_state: &[f64; 6]) -> [[f64; 3]; 3] {
+fn local_orbital_basis(
+    lot: LocalOrbitalType,
+    sc_state: &[f64; 6],
+) -> LeibnizResult<LocalOrbitalBasis> {
     let r = [sc_state[0], sc_state[1], sc_state[2]];
     let v = [sc_state[3], sc_state[4], sc_state[5]];
     match lot {
         LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-            rsw_basis_from_rv(r, v)
+            LocalOrbitalBasis::rsw(r, v)
         }
-        LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv(r, v),
+        LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => LocalOrbitalBasis::vnb(r, v),
     }
 }
 

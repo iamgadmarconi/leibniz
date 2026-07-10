@@ -19,6 +19,7 @@ use crate::{
             perturbations::PerturbationStepContext,
         },
     },
+    environment::frames::InertialAxes,
     math::numerics::{
         math::{add3, cross3, mul_mat3_vec3, sub3},
         quaternion::{quat_kinematics, quat_rotate},
@@ -139,9 +140,9 @@ impl RigidBodyDynamics {
     /// Precomputed context shared by both modes. Translational perturbations
     /// must be composed on the base BEFORE rigid-body wrapping, so the
     /// decorator itself refuses perturbation composition.
-    fn context_for(layout: RigidBodyLayout) -> DynamicsContext {
+    fn context_for(layout: RigidBodyLayout, axes: InertialAxes) -> DynamicsContext {
         DynamicsContext {
-            frame: StateFrame::InertialCartesian,
+            frame: StateFrame::InertialCartesian(axes),
             units: UnitSystem::DimensionalKm,
             state_layout: StateLayout::RigidBody(layout),
             perturbation_transform: PerturbationTransform::Unsupported {
@@ -237,16 +238,27 @@ impl RigidBodyDynamics {
                 layout.translational_dim()
             )));
         }
-        if base_context.frame != StateFrame::InertialCartesian
-            || base_context.units != UnitSystem::DimensionalKm
-        {
-            return Err(LeibnizError::validation(format!(
-                "coupled rigid-body dynamics require an inertial Cartesian translational \
-                 base in dimensional km units (got frame {:?}, units {:?}); \
-                 rotating/nondimensional bases such as CR3BP are not supported",
-                base_context.frame, base_context.units
-            )));
-        }
+        let inertial_axes = match (base_context.frame, base_context.units) {
+            (
+                StateFrame::InertialCartesian(axes @ (InertialAxes::J2000 | InertialAxes::Icrf)),
+                UnitSystem::DimensionalKm,
+            ) => axes,
+            (StateFrame::InertialCartesian(InertialAxes::EclipJ2000), _) => {
+                return Err(LeibnizError::validation(
+                    "coupled rigid-body dynamics require J2000 or ICRF axes; \
+                     ECLIPJ2000 is not supported because attitude quaternions \
+                     and torque geometry are J2000-referenced",
+                ));
+            }
+            (frame, units) => {
+                return Err(LeibnizError::validation(format!(
+                    "coupled rigid-body dynamics require a J2000/ICRF inertial Cartesian \
+                     translational base in dimensional km units (got frame {frame:?}, \
+                     units {units:?}); rotating/nondimensional bases such as CR3BP \
+                     are not supported",
+                )));
+            }
+        };
         let (inertia_b_kg_m2, inertia_inv_b) =
             Self::effective_inertia_pair(mass_properties, actuators.as_ref())?;
         Ok(Self {
@@ -258,7 +270,7 @@ impl RigidBodyDynamics {
             reference_orbit: None,
             actuators,
             commands,
-            context: Self::context_for(layout),
+            context: Self::context_for(layout, inertial_axes),
         })
     }
 
@@ -288,7 +300,7 @@ impl RigidBodyDynamics {
             reference_orbit: Some(reference_orbit),
             actuators,
             commands,
-            context: Self::context_for(layout),
+            context: Self::context_for(layout, InertialAxes::J2000),
         })
     }
 
@@ -388,7 +400,8 @@ impl DynamicsModel for RigidBodyDynamics {
                 };
                 let mut step = PerturbationStepContext::default();
                 for model in &self.torques {
-                    tau_b_nm = add3(tau_b_nm, model.torque_b_nm(t, &snapshot, &mut step));
+                    let evaluation = model.torque_b_nm(t, &snapshot, &mut step)?;
+                    tau_b_nm = add3(tau_b_nm, evaluation.torque_b_nm);
                 }
             }
 
@@ -426,7 +439,8 @@ impl DynamicsModel for RigidBodyDynamics {
         if !self.torques.is_empty() {
             let mut step = PerturbationStepContext::default();
             for model in &self.torques {
-                tau_env_nm = add3(tau_env_nm, model.torque_b_nm(t, &snapshot, &mut step));
+                let evaluation = model.torque_b_nm(t, &snapshot, &mut step)?;
+                tau_env_nm = add3(tau_env_nm, evaluation.torque_b_nm);
             }
         }
 
@@ -518,49 +532,63 @@ impl DynamicsModel for RigidBodyDynamics {
 }
 
 impl AccelDiagnosticsProvider for RigidBodyDynamics {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
         // Attitude-only has no translational acceleration terms at all; the
         // 6-dim default would otherwise probe the 7-dim attitude state.
         if let Some(base) = &self.base {
-            base.declare_accel_terms(out);
+            return base.declared_accel_terms();
         }
+        Ok(Vec::new())
     }
 
     fn accel_terms(
         &self,
         t: f64,
         y: &[f64],
-        out: &mut Vec<crate::dynamics::dynamics::perturbations::AccelTermSample>,
-    ) {
+    ) -> LeibnizResult<Vec<crate::dynamics::dynamics::perturbations::AccelTermSample>> {
+        crate::dynamics::dynamics::perturbations::diagnostics::validate_diagnostic_query(
+            "rigid-body acceleration",
+            t,
+            y,
+            self.layout.dim(),
+        )?;
         let Some(base) = &self.base else {
-            return;
+            return Ok(Vec::new());
         };
-        if y.len() != self.layout.dim() {
-            return;
-        }
-        base.accel_terms(t, &y[..self.layout.translational_dim()], out);
+        base.accel_terms(t, &y[..self.layout.translational_dim()])
     }
 }
 
 impl TorqueDiagnosticsProvider for RigidBodyDynamics {
-    fn declare_torque_terms(&self, out: &mut Vec<String>) {
-        for (index, model) in self.torques.iter().enumerate() {
-            out.push(format!("torque.{}.{}", model.term_id(), index));
-        }
+    fn declared_torque_terms(&self) -> LeibnizResult<Vec<String>> {
+        Ok(self
+            .torques
+            .iter()
+            .enumerate()
+            .map(|(index, model)| format!("torque.{}.{}", model.term_id(), index))
+            .collect())
     }
 
-    /// Fail-soft (mirror of `AccelDiagnosticsProvider`): silently return on
-    /// any failure, never panic.
-    fn torque_terms(&self, t: f64, y: &[f64], out: &mut Vec<TorqueTermSample>) {
-        if self.torques.is_empty() || y.len() != self.layout.dim() {
-            return;
+    fn torque_terms(&self, t: f64, y: &[f64]) -> LeibnizResult<Vec<TorqueTermSample>> {
+        crate::dynamics::dynamics::perturbations::diagnostics::validate_diagnostic_query(
+            "rigid-body torque",
+            t,
+            y,
+            self.layout.dim(),
+        )?;
+        if self.torques.is_empty() {
+            return Ok(Vec::new());
         }
-        let Ok(q_bi) = state::normalized_quat(self.layout, y) else {
-            return;
-        };
-        let Ok((position_i_km, velocity_i_km_s)) = self.position_velocity(t, y) else {
-            return;
-        };
+        let q_bi = state::normalized_quat(self.layout, y).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "torque diagnostics could not normalize the attitude at time {t}: {error}"
+            ))
+        })?;
+        let (position_i_km, velocity_i_km_s) = self.position_velocity(t, y).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "torque diagnostics could not resolve position/velocity at time {t}: {error}"
+            ))
+        })?;
         let snapshot = BodyAttitudeSnapshot {
             position_i_km,
             velocity_i_km_s,
@@ -568,13 +596,28 @@ impl TorqueDiagnosticsProvider for RigidBodyDynamics {
             omega_b_rad_s: state::read_omega(self.layout, y),
         };
         let mut step = PerturbationStepContext::default();
+        let mut terms = Vec::with_capacity(self.torques.len());
         for (index, model) in self.torques.iter().enumerate() {
-            let torque_nm = model.torque_b_nm(t, &snapshot, &mut step);
-            out.push(TorqueTermSample::new(
-                format!("torque.{}.{}", model.term_id(), index),
-                torque_nm,
-            ));
+            let term_id = format!("torque.{}.{}", model.term_id(), index);
+            let evaluation = model
+                .torque_b_nm(t, &snapshot, &mut step)
+                .map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "torque diagnostic term '{term_id}' failed at time {t}: {error}"
+                    ))
+                })?;
+            crate::dynamics::dynamics::perturbations::diagnostics::validate_diagnostic_vector(
+                "torque",
+                &term_id,
+                t,
+                evaluation.torque_b_nm,
+            )?;
+            terms.push(
+                TorqueTermSample::new(term_id, evaluation.torque_b_nm)
+                    .with_density_provenance(evaluation.density_provenance),
+            );
         }
+        Ok(terms)
     }
 }
 
@@ -600,8 +643,17 @@ mod tests {
             attitude::{CmgSpec, MagnetorquerSpec, ReactionWheelSpec},
             spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
         },
-        runtime::units::GravParam,
+        runtime::units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
     };
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
+    fn ratio(value: f64) -> Cr3bpMassRatio {
+        Cr3bpMassRatio::new(value).expect("test CR3BP mass ratio should be valid")
+    }
 
     fn diag(a: f64, b: f64, c: f64) -> [[f64; 3]; 3] {
         [[a, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, c]]
@@ -694,6 +746,44 @@ mod tests {
             None,
         )
         .expect("attitude-only model should build")
+    }
+
+    struct FailingTorque;
+
+    impl TorqueModel for FailingTorque {
+        fn term_id(&self) -> &'static str {
+            "failing"
+        }
+
+        fn torque_b_nm(
+            &self,
+            _t: f64,
+            _snapshot: &BodyAttitudeSnapshot,
+            _step: &mut PerturbationStepContext,
+        ) -> LeibnizResult<crate::dynamics::attitude::torques::TorqueEvaluation> {
+            Err(LeibnizError::runtime("torque provider failed"))
+        }
+    }
+
+    #[test]
+    fn rigid_body_rhs_propagates_torque_provider_failure() {
+        let model = RigidBodyDynamics::attitude_only(
+            &mass_properties(diag(10.0, 10.0, 8.0)),
+            layout(false, false, 0, 0),
+            vec![Box::new(FailingTorque)],
+            kepler_placeholder(),
+            None,
+            None,
+        )
+        .expect("attitude-only model should build");
+        let state = [1.0, 0.0, 0.0, 0.0, 0.01, -0.02, 0.03];
+        let mut derivative = [0.0; 7];
+
+        let error = model
+            .rhs(0.0, &state, &mut derivative)
+            .expect_err("torque provider failure must escape rigid-body RHS");
+
+        assert!(error.to_string().contains("torque provider failed"));
     }
 
     /// DOP853 at caller-selected tolerances (tick loops use looser ones).
@@ -923,10 +1013,7 @@ mod tests {
     #[test]
     fn coupled_rigid_body_delegates_translational_rhs_exactly() {
         let mu = 398600.4418;
-        let base = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(mu),
-        })
-        .expect("two-body");
+        let base = ModelFactory::build(&ModelSpec::TwoBody { mu: grav(mu) }).expect("two-body");
         let inertia = diag(10.0, 10.0, 6.0);
         let coupled_layout = layout(true, false, 0, 0);
         let model = RigidBodyDynamics::coupled(
@@ -951,10 +1038,7 @@ mod tests {
         model.rhs(0.0, &y, &mut dy).expect("rhs should succeed");
 
         // Translational prefix: bit-exact against a fresh TwoBody rhs.
-        let fresh = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(mu),
-        })
-        .expect("two-body");
+        let fresh = ModelFactory::build(&ModelSpec::TwoBody { mu: grav(mu) }).expect("two-body");
         let mut dy_base = [0.0; 6];
         fresh
             .rhs(0.0, &y[..6], &mut dy_base)
@@ -1314,7 +1398,12 @@ mod tests {
             let (r_km, _) = orbit.state_at(t0).expect("reference orbit should sample");
             let q_n =
                 quat_normalize([y[0], y[1], y[2], y[3]]).expect("quaternion should normalize");
-            let b_b = quat_rotate_inv(q_n, field.b_field_i_t(t0, r_km));
+            let b_b = quat_rotate_inv(
+                q_n,
+                field
+                    .b_field_i_t(t0, r_km)
+                    .expect("valid magnetic-field evaluation"),
+            );
 
             // Open-loop B-dot: m_j = -k * (dB_B/dt . axis_j); the first tick
             // has no previous sample and commands zero dipole.
@@ -1413,7 +1502,7 @@ mod tests {
 
         fn context(&self) -> DynamicsContext {
             DynamicsContext {
-                frame: StateFrame::InertialCartesian,
+                frame: StateFrame::InertialCartesian(InertialAxes::J2000),
                 units: UnitSystem::DimensionalKm,
                 state_layout: StateLayout::TranslationalMass7,
                 perturbation_transform: PerturbationTransform::Identity,
@@ -1545,7 +1634,7 @@ mod tests {
 
         // CR3BP bases are rotating/nondimensional.
         let cr3bp = ModelFactory::build(&ModelSpec::Cr3bp {
-            mu: GravParam::new(0.0121505856),
+            mu: ratio(0.0121505856),
             scaling: Some(Cr3bpScaling {
                 l_star: 384400.0,
                 t_star: 375190.0,
@@ -1824,7 +1913,7 @@ mod tests {
 
         fn context(&self) -> DynamicsContext {
             DynamicsContext {
-                frame: StateFrame::InertialCartesian,
+                frame: StateFrame::InertialCartesian(InertialAxes::J2000),
                 units: UnitSystem::DimensionalKm,
                 state_layout: StateLayout::TranslationalMass7,
                 perturbation_transform: PerturbationTransform::Identity,
@@ -2068,10 +2157,8 @@ mod tests {
         let props = mass_properties(diag(10.0, 10.0, 8.0));
 
         // Coupled + RCS + has_mass == false is rejected, naming has_mass.
-        let base = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(MU_EARTH),
-        })
-        .expect("two-body base should build");
+        let base = ModelFactory::build(&ModelSpec::TwoBody { mu: grav(MU_EARTH) })
+            .expect("two-body base should build");
         let err = unwrap_err(
             RigidBodyDynamics::coupled(
                 base,

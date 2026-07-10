@@ -136,9 +136,7 @@ def build_bdot_sim(field_model: str = "igrf") -> AdcsComponentSpec:
 
 def _scenario() -> Scenario:
     return (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
 
 
@@ -216,6 +214,34 @@ def test_time_span_materializes_run_block_for_unified_simulation() -> None:
     assert spec["run"]["t_start_s"] == 10.0
     assert spec["run"]["tick_count"] == 60
     assert spec["run"]["seed"] == SEED
+
+
+def test_time_span_and_tick_count_must_describe_the_same_adcs_clock() -> None:
+    with pytest.raises(
+        ValueError,
+        match="ADCS tick_count does not match time_span and control_dt_s",
+    ):
+        build_sim().to_component_spec_dict(
+            time_span=(10.0, 70.0),
+            tick_count=59,
+        )
+
+
+@pytest.mark.parametrize("value", [True, 3.9])
+def test_adcs_integer_fields_reject_bool_and_lossy_coercion(value: object) -> None:
+    with pytest.raises(ValueError, match="integer"):
+        AdcsComponentSpec().run_options(tick_count=value, seed=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="integer"):
+        AdcsComponentSpec().run_options(tick_count=2, seed=value)  # type: ignore[arg-type]
+
+
+def test_stored_adcs_run_block_is_revalidated_on_assembly() -> None:
+    builder = build_sim()
+    assert builder._run is not None
+    builder._run["tick_count"] = 3.9
+
+    with pytest.raises(ValueError, match="positive integer"):
+        builder.to_spec_dict()
 
 
 def test_missing_blocks_raise_value_error_listing_only_fsw_and_run() -> None:
@@ -355,6 +381,14 @@ def _rcs() -> Rcs:
         ],
         thruster_tank_map=[0, 0, 0, 0, 0, 0],
     )
+
+
+@pytest.mark.parametrize("invalid_index", [True, 1.5, "1", -1])
+def test_rcs_tank_indices_require_exact_nonnegative_integers(invalid_index) -> None:
+    rcs = Rcs(tanks=[], thrusters=[], thruster_tank_map=[invalid_index])
+
+    with pytest.raises(ValueError, match=r"thruster_tank_map\[0\]"):
+        rcs.to_dict()
 
 
 def test_python_declared_rcs_reaches_kernel_and_desaturates_wheels() -> None:

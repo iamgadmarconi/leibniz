@@ -40,7 +40,7 @@ use std::f64::consts::{PI, TAU};
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -59,7 +59,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -95,6 +95,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -210,7 +214,8 @@ fn circular_trajectory() -> Trajectory {
 /// transmit chain (the uplink source) and a receive chain (the downlink
 /// sink).
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -387,10 +392,10 @@ fn simulate(request: NetworkDataFlowRequest) -> NetworkDataFlowResponse {
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN closure-gate rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 /// The EXACT per-direction conservation identity (u64 `==`, no
@@ -697,9 +702,9 @@ fn schedule_gates_each_direction_independently() {
     // Schedule interval strictly inside the first window: the gate
     // becomes exactly [w0.start, w0.start + 300].
     let w0 = &raw_windows[0];
-    let schedule_span = (w0.start_epoch_et, w0.start_epoch_et + 300.0);
+    let schedule_span = (w0.start_epoch_et(), w0.start_epoch_et() + 300.0);
     assert!(
-        schedule_span.1 < w0.end_epoch_et,
+        schedule_span.1 < w0.end_epoch_et(),
         "fixture geometry: the schedule must clip window 0"
     );
     let mut gated_uplink = uplink_channel();

@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 
+use super::BodyRegistryKey;
 use crate::{
     dynamics::transfers::kepler::{MeanOrbitalElements, propagate_mean_orbital_elements},
     environment::{frames::teme::teme_state_to_j2000, spice::SpiceBackend},
@@ -59,12 +60,12 @@ impl EphemerisSource {
 #[derive(Debug, Clone)]
 pub struct KeplerianElementsSource {
     /// Mean elements at `epoch_et_s` (km, radians).
-    pub elements: MeanOrbitalElements,
+    elements: MeanOrbitalElements,
     /// Epoch of the elements (TDB seconds past J2000).
-    pub epoch_et_s: f64,
+    epoch_et_s: f64,
     /// Registry key of the center body the elements are about. Must resolve
     /// to a SPICE-backed body (chained element-based centers are rejected).
-    pub center_key: String,
+    center_key: BodyRegistryKey,
 }
 
 impl KeplerianElementsSource {
@@ -75,17 +76,52 @@ impl KeplerianElementsSource {
     /// rotates the propagated state into whatever frame the caller requests.
     pub const NATIVE_FRAME: &'static str = "ECLIPJ2000";
 
+    /// Construct a validated element ephemeris source.
+    pub fn new(
+        elements: MeanOrbitalElements,
+        epoch_et_s: f64,
+        center_key: BodyRegistryKey,
+    ) -> LeibnizResult<Self> {
+        if !epoch_et_s.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "Keplerian element epoch must be finite, got {epoch_et_s}"
+            )));
+        }
+        Ok(Self {
+            elements,
+            epoch_et_s,
+            center_key,
+        })
+    }
+
+    pub const fn elements(&self) -> MeanOrbitalElements {
+        self.elements
+    }
+
+    pub const fn epoch_et_s(&self) -> f64 {
+        self.epoch_et_s
+    }
+
+    pub fn center_key(&self) -> &BodyRegistryKey {
+        &self.center_key
+    }
+
     /// State `[x, y, z, vx, vy, vz]` (km, km/s) relative to the center body
     /// in [`Self::NATIVE_FRAME`] at `et`.
     pub fn state_at(&self, et: f64, center_mu_km3_s2: f64) -> LeibnizResult<[f64; 6]> {
-        if center_mu_km3_s2 <= 0.0 {
+        if !et.is_finite() {
             return Err(LeibnizError::validation(format!(
-                "Keplerian ephemeris center '{}' has non-positive mu",
+                "Keplerian ephemeris query time must be finite, got {et}"
+            )));
+        }
+        if !center_mu_km3_s2.is_finite() || center_mu_km3_s2 <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "Keplerian ephemeris center '{}' requires finite positive mu, got {center_mu_km3_s2}",
                 self.center_key
             )));
         }
         let (r, v) =
-            propagate_mean_orbital_elements(self.elements, et - self.epoch_et_s, center_mu_km3_s2);
+            propagate_mean_orbital_elements(self.elements, et - self.epoch_et_s, center_mu_km3_s2)?;
         Ok([r[0], r[1], r[2], v[0], v[1], v[2]])
     }
 }
@@ -117,7 +153,9 @@ impl TleSource {
     /// Frame the propagated state is expressed in after the TEME rotation.
     pub const NATIVE_FRAME: &'static str = "J2000";
     /// Registry key of the anchor body for TLE states.
-    pub const CENTER_KEY: &'static str = "earth";
+    pub fn center_key() -> BodyRegistryKey {
+        BodyRegistryKey::new("earth").expect("the built-in TLE center key is valid")
+    }
 
     /// Parse a TLE and prepare the SGP4 propagator.
     ///
@@ -135,13 +173,10 @@ impl TleSource {
             .map_err(|e| LeibnizError::validation(format!("unsupported TLE elements: {e}")))?;
 
         let utc = elements.datetime;
-        let epoch_et_s = spice
-            .and_then(|backend| {
-                backend
-                    .utc2et(&utc.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
-                    .ok()
-            })
-            .unwrap_or_else(|| {
+        let epoch_utc = utc.format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
+        let epoch_et_s = match spice {
+            Some(backend) => backend.utc2et(&epoch_utc)?,
+            None => {
                 let j2000 =
                     chrono::NaiveDate::from_ymd_opt(2000, 1, 1).expect("static date is valid");
                 let j2000_noon = j2000.and_hms_opt(12, 0, 0).expect("static time is valid");
@@ -150,7 +185,8 @@ impl TleSource {
                     |ns| ns as f64 * 1e-9,
                 );
                 utc_past_j2000 + TT_MINUS_UTC_POST_2017_S
-            });
+            }
+        };
 
         Ok(Self {
             line1: line1.to_string(),
@@ -194,6 +230,51 @@ impl TleSource {
 mod tests {
     use super::*;
 
+    struct FailingTimeSpice;
+
+    impl SpiceBackend for FailingTimeSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, _body_name: &str) -> LeibnizResult<String> {
+            Err(LeibnizError::runtime("unused frame lookup"))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Err(LeibnizError::runtime("unused frame transform"))
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Err(LeibnizError::runtime("unused state transform"))
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(LeibnizError::runtime("unused ephemeris lookup"))
+        }
+
+        fn utc2et(&self, _utcstr: &str) -> LeibnizResult<f64> {
+            Err(LeibnizError::runtime("forced utc2et failure"))
+        }
+    }
+
     // ISS (ZARYA)-style TLE, epoch day 61.549 of 2024 (2024-03-01).
     const ISS_L1: &str = "1 25544U 98067A   24061.54890046  .00016717  00000-0  30777-3 0  9998";
     const ISS_L2: &str = "2 25544  51.6392 199.3855 0005730  92.6265 267.5387 15.49926727441574";
@@ -226,16 +307,21 @@ mod tests {
     }
 
     #[test]
+    fn supplied_spice_time_conversion_failure_is_not_approximated() {
+        let error = TleSource::from_lines(ISS_L1, ISS_L2, Some(&FailingTimeSpice))
+            .expect_err("a supplied backend's UTC conversion failure must propagate");
+        assert!(error.to_string().contains("forced utc2et failure"));
+    }
+
+    #[test]
     fn keplerian_state_matches_direct_propagation() {
-        let elements = MeanOrbitalElements::new(2.2e8, 0.2, 0.1, 0.3, 0.4, 0.5);
-        let src = KeplerianElementsSource {
-            elements,
-            epoch_et_s: 1000.0,
-            center_key: "sun".to_string(),
-        };
+        let elements = MeanOrbitalElements::new(2.2e8, 0.2, 0.1, 0.3, 0.4, 0.5).unwrap();
+        let src =
+            KeplerianElementsSource::new(elements, 1000.0, BodyRegistryKey::new("sun").unwrap())
+                .unwrap();
         const MU_SUN: f64 = 132_712_440_041.94;
         let got = src.state_at(1000.0 + 86_400.0, MU_SUN).unwrap();
-        let (r, v) = propagate_mean_orbital_elements(elements, 86_400.0, MU_SUN);
+        let (r, v) = propagate_mean_orbital_elements(elements, 86_400.0, MU_SUN).unwrap();
         for i in 0..3 {
             assert!((got[i] - r[i]).abs() < 1e-9);
             assert!((got[i + 3] - v[i]).abs() < 1e-12);
@@ -244,11 +330,42 @@ mod tests {
 
     #[test]
     fn keplerian_rejects_non_positive_center_mu() {
-        let src = KeplerianElementsSource {
-            elements: MeanOrbitalElements::new(2.2e8, 0.2, 0.1, 0.3, 0.4, 0.5),
-            epoch_et_s: 0.0,
-            center_key: "sun".to_string(),
-        };
+        let src = KeplerianElementsSource::new(
+            MeanOrbitalElements::new(2.2e8, 0.2, 0.1, 0.3, 0.4, 0.5).unwrap(),
+            0.0,
+            BodyRegistryKey::new("sun").unwrap(),
+        )
+        .unwrap();
         assert!(src.state_at(0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn keplerian_source_rejects_non_finite_epoch_and_query_time() {
+        let elements = MeanOrbitalElements::new(2.2e8, 0.2, 0.1, 0.3, 0.4, 0.5).unwrap();
+        let center = BodyRegistryKey::new("sun").unwrap();
+        let error = KeplerianElementsSource::new(elements, f64::NAN, center.clone())
+            .expect_err("non-finite source epochs must fail at construction");
+        assert!(error.to_string().contains("epoch"));
+
+        let source = KeplerianElementsSource::new(elements, 0.0, center).unwrap();
+        let error = source
+            .state_at(f64::INFINITY, 132_712_440_041.94)
+            .expect_err("non-finite query epochs must fail");
+        assert!(error.to_string().contains("query time"));
+    }
+
+    #[test]
+    fn keplerian_source_propagates_anomaly_and_output_failures() {
+        let source = KeplerianElementsSource::new(
+            MeanOrbitalElements::new(-1.0, f64::MAX, 0.0, 0.0, 0.0, 0.0).unwrap(),
+            0.0,
+            BodyRegistryKey::new("sun").unwrap(),
+        )
+        .unwrap();
+
+        let error = source
+            .state_at(0.0, 1.0)
+            .expect_err("non-finite propagated states must not become body ephemerides");
+        assert!(error.to_string().contains("non-finite state component"));
     }
 }

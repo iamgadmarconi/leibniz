@@ -7,8 +7,10 @@
 use crate::runtime::errors::LeibnizResult;
 use crate::{
     dynamics::maneuvers::types::EventCondition,
+    environment::bodies::BodyRegistryKey,
     mission::objectives::types::{
-        ElementTarget, ManeuverObjective, PlanningContext, TimeWindow, TourLeg,
+        ElementTarget, EncounterTarget, ManeuverObjective, PreparedPlanningContext,
+        SelectedEncounter,
     },
 };
 
@@ -54,7 +56,7 @@ macro_rules! recipe_meta_methods {
         fn score(
             &self,
             _objective: &$crate::mission::objectives::types::ManeuverObjective,
-            _context: &$crate::mission::objectives::types::PlanningContext,
+            _context: &$crate::mission::objectives::types::PreparedPlanningContext,
         ) -> f64 {
             Self::BASE_SCORE
         }
@@ -84,16 +86,16 @@ pub(crate) trait Recipe: Send + Sync {
     fn description(&self) -> &'static str;
 
     /// Does this recipe handle the given objective in the given context?
-    fn matches(&self, objective: &ManeuverObjective, context: &PlanningContext) -> bool;
+    fn matches(&self, objective: &ManeuverObjective, context: &PreparedPlanningContext) -> bool;
 
     /// Suitability score in [0, 1]. Higher wins when multiple recipes match.
-    fn score(&self, objective: &ManeuverObjective, context: &PlanningContext) -> f64;
+    fn score(&self, objective: &ManeuverObjective, context: &PreparedPlanningContext) -> f64;
 
     /// Decompose the objective into an ordered list of steps.
     fn decompose(
         &self,
         objective: &ManeuverObjective,
-        context: &PlanningContext,
+        context: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>>;
 }
 
@@ -103,55 +105,38 @@ pub(crate) trait Recipe: Send + Sync {
 
 /// A single step in a recipe's decomposition.
 #[derive(Debug, Clone)]
-pub struct RecipeStep {
+pub(crate) struct RecipeStep {
     /// What this step does.
     pub kind: StepKind,
-    /// Human-readable label (e.g., "Departure burn at periapsis").
-    pub label: String,
-    /// Optional constraints on this step.
-    pub constraints: StepConstraints,
 }
 
 impl RecipeStep {
-    pub fn coast(until: CoastUntil, label: impl Into<String>) -> Self {
+    pub(crate) fn coast(until: CoastUntil) -> Self {
         Self {
             kind: StepKind::Coast { until },
-            label: label.into(),
-            constraints: StepConstraints::default(),
         }
     }
 
-    pub fn lambert(
-        target_position: Option<[f64; 3]>,
-        target_velocity: Option<[f64; 3]>,
-        tof_bounds: [f64; 2],
-        label: impl Into<String>,
-    ) -> Self {
+    pub(crate) fn lambert(selected_encounter: SelectedEncounter) -> Self {
         Self {
             kind: StepKind::LambertArc {
-                target_position,
-                target_velocity,
-                tof_bounds,
+                selected_encounter,
                 max_revolutions: 0,
                 prograde: true,
             },
-            label: label.into(),
-            constraints: StepConstraints::default(),
         }
     }
 
-    pub fn sequence(objectives: Vec<ManeuverObjective>, label: impl Into<String>) -> Self {
+    pub(crate) fn sequence(objectives: Vec<ManeuverObjective>) -> Self {
         Self {
             kind: StepKind::Sequence { objectives },
-            label: label.into(),
-            constraints: StepConstraints::default(),
         }
     }
 }
 
 /// What a step asks the planner to do.
 #[derive(Debug, Clone)]
-pub enum StepKind {
+pub(crate) enum StepKind {
     /// Propagate (no burn) until a condition is met.
     Coast { until: CoastUntil },
 
@@ -163,19 +148,15 @@ pub enum StepKind {
 
     /// Compute a Lambert arc between two positions.
     LambertArc {
-        /// Target position (km). `None` means "to be filled by planner from body ephemeris".
-        target_position: Option<[f64; 3]>,
-        /// Target velocity for arrival matching. `None` if not constrained.
-        target_velocity: Option<[f64; 3]>,
-        /// Bounds on time-of-flight (seconds).
-        tof_bounds: [f64; 2],
+        /// Exact selected departure, encounter epoch, and handoff state.
+        selected_encounter: SelectedEncounter,
         /// Maximum number of complete revolutions to search. `0` = auto-detect.
         max_revolutions: usize,
         /// Prograde transfer direction.
         prograde: bool,
     },
 
-    /// Analytical Hohmann transfer (delegates to `maneuvers::impulsive`).
+    /// Analytical Hohmann transfer executed by the mission objective solver.
     AnalyticalHohmann { target_radius: f64 },
 
     /// Analytical bi-elliptic transfer.
@@ -183,9 +164,6 @@ pub enum StepKind {
         target_radius: f64,
         intermediate_radius: f64,
     },
-
-    /// Analytical plane change at a node.
-    AnalyticalPlaneChange { delta_inclination_rad: f64 },
 
     /// Analytical full plane change to match a target orbital plane.
     /// The target is specified as the orbit-normal unit vector of the desired plane.
@@ -204,27 +182,14 @@ pub enum StepKind {
         c3: f64,
         direction: Option<[f64; 3]>,
         /// Departure body name for VNB frame_origin resolution.
-        body: Option<String>,
+        body: Option<BodyRegistryKey>,
     },
 
     /// Capture/insertion burn(s).
     Capture {
-        /// Inbound V-infinity vector. `None` means "computed from prior step".
-        v_inf: Option<[f64; 3]>,
+        /// The same target that governed the incoming encounter leg.
+        encounter: EncounterTarget,
         target_elements: Vec<ElementTarget>,
-        /// Target body name for frame/mu switching. When set, the planner
-        /// converts to body-relative coordinates and uses the body's mu.
-        body: Option<String>,
-    },
-
-    /// Delegate to the MGA optimizer (for multi-body tours).
-    MgaTour { legs: Vec<TourLeg> },
-
-    /// Scan a parameter range (e.g., departure epoch grid for Lambert).
-    Scan {
-        variable: ScanVariable,
-        bounds: [f64; 2],
-        resolution: usize,
     },
 
     /// Nested objective sequence. The planner recursively resolves each
@@ -242,21 +207,6 @@ pub enum CoastUntil {
     Duration(f64),
     /// Wait until a fixed epoch (seconds).
     Epoch(f64),
-}
-
-/// What parameter to scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanVariable {
-    DepartureEpoch,
-    ArrivalEpoch,
-    TimeOfFlight,
-}
-
-/// Constraints on a single recipe step.
-#[derive(Debug, Clone, Default)]
-pub struct StepConstraints {
-    pub time_window: Option<TimeWindow>,
-    pub max_dv: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------

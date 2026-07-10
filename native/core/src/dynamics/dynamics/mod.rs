@@ -22,14 +22,14 @@ pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLay
 pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris_from_registry};
 use perturbations::AccelTermSample;
 pub(crate) use request::{DynamicsRequest, ManeuverForceSpec, build_n_body_model_spec};
-pub(crate) use service::{PreparedDynamics, prepare_dynamics};
+pub(crate) use service::{PreparedDynamics, prepare_attitude_only_dynamics, prepare_dynamics};
 pub use state::{
     DynamicsState, HamiltonianState6, TranslationalMassState7, TranslationalState6, TypedDynamics,
     TypedDynamicsAdapter, VariationalState42,
 };
 pub use variational::{StmPropagationOptions, StmPropagationResult};
 
-use crate::runtime::errors::LeibnizResult;
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 pub(crate) trait DynamicsModel: Send {
     fn as_any(&self) -> &dyn Any;
@@ -67,10 +67,6 @@ pub(crate) struct TimeReversal<M> {
 impl<M> TimeReversal<M> {
     pub(crate) fn new(inner: M) -> Self {
         Self { inner }
-    }
-
-    pub(crate) fn inner(&self) -> &M {
-        &self.inner
     }
 }
 
@@ -111,22 +107,37 @@ impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
 impl<M: DynamicsModel + 'static> AccelDiagnosticsProvider for TimeReversal<M> {}
 
 pub(crate) trait AccelDiagnosticsProvider: DynamicsModel + Send {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        out.push("base.total".to_string());
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        Ok(vec!["base.total".to_string()])
     }
 
-    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
+    fn accel_terms(&self, t: f64, y: &[f64]) -> LeibnizResult<Vec<AccelTermSample>> {
         let dim = self.dim();
-        if dim < 6 || y.len() < dim {
-            return;
+        super::dynamics::perturbations::diagnostics::validate_diagnostic_query(
+            "acceleration",
+            t,
+            y,
+            dim,
+        )?;
+        if dim < 6 {
+            return Err(LeibnizError::validation(format!(
+                "acceleration diagnostics require a dynamics dimension of at least 6, got {dim}"
+            )));
         }
         let mut dy = vec![0.0_f64; dim];
-        if self.rhs(t, y, &mut dy).is_err() {
-            return;
-        }
-        if dy[3].is_finite() && dy[4].is_finite() && dy[5].is_finite() {
-            out.push(AccelTermSample::new("base.total", [dy[3], dy[4], dy[5]]));
-        }
+        self.rhs(t, y, &mut dy).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "acceleration diagnostic term 'base.total' failed at time {t}: {error}"
+            ))
+        })?;
+        let accel = [dy[3], dy[4], dy[5]];
+        super::dynamics::perturbations::diagnostics::validate_diagnostic_vector(
+            "acceleration",
+            "base.total",
+            t,
+            accel,
+        )?;
+        Ok(vec![AccelTermSample::new("base.total", accel)])
     }
 }
 
@@ -150,7 +161,10 @@ mod tests {
     use crate::{
         dynamics::dynamics::{Cr3bpScaling, ModelFactory, ModelSpec},
         math::polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
-        runtime::{errors::LeibnizResult, units::GravParam},
+        runtime::{
+            errors::LeibnizResult,
+            units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
+        },
     };
 
     #[test]
@@ -289,16 +303,19 @@ mod tests {
 
     #[test]
     fn model_factory_build_sync_constructs_first_class_runtime_models() {
+        let (jac_h, clmo) = harmonic_oscillator_system().into_runtime_parts();
         let specs = [
             (
                 ModelSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
+                    mu: GravitationalParameterKm3S2::new(398600.4418)
+                        .expect("test gravitational parameter should be valid"),
                 },
                 6,
             ),
             (
                 ModelSpec::Cr3bp {
-                    mu: GravParam::new(0.0121505856),
+                    mu: Cr3bpMassRatio::new(0.0121505856)
+                        .expect("test CR3BP mass ratio should be valid"),
                     scaling: Some(Cr3bpScaling {
                         l_star: 384400.0,
                         t_star: 375200.0,
@@ -315,13 +332,7 @@ mod tests {
                 },
                 6,
             ),
-            (
-                ModelSpec::Hamiltonian {
-                    jac_h: harmonic_oscillator_system().jac_h,
-                    clmo: harmonic_oscillator_system().clmo,
-                },
-                6,
-            ),
+            (ModelSpec::Hamiltonian { jac_h, clmo }, 6),
         ];
 
         for (spec, expected_dim) in specs {

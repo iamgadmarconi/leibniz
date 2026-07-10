@@ -7,31 +7,55 @@ use std::f64::consts::{PI, TAU};
 use crate::{
     dynamics::{
         integrators::IntegratorConfig,
-        maneuvers::{
-            primer::propagate_plan_response,
-            types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        },
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         transfers::kepler::ic2par_ta,
     },
     math::{
-        numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel},
+        numerics::math::{elliptic_orbital_period, join_state, norm3, position, split_pos_vel},
         optimization::{
-            LocalSolver, MbhSolver, NlpProblem, SqpSolver,
+            MbhSolver, NlpProblem, NlpSolver, SqpSolver,
             de::{DeOptions, solve_de},
             mbh::MbhOptions,
-            types::{Bounds, OptimizationResult, SqpOptions},
+            types::{Bounds, OptimizationResult, SqpOptions, TerminationReason},
         },
     },
     mission::objectives::{
-        planner::{build_dynamics_model, primer_analysis_mu},
+        planner::{build_dynamics_model, propagate_planning_plan},
         seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
-        types::{ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult},
+        types::{
+            ELEMENT_DE_POPULATION_PER_DECISION, ELEMENT_GLOBAL_FINALISTS,
+            ELEMENT_GLOBAL_GENERATIONS, ELEMENT_HYBRID_MAX_HOPS, ELEMENT_LOCAL_ITERATIONS,
+            ELEMENT_MAX_GEOMETRY_WARM_STARTS, ElementTarget, ObjectiveTreeBudget, OrbitalElement,
+            PreparedPlanningContext, SolverStrategy, StepResult,
+        },
     },
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 const PROPAGATION_STEPS: usize = 100;
 const INFEASIBLE_PENALTY: f64 = 1.0e10;
+
+fn validate_element_targeting_work(
+    n_burns: usize,
+    target_count: usize,
+    strategy: SolverStrategy,
+) -> LeibnizResult<usize> {
+    ObjectiveTreeBudget::element_solver_work(n_burns, target_count, strategy)
+        .map(|(decision_count, _)| decision_count)
+}
+
+fn element_targeting_period(elements: &[f64; 6], mu: f64) -> LeibnizResult<f64> {
+    if elements.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::validation(
+            "element targeting requires finite elliptic initial osculating elements",
+        ));
+    }
+    elliptic_orbital_period(elements[0], elements[1], mu).map_err(|error| {
+        LeibnizError::validation(format!(
+            "element targeting requires a finite elliptic initial orbit: {error}"
+        ))
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Element helpers
@@ -81,17 +105,17 @@ fn is_angular(element: &OrbitalElement) -> bool {
 /// Returns (x0, optimal_burn_time) where optimal_burn_time is the GVE-derived
 /// coast time to the best burn location (if available).
 fn build_initial_guess(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
+    decision_count: usize,
     period: f64,
-) -> (Vec<f64>, Option<f64>) {
-    let n_vars = 4 * n_burns;
-    let mut x0 = vec![0.0; n_vars];
+) -> LeibnizResult<(Vec<f64>, Option<f64>)> {
+    let mut x0 = vec![0.0; decision_count];
     let mut optimal_burn_time = None;
 
     let (r_ig, v_ig) = split_pos_vel(&ctx.state);
-    let el_ig = ic2par_ta(r_ig, v_ig, ctx.mu);
+    let el_ig = ic2par_ta(r_ig, v_ig, ctx.mu())?;
     let primary = targets.iter().max_by(|a, b| {
         let da = (element_value(&el_ig, a) - a.value).abs();
         let db = (element_value(&el_ig, b) - b.value).abs();
@@ -99,31 +123,41 @@ fn build_initial_guess(
     });
 
     // Try GVE seed for burn timing
-    let gve_result = seed_multi_element_gve(ctx, targets)
-        .or_else(|| primary.and_then(|t| seed_element_target_gve(ctx, t)));
+    let gve_result = match seed_multi_element_gve(ctx, targets)? {
+        Some(seed) => Some(seed),
+        None => match primary {
+            Some(target) => seed_element_target_gve(ctx, target)?,
+            None => None,
+        },
+    };
 
     if let Some(target) = primary {
-        let seed = seed_element_target(ctx, target);
-        let seed_mag = norm3(seed);
         let burn_time = gve_result.as_ref().map(|(_, t)| *t);
         optimal_burn_time = burn_time;
-
-        if seed_mag > 1.0e-10 && seed_mag.is_finite() && n_burns >= 2 {
-            let t0 = burn_time.unwrap_or(period * 0.25);
-            let t1 = t0 + period * 0.5;
-            x0[0] = t0.min(period * 2.0);
-            x0[1] = seed[0] * 0.5;
-            x0[2] = seed[1] * 0.5;
-            x0[3] = seed[2] * 0.5;
-            x0[4] = t1.min(period * 2.0);
-            x0[5] = seed[0] * 0.5;
-            x0[6] = seed[1] * 0.5;
-            x0[7] = seed[2] * 0.5;
-        } else if seed_mag > 1.0e-10 && seed_mag.is_finite() {
-            x0[0] = burn_time.unwrap_or(0.0);
-            x0[1] = seed[0];
-            x0[2] = seed[1];
-            x0[3] = seed[2];
+        if let Some(seed) = seed_element_target(ctx, target)? {
+            let seed_mag = norm3(seed);
+            if !seed_mag.is_finite() {
+                return Err(LeibnizError::validation(
+                    "element initial guess produced non-finite delta-v",
+                ));
+            }
+            if seed_mag > 1.0e-10 && n_burns >= 2 {
+                let t0 = burn_time.unwrap_or(period * 0.25);
+                let t1 = t0 + period * 0.5;
+                x0[0] = t0.min(period * 2.0);
+                x0[1] = seed[0] * 0.5;
+                x0[2] = seed[1] * 0.5;
+                x0[3] = seed[2] * 0.5;
+                x0[4] = t1.min(period * 2.0);
+                x0[5] = seed[0] * 0.5;
+                x0[6] = seed[1] * 0.5;
+                x0[7] = seed[2] * 0.5;
+            } else if seed_mag > 1.0e-10 {
+                x0[0] = burn_time.unwrap_or(0.0);
+                x0[1] = seed[0];
+                x0[2] = seed[1];
+                x0[3] = seed[2];
+            }
         }
     }
 
@@ -134,14 +168,19 @@ fn build_initial_guess(
         }
     }
 
-    (x0, optimal_burn_time)
+    Ok((x0, optimal_burn_time))
 }
 
 /// Build the box bounds for the NLP.
 ///
 /// `burn_time_window`: optional (center, half_width) to narrow burn 0's epoch bounds.
-fn build_bounds(n_burns: usize, t_end: f64, burn_time_window: Option<(f64, f64)>) -> Vec<Bounds> {
-    let mut bounds = Vec::with_capacity(4 * n_burns);
+fn build_bounds(
+    n_burns: usize,
+    decision_count: usize,
+    t_end: f64,
+    burn_time_window: Option<(f64, f64)>,
+) -> Vec<Bounds> {
+    let mut bounds = Vec::with_capacity(decision_count);
     for i in 0..n_burns {
         if i == 0 {
             if let Some((center, half_width)) = burn_time_window {
@@ -168,14 +207,14 @@ fn build_bounds(n_burns: usize, t_end: f64, burn_time_window: Option<(f64, f64)>
 
 /// Generate physically distinct initial guesses based on target element types.
 fn generate_multistart_candidates(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
     period: f64,
     _t_end: f64,
-) -> Vec<Vec<f64>> {
+) -> LeibnizResult<Vec<Vec<f64>>> {
     let (r, v) = split_pos_vel(&ctx.state);
-    let el = ic2par_ta(r, v, ctx.mu);
+    let el = ic2par_ta(r, v, ctx.mu())?;
     let mut candidates = Vec::new();
 
     let primary = targets.iter().max_by(|a, b| {
@@ -188,12 +227,12 @@ fn generate_multistart_candidates(
         Some(OrbitalElement::Inclination) | Some(OrbitalElement::Raan) => {
             // Ascending node seed (u=0 → ν = -ω mod 2π)
             let nu_asc = (-el[4]).rem_euclid(TAU);
-            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_asc) {
+            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_asc)? {
                 candidates.push(c);
             }
             // Descending node seed (u=π → ν = π-ω mod 2π)
             let nu_desc = (PI - el[4]).rem_euclid(TAU);
-            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_desc) {
+            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_desc)? {
                 candidates.push(c);
             }
         }
@@ -201,11 +240,11 @@ fn generate_multistart_candidates(
         | Some(OrbitalElement::Eccentricity)
         | Some(OrbitalElement::ArgPeriapsis) => {
             // Periapsis seed (ν=0)
-            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, 0.0) {
+            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, 0.0)? {
                 candidates.push(c);
             }
             // Apoapsis seed (ν=π)
-            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, PI) {
+            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, PI)? {
                 candidates.push(c);
             }
         }
@@ -227,31 +266,38 @@ fn generate_multistart_candidates(
 
         if is_large_angular
             && n_burns >= 3
-            && let Some(c) = make_bielliptic_candidate(&el, ctx, targets, n_burns, period)
+            && let Some(c) = make_bielliptic_candidate(&el, ctx, targets, n_burns, period)?
         {
             candidates.push(c);
         }
     }
 
-    candidates
+    if candidates.len() > ELEMENT_MAX_GEOMETRY_WARM_STARTS {
+        return Err(LeibnizError::validation(format!(
+            "element targeting generated {} warm starts, exceeding the budgeted maximum {ELEMENT_MAX_GEOMETRY_WARM_STARTS}",
+            candidates.len()
+        )));
+    }
+    Ok(candidates)
 }
 
 /// Build a candidate initial guess with the first burn at a specific true anomaly.
 fn make_candidate_at_nu(
     el: &[f64; 6],
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
     period: f64,
     target_nu: f64,
-) -> Option<Vec<f64>> {
-    let coast = crate::dynamics::gve::coast_time_to_nu(el[0], el[1], el[5], target_nu, ctx.mu);
+) -> LeibnizResult<Option<Vec<f64>>> {
+    let coast = crate::dynamics::gve::coast_time_to_nu(el[0], el[1], el[5], target_nu, ctx.mu())?;
     let burn_state = [el[0], el[1], el[2], el[3], el[4], target_nu];
     let b = crate::dynamics::gve::kernel::gve_matrix(
         &burn_state,
-        ctx.mu,
+        ctx.mu(),
         crate::dynamics::gve::ElementSet::COE,
-    )?;
+    )
+    .ok_or_else(|| LeibnizError::validation("GVE matrix is undefined for seed orbit"))?;
 
     let mut dv_rtn = [0.0; 3];
     for target in targets {
@@ -278,10 +324,15 @@ fn make_candidate_at_nu(
         }
     }
 
-    let dv_inertial = crate::dynamics::gve::rtn_to_inertial(&burn_state, dv_rtn, ctx.mu);
+    let dv_inertial = crate::dynamics::gve::rtn_to_inertial(&burn_state, dv_rtn, ctx.mu())?;
     let dv_mag = norm3(dv_inertial);
     if dv_mag < 1e-12 || !dv_mag.is_finite() {
-        return None;
+        if !dv_mag.is_finite() {
+            return Err(LeibnizError::validation(
+                "GVE candidate produced non-finite delta-v",
+            ));
+        }
+        return Ok(None);
     }
 
     let mut x0 = vec![0.0; 4 * n_burns];
@@ -306,31 +357,33 @@ fn make_candidate_at_nu(
 
     // Guard: reject candidates with NaN/Inf (GVE singularities for e≈0)
     if x0.iter().any(|v| !v.is_finite()) {
-        return None;
+        return Err(LeibnizError::validation(
+            "GVE candidate contains non-finite decision variables",
+        ));
     }
 
-    Some(x0)
+    Ok(Some(x0))
 }
 
 /// Build a 3-burn bi-elliptic candidate for large plane changes.
 fn make_bielliptic_candidate(
     el: &[f64; 6],
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
     period: f64,
-) -> Option<Vec<f64>> {
+) -> LeibnizResult<Option<Vec<f64>>> {
     let a = el[0];
-    let v_circ = (ctx.mu / a).sqrt();
+    let v_circ = (ctx.mu() / a).sqrt();
 
     // Raise apoapsis to 3x current SMA
     let r_high = 3.0 * a;
     let a_transfer = (a + r_high) / 2.0;
-    let v_at_peri = (ctx.mu * (2.0 / a - 1.0 / a_transfer)).sqrt();
+    let v_at_peri = (ctx.mu() * (2.0 / a - 1.0 / a_transfer)).sqrt();
     let dv1_mag = v_at_peri - v_circ;
 
-    let t_transfer_half = PI * (a_transfer.powi(3) / ctx.mu).sqrt();
-    let v_at_apo = (ctx.mu * (2.0 / r_high - 1.0 / a_transfer)).sqrt();
+    let t_transfer_half = PI * (a_transfer.powi(3) / ctx.mu()).sqrt();
+    let v_at_apo = (ctx.mu() * (2.0 / r_high - 1.0 / a_transfer)).sqrt();
 
     let plane_angle: f64 = targets
         .iter()
@@ -349,9 +402,13 @@ fn make_bielliptic_candidate(
     let dv3_mag = dv1_mag.abs();
 
     let (_r, v) = split_pos_vel(&ctx.state);
-    let v_hat = crate::math::numerics::math::normalize3(v)?;
+    let v_hat = crate::math::numerics::math::normalize3(v).ok_or_else(|| {
+        LeibnizError::validation("bi-elliptic seed requires finite non-zero velocity")
+    })?;
     let h = crate::math::numerics::math::cross3(position(&ctx.state), v);
-    let n_hat = crate::math::numerics::math::normalize3(h)?;
+    let n_hat = crate::math::numerics::math::normalize3(h).ok_or_else(|| {
+        LeibnizError::validation("bi-elliptic seed requires finite non-zero angular momentum")
+    })?;
 
     let mut x0 = vec![0.0; 4 * n_burns];
     // Burn 1: tangential raise
@@ -374,10 +431,12 @@ fn make_bielliptic_candidate(
     }
 
     if x0.iter().any(|v| !v.is_finite()) {
-        return None;
+        return Err(LeibnizError::validation(
+            "bi-elliptic seed contains non-finite decision variables",
+        ));
     }
 
-    Some(x0)
+    Ok(Some(x0))
 }
 
 // ---------------------------------------------------------------------------
@@ -386,9 +445,10 @@ fn make_bielliptic_candidate(
 
 /// Build the NLP problem (objective + equality constraints).
 fn build_nlp(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
+    decision_count: usize,
     t_end: f64,
     integrator: IntegratorConfig,
     bounds: Vec<Bounds>,
@@ -416,7 +476,12 @@ fn build_nlp(
             return vec![INFEASIBLE_PENALTY; n_constraints];
         }
         let burns: Vec<_> = (0..n_burns)
-            .map(|i| ImpulsiveBurnSpec::new(x[4 * i], [x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]]))
+            .map(|i| {
+                ImpulsiveBurnSpec::new(
+                    ctx_con.epoch + x[4 * i],
+                    [x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]],
+                )
+            })
             .collect();
 
         let model = match build_dynamics_model(&ctx_con) {
@@ -428,19 +493,19 @@ fn build_nlp(
                 Ok(validated) => validated.into_inner(),
                 Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
             };
-        let shared_context = ctx_con.shared_propagation_context();
-        let response = match propagate_plan_response(
+        let propagation = match propagate_planning_plan(
             model.as_ref(),
             &ctx_con.state,
             &plan,
-            [0.0, t_end],
+            [ctx_con.epoch, ctx_con.epoch + t_end],
             integrator,
             PROPAGATION_STEPS,
-            &shared_context,
+            &ctx_con,
         ) {
-            Ok(response) => response,
+            Ok(propagation) => propagation,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
         };
+        let response = propagation.response();
 
         let final_state = match response.trajectory.final_state() {
             Ok(state) => state,
@@ -454,7 +519,10 @@ fn build_nlp(
             return vec![INFEASIBLE_PENALTY; n_constraints];
         }
 
-        let el_f = ic2par_ta(r_f, v_f, ctx_con.mu);
+        let el_f = match ic2par_ta(r_f, v_f, ctx_con.mu()) {
+            Ok(elements) => elements,
+            Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
+        };
         targets_con
             .iter()
             .map(|t| {
@@ -472,7 +540,7 @@ fn build_nlp(
     };
 
     NlpProblem {
-        n: 4 * n_burns,
+        n: decision_count,
         f: Box::new(objective),
         c_eq: Box::new(constraints),
         m_eq: n_constraints,
@@ -489,7 +557,7 @@ fn build_nlp(
 /// Shared SQP options for element targeting problems.
 fn element_sqp_options() -> SqpOptions {
     SqpOptions {
-        max_iterations: 200,
+        max_iterations: ELEMENT_LOCAL_ITERATIONS,
         // Larger step: variables span very different scales (burn times
         // ~16000 s vs delta-v ~40 km/s). Further scaled per-variable by
         // the bounds range in `scaled_step`.
@@ -503,12 +571,12 @@ fn best_of_candidates(
     sqp: &SqpSolver,
     problem: &mut NlpProblem<'_>,
     candidates: &[&[f64]],
-) -> OptimizationResult {
-    let mut best = sqp.solve_local(problem, candidates[0]);
+) -> LeibnizResult<OptimizationResult> {
+    let mut best = sqp.solve_local(problem, candidates[0])?;
     let mut best_cv: f64 = best.constraints.iter().map(|c| c.abs()).sum();
 
     for candidate in &candidates[1..] {
-        let res = sqp.solve_local(problem, candidate);
+        let res = sqp.solve_local(problem, candidate)?;
         let cv: f64 = res.constraints.iter().map(|c| c.abs()).sum();
         let is_better = if cv < 1e-4 && best_cv < 1e-4 {
             res.f < best.f
@@ -520,7 +588,7 @@ fn best_of_candidates(
             best_cv = cv;
         }
     }
-    best
+    Ok(best)
 }
 
 /// Dispatch to the appropriate solver based on strategy.
@@ -534,7 +602,7 @@ fn dispatch_solver(
     x0: &[f64],
     bounds: &[Bounds],
     extra_candidates: &[&[f64]],
-) -> OptimizationResult {
+) -> LeibnizResult<OptimizationResult> {
     let sqp_opts = element_sqp_options();
 
     match strategy {
@@ -556,17 +624,20 @@ fn dispatch_solver(
                 de_objective,
                 bounds,
                 &DeOptions {
-                    generations: 500,
+                    generations: ELEMENT_GLOBAL_GENERATIONS,
+                    population_size: bounds
+                        .len()
+                        .saturating_mul(ELEMENT_DE_POPULATION_PER_DECISION),
                     seed: 42,
                     ..DeOptions::default()
                 },
-            );
+            )?;
             let sqp = SqpSolver { options: sqp_opts };
             let x0_vec = x0.to_vec();
             let mut candidates: Vec<&[f64]> = de_result
                 .population
                 .iter()
-                .take(3)
+                .take(ELEMENT_GLOBAL_FINALISTS)
                 .map(|v| v.as_slice())
                 .collect();
             candidates.push(&x0_vec);
@@ -579,6 +650,7 @@ fn dispatch_solver(
             let mbh = MbhSolver {
                 options: MbhOptions {
                     stop: 5,
+                    max_hops: ELEMENT_HYBRID_MAX_HOPS,
                     perturb: 0.05,
                     seed: 42,
                     ..MbhOptions::default()
@@ -602,12 +674,15 @@ fn dispatch_solver(
 /// Convert optimizer result into burns and propagate final state.
 fn extract_result(
     result: &OptimizationResult,
-    ctx: &PlanningContext,
+    strategy: SolverStrategy,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
     t_end: f64,
     integrator: IntegratorConfig,
 ) -> LeibnizResult<StepResult> {
+    validate_optimizer_result(result, strategy, n_burns, targets.len())?;
+
     let burns: Vec<_> = (0..n_burns)
         .map(|i| {
             ImpulsiveBurnSpec::new(
@@ -619,53 +694,150 @@ fn extract_result(
                 ],
             )
         })
-        .filter(|b| {
-            b.magnitude() > 1.0e-10
-                && b.epoch().is_some_and(|e| e.is_finite())
-                && b.delta_v.iter().all(|v| v.is_finite())
-        })
         .collect();
+    let plan = ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())?
+        .into_inner();
+    let model = build_dynamics_model(ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "element targeting canonical replay model construction failed: {error}"
+        ))
+    })?;
+    let propagation = propagate_planning_plan(
+        model.as_ref(),
+        &ctx.state,
+        &plan,
+        [ctx.epoch, ctx.epoch + t_end],
+        integrator,
+        PROPAGATION_STEPS,
+        ctx,
+    )
+    .map_err(|error| {
+        LeibnizError::runtime(format!(
+            "element targeting canonical replay failed: {error}"
+        ))
+    })?;
+    require_complete_replay(propagation.response(), propagation.execution_plan())?;
+    let state = propagation
+        .response()
+        .trajectory
+        .final_state()
+        .map_err(|error| {
+            LeibnizError::runtime(format!(
+                "element targeting canonical replay returned no final state: {error}"
+            ))
+        })?;
+    let (position, velocity) = state.translational_components()?;
+    let final_state = join_state(position, velocity);
+    validate_replayed_targets(&final_state, targets, ctx.mu())?;
 
-    let final_state = if !burns.is_empty() {
-        let model = build_dynamics_model(ctx);
-        model
-            .and_then(|model| {
-                let plan = ManeuverPlan::new(
-                    burns
-                        .clone()
-                        .into_iter()
-                        .map(ManeuverCommand::Impulsive)
-                        .collect(),
-                )?
-                .into_inner();
-                let shared_context = ctx.shared_propagation_context();
-                propagate_plan_response(
-                    model.as_ref(),
-                    &ctx.state,
-                    &plan,
-                    [0.0, t_end],
-                    integrator,
-                    PROPAGATION_STEPS,
-                    &shared_context,
-                )
-            })
-            .and_then(|response| {
-                let state = response.trajectory.final_state()?;
-                let (position, velocity) = state.translational_components()?;
-                Ok(join_state(position, velocity))
-            })
-            .unwrap_or(ctx.state)
-    } else {
-        ctx.state
-    };
-
-    StepResult::from_impulsive_burns(
+    Ok(StepResult::from_plan(
         format!("Element targeting ({} targets)", targets.len()),
-        burns,
+        plan,
         final_state,
         ctx.epoch + t_end,
         None,
-    )
+    ))
+}
+
+fn validate_optimizer_result(
+    result: &OptimizationResult,
+    strategy: SolverStrategy,
+    n_burns: usize,
+    target_count: usize,
+) -> LeibnizResult<()> {
+    let successful_termination = result.termination == TerminationReason::Converged
+        || (strategy == SolverStrategy::Hybrid
+            && matches!(
+                result.termination,
+                TerminationReason::Stagnated | TerminationReason::MaxIterations
+            ));
+    if !successful_termination {
+        return Err(LeibnizError::runtime(format!(
+            "element optimizer did not converge: {:?}",
+            result.termination
+        )));
+    }
+    let expected_decisions = 4 * n_burns;
+    if result.x.len() != expected_decisions {
+        return Err(LeibnizError::dimension_mismatch(
+            "element optimizer decision vector",
+            expected_decisions,
+            result.x.len(),
+        ));
+    }
+    if result.x.iter().any(|value| !value.is_finite()) || !result.f.is_finite() {
+        return Err(LeibnizError::runtime(
+            "element optimizer returned non-finite decisions or objective",
+        ));
+    }
+    if result.constraints.len() != target_count {
+        return Err(LeibnizError::dimension_mismatch(
+            "element optimizer residual vector",
+            target_count,
+            result.constraints.len(),
+        ));
+    }
+    let tolerance = element_sqp_options().constraint_tolerance;
+    if result
+        .constraints
+        .iter()
+        .any(|residual| !residual.is_finite() || residual.abs() > tolerance)
+    {
+        return Err(LeibnizError::runtime(format!(
+            "element optimizer residuals exceed tolerance {tolerance:e}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_complete_replay(
+    response: &crate::dynamics::propagation::PropagationResponse,
+    plan: &ManeuverPlan,
+) -> LeibnizResult<()> {
+    let report = response.maneuver_report.as_ref().ok_or_else(|| {
+        LeibnizError::runtime("element targeting canonical replay omitted its maneuver report")
+    })?;
+    if report.outcomes.len() != plan.len()
+        || report
+            .outcomes
+            .iter()
+            .any(|outcome| !outcome.is_completed())
+    {
+        return Err(LeibnizError::runtime(
+            "element targeting canonical replay did not execute every decision burn",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_replayed_targets(
+    state: &[f64; 6],
+    targets: &[ElementTarget],
+    mu: f64,
+) -> LeibnizResult<()> {
+    if state.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::runtime(
+            "element targeting canonical replay returned a non-finite state",
+        ));
+    }
+    let (position, velocity) = split_pos_vel(state);
+    let elements = ic2par_ta(position, velocity, mu)?;
+    let tolerance = element_sqp_options().constraint_tolerance;
+    for target in targets {
+        let current = element_value(&elements, target);
+        let residual = if is_angular(&target.element) {
+            angular_residual(current, target.value)
+        } else {
+            current - target.value
+        };
+        if !residual.is_finite() || residual.abs() > tolerance {
+            return Err(LeibnizError::runtime(format!(
+                "element targeting canonical replay residual for {:?} is {residual:e}, exceeding tolerance {tolerance:e}",
+                target.element
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -678,24 +850,39 @@ fn extract_result(
 /// Objective: minimize total Δv.
 /// Equality constraints: target elements must match.
 pub(crate) fn solve_element_targeting(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     targets: &[ElementTarget],
     max_burns: usize,
     integrator: IntegratorConfig,
     strategy: SolverStrategy,
 ) -> LeibnizResult<StepResult> {
+    let decision_count = validate_element_targeting_work(max_burns, targets.len(), strategy)?;
     let (r, v) = split_pos_vel(&ctx.state);
-    let el = ic2par_ta(r, v, ctx.mu);
-    let period = orbital_period(el[0].abs(), ctx.mu);
+    let el = ic2par_ta(r, v, ctx.mu())?;
+    let period = element_targeting_period(&el, ctx.mu())?;
+    build_dynamics_model(ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "element targeting model construction failed before optimization: {error}"
+        ))
+    })?;
     let t_end = period * (max_burns as f64 + 1.0);
 
-    let (x0, optimal_burn_time) = build_initial_guess(ctx, targets, max_burns, period);
+    let (x0, optimal_burn_time) =
+        build_initial_guess(ctx, targets, max_burns, decision_count, period)?;
     let burn_window = optimal_burn_time.map(|t| (t, period * 0.15));
-    let bounds = build_bounds(max_burns, t_end, burn_window);
-    let mut problem = build_nlp(ctx, targets, max_burns, t_end, integrator, bounds.clone());
+    let bounds = build_bounds(max_burns, decision_count, t_end, burn_window);
+    let mut problem = build_nlp(
+        ctx,
+        targets,
+        max_burns,
+        decision_count,
+        t_end,
+        integrator,
+        bounds.clone(),
+    );
 
     // Generate multi-start candidates from GVE analysis
-    let multistart = generate_multistart_candidates(ctx, targets, max_burns, period, t_end);
+    let multistart = generate_multistart_candidates(ctx, targets, max_burns, period, t_end)?;
 
     let result = match strategy {
         SolverStrategy::Local | SolverStrategy::Auto => {
@@ -717,164 +904,243 @@ pub(crate) fn solve_element_targeting(
             let extra: Vec<&[f64]> = multistart.iter().map(|c| c.as_slice()).collect();
             dispatch_solver(strategy, &mut problem, &x0, &bounds, &extra)
         }
-    };
+    }?;
 
-    extract_result(&result, ctx, targets, max_burns, t_end, integrator)
+    extract_result(
+        &result, strategy, ctx, targets, max_burns, t_end, integrator,
+    )
 }
 
-// ---------------------------------------------------------------------------
-// Primer-in-the-loop NLP re-solve
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
 
-/// Iteratively re-solve element targeting with primer-guided burn count changes.
-///
-/// Starting from an initial solution, analyzes primer vectors to detect Lawden
-/// violations, then adjusts the burn count (add/remove) and re-solves the NLP.
-/// Accepts only improvements; aborts if delta-v exceeds 2x initial.
-pub(crate) fn solve_element_targeting_with_primer_loop(
-    ctx: &PlanningContext,
-    targets: &[ElementTarget],
-    initial_result: &StepResult,
-    integrator: IntegratorConfig,
-    strategy: SolverStrategy,
-    max_primer_iterations: usize,
-) -> LeibnizResult<StepResult> {
-    use crate::dynamics::maneuvers::primer::{
-        PrimerAnalysisSpec, analyze_primer, violations_to_burn_mutations,
+    use super::{
+        element_targeting_period, extract_result, solve_element_targeting,
+        validate_element_targeting_work, validate_optimizer_result,
+    };
+    use crate::{
+        dynamics::{
+            dynamics::{
+                ModelSpec,
+                providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
+            },
+            integrators::{IntegratorConfig, IntegratorMethod},
+            transfers::kepler::ic2par_ta,
+        },
+        math::{
+            numerics::math::split_pos_vel,
+            optimization::{OptimizationResult, TerminationReason},
+        },
+        mission::objectives::types::{
+            ElementTarget, OrbitalElement, PreparedPlanningContext, SolverStrategy, TimeWindow,
+        },
+        runtime::units::GravitationalParameterKm3S2,
     };
 
-    let mut best = initial_result.clone();
-    let initial_dv = initial_result.delta_v;
+    const MU: f64 = 398_600.441_8;
 
-    let (r, v) = split_pos_vel(&ctx.state);
-    let el = ic2par_ta(r, v, ctx.mu);
-    let period = orbital_period(el[0].abs(), ctx.mu);
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
 
-    let analysis_spec = PrimerAnalysisSpec {
-        mu: primer_analysis_mu(ctx),
-        steps_per_arc: 200,
-        integrator,
-        unit_tol: 1e-4,
-        fd_step: 1.0,
-    };
-    let shared_context = ctx.shared_propagation_context();
+    fn test_context(state: [f64; 6]) -> PreparedPlanningContext {
+        let environment: Arc<dyn EnvironmentQuery> = Arc::new(ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: grav(MU) },
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+        ));
+        PreparedPlanningContext::new(
+            state,
+            0.0,
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-11,
+                atol: 1.0e-13,
+                max_step: 10.0,
+                min_step: 1.0e-8,
+                max_steps: 10_000,
+            },
+            TimeWindow::new(0.0, 10.0).unwrap(),
+            ModelSpec::TwoBody { mu: grav(MU) },
+            0.0,
+            environment,
+        )
+        .expect("two-body element context should be internally consistent")
+    }
 
-    for _iter in 0..max_primer_iterations {
-        let best_burns = best.plan.impulsive_burns().cloned().collect::<Vec<_>>();
-        if best_burns.len() < 2 {
-            break;
-        }
-
-        // Determine time span
-        let first_epoch = best_burns
-            .first()
-            .and_then(|b| b.epoch())
-            .unwrap_or(ctx.epoch);
-        let last_epoch = best_burns
-            .last()
-            .and_then(|b| b.epoch())
-            .unwrap_or(ctx.epoch);
-        let t_end_prop = last_epoch + (last_epoch - first_epoch).max(1.0) * 0.01 + 1.0;
-        let t_span = [ctx.epoch, t_end_prop];
-
-        // Propagate and analyze
-        let propagation_model = build_dynamics_model(ctx)?;
-        let response = propagate_plan_response(
-            propagation_model.as_ref(),
-            &ctx.state,
-            &best.plan,
-            t_span,
-            integrator,
-            200,
-            &shared_context,
-        )?;
-
-        let analysis_model = build_dynamics_model(ctx)?;
-        let analysis = analyze_primer(
-            analysis_model.as_ref(),
-            &response,
-            &best.plan,
-            &analysis_spec,
-        )?;
-
-        if analysis.is_optimal {
-            return Ok(best);
-        }
-
-        // Extract structured mutations
-        let mutations = violations_to_burn_mutations(&analysis);
-
-        // Compute new burn count
-        let added = mutations.additions.len();
-        let removed = mutations.removals.len();
-        let n_burns = (best_burns.len() + added).saturating_sub(removed).max(1);
-
-        // Build warm-start from current solution + mutations
-        let t_end = period * (n_burns as f64 + 1.0);
-        let mut warm_x0 = Vec::with_capacity(4 * n_burns);
-
-        for (i, burn) in best_burns.iter().enumerate() {
-            if mutations.removals.contains(&i) {
-                continue;
-            }
-            let mut t = burn.epoch().unwrap_or(ctx.epoch) - ctx.epoch;
-
-            // Apply time shifts
-            for &(shift_idx, shift) in &mutations.time_shifts {
-                if shift_idx == i {
-                    t = (t + shift).max(0.0);
-                }
-            }
-
-            warm_x0.push(t);
-            warm_x0.push(burn.delta_v[0]);
-            warm_x0.push(burn.delta_v[1]);
-            warm_x0.push(burn.delta_v[2]);
-        }
-
-        // Add new burns from primer violations
-        for &(time, direction) in &mutations.additions {
-            let t = (time - ctx.epoch).max(0.0);
-            let dv_mag = 0.01;
-            warm_x0.push(t);
-            warm_x0.push(direction[0] * dv_mag);
-            warm_x0.push(direction[1] * dv_mag);
-            warm_x0.push(direction[2] * dv_mag);
-        }
-
-        warm_x0.resize(4 * n_burns, 0.0);
-
-        // Space unset burns evenly
-        for i in 0..n_burns {
-            let base = 4 * i;
-            if warm_x0[base].abs() < 1e-10
-                && warm_x0[base + 1].abs() < 1e-10
-                && warm_x0[base + 2].abs() < 1e-10
-                && warm_x0[base + 3].abs() < 1e-10
-            {
-                warm_x0[base] = period * (i as f64 + 1.0) / (n_burns as f64 + 1.0);
-            }
-        }
-
-        // Build and solve new NLP
-        let bounds = build_bounds(n_burns, t_end, None);
-        let mut problem = build_nlp(ctx, targets, n_burns, t_end, integrator, bounds.clone());
-
-        let result = dispatch_solver(strategy, &mut problem, &warm_x0, &bounds, &[]);
-        let step = extract_result(&result, ctx, targets, n_burns, t_end, integrator)?;
-
-        // Guard: abort if dv > 2x initial
-        if step.delta_v > 2.0 * initial_dv {
-            break;
-        }
-
-        // Accept if improved
-        if step.delta_v < best.delta_v - 1e-10 {
-            best = step;
-        } else {
-            break;
+    fn optimizer_result(
+        x: Vec<f64>,
+        constraints: Vec<f64>,
+        termination: TerminationReason,
+    ) -> OptimizationResult {
+        OptimizationResult {
+            x,
+            f: 0.0,
+            constraints,
+            iterations: 1,
+            f_evals: 1,
+            termination,
         }
     }
 
-    Ok(best)
+    #[test]
+    fn element_optimizer_requires_success_finite_cardinality_residual_and_replay() {
+        let context = test_context([7_000.0, 0.0, 0.0, 0.0, 7.5, 0.0]);
+        let (position, velocity) = split_pos_vel(&context.state);
+        let initial_elements = ic2par_ta(position, velocity, context.mu()).unwrap();
+        let target =
+            ElementTarget::new(OrbitalElement::SemiMajorAxis, initial_elements[0]).unwrap();
+
+        let nonconverged = optimizer_result(
+            vec![0.5, 0.0, 0.0, 0.0],
+            vec![0.0],
+            TerminationReason::MaxIterations,
+        );
+        assert!(validate_optimizer_result(&nonconverged, SolverStrategy::Local, 1, 1).is_err());
+
+        let short = optimizer_result(vec![0.5, 0.0, 0.0], vec![0.0], TerminationReason::Converged);
+        assert!(validate_optimizer_result(&short, SolverStrategy::Local, 1, 1).is_err());
+
+        let nonfinite = optimizer_result(
+            vec![0.5, f64::NAN, 0.0, 0.0],
+            vec![0.0],
+            TerminationReason::Converged,
+        );
+        assert!(validate_optimizer_result(&nonfinite, SolverStrategy::Local, 1, 1).is_err());
+
+        let infeasible = optimizer_result(
+            vec![0.5, 0.0, 0.0, 0.0],
+            vec![1.0e-3],
+            TerminationReason::Converged,
+        );
+        assert!(validate_optimizer_result(&infeasible, SolverStrategy::Local, 1, 1).is_err());
+
+        let outside_replay = optimizer_result(
+            vec![2.0, 0.0, 0.0, 0.0],
+            vec![0.0],
+            TerminationReason::Converged,
+        );
+        let replay_error = extract_result(
+            &outside_replay,
+            SolverStrategy::Local,
+            &context,
+            &[target],
+            1,
+            1.0,
+            context.integrator,
+        )
+        .expect_err("an unevaluated decision burn must not become a successful step");
+        assert!(
+            replay_error
+                .to_string()
+                .contains("execute every decision burn")
+        );
+
+        let valid = optimizer_result(
+            vec![0.5, 0.0, 0.0, 0.0],
+            vec![0.0],
+            TerminationReason::Converged,
+        );
+        let step = extract_result(
+            &valid,
+            SolverStrategy::Local,
+            &context,
+            &[target],
+            1,
+            1.0,
+            context.integrator,
+        )
+        .expect("a feasible full decision should succeed only after canonical replay");
+        assert_eq!(step.command_count(), 1);
+        assert_ne!(step.final_state, context.state);
+        assert!(step.final_state.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn hybrid_accepts_a_feasible_successful_mbh_completion() {
+        for termination in [
+            TerminationReason::Stagnated,
+            TerminationReason::MaxIterations,
+        ] {
+            let feasible = optimizer_result(vec![0.5, 0.0, 0.0, 0.0], vec![0.0], termination);
+            validate_optimizer_result(&feasible, SolverStrategy::Hybrid, 1, 1)
+                .expect("normal MBH completion with a feasible candidate must satisfy Hybrid");
+
+            assert!(
+                validate_optimizer_result(&feasible, SolverStrategy::Local, 1, 1).is_err(),
+                "local SQP must still require its own Converged termination"
+            );
+        }
+
+        let infeasible = optimizer_result(
+            vec![0.5, 0.0, 0.0, 0.0],
+            vec![1.0e-3],
+            TerminationReason::Stagnated,
+        );
+        assert!(validate_optimizer_result(&infeasible, SolverStrategy::Hybrid, 1, 1).is_err());
+
+        let failed = optimizer_result(
+            vec![0.5, 0.0, 0.0, 0.0],
+            vec![0.0],
+            TerminationReason::NumericalFailure,
+        );
+        assert!(validate_optimizer_result(&failed, SolverStrategy::Hybrid, 1, 1).is_err());
+    }
+
+    #[test]
+    fn period_dependent_planning_rejects_hyperbolic_or_nonfinite_geometry() {
+        for invalid in [
+            [-7_000.0, 1.2, 0.0, 0.0, 0.0, 0.0],
+            [7_000.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [f64::NAN, 0.1, 0.0, 0.0, 0.0, 0.0],
+        ] {
+            assert!(element_targeting_period(&invalid, MU).is_err());
+        }
+
+        let hyperbolic = test_context([7_000.0, 0.0, 0.0, 0.0, 12.0, 0.0]);
+        let target = ElementTarget::new(OrbitalElement::SemiMajorAxis, 8_000.0).unwrap();
+        let error = solve_element_targeting(
+            &hyperbolic,
+            &[target],
+            1,
+            hyperbolic.integrator,
+            SolverStrategy::Local,
+        )
+        .expect_err("hyperbolic geometry must fail before optimizer setup");
+        assert!(
+            error.to_string().contains("elliptic"),
+            "unexpected rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn element_targeting_burn_budget_rejects_unbounded_decision_work_before_allocation() {
+        assert!(validate_element_targeting_work(usize::MAX, 1, SolverStrategy::Local).is_err());
+        assert!(
+            validate_element_targeting_work(
+                crate::mission::objectives::types::MAX_OBJECTIVE_BURNS as usize + 1,
+                1,
+                SolverStrategy::Hybrid,
+            )
+            .is_err()
+        );
+
+        let context = test_context([7_000.0, 0.0, 0.0, 0.0, 7.5, 0.0]);
+        let target = ElementTarget::new(OrbitalElement::SemiMajorAxis, 8_000.0).unwrap();
+        let error = solve_element_targeting(
+            &context,
+            &[target],
+            usize::MAX,
+            context.integrator,
+            SolverStrategy::Global,
+        )
+        .expect_err("unbounded burn work must fail before optimizer setup");
+        assert!(error.to_string().contains("decision burns"));
+    }
 }

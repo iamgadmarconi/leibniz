@@ -1,8 +1,7 @@
 //! AOCS component-kernel request (M4/M5/M6).
 //!
-//! `AocsComponentRunRequest` is the public Rust request for the ADCS component
-//! kernel. DTO lowering and the unified simulation API compile it into an ADCS
-//! component lane.
+//! `AocsComponentRunRequest` is an internal compiler vocabulary. The public
+//! entry point is the unified spacecraft-centric simulation API.
 //!
 //! K5: FSW requests carry no truth seeds and no truth-segment integration
 //! configuration; the lane dynamics component is the single writer of truth
@@ -17,33 +16,19 @@
 
 use super::super::{
     allocation::{CmgSteeringConfig, WheelAllocatorConfig},
-    control::{ControllerConfig, MomentumManagerConfig, ScriptedOutputKind},
-    estimation::{InitialAttitude, MekfConfig},
+    control::{ControllerConfig, MomentumManagerConfig},
+    estimation::MekfConfig,
+    fsw_control::{FswControlInputs, FswControlSpec},
     guidance::{GuidanceModeConfig, ModeTimeline, SlewConfig},
     sensors::{AocsEnvironmentSpec, SensorSuiteSpec},
 };
 use crate::{
-    dynamics::attitude::{
-        RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS, torques::TorqueModelConfig,
-    },
+    dynamics::attitude::RigidBodySpec,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        validation::{Validatable, Validated, require_finite, require_positive_finite},
+        validation::{Validatable, Validated},
     },
 };
-
-/// Absolute tolerance for the integer sensor-cadence checks (FROZEN
-/// cadence model, mirrored by the FSW pipeline's `classify_cadence`).
-const CADENCE_INTEGRALITY_TOL: f64 = 1.0e-6;
-
-/// Maximum interior gyro multiplicity `m` (FROZEN cadence model: every
-/// gyro shares one rate `m x` the control rate, integer `m` in `1..=100`).
-const MAX_INTERIOR_MULTIPLICITY: f64 = 100.0;
-
-/// Maximum cadence divisor `d` for non-gyro sensors (FROZEN cadence model:
-/// every non-gyro sensor rate divides the control rate, integer `d` in
-/// `1..=1_000_000`).
-const MAX_SENSOR_DIVISOR: f64 = 1_000_000.0;
 
 /// Validated executable input for one closed-loop ADCS component run.
 ///
@@ -53,7 +38,7 @@ const MAX_SENSOR_DIVISOR: f64 = 1_000_000.0;
 /// are lane properties (`LaneDynamicsSpec` plus the `SimulationSpec`
 /// `PropagationOptions`), never request fields.
 #[derive(Debug, Clone)]
-pub struct AocsComponentRunRequest {
+pub(crate) struct AocsComponentRunRequest {
     /// Rigid-body plant specification (attitude-only layout): the FSW's
     /// knowledge of the vehicle (actuator suites, layout) used for
     /// allocation and estimation. Truth dynamics live on the lane.
@@ -117,274 +102,34 @@ impl EstimatorConfig {
     }
 }
 
-/// FROZEN M5 sensor-cadence and MEKF pairing rules shared by the ADCS and RPO
-/// component request boundaries (mirrored by the FSW pipeline's
-/// `classify_cadence`, which both lane compilers assemble):
-///
-/// - every gyro samples at an integer multiple `m` in `1..=100` of the
-///   control rate (the truth segment's interior sub-grid multiplicity);
-/// - every non-gyro sensor rate divides the control rate with an integer
-///   divisor `d` in `1..=1_000_000` (due only at control-tick boundaries);
-/// - `EstimatorConfig::Mekf` requires at least one gyro, and
-///   `InitialAttitude::Triad` requires a divisor-one initializing sensor
-///   set (a star tracker at the control rate, or a same-tick sun sensor +
-///   magnetometer pair with the paired environment fields).
-///
-/// `label` names the owning request in the error messages ("aocs
-/// simulation request" / "rpo component-run request"). Enforcing these at
-/// BOTH request boundaries keeps validate/run parity: everything the FSW
-/// pipeline assembly rejects at prepare is rejected at validate.
-pub(crate) fn validate_fsw_cadence_rules(
-    sensors: &SensorSuiteSpec,
-    estimator: &EstimatorConfig,
-    environment: &AocsEnvironmentSpec,
-    control_dt_s: f64,
-    label: &str,
-) -> LeibnizResult<()> {
-    let control_rate_hz = 1.0 / control_dt_s;
-    for gyro in &sensors.gyros {
-        let rate = gyro.sample_rate_hz();
-        let ratio = rate * control_dt_s;
-        let multiplicity = ratio.round();
-        if multiplicity < 1.0 || (ratio - multiplicity).abs() > CADENCE_INTEGRALITY_TOL {
-            return Err(LeibnizError::validation(format!(
-                "{label}: gyro '{}' sample_rate_hz {rate} \
-                 Hz is not an integer multiple of the control rate \
-                 {control_rate_hz} Hz (rate * control_dt_s = {ratio} must \
-                 be an integer within {CADENCE_INTEGRALITY_TOL:e}) — the \
-                 truth segment's interior sub-grid derives from the gyro \
-                 rate",
-                gyro.name(),
-            )));
-        }
-        if multiplicity > MAX_INTERIOR_MULTIPLICITY {
-            return Err(LeibnizError::validation(format!(
-                "{label}: gyro '{}' sample_rate_hz {rate} \
-                 Hz gives interior multiplicity {multiplicity}, above the \
-                 supported maximum {MAX_INTERIOR_MULTIPLICITY} sub-samples \
-                 per control tick",
-                gyro.name(),
-            )));
-        }
+impl AocsComponentRunRequest {
+    /// Compile the shared validated control policy consumed by both request
+    /// validation and the private ADCS compiler.
+    pub(crate) fn fsw_control_spec(&self) -> LeibnizResult<FswControlSpec> {
+        FswControlSpec::compile(
+            &self.rigid_body,
+            FswControlInputs {
+                control_dt_s: self.control_dt_s,
+                tick_count: self.tick_count,
+                estimator: &self.estimator,
+                sensors: &self.sensors,
+                environment: &self.environment,
+                controller: &self.controller,
+                allocator: &self.allocator,
+                slew: self.slew.as_ref(),
+                cmg_allocator: self.cmg_allocator.as_ref(),
+                momentum_manager: self.momentum_manager.as_ref(),
+                seed: self.seed,
+            },
+            "aocs component-run request",
+        )
     }
-    let mut non_gyro_sensors: Vec<(&str, &str, f64)> = Vec::new();
-    for star_tracker in &sensors.star_trackers {
-        non_gyro_sensors.push((
-            "star tracker",
-            star_tracker.name(),
-            star_tracker.sample_rate_hz(),
-        ));
-    }
-    for magnetometer in &sensors.magnetometers {
-        non_gyro_sensors.push((
-            "magnetometer",
-            magnetometer.name(),
-            magnetometer.sample_rate_hz(),
-        ));
-    }
-    for sun_sensor in &sensors.sun_sensors {
-        non_gyro_sensors.push(("sun sensor", sun_sensor.name(), sun_sensor.sample_rate_hz()));
-    }
-    for (category, name, rate) in non_gyro_sensors {
-        let ratio = rate * control_dt_s;
-        let inverse = 1.0 / ratio;
-        let divisor = inverse.round();
-        if divisor < 1.0 || (inverse - divisor).abs() > CADENCE_INTEGRALITY_TOL {
-            return Err(LeibnizError::validation(format!(
-                "{label}: {category} '{name}' \
-                 sample_rate_hz {rate} Hz does not divide the control \
-                 rate {control_rate_hz} Hz (1 / (rate * control_dt_s) = \
-                 {inverse} must be an integer within \
-                 {CADENCE_INTEGRALITY_TOL:e}) — non-gyro sensors are due \
-                 only at control-tick boundaries",
-            )));
-        }
-        if divisor > MAX_SENSOR_DIVISOR {
-            return Err(LeibnizError::validation(format!(
-                "{label}: {category} '{name}' \
-                 sample_rate_hz {rate} Hz gives cadence divisor \
-                 {divisor}, above the supported maximum \
-                 {MAX_SENSOR_DIVISOR}",
-            )));
-        }
-    }
-
-    // MEKF wiring rules.
-    if let EstimatorConfig::Mekf(config) = estimator {
-        if sensors.gyros.is_empty() {
-            return Err(LeibnizError::validation(format!(
-                "{label}: EstimatorConfig::Mekf requires \
-                 at least one gyro in the sensor suite (the MEKF \
-                 propagates by gyro measurements)",
-            )));
-        }
-        if matches!(config.initial_attitude, InitialAttitude::Triad) {
-            // TRIAD initializes from a same-epoch vector pair (or a
-            // star-tracker quaternion) at the tick-0 boundary sample,
-            // so the initializing sensors must be due at EVERY tick
-            // boundary: divisor 1, i.e. sample rate equal to the
-            // control rate.
-            let divisor_one =
-                |rate_hz: f64| (rate_hz * control_dt_s - 1.0).abs() <= CADENCE_INTEGRALITY_TOL;
-            let star_tracker_each_tick = sensors
-                .star_trackers
-                .iter()
-                .any(|star_tracker| divisor_one(star_tracker.sample_rate_hz()));
-            let sun_each_tick = environment.sun.is_some()
-                && sensors
-                    .sun_sensors
-                    .iter()
-                    .any(|sun_sensor| divisor_one(sun_sensor.sample_rate_hz()));
-            let magnetometer_each_tick = environment.magnetic_field.is_some()
-                && sensors
-                    .magnetometers
-                    .iter()
-                    .any(|magnetometer| divisor_one(magnetometer.sample_rate_hz()));
-            if !(star_tracker_each_tick || (sun_each_tick && magnetometer_each_tick)) {
-                return Err(LeibnizError::validation(format!(
-                    "{label}: InitialAttitude::Triad \
-                     needs same-tick vector pairs at tick 0 — declare \
-                     either a star tracker with divisor 1 (sample rate \
-                     equal to the control rate) or BOTH a sun sensor \
-                     and a magnetometer with divisor 1 (plus \
-                     environment.sun and environment.magnetic_field) so \
-                     TRIAD can initialize at t_start",
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 impl Validatable for AocsComponentRunRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
-        // Structural spec validation first: layout/suite wheel- and
-        // CMG-count agreement and the coupled-xor-reference-orbit rule are
-        // enforced there.
-        self.rigid_body.validate()?;
-
-        let Some(actuators) = self.rigid_body.actuators.as_ref() else {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: rigid_body.actuators must declare an \
-                 actuator suite (three-axis closed-loop control needs at least \
-                 3 reaction wheels, or at least 3 CMGs with cmg_allocator)",
-            ));
-        };
-        // Primary actuator rule: a CMG steering config selects the CMG
-        // cluster as the primary (wheels become optional); otherwise the
-        // wheel pseudoinverse primary needs at least 3 wheels.
-        if let Some(cmg_config) = &self.cmg_allocator {
-            cmg_config.validate()?;
-            let gimbal_count = self.rigid_body.layout.gimbal_count();
-            if gimbal_count < 3 {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: cmg_allocator requires a layout \
-                     with at least 3 gimbal states backed by a matching CMG \
-                     suite (got gimbal_count {gimbal_count}); wheel-only \
-                     layouts use the wheel pseudoinverse primary \
-                     (cmg_allocator: None)",
-                )));
-            }
-        } else {
-            let wheel_count = actuators.reaction_wheels.len();
-            if wheel_count < 3 {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: rigid_body.actuators must declare at \
-                     least 3 reaction wheels for three-axis closed-loop control \
-                     (got {wheel_count})",
-                )));
-            }
-        }
-        // Magnetorquer device-count minimum surfaced at the request
-        // boundary: prepare() builds an MtqAllocator whenever the suite
-        // declares ANY magnetorquers, and three-axis dipole allocation
-        // needs at least 3 devices. Validated requests are the executable
-        // contract, so the count minimum must be enforced (and the request
-        // field named) here rather than failing inside the allocator
-        // constructor.
-        let mtq_count = actuators.magnetorquers.len();
-        if mtq_count > 0 && mtq_count < 3 {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: rigid_body.actuators.magnetorquers \
-                 declares {mtq_count} magnetorquer(s), but three-axis dipole \
-                 allocation needs at least 3 devices spanning three axes — \
-                 declare at least 3 magnetorquers or none",
-            )));
-        }
-        // Coupled RCS 6DOF rule surfaced at the request boundary (the
-        // coupled truth constructor enforces the same invariant): the live
-        // mass state divides the RCS force and integrates the mass flow.
-        if self.rigid_body.layout.coupled()
-            && actuators.rcs.is_some()
-            && !self.rigid_body.layout.has_mass()
-        {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: an RCS suite under coupled truth \
-                 requires has_mass == true on the rigid-body layout (the live \
-                 mass state divides the RCS force and integrates the mass \
-                 flow)",
-            ));
-        }
-
-        for torque in &self.rigid_body.torques {
-            if matches!(torque, TorqueModelConfig::Srp { .. }) {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: rigid_body.torques must not contain \
-                     the Srp variant — SRP torque needs a resolved environment, \
-                     and that plumbing is deferred to a later \
-                     environment-resolution milestone (GravityGradient, \
-                     Magnetic, Aero all build with a None environment)",
-                ));
-            }
-        }
-
-        require_finite(self.t_start_s, "aocs component-run request t_start_s")?;
-        require_positive_finite(self.control_dt_s, "aocs component-run request control_dt_s")?;
-
-        if self.tick_count < 1 {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: tick_count must be at least 1",
-            ));
-        }
-        if self.tick_count > MAX_ZOH_COMMAND_TICKS {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: tick_count {} exceeds the supported \
-                 limit of {MAX_ZOH_COMMAND_TICKS} (every tick becomes one truth \
-                 integration segment)",
-                self.tick_count,
-            )));
-        }
-
-        // The control tick must be resolvable on the f64 time grid across
-        // the whole run: tick times are t_k = t_start_s + k * control_dt_s.
-        // When control_dt_s falls near or below the floating-point
-        // resolution (ulp) at either end of the grid, consecutive tick
-        // times collapse to the same f64 (or leave the lane's truth
-        // integration an unresolvable sliver) and the run dies mid-flight
-        // with a misleading truth-corruption or step-underflow diagnosis. Reject
-        // at the request boundary instead, with a 4-ulp margin (mirroring
-        // the strictly-increasing guard on timeline starts).
-        let t_end_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
-        if !t_end_s.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: t_start_s + tick_count * \
-                 control_dt_s overflows f64 (t_start_s {}, control_dt_s {}, \
-                 tick_count {})",
-                self.t_start_s, self.control_dt_s, self.tick_count,
-            )));
-        }
-        let grid_scale = self.t_start_s.abs().max(t_end_s.abs());
-        let min_resolvable_dt_s = 4.0 * f64::EPSILON * grid_scale;
-        if self.control_dt_s <= min_resolvable_dt_s {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: control_dt_s = {} s is at or below \
-                 the f64 time-grid resolution for this epoch (grid times \
-                 reach |t| = {grid_scale} s, requiring control_dt_s > \
-                 {min_resolvable_dt_s:e} s): consecutive control-tick times \
-                 would not be distinct, resolvable f64 values",
-                self.control_dt_s,
-            )));
-        }
+        let fsw = self.fsw_control_spec()?;
+        fsw.validate_time_grid(self.t_start_s, "aocs component-run request")?;
 
         if self.guidance.first_start_s() > self.t_start_s {
             return Err(LeibnizError::validation(format!(
@@ -394,163 +139,6 @@ impl Validatable for AocsComponentRunRequest {
                 self.guidance.first_start_s(),
                 self.t_start_s,
             )));
-        }
-
-        self.estimator.validate()?;
-        self.sensors.validate()?;
-        self.environment.validate()?;
-
-        // M5 sensor cadence + MEKF TRIAD pairing (FROZEN cadence model,
-        // mirrored by the FSW pipeline's classify_cadence); shared with the
-        // RPO component request boundary.
-        validate_fsw_cadence_rules(
-            &self.sensors,
-            &self.estimator,
-            &self.environment,
-            self.control_dt_s,
-            "aocs component-run request",
-        )?;
-
-        // Sensor/environment pairings: the FSW sensor models read their
-        // reference vectors from the environment facade.
-        if !self.sensors.magnetometers.is_empty() && self.environment.magnetic_field.is_none() {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: the sensor suite declares \
-                 magnetometer(s) but environment.magnetic_field is None — \
-                 the magnetometer model needs the environment's reference \
-                 field",
-            ));
-        }
-        if !self.sensors.sun_sensors.is_empty() && self.environment.sun.is_none() {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: the sensor suite declares sun \
-                 sensor(s) but environment.sun is None — the sun sensor \
-                 model needs the environment's sun direction",
-            ));
-        }
-
-        // M6 slew shaping: structural validation only (the ModeManager
-        // re-validates at assembly).
-        if let Some(slew) = &self.slew {
-            slew.validate()?;
-        }
-
-        // M6 momentum manager: momentum to manage (a non-empty wheel suite)
-        // plus at least one desaturation AUTHORITY — an MTQ path (unload
-        // gain above zero, magnetorquers in the suite, and an FSW
-        // environment field to steer against) or an RCS path (an RCS stage
-        // configured and an RCS suite present).
-        if let Some(momentum_manager) = &self.momentum_manager {
-            momentum_manager.validate()?;
-            if actuators.reaction_wheels.is_empty() {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: momentum_manager requires a \
-                     non-empty reaction-wheel suite (there is no wheel \
-                     momentum to manage)",
-                ));
-            }
-            let mtq_authority = momentum_manager.k_mtq_per_s > 0.0
-                && !actuators.magnetorquers.is_empty()
-                && self.environment.magnetic_field.is_some();
-            let rcs_authority = momentum_manager.rcs.is_some() && actuators.rcs.is_some();
-            if !(mtq_authority || rcs_authority) {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: momentum_manager has no \
-                     desaturation authority — declare either the MTQ path \
-                     (k_mtq_per_s > 0, magnetorquers in the actuator suite, \
-                     AND environment.magnetic_field) or the RCS path (an rcs \
-                     stage config AND an RCS suite)",
-                ));
-            }
-            // MTQ gain pairing, independent of which authority satisfied
-            // the OR above: while a desat window is open the manager
-            // merges the unload dipole whenever k_mtq_per_s > 0 and an
-            // FSW field sample is present, and the composite allocator
-            // hard-errors mid-run on a dipole without an MtqAllocator
-            // (which prepare() builds only from suite magnetorquers).
-            if momentum_manager.k_mtq_per_s > 0.0 && actuators.magnetorquers.is_empty() {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: momentum_manager.k_mtq_per_s = \
-                     {} is above 0 but the actuator suite declares no \
-                     magnetorquers — the staged desaturation dipole would \
-                     have no MTQ allocator to realize it (set k_mtq_per_s \
-                     to 0 for RCS-only desaturation, or declare \
-                     magnetorquers)",
-                    momentum_manager.k_mtq_per_s,
-                )));
-            }
-            // RCS stage pairing, independent of which authority satisfied
-            // the OR above: the manager stages an RCS torque request on
-            // EVERY open-window tick when the rcs config is present, and
-            // the composite allocator hard-errors mid-run unless an
-            // RcsAllocator exists — which prepare() builds only from a
-            // suite RCS system with at least 3 thrusters spanning three
-            // torque axes.
-            if momentum_manager.rcs.is_some() {
-                match actuators.rcs.as_ref() {
-                    None => {
-                        return Err(LeibnizError::validation(
-                            "aocs component-run request: momentum_manager.rcs is \
-                             configured but rigid_body.actuators.rcs is None \
-                             — the staged RCS desaturation torque needs an \
-                             RCS suite to allocate onto",
-                        ));
-                    }
-                    Some(system) => {
-                        let thruster_count = system.thrusters().len();
-                        if thruster_count < 3 {
-                            return Err(LeibnizError::validation(format!(
-                                "aocs component-run request: momentum_manager.rcs \
-                                 requires at least 3 RCS thrusters for \
-                                 three-axis torque allocation \
-                                 (rigid_body.actuators.rcs declares \
-                                 {thruster_count})",
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Magnetic controller pairing: B-dot derives its dipole from the
-        // FSW-side body field (the pipeline computes b_field_b_t from the
-        // AOCS environment), and its dipole must be realizable by suite
-        // magnetorquers.
-        if matches!(self.controller, ControllerConfig::Bdot { .. }) {
-            if self.environment.magnetic_field.is_none() {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: ControllerConfig::Bdot requires \
-                     environment.magnetic_field — the pipeline derives the \
-                     controller's b_field_b_t from the AOCS environment",
-                ));
-            }
-            if actuators.magnetorquers.is_empty() {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: ControllerConfig::Bdot requires \
-                     at least one magnetorquer in the actuator suite (its \
-                     dipole command must be realizable)",
-                ));
-            }
-        }
-
-        // Scripted-controller dipole pairing (M7): a scripted controller
-        // with output Dipole emits a dipole command every tick, and the
-        // composite allocator hard-errors mid-run on a dipole without an
-        // MtqAllocator — which prepare() builds only from suite
-        // magnetorquers. Unlike B-dot, the ENVIRONMENT field is NOT
-        // required: the scripted controller reads its field slots
-        // (y[16..19]) as zeros when environment.magnetic_field is None,
-        // which is legal configuration.
-        if let ControllerConfig::Scripted { config } = &self.controller
-            && config.output == ScriptedOutputKind::Dipole
-            && actuators.magnetorquers.is_empty()
-        {
-            return Err(LeibnizError::validation(
-                "aocs component-run request: a Scripted controller with output \
-                 Dipole requires at least one magnetorquer in the actuator \
-                 suite (its dipole command must be realizable by an MTQ \
-                 allocator)",
-            ));
         }
 
         // Sun-consuming guidance pairing: SunPointing anywhere in the
@@ -569,50 +157,6 @@ impl Validatable for AocsComponentRunRequest {
             ));
         }
 
-        self.controller.validate()?;
-        self.allocator.validate()?;
-        // Discrete-time stability of the null-space momentum unload: the
-        // allocator's never-grows-momentum invariant is continuous-time,
-        // but the closed loop holds the unload torque over one control
-        // tick, mapping the null-space momentum to (1 - k*dt) h per tick.
-        // That bleeds only for k*dt < 2: at exactly 2 the momentum flips
-        // sign forever, above 2 it GROWS until the torque clamp and the
-        // wheels chatter at full torque indefinitely. The request has both
-        // the gain and the tick in hand, so it must reject the pairing.
-        let unload_per_tick = self.allocator.null_space_unload_per_s * self.control_dt_s;
-        if unload_per_tick >= 2.0 {
-            return Err(LeibnizError::validation(format!(
-                "aocs component-run request: null_space_unload_per_s ({} 1/s) \
-                 times control_dt_s ({} s) is {unload_per_tick}, but the \
-                 discrete null-space momentum update (1 - k*dt) h bleeds \
-                 momentum only for k*dt < 2 — at or above 2 the unload term \
-                 sustains or grows the stored momentum instead of unloading \
-                 it",
-                self.allocator.null_space_unload_per_s, self.control_dt_s,
-            )));
-        }
-        // The scripted controller's integral slots obey the SAME discrete
-        // per-tick update, i_new = (1 - leak*dt) i_old + e*dt (scripted.rs
-        // control() step 3), so the identical stability bound applies: at
-        // leak*dt >= 2 the stored integral grows every tick until it pins
-        // at the clamp and chatters. The request has both values in hand,
-        // exactly as for the allocator gain above, so it rejects the
-        // pairing here.
-        if let ControllerConfig::Scripted { config } = &self.controller {
-            let leak_per_tick = config.integral_leak_per_s * self.control_dt_s;
-            if leak_per_tick >= 2.0 {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: the scripted controller's \
-                     integral_leak_per_s ({} 1/s) times control_dt_s ({} s) \
-                     is {leak_per_tick}, but the discrete integral update \
-                     (1 - leak*dt) i + e*dt bleeds the stored integral only \
-                     for leak*dt < 2 — at or above 2 the integral slots \
-                     grow every tick until they pin at integral_limit_rad_s",
-                    config.integral_leak_per_s, self.control_dt_s,
-                )));
-            }
-        }
-
         Ok(Validated::new(self))
     }
 }
@@ -622,10 +166,16 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            control::{BdotConfig, PdGains, RcsDesatConfig, ScriptedControllerConfig},
+            control::{
+                BdotConfig, PdGains, RcsDesatConfig, ScriptedControllerConfig, ScriptedOutputKind,
+            },
+            estimation::InitialAttitude,
             guidance::ModeTimelineEntry,
         },
-        dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit},
+        dynamics::attitude::{
+            ActuatorSuiteSpec, ReferenceOrbit, commands::MAX_ZOH_COMMAND_TICKS,
+            torques::TorqueModelConfig,
+        },
         environment::{eclipse::EclipseModel, magnetics::MagneticFieldConfig},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{
@@ -633,7 +183,7 @@ mod tests {
                 CmgSpec, GyroSpec, MagnetometerSpec, MagnetorquerSpec, MassProperties,
                 ReactionWheelSpec, StarTrackerSpec,
             },
-            scenario::BodyId,
+            scenario::BodyRegistryKey,
             spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
         },
         runtime::{
@@ -753,7 +303,7 @@ mod tests {
     fn srp_torque_config_rejected_without_environment() {
         let mut request = base_request();
         request.rigid_body.torques = vec![TorqueModelConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id builds"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id builds"),
             cr: 1.2,
             area_m2: AreaM2::new(2.0),
             cp_offset_b_m: [0.3, -0.2, 0.5],
@@ -868,16 +418,15 @@ mod tests {
     }
 
     #[test]
-    fn scripted_dipole_requires_magnetorquers_but_not_the_environment_field() {
+    fn scripted_dipole_requires_magnetorquers() {
         // Dipole output with no magnetorquers: rejected naming the
         // magnetorquer requirement.
         let mut no_mtqs = base_request();
         no_mtqs.controller = scripted_controller(ScriptedOutputKind::Dipole);
         expect_validation_containing(no_mtqs, &["Scripted", "Dipole", "magnetorquer"]);
 
-        // A 3-MTQ suite (with its mandatory truth-side field) validates —
-        // even though environment.magnetic_field stays None: the scripted
-        // controller reads its field slots as zeros, which is legal.
+        // A script that provably does not read magnetic-field slots needs no
+        // FSW environment field.
         let mut wired = base_request();
         wired.rigid_body.actuators = Some(suite_with_mtqs(20.0));
         wired.controller = scripted_controller(ScriptedOutputKind::Dipole);
@@ -892,6 +441,29 @@ mod tests {
         torque
             .validate()
             .expect("a Scripted-BodyTorque request validates without magnetorquers");
+    }
+
+    #[test]
+    fn scripted_magnetic_slot_dependency_requires_environment_field_at_preparation() {
+        let mut request = base_request();
+        let ControllerConfig::Scripted { mut config } =
+            scripted_controller(ScriptedOutputKind::BodyTorque)
+        else {
+            unreachable!("helper returns scripted controller")
+        };
+        config.tau_x = "y[16]".to_string();
+        request.controller = ControllerConfig::Scripted {
+            config: config.clone(),
+        };
+        expect_validation_containing(
+            request.clone(),
+            &["Scripted", "y[16]..y[18]", "environment.magnetic_field"],
+        );
+
+        request.environment.magnetic_field = Some(dipole_field());
+        request
+            .validate()
+            .expect("a scripted magnetic-slot reader with a configured field validates");
     }
 
     /// The scripted integral leak obeys the same discrete-stability bound

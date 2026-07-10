@@ -12,7 +12,7 @@
 //! 2. Translate in J2000 (origin shift)
 //! 3. Rotate J2000 → target axes
 
-use super::{frame::Frame, orientation, tree};
+use super::{engines::cr3bp_rotating, frame::Frame, orientation, tree};
 use crate::{
     math::numerics::math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
     runtime::{
@@ -353,6 +353,11 @@ impl<'s> FrameTransformService<'s> {
         et: f64,
         spacecraft_state: Option<&[f64; 6]>,
     ) -> LeibnizResult<FrameTransform> {
+        // Resolve CR3BP registry physics before any orientation or ephemeris
+        // work so invalid body pairs cannot reach SPICE or acquire a fallback.
+        cr3bp_rotating::prepare_ephemeris_cr3bp_mass_ratio(self.ctx, source)?;
+        cr3bp_rotating::prepare_ephemeris_cr3bp_mass_ratio(self.ctx, target)?;
+
         // Short-circuit: same frame
         if source == target {
             return Ok(FrameTransform::identity());
@@ -685,6 +690,12 @@ mod tests {
     }
 
     impl SpiceBackend for MockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }

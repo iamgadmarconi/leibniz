@@ -77,10 +77,72 @@ pub struct LambertSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LambertSolution {
-    pub v1: [f64; 3],
-    pub v2: [f64; 3],
-    pub extremal_distances: [f64; 2],
-    pub solver: LambertSolverKind,
+    v1: [f64; 3],
+    v2: [f64; 3],
+    extremal_distances: [f64; 2],
+    solver: LambertSolverKind,
+}
+
+impl LambertSolution {
+    pub(crate) fn try_new(
+        v1: [f64; 3],
+        v2: [f64; 3],
+        extremal_distances: [f64; 2],
+        solver: LambertSolverKind,
+    ) -> Result<Self, LambertSolveError> {
+        let solution = Self {
+            v1,
+            v2,
+            extremal_distances,
+            solver,
+        };
+        solution.validate()?;
+        Ok(solution)
+    }
+
+    pub fn v1(&self) -> [f64; 3] {
+        self.v1
+    }
+
+    pub fn v2(&self) -> [f64; 3] {
+        self.v2
+    }
+
+    pub fn extremal_distances(&self) -> [f64; 2] {
+        self.extremal_distances
+    }
+
+    pub fn solver(&self) -> LambertSolverKind {
+        self.solver
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), LambertSolveError> {
+        if self
+            .v1
+            .iter()
+            .chain(&self.v2)
+            .any(|value| !value.is_finite())
+        {
+            return Err(LambertSolveError::numerical_failure(
+                "Lambert solver produced a non-finite velocity",
+            ));
+        }
+        if self
+            .extremal_distances
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err(LambertSolveError::numerical_failure(
+                "Lambert solver produced a non-finite or negative extremal distance",
+            ));
+        }
+        if self.extremal_distances[0] > self.extremal_distances[1] {
+            return Err(LambertSolveError::numerical_failure(
+                "Lambert solver produced unordered extremal distances",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

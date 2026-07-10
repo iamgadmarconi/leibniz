@@ -1,4 +1,4 @@
-//! Access window detection algorithm.
+//! Access-pass detection algorithm.
 //!
 //! Provides [`compute_access`], which finds all time intervals during which
 //! an observer–target pair satisfies a set of [`AccessConstraint`]s.
@@ -13,8 +13,18 @@
 //!    than the sample step (dips that open and close between two samples).
 //! 6. Characterize each pass (TCA via golden section, range at TCA).
 
+use super::provider::{
+    AlignedStateProvider, require_finite_provider_state, validate_provider_time_span,
+};
 use crate::{
-    analysis::access::{AccessConstraint, StateProvider},
+    analysis::{
+        access::{
+            AccessCharacterization, AccessConstraint, AccessPass, ConstraintWork, StateProvider,
+            constraint::checked_constraint_value, switching::find_switching_windows,
+        },
+        budget::{AnalysisBudget, SampleGrid},
+        interval::EphemerisInterval,
+    },
     math::numerics::{
         math::{norm3, sub3},
         rootfinding,
@@ -25,17 +35,11 @@ use crate::{
     },
 };
 
-/// Upper bound on the number of coarse samples [`compute_access`] will
-/// materialize, to keep caller-controlled `time_span`/`sample_step_s` inputs
-/// from triggering an unbounded allocation. Chosen generously (100 million
-/// samples ≈ 1.6 GiB of `f64` scratch) so only pathological inputs are rejected.
-const MAX_ACCESS_SAMPLES: usize = 100_000_000;
-
 // ---------------------------------------------------------------------------
 // AccessConfig
 // ---------------------------------------------------------------------------
 
-/// Algorithm tuning parameters for access window detection.
+/// Algorithm tuning parameters for access-pass detection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessConfig {
     /// Brent root-finder tolerance for access boundary epochs (seconds).
@@ -59,41 +63,75 @@ impl Default for AccessConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AccessWindow
-// ---------------------------------------------------------------------------
+impl AccessConfig {
+    /// Validate solver controls against the default analysis budget.
+    pub fn validate(&self) -> LeibnizResult<ValidatedAccessConfig> {
+        self.validate_with_budget(AnalysisBudget::default())
+    }
 
-/// A single access window between an observer and target.
-///
-/// Generalized: not tied to ground stations. The `max_elevation_rad` field
-/// is populated only when an `ElevationConstraint` is present.
+    pub fn validate_with_budget(
+        &self,
+        budget: AnalysisBudget,
+    ) -> LeibnizResult<ValidatedAccessConfig> {
+        for (label, value) in [
+            ("brent_tol_s", self.brent_tol_s),
+            ("tca_tol_s", self.tca_tol_s),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "{label} must be finite and greater than zero"
+                )));
+            }
+        }
+        budget.validate_refinement_iterations("brent_max_iter", self.brent_max_iter)?;
+        budget.validate_refinement_iterations("tca_max_iter", self.tca_max_iter)?;
+        Ok(ValidatedAccessConfig {
+            inner: self.clone(),
+        })
+    }
+}
+
+/// Access solver controls that passed finite, positive, and bounded checks.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AccessWindow {
-    /// Start of the access window (ET seconds past J2000).
-    pub start_epoch_et: f64,
-    /// End of the access window (ET seconds past J2000).
-    pub end_epoch_et: f64,
-    /// Duration of the access window (seconds).
-    pub duration_s: f64,
-    /// Time of closest approach within this window (ET seconds past J2000).
-    pub tca_epoch_et: f64,
-    /// Range at time of closest approach (km).
-    pub tca_range_km: f64,
-    /// Maximum elevation angle during the window (radians).
-    /// Not populated by [`compute_access`]; set by the caller or by
-    /// specialized wrapper functions for ground-station scenarios.
-    pub max_elevation_rad: Option<f64>,
-    /// Observer identifier (optional, for labeling in multi-observer scenarios).
-    pub observer_id: Option<String>,
-    /// Target identifier (optional, for labeling).
-    pub target_id: Option<String>,
+pub struct ValidatedAccessConfig {
+    inner: AccessConfig,
+}
+
+impl ValidatedAccessConfig {
+    pub const fn brent_tol_s(&self) -> f64 {
+        self.inner.brent_tol_s
+    }
+
+    pub const fn brent_max_iter(&self) -> usize {
+        self.inner.brent_max_iter
+    }
+
+    pub const fn tca_tol_s(&self) -> f64 {
+        self.inner.tca_tol_s
+    }
+
+    pub const fn tca_max_iter(&self) -> usize {
+        self.inner.tca_max_iter
+    }
+
+    pub const fn as_config(&self) -> &AccessConfig {
+        &self.inner
+    }
+}
+
+impl std::ops::Deref for ValidatedAccessConfig {
+    type Target = AccessConfig;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_config()
+    }
 }
 
 // ---------------------------------------------------------------------------
 // compute_access
 // ---------------------------------------------------------------------------
 
-/// Compute access windows between an observer and target.
+/// Compute access passes between an observer and target.
 ///
 /// Algorithm (matches STK JulianDateFunctionExplorer + Orekit EventState):
 /// 1. Sample both providers at regular intervals within `time_span`.
@@ -124,11 +162,12 @@ pub struct AccessWindow {
 /// # Errors
 ///
 /// Returns [`LeibnizError::validation`] when:
-/// - `time_span.1 <= time_span.0` (the end epoch is not after the start),
-/// - `sample_step_s` is not positive and finite,
+/// - `time_span` or `sample_step_s` cannot form a bounded [`SampleGrid`],
 /// - `constraints` is empty (at least one constraint is required), or
-/// - the requested `time_span`/`sample_step_s` would require more than
-///   [`MAX_ACCESS_SAMPLES`] coarse samples (guards against unbounded allocation).
+/// - solver controls or checked total work exceed the [`AnalysisBudget`],
+/// - either provider does not cover the complete requested interval, or
+/// - an endpoint cannot be transformed into the observer provider's exact
+///   coordinate system without guessing frame authority.
 pub fn compute_access(
     observer: &dyn StateProvider,
     target: &dyn StateProvider,
@@ -137,213 +176,140 @@ pub fn compute_access(
     sample_step_s: f64,
     config: &AccessConfig,
     ctx: &Context<'_>,
-) -> LeibnizResult<Vec<AccessWindow>> {
-    // Input validation
-    if time_span.1 <= time_span.0 {
-        return Err(LeibnizError::validation(
-            "time_span end must be after start",
-        ));
-    }
-    if sample_step_s <= 0.0 || !sample_step_s.is_finite() {
-        return Err(LeibnizError::validation(
-            "sample_step_s must be positive and finite",
-        ));
-    }
+) -> LeibnizResult<Vec<AccessPass>> {
     if constraints.is_empty() {
         return Err(LeibnizError::validation(
             "at least one constraint is required",
         ));
     }
 
-    // Build sample times.
-    //
-    // `n_samples` is derived from caller-controlled inputs. Guard against an
-    // astronomically large sample count (a tiny `sample_step_s` over a huge
-    // `time_span`) that would otherwise abort the process via allocation
-    // failure while materializing `times`/`g_values`. Return a validation error
-    // instead so a library caller cannot trigger an OOM abort.
-    let raw_n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil();
-    if !raw_n_samples.is_finite() || raw_n_samples > MAX_ACCESS_SAMPLES as f64 {
-        return Err(LeibnizError::validation(format!(
-            "access sampling requires too many samples ({raw_n_samples}); \
-             reduce time_span or increase sample_step_s (max {MAX_ACCESS_SAMPLES})"
-        )));
-    }
-    let n_samples = raw_n_samples as usize + 1;
-    let times: Vec<f64> = (0..n_samples)
-        .map(|i| (time_span.0 + i as f64 * sample_step_s).min(time_span.1))
-        .collect();
+    let budget = AnalysisBudget::default();
+    let sample_grid = SampleGrid::with_budget(time_span, sample_step_s, budget)?;
+    let constraint_work = ConstraintWork::sum(constraints.iter().copied())?;
+    budget.checked_total_work(&[
+        ("samples", sample_grid.sample_count()),
+        (
+            "constraint leaf evaluations",
+            constraint_work.leaf_evaluations(),
+        ),
+    ])?;
+    let config = config.validate_with_budget(budget)?;
+    validate_provider_time_span("observer", observer, time_span)?;
+    validate_provider_time_span("target", target, time_span)?;
 
-    // Composite g function: AND of all constraints = max(g_i).
-    // Returns INFINITY on provider failure (fail-safe: no access).
-    let eval_g = |epoch_et: f64| -> f64 {
-        let obs = match observer.state_at(epoch_et, ctx) {
-            Ok(s) => s,
-            Err(_) => return f64::INFINITY,
-        };
-        let tgt = match target.state_at(epoch_et, ctx) {
-            Ok(s) => s,
-            Err(_) => return f64::INFINITY,
-        };
-        constraints
-            .iter()
-            .map(|c| c.g(epoch_et, &obs, &tgt, ctx))
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-
-    // Phase 1: sample g at each time
-    let g_values: Vec<f64> = times.iter().map(|&t| eval_g(t)).collect();
-
-    // Phase 2: detect sign changes and refine
-    let mut windows = Vec::new();
-    let mut access_start: Option<f64> = None;
-
-    // Handle already-in-access at start
-    if g_values[0] < 0.0 {
-        access_start = Some(times[0]);
-    }
-
-    for i in 0..n_samples - 1 {
-        let g_curr = g_values[i];
-        let g_next = g_values[i + 1];
-
-        if g_curr >= 0.0 && g_next < 0.0 {
-            // Falling crossing: access starts — refine with Brent
-            let t_start = refine_crossing(&eval_g, times[i], times[i + 1], config);
-            access_start = Some(t_start);
-        } else if g_curr < 0.0 && g_next >= 0.0 {
-            // Rising crossing: access ends
-            if let Some(t_start) = access_start.take() {
-                let t_end = refine_crossing(&eval_g, times[i], times[i + 1], config);
-                let window = characterize_window(t_start, t_end, observer, target, config, ctx);
-                windows.push(window);
-            }
-        }
-    }
-
-    // Handle still-in-access at end
-    if let Some(t_start) = access_start {
-        let t_end = times[n_samples - 1];
-        let window = characterize_window(t_start, t_end, observer, target, config, ctx);
-        windows.push(window);
-    }
-
-    // Phase 3: probe positive local minima for windows narrower than the
-    // sample step. A contact that opens and closes entirely between two
-    // consecutive samples leaves both endpoints out of access — no sign
-    // change, and the scan above drops the window silently. Wherever the
-    // sampled g dips to a local minimum while staying non-negative, search
-    // the surrounding two-step bracket for an interior minimum below zero
-    // and refine both crossings when one exists. The triples probed here are
-    // fully out-of-access at the samples, so these windows are disjoint from
-    // everything the sign-change scan found.
-    let mut i = 1;
-    while i + 1 < n_samples {
-        let (g_prev, g_curr, g_next) = (g_values[i - 1], g_values[i], g_values[i + 1]);
-        if g_curr.is_finite()
-            && g_prev >= 0.0
-            && g_curr >= 0.0
-            && g_next >= 0.0
-            && g_curr <= g_prev
-            && g_curr <= g_next
-            // An exactly-flat triple carries no dip signal; skipping it keeps
-            // constant-g spans (fixed geometry, clamped constraints) from
-            // paying for a probe at every sample.
-            && (g_prev > g_curr || g_curr < g_next)
-        {
-            let t_min = rootfinding::golden_section_max(
-                &mut |t| -eval_g(t),
-                times[i - 1],
-                times[i + 1],
-                config.brent_tol_s,
-                config.tca_max_iter,
-            );
-            if eval_g(t_min) < 0.0 {
-                let t_start = refine_crossing(&eval_g, times[i - 1], t_min, config);
-                let t_end = refine_crossing(&eval_g, t_min, times[i + 1], config);
-                windows.push(characterize_window(t_start, t_end, observer, target, config, ctx));
-                // Advance until the next probe bracket starts at or after
-                // this window's end. A flat plateau (g_curr == g_next) would
-                // otherwise re-detect the same dip from the neighboring
-                // triple, but a hard `i += 2` also skips a later disjoint
-                // sub-step window whose samples sit on that plateau.
-                while i + 1 < n_samples && times[i - 1] < t_end {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    windows.sort_by(|a, b| a.start_epoch_et.total_cmp(&b.start_epoch_et));
-
-    Ok(windows)
+    // The observer's declared coordinate system is the canonical pairwise
+    // access frame. Both providers pass through the same adapter so origin and
+    // axes semantics cannot diverge between coarse sampling and refinement.
+    let access_frame = observer.frame();
+    let observer = AlignedStateProvider::new("observer", observer, access_frame.clone())?;
+    let target = AlignedStateProvider::new("target", target, access_frame)?;
+    find_switching_windows(
+        sample_grid,
+        &config,
+        |point| evaluate_access_g(point.epoch_et(), &observer, &target, constraints, ctx),
+        |interval| characterize_window(interval, &observer, &target, &config, ctx),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Refine a sign-change crossing to sub-second precision via Brent's method.
-///
-/// Falls back to the bracket midpoint if Brent fails to converge. Shared with
-/// the access-grid path in [`super::grid`].
-pub(crate) fn refine_crossing(
-    eval_g: &impl Fn(f64) -> f64,
-    t_lo: f64,
-    t_hi: f64,
-    config: &AccessConfig,
-) -> f64 {
-    rootfinding::brent(
-        &mut |t| eval_g(t),
-        t_lo,
-        t_hi,
-        config.brent_tol_s,
-        config.brent_max_iter,
-    )
-    .unwrap_or(0.5 * (t_lo + t_hi))
-}
-
-/// Characterize an access window: find TCA and range at TCA.
-fn characterize_window(
-    t_start: f64,
-    t_end: f64,
+fn evaluate_access_g(
+    epoch_et: f64,
     observer: &dyn StateProvider,
     target: &dyn StateProvider,
-    config: &AccessConfig,
+    constraints: &[&dyn AccessConstraint],
     ctx: &Context<'_>,
-) -> AccessWindow {
-    // Range function: Euclidean distance between observer and target.
-    let range_fn = |t: f64| -> f64 {
-        let obs = observer.state_at(t, ctx).unwrap_or([0.0; 6]);
-        let tgt = target.state_at(t, ctx).unwrap_or([0.0; 6]);
-        let rel = sub3([tgt[0], tgt[1], tgt[2]], [obs[0], obs[1], obs[2]]);
-        norm3(rel)
-    };
+) -> LeibnizResult<f64> {
+    let observer_state = observer.state_at(epoch_et, ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "access observer state provider failed at epoch {epoch_et}: {error}"
+        ))
+    })?;
+    let target_state = target.state_at(epoch_et, ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "access target state provider failed at epoch {epoch_et}: {error}"
+        ))
+    })?;
+    require_finite_provider_state("observer", epoch_et, &observer_state)?;
+    require_finite_provider_state("target", epoch_et, &target_state)?;
+    constraints
+        .iter()
+        .enumerate()
+        .try_fold(-f64::MAX, |g, (index, constraint)| {
+            checked_constraint_value(
+                *constraint,
+                index,
+                "access constraint",
+                epoch_et,
+                &observer_state,
+                &target_state,
+                ctx,
+            )
+            .map(|constraint_g| g.max(constraint_g))
+        })
+}
 
-    // golden_section_max finds the maximum; we want minimum range,
-    // so negate: find max of -range.
-    let t_tca = rootfinding::golden_section_max(
-        &mut |t| -range_fn(t),
-        t_start,
-        t_end,
-        config.tca_tol_s,
-        config.tca_max_iter,
+/// Characterize an access pass: find TCA and range at TCA.
+fn characterize_window(
+    interval: EphemerisInterval,
+    observer: &dyn StateProvider,
+    target: &dyn StateProvider,
+    config: &ValidatedAccessConfig,
+    ctx: &Context<'_>,
+) -> LeibnizResult<AccessPass> {
+    let mut negative_range =
+        |epoch_et| range_at(epoch_et, observer, target, ctx).map(|range| -range);
+    let t_tca = rootfinding::golden_section_max_checked(
+        &mut negative_range,
+        interval.start_epoch_et(),
+        interval.end_epoch_et(),
+        config.tca_tol_s(),
+        config.tca_max_iter(),
+    )?
+    .ok_or_else(|| {
+        LeibnizError::runtime(format!(
+            "access TCA search failed to converge inside [{}, {}]",
+            interval.start_epoch_et(),
+            interval.end_epoch_et()
+        ))
+    })?;
+    let tca_range = range_at(t_tca, observer, target, ctx)?;
+
+    AccessPass::new(
+        interval,
+        Some(AccessCharacterization::new(t_tca, tca_range, None)?),
+    )
+}
+
+fn range_at(
+    epoch_et: f64,
+    observer: &dyn StateProvider,
+    target: &dyn StateProvider,
+    ctx: &Context<'_>,
+) -> LeibnizResult<f64> {
+    let observer_state = observer.state_at(epoch_et, ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "access TCA observer state provider failed at epoch {epoch_et}: {error}"
+        ))
+    })?;
+    let target_state = target.state_at(epoch_et, ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "access TCA target state provider failed at epoch {epoch_et}: {error}"
+        ))
+    })?;
+    let relative = sub3(
+        [target_state[0], target_state[1], target_state[2]],
+        [observer_state[0], observer_state[1], observer_state[2]],
     );
-
-    let tca_range = range_fn(t_tca);
-
-    AccessWindow {
-        start_epoch_et: t_start,
-        end_epoch_et: t_end,
-        duration_s: t_end - t_start,
-        tca_epoch_et: t_tca,
-        tca_range_km: tca_range,
-        max_elevation_rad: None,
-        observer_id: None,
-        target_id: None,
+    let range = norm3(relative);
+    if !range.is_finite() {
+        return Err(LeibnizError::runtime(format!(
+            "access TCA range is non-finite at epoch {epoch_et}"
+        )));
     }
+    Ok(range)
 }
 
 // ---------------------------------------------------------------------------
@@ -352,12 +318,22 @@ fn characterize_window(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
+    use std::{
+        f64::consts::PI,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
     use crate::{
-        analysis::access::constraint::RangeConstraint,
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        analysis::{
+            access::constraint::{CompositeConstraint, RangeConstraint},
+            budget::MAX_ANALYSIS_SAMPLES,
+        },
+        environment::{
+            bodies::BodyRegistry,
+            frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+            spice::SpiceBackend,
+        },
         runtime::context::Context,
     };
 
@@ -406,6 +382,10 @@ mod tests {
             ])
         }
 
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
+        }
+
         fn time_bounds(&self) -> (f64, f64) {
             (f64::NEG_INFINITY, f64::INFINITY)
         }
@@ -431,6 +411,10 @@ mod tests {
             ])
         }
 
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
+        }
+
         fn time_bounds(&self) -> (f64, f64) {
             (f64::NEG_INFINITY, f64::INFINITY)
         }
@@ -446,8 +430,142 @@ mod tests {
             Ok(self.state)
         }
 
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
+        }
+
         fn time_bounds(&self) -> (f64, f64) {
             (f64::NEG_INFINITY, f64::INFINITY)
+        }
+    }
+
+    /// Succeeds only at the coarse endpoints so the switching scan can form a
+    /// window, then fails when characterization evaluates its interior.
+    struct InteriorFailProvider;
+
+    impl StateProvider for InteriorFailProvider {
+        fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+            if epoch_et == 0.0 || epoch_et == 100.0 {
+                Ok([100.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            } else {
+                Err(LeibnizError::runtime("interior state unavailable"))
+            }
+        }
+
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
+        }
+
+        fn time_bounds(&self) -> (f64, f64) {
+            (0.0, 100.0)
+        }
+    }
+
+    struct FramedFixedProvider {
+        state: [f64; 6],
+        frame: Frame,
+    }
+
+    impl StateProvider for FramedFixedProvider {
+        fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+            Ok(self.state)
+        }
+
+        fn frame(&self) -> Frame {
+            self.frame.clone()
+        }
+
+        fn time_bounds(&self) -> (f64, f64) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        }
+    }
+
+    struct BoundedCountingProvider<'a> {
+        calls: &'a AtomicUsize,
+        bounds: (f64, f64),
+    }
+
+    impl StateProvider for BoundedCountingProvider<'_> {
+        fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok([0.0; 6])
+        }
+
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
+        }
+
+        fn time_bounds(&self) -> (f64, f64) {
+            self.bounds
+        }
+    }
+
+    struct TranslationSpice;
+
+    impl SpiceBackend for TranslationSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
+
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut transform = [[0.0; 6]; 6];
+            for (index, row) in transform.iter_mut().enumerate() {
+                row[index] = 1.0;
+            }
+            Ok(transform)
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            match target {
+                "EARTH" => Ok([0.0; 6]),
+                "MARS" => Ok([1_000.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                _ => Err(LeibnizError::runtime(format!(
+                    "unexpected ephemeris target {target}"
+                ))),
+            }
+        }
+    }
+
+    struct FixedSwitchingConstraint {
+        value: f64,
+        label: &'static str,
+    }
+
+    impl AccessConstraint for FixedSwitchingConstraint {
+        fn g(
+            &self,
+            _epoch_et: f64,
+            _observer: &[f64; 6],
+            _target: &[f64; 6],
+            _ctx: &Context<'_>,
+        ) -> LeibnizResult<f64> {
+            Ok(self.value)
+        }
+
+        fn name(&self) -> &str {
+            self.label
         }
     }
 
@@ -472,7 +590,7 @@ mod tests {
             vel: [-10.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -491,30 +609,37 @@ mod tests {
 
         let w = &windows[0];
         assert!(
-            (w.start_epoch_et - 50.0).abs() < 0.5,
+            (w.start_epoch_et() - 50.0).abs() < 0.5,
             "start should be near t=50"
         );
         assert!(
-            (w.end_epoch_et - 150.0).abs() < 0.5,
+            (w.end_epoch_et() - 150.0).abs() < 0.5,
             "end should be near t=150"
         );
         assert!(
-            (w.duration_s - 100.0).abs() < 1.0,
+            (w.duration_s() - 100.0).abs() < 1.0,
             "duration should be about 100s"
         );
         // TCA at t=100 when target crosses origin
         assert!(
-            (w.tca_epoch_et - 100.0).abs() < 2.0,
+            (w.tca_epoch_et()
+                .expect("computed access pass must be characterized")
+                - 100.0)
+                .abs()
+                < 2.0,
             "TCA should be near t=100"
         );
         // Golden section with tca_tol_s=1.0 on a 100s window can leave
         // up to ~10 km residual (target moves at 10 km/s).
         assert!(
-            w.tca_range_km < 15.0,
+            w.tca_range_km()
+                .expect("computed access pass must be characterized")
+                < 15.0,
             "TCA range should be small, got {}",
-            w.tca_range_km
+            w.tca_range_km()
+                .expect("computed access pass must be characterized")
         );
-        assert!(w.max_elevation_rad.is_none());
+        assert!(w.max_elevation_rad().is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -533,7 +658,7 @@ mod tests {
             state: [10000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -567,7 +692,7 @@ mod tests {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -585,15 +710,15 @@ mod tests {
         assert_eq!(windows.len(), 1, "expected one spanning window");
         let w = &windows[0];
         assert!(
-            (w.start_epoch_et - 0.0).abs() < 1e-6,
+            (w.start_epoch_et() - 0.0).abs() < 1e-6,
             "start should be at span start"
         );
         assert!(
-            (w.end_epoch_et - 1000.0).abs() < 1e-6,
+            (w.end_epoch_et() - 1000.0).abs() < 1e-6,
             "end should be at span end"
         );
         assert!(
-            (w.duration_s - 1000.0).abs() < 1e-6,
+            (w.duration_s() - 1000.0).abs() < 1e-6,
             "duration should equal span"
         );
     }
@@ -619,7 +744,7 @@ mod tests {
             period: 100.0,
         };
 
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -646,9 +771,11 @@ mod tests {
 
         // Verify all windows have positive duration
         for w in &windows {
-            assert!(w.duration_s > 0.0, "window duration must be positive");
+            assert!(w.duration_s() > 0.0, "window duration must be positive");
             assert!(
-                w.tca_range_km < 500.0,
+                w.tca_range_km()
+                    .expect("computed access pass must be characterized")
+                    < 500.0,
                 "TCA range must be within constraint"
             );
         }
@@ -672,7 +799,7 @@ mod tests {
             vel: [5.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -690,11 +817,11 @@ mod tests {
         assert_eq!(windows.len(), 1, "expected one window");
         let w = &windows[0];
         assert!(
-            (w.start_epoch_et - 0.0).abs() < 1e-6,
+            (w.start_epoch_et() - 0.0).abs() < 1e-6,
             "window should start at span start"
         );
         assert!(
-            (w.end_epoch_et - 80.0).abs() < 0.5,
+            (w.end_epoch_et() - 80.0).abs() < 0.5,
             "window should end near t=80"
         );
     }
@@ -719,7 +846,7 @@ mod tests {
             vel: [-5.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -737,11 +864,11 @@ mod tests {
         assert_eq!(windows.len(), 1, "expected one window");
         let w = &windows[0];
         assert!(
-            (w.start_epoch_et - 100.0).abs() < 0.5,
+            (w.start_epoch_et() - 100.0).abs() < 0.5,
             "window should start near t=100"
         );
         assert!(
-            (w.end_epoch_et - 150.0).abs() < 1e-6,
+            (w.end_epoch_et() - 150.0).abs() < 1e-6,
             "window should end at span end"
         );
     }
@@ -767,8 +894,8 @@ mod tests {
             vel: [-10.0, 0.0, 0.0],
         };
 
-        let range_wide = RangeConstraint::new(500.0);
-        let range_narrow = RangeConstraint::new(300.0);
+        let range_wide = RangeConstraint::new(500.0).unwrap();
+        let range_narrow = RangeConstraint::new(300.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range_wide, &range_narrow];
         let config = AccessConfig::default();
 
@@ -791,14 +918,14 @@ mod tests {
         let w = &windows[0];
         // The narrow constraint dominates: 70 < t < 130
         assert!(
-            (w.start_epoch_et - 70.0).abs() < 0.5,
+            (w.start_epoch_et() - 70.0).abs() < 0.5,
             "AND start should be near t=70, got {}",
-            w.start_epoch_et
+            w.start_epoch_et()
         );
         assert!(
-            (w.end_epoch_et - 130.0).abs() < 0.5,
+            (w.end_epoch_et() - 130.0).abs() < 0.5,
             "AND end should be near t=130, got {}",
-            w.end_epoch_et
+            w.end_epoch_et()
         );
     }
 
@@ -821,7 +948,7 @@ mod tests {
             vel: [-10.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(50.0);
+        let range = RangeConstraint::new(50.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -844,20 +971,155 @@ mod tests {
         );
         let w = &windows[0];
         assert!(
-            (w.start_epoch_et - 95.0).abs() < 0.5,
+            (w.start_epoch_et() - 95.0).abs() < 0.5,
             "start should be near t=95, got {}",
-            w.start_epoch_et
+            w.start_epoch_et()
         );
         assert!(
-            (w.end_epoch_et - 105.0).abs() < 0.5,
+            (w.end_epoch_et() - 105.0).abs() < 0.5,
             "end should be near t=105, got {}",
-            w.end_epoch_et
+            w.end_epoch_et()
         );
         assert!(
-            (w.tca_epoch_et - 100.0).abs() < 2.0,
+            (w.tca_epoch_et()
+                .expect("computed access pass must be characterized")
+                - 100.0)
+                .abs()
+                < 2.0,
             "TCA should be near t=100, got {}",
-            w.tca_epoch_et
+            w.tca_epoch_et()
+                .expect("computed access pass must be characterized")
         );
+    }
+
+    #[test]
+    fn tca_provider_failure_is_not_replaced_with_a_zero_state() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let target = InteriorFailProvider;
+        let range = RangeConstraint::new(500.0).unwrap();
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 100.0),
+            100.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("access TCA target state provider failed"));
+        assert!(message.contains("interior state unavailable"));
+    }
+
+    #[test]
+    fn tca_iteration_exhaustion_is_an_error() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = FixedProvider {
+            state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let target = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let range = RangeConstraint::new(500.0).unwrap();
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let config = AccessConfig {
+            tca_tol_s: 1.0e-12,
+            tca_max_iter: 1,
+            ..AccessConfig::default()
+        };
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 100.0),
+            100.0,
+            &config,
+            &ctx,
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("access TCA search failed to converge")
+        );
+    }
+
+    #[test]
+    fn compute_access_rejects_nan_provider_state_before_constraint_composition() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = FixedProvider {
+            state: [0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0],
+        };
+        let target = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let range = RangeConstraint::new(500.0).unwrap();
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 10.0),
+            10.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, LeibnizError::Runtime(_)));
+        let message = error.to_string();
+        assert!(message.contains("access observer state provider"));
+        assert!(message.contains("component 2 (NaN)"));
+        assert!(message.contains("epoch 0"));
+    }
+
+    #[test]
+    fn compute_access_rejects_nan_constraint_after_valid_sibling() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = FixedProvider { state: [0.0; 6] };
+        let target = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let valid = FixedSwitchingConstraint {
+            value: -1.0,
+            label: "valid",
+        };
+        let nan = FixedSwitchingConstraint {
+            value: f64::NAN,
+            label: "nan",
+        };
+        let constraints: Vec<&dyn AccessConstraint> = vec![&valid, &nan];
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 10.0),
+            10.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, LeibnizError::Runtime(_)));
+        let message = error.to_string();
+        assert!(message.contains("access constraint 1 ('nan')"));
+        assert!(message.contains("NaN"));
+        assert!(message.contains("epoch 0"));
     }
 
     #[test]
@@ -874,7 +1136,7 @@ mod tests {
             vel: [-10.0, 0.0, 0.0],
         };
 
-        let range = RangeConstraint::new(50.0);
+        let range = RangeConstraint::new(50.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -890,8 +1152,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(windows.len(), 1, "expected exactly one window");
-        assert!((windows[0].start_epoch_et - 95.0).abs() < 0.5);
-        assert!((windows[0].end_epoch_et - 105.0).abs() < 0.5);
+        assert!((windows[0].start_epoch_et() - 95.0).abs() < 0.5);
+        assert!((windows[0].end_epoch_et() - 105.0).abs() < 0.5);
     }
 
     #[test]
@@ -910,7 +1172,7 @@ mod tests {
             period: 100.0,
         };
 
-        let range = RangeConstraint::new(40.0);
+        let range = RangeConstraint::new(40.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
@@ -934,19 +1196,24 @@ mod tests {
         for (k, w) in windows.iter().enumerate() {
             let expected_center = 25.0 + 50.0 * k as f64;
             assert!(
-                (w.tca_epoch_et - expected_center).abs() < 2.0,
+                (w.tca_epoch_et()
+                    .expect("computed access pass must be characterized")
+                    - expected_center)
+                    .abs()
+                    < 2.0,
                 "window {k} TCA should be near t={expected_center}, got {}",
-                w.tca_epoch_et
+                w.tca_epoch_et()
+                    .expect("computed access pass must be characterized")
             );
             assert!(
-                w.duration_s > 1.0 && w.duration_s < 4.0,
+                w.duration_s() > 1.0 && w.duration_s() < 4.0,
                 "window {k} duration should be ~2 s, got {}",
-                w.duration_s
+                w.duration_s()
             );
         }
         // Sorted output.
         for pair in windows.windows(2) {
-            assert!(pair[0].start_epoch_et < pair[1].start_epoch_et);
+            assert!(pair[0].start_epoch_et() < pair[1].start_epoch_et());
         }
     }
 
@@ -968,10 +1235,10 @@ mod tests {
                 _observer: &[f64; 6],
                 _target: &[f64; 6],
                 _ctx: &Context<'_>,
-            ) -> f64 {
+            ) -> LeibnizResult<f64> {
                 let in_a = (5.0..9.0).contains(&epoch_et);
                 let in_b = (21.0..25.0).contains(&epoch_et);
-                if in_a {
+                Ok(if in_a {
                     (epoch_et - 7.0).powi(2) - 4.0
                 } else if in_b {
                     (epoch_et - 23.0).powi(2) - 4.0
@@ -979,7 +1246,7 @@ mod tests {
                     3.0
                 } else {
                     5.0 + (epoch_et - 15.0).abs() * 0.1
-                }
+                })
             }
 
             fn name(&self) -> &str {
@@ -1017,24 +1284,162 @@ mod tests {
         // Providers are co-located; TCA/range are meaningless here — assert
         // the recovered boundaries of each dip instead.
         assert!(
-            (windows[0].start_epoch_et - 5.0).abs() < 0.5
-                && (windows[0].end_epoch_et - 9.0).abs() < 0.5,
+            (windows[0].start_epoch_et() - 5.0).abs() < 0.5
+                && (windows[0].end_epoch_et() - 9.0).abs() < 0.5,
             "first window should cover (5, 9), got [{}, {}]",
-            windows[0].start_epoch_et,
-            windows[0].end_epoch_et
+            windows[0].start_epoch_et(),
+            windows[0].end_epoch_et()
         );
         assert!(
-            (windows[1].start_epoch_et - 21.0).abs() < 0.5
-                && (windows[1].end_epoch_et - 25.0).abs() < 0.5,
+            (windows[1].start_epoch_et() - 21.0).abs() < 0.5
+                && (windows[1].end_epoch_et() - 25.0).abs() < 0.5,
             "second window should cover (21, 25), got [{}, {}]",
-            windows[1].start_epoch_et,
-            windows[1].end_epoch_et
+            windows[1].start_epoch_et(),
+            windows[1].end_epoch_et()
         );
     }
 
     // -----------------------------------------------------------------------
     // Input validation
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn mixed_origins_are_transformed_into_the_observer_frame() {
+        let spice = TranslationSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = FramedFixedProvider {
+            state: [0.0; 6],
+            frame: Frame::body_j2000("earth"),
+        };
+        let target = FramedFixedProvider {
+            state: [0.0; 6],
+            frame: Frame::body_j2000("mars"),
+        };
+        let range = RangeConstraint::new(500.0).unwrap();
+        let constraints: [&dyn AccessConstraint; 1] = [&range];
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 10.0),
+            1.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .expect("explicit body frames should transform through the frame service");
+
+        assert!(
+            windows.is_empty(),
+            "the Mars-centered target is 1000 km from the Earth-centered observer and must fail a 500 km range gate"
+        );
+    }
+
+    #[test]
+    fn incompatible_opaque_origin_is_rejected_before_state_evaluation() {
+        let calls = AtomicUsize::new(0);
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = BoundedCountingProvider {
+            calls: &calls,
+            bounds: (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let target = FramedFixedProvider {
+            state: [0.0; 6],
+            frame: Frame::new(
+                FrameOrigin::Opaque("unresolved_target_origin".to_string()),
+                FrameAxes::Inertial(InertialAxes::J2000),
+            ),
+        };
+        let range = RangeConstraint::new(500.0).unwrap();
+        let constraints: [&dyn AccessConstraint; 1] = [&range];
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 10.0),
+            1.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .expect_err("opaque cross-origin access must not fall back to the SSB");
+
+        assert!(error.to_string().contains("opaque origin"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn target_validity_is_enforced_before_either_provider_is_evaluated() {
+        let calls = AtomicUsize::new(0);
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = BoundedCountingProvider {
+            calls: &calls,
+            bounds: (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let target = BoundedCountingProvider {
+            calls: &calls,
+            bounds: (0.0, 10.0),
+        };
+        let range = RangeConstraint::new(500.0).unwrap();
+        let constraints: [&dyn AccessConstraint; 1] = [&range];
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (-1.0, 5.0),
+            1.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .expect_err("the target does not cover the complete requested interval");
+
+        assert!(
+            error.to_string().contains("target provider bounds"),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn recursive_constraint_work_is_rejected_before_provider_evaluation() {
+        let calls = AtomicUsize::new(0);
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let observer = BoundedCountingProvider {
+            calls: &calls,
+            bounds: (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let target = BoundedCountingProvider {
+            calls: &calls,
+            bounds: (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let children: Vec<Box<dyn AccessConstraint>> = (0..4_001)
+            .map(|_| {
+                Box::new(RangeConstraint::new(1.0).expect("range must be valid"))
+                    as Box<dyn AccessConstraint>
+            })
+            .collect();
+        let composite = CompositeConstraint::and(children).expect("flat composite must be valid");
+        let constraints: [&dyn AccessConstraint; 1] = [&composite];
+
+        let error = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, (MAX_ANALYSIS_SAMPLES - 1) as f64),
+            1.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .expect_err("recursive leaf work must exceed the aggregate budget");
+
+        assert!(error.to_string().contains("analysis total work"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn rejects_zero_time_span() {
@@ -1044,7 +1449,7 @@ mod tests {
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let result = compute_access(
             &obs,
@@ -1066,7 +1471,7 @@ mod tests {
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let result = compute_access(
             &obs,
@@ -1088,7 +1493,7 @@ mod tests {
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
-        let range = RangeConstraint::new(500.0);
+        let range = RangeConstraint::new(500.0).unwrap();
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let result = compute_access(
             &obs,
@@ -1137,27 +1542,23 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // AccessWindow fields
+    // AccessPass invariants
     // -----------------------------------------------------------------------
 
     #[test]
     fn access_window_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<AccessWindow>();
+        assert_send_sync::<AccessPass>();
     }
 
     #[test]
     fn access_window_clone_eq() {
-        let w = AccessWindow {
-            start_epoch_et: 0.0,
-            end_epoch_et: 100.0,
-            duration_s: 100.0,
-            tca_epoch_et: 50.0,
-            tca_range_km: 42.0,
-            max_elevation_rad: Some(0.5),
-            observer_id: Some("obs".into()),
-            target_id: Some("tgt".into()),
-        };
+        let mut w = AccessPass::new(
+            EphemerisInterval::new(0.0, 100.0).unwrap(),
+            Some(AccessCharacterization::new(50.0, 42.0, Some(0.5)).unwrap()),
+        )
+        .unwrap();
+        w.set_labels(Some("obs".into()), Some("tgt".into()));
         let w2 = w.clone();
         assert_eq!(w, w2);
     }

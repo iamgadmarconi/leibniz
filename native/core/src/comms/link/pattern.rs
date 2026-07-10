@@ -7,7 +7,10 @@
 use core::f64::consts::PI;
 
 use crate::{
-    comms::link::units::{SPEED_OF_LIGHT_M_S, db},
+    comms::{
+        input_budget::CommsInputBudget,
+        link::units::{SPEED_OF_LIGHT_M_S, db},
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -32,6 +35,16 @@ pub enum GainPattern {
 }
 
 impl GainPattern {
+    /// Number of externally retained interpolation knots (zero for analytic
+    /// patterns). Used by the aggregate RF-chain budget before validation
+    /// scans any pattern payload.
+    pub const fn retained_point_count(&self) -> usize {
+        match self {
+            Self::Tabulated { points } => points.len(),
+            _ => 0,
+        }
+    }
+
     /// Validate pattern parameters.
     ///
     /// Tabulated patterns must start at exactly 0 rad, be strictly
@@ -81,6 +94,7 @@ impl GainPattern {
                 Ok(())
             }
             GainPattern::Tabulated { points } => {
+                CommsInputBudget.validate_gain_pattern_points(points.len())?;
                 if points.len() < 2 {
                     return Err(LeibnizError::validation(format!(
                         "tabulated gain pattern needs at least 2 points, got {}",
@@ -124,18 +138,27 @@ impl GainPattern {
 
     /// Gain in dBi at the given off-boresight angle and carrier frequency.
     ///
-    /// Pure and never panics. The angle is folded to `|theta|` and clamped
-    /// to `[0, PI]`. A non-finite angle returns negative infinity
-    /// (fail-safe: no gain means the link cannot close, matching the
-    /// access fail-safe convention). The parabolic model uses the standard
-    /// 70·lambda/D half-power-beamwidth approximation and returns negative
-    /// infinity for a non-finite or non-positive frequency.
-    pub fn gain_dbi(&self, off_boresight_rad: f64, frequency_hz: f64) -> f64 {
-        if !off_boresight_rad.is_finite() {
-            return f64::NEG_INFINITY;
+    /// The angle must be finite and lie in `[0, PI]`; the carrier frequency
+    /// must be finite and strictly positive. The pattern is structurally
+    /// validated on every public call because enum variants can be constructed
+    /// directly. Successful gain values are always finite, including for
+    /// extreme-but-finite pattern parameters whose intermediate arithmetic
+    /// would otherwise overflow.
+    pub fn gain_dbi(&self, off_boresight_rad: f64, frequency_hz: f64) -> LeibnizResult<f64> {
+        self.validate()?;
+        if !off_boresight_rad.is_finite() || !(0.0..=PI).contains(&off_boresight_rad) {
+            return Err(LeibnizError::validation(format!(
+                "gain pattern off_boresight_rad must be finite and in [0, PI], got {off_boresight_rad}"
+            )));
         }
-        let theta = off_boresight_rad.abs().clamp(0.0, PI);
-        match self {
+        if !frequency_hz.is_finite() || frequency_hz <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "gain pattern frequency_hz must be finite and strictly positive, got {frequency_hz}"
+            )));
+        }
+
+        let theta = off_boresight_rad;
+        let gain_dbi = match self {
             GainPattern::Isotropic => 0.0,
             GainPattern::Gaussian {
                 peak_gain_dbi,
@@ -149,9 +172,6 @@ impl GainPattern {
                 diameter_m,
                 aperture_efficiency,
             } => {
-                if !frequency_hz.is_finite() || frequency_hz <= 0.0 {
-                    return f64::NEG_INFINITY;
-                }
                 let lambda_m = SPEED_OF_LIGHT_M_S / frequency_hz;
                 let peak_dbi = db(aperture_efficiency * (PI * diameter_m / lambda_m).powi(2));
                 // Standard 70 lambda-over-D half-power beamwidth approximation.
@@ -159,25 +179,43 @@ impl GainPattern {
                 peak_dbi - 12.0 * (theta / hpbw_rad).powi(2)
             }
             GainPattern::Tabulated { points } => {
-                // After clamping, theta lies within [first, last] for any
+                // Theta lies within [first, last] for any
                 // validated table (first == 0, last >= PI). Knot angles
                 // return the stored gain exactly, with no arithmetic.
-                for &(angle, gain) in points {
-                    if theta == angle {
-                        return gain;
-                    }
-                }
-                for pair in points.windows(2) {
+                if let Some((_, gain)) = points.iter().find(|(angle, _)| theta == *angle) {
+                    *gain
+                } else if let Some(pair) = points
+                    .windows(2)
+                    .find(|pair| theta > pair[0].0 && theta < pair[1].0)
+                {
                     let (a0, g0) = pair[0];
                     let (a1, g1) = pair[1];
-                    if theta > a0 && theta < a1 {
-                        return g0 + (g1 - g0) * (theta - a0) / (a1 - a0);
-                    }
+                    g0 + (g1 - g0) * (theta - a0) / (a1 - a0)
+                } else {
+                    return Err(LeibnizError::runtime(format!(
+                        "validated tabulated gain pattern does not cover angle {theta} rad"
+                    )));
                 }
-                // Unreachable for validated tables; fail-safe otherwise.
-                f64::NEG_INFINITY
             }
+        };
+        if !gain_dbi.is_finite() {
+            return Err(LeibnizError::runtime(format!(
+                "gain pattern evaluation produced non-finite gain {gain_dbi} dBi at angle {theta} rad and frequency {frequency_hz} Hz"
+            )));
         }
+        Ok(gain_dbi)
+    }
+
+    /// Validate the pattern over the executable angular domain for one carrier.
+    ///
+    /// Endpoint probes catch Gaussian and parabolic overflow before a link
+    /// service starts sampling. Per-sample evaluation remains authoritative for
+    /// tabulated interpolation because its exact arithmetic depends on the
+    /// queried angle.
+    pub(crate) fn validate_for_frequency(&self, frequency_hz: f64) -> LeibnizResult<()> {
+        self.gain_dbi(0.0, frequency_hz)?;
+        self.gain_dbi(PI, frequency_hz)?;
+        Ok(())
     }
 }
 
@@ -193,13 +231,21 @@ mod tests {
             peak_gain_dbi: 30.0,
             half_power_beamwidth_rad: hpbw,
         };
-        assert_eq!(pattern.gain_dbi(hpbw / 2.0, 8.4e9), 27.0);
+        assert_eq!(
+            pattern
+                .gain_dbi(hpbw / 2.0, 8.4e9)
+                .expect("valid Gaussian gain"),
+            27.0
+        );
 
         let pattern = GainPattern::Gaussian {
             peak_gain_dbi: 0.0,
             half_power_beamwidth_rad: 0.5,
         };
-        assert_eq!(pattern.gain_dbi(0.25, 8.4e9), -3.0);
+        assert_eq!(
+            pattern.gain_dbi(0.25, 8.4e9).expect("valid Gaussian gain"),
+            -3.0
+        );
     }
 
     /// MILESTONE KEY TEST: peak gain matches eta*(pi*D/lambda)^2 in dB.
@@ -213,7 +259,7 @@ mod tests {
             };
             let lambda = SPEED_OF_LIGHT_M_S / f_hz;
             let expected = 10.0 * (eta * (PI * diameter_m / lambda).powi(2)).log10();
-            let got = pattern.gain_dbi(0.0, f_hz);
+            let got = pattern.gain_dbi(0.0, f_hz).expect("valid parabolic gain");
             assert!(
                 (got - expected).abs() <= 1e-12,
                 "D={diameter_m} eta={eta} f={f_hz}: got {got}, expected {expected}"
@@ -231,15 +277,16 @@ mod tests {
         let thetas = [0.0, 0.001, 0.01, 0.1];
         for pair in thetas.windows(2) {
             assert!(
-                pattern.gain_dbi(pair[1], f) < pattern.gain_dbi(pair[0], f),
+                pattern.gain_dbi(pair[1], f).expect("valid parabolic gain")
+                    < pattern.gain_dbi(pair[0], f).expect("valid parabolic gain"),
                 "gain must strictly decrease from theta {} to {}",
                 pair[0],
                 pair[1]
             );
         }
-        assert_eq!(pattern.gain_dbi(0.1, 0.0), f64::NEG_INFINITY);
-        assert_eq!(pattern.gain_dbi(0.1, -1.0), f64::NEG_INFINITY);
-        assert_eq!(pattern.gain_dbi(0.1, f64::NAN), f64::NEG_INFINITY);
+        assert!(pattern.gain_dbi(0.1, 0.0).is_err());
+        assert!(pattern.gain_dbi(0.1, -1.0).is_err());
+        assert!(pattern.gain_dbi(0.1, f64::NAN).is_err());
     }
 
     /// MILESTONE KEY TEST: knot angles return stored gains bit-exactly.
@@ -250,12 +297,11 @@ mod tests {
         };
         pattern.validate().unwrap();
         let f = 8.4e9;
-        assert_eq!(pattern.gain_dbi(0.0, f), 20.0);
-        assert_eq!(pattern.gain_dbi(0.1, f), 15.0);
-        assert_eq!(pattern.gain_dbi(PI, f), -10.0);
-        assert!((pattern.gain_dbi(0.05, f) - 17.5).abs() <= 1e-12);
-        // Beyond the table: clamped to PI, returns the last knot exactly.
-        assert_eq!(pattern.gain_dbi(4.0, f), -10.0);
+        assert_eq!(pattern.gain_dbi(0.0, f).expect("valid gain"), 20.0);
+        assert_eq!(pattern.gain_dbi(0.1, f).expect("valid gain"), 15.0);
+        assert_eq!(pattern.gain_dbi(PI, f).expect("valid gain"), -10.0);
+        assert!((pattern.gain_dbi(0.05, f).expect("valid gain") - 17.5).abs() <= 1e-12);
+        assert!(pattern.gain_dbi(4.0, f).is_err());
     }
 
     #[test]
@@ -284,6 +330,25 @@ mod tests {
             points: vec![(0.0, f64::NAN), (PI, 0.0)],
         };
         assert!(nan_gain.validate().is_err());
+    }
+
+    #[test]
+    fn tabulated_point_budget_precedes_payload_scan() {
+        let at_limit = GainPattern::Tabulated {
+            points: vec![(f64::NAN, f64::NAN); crate::comms::MAX_GAIN_PATTERN_POINTS],
+        };
+        let error = at_limit
+            .validate()
+            .expect_err("invalid values at the count limit should reach payload validation");
+        assert!(error.to_string().contains("must be finite"));
+
+        let above_limit = GainPattern::Tabulated {
+            points: vec![(f64::NAN, f64::NAN); crate::comms::MAX_GAIN_PATTERN_POINTS + 1],
+        };
+        let error = above_limit
+            .validate()
+            .expect_err("point limit + 1 must fail before payload validation");
+        assert!(error.to_string().contains("supported limit"));
     }
 
     #[test]
@@ -334,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn negative_theta_symmetric() {
+    fn out_of_domain_theta_is_rejected() {
         let f = 8.4e9;
         let patterns = [
             GainPattern::Isotropic,
@@ -352,15 +417,17 @@ mod tests {
         ];
         for pattern in &patterns {
             for x in [0.05, 0.3, 1.0] {
-                assert_eq!(
-                    pattern.gain_dbi(-x, f),
-                    pattern.gain_dbi(x, f),
-                    "{pattern:?} not symmetric at {x}"
-                );
+                assert!(pattern.gain_dbi(-x, f).is_err());
+                assert!(pattern.gain_dbi(x, f).is_ok());
             }
         }
         for theta in [0.0, 1.0, PI] {
-            assert_eq!(GainPattern::Isotropic.gain_dbi(theta, f), 0.0);
+            assert_eq!(
+                GainPattern::Isotropic
+                    .gain_dbi(theta, f)
+                    .expect("valid isotropic gain"),
+                0.0
+            );
         }
     }
 }

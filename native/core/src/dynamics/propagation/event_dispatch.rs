@@ -6,11 +6,15 @@
 //! coast segments, command queues, or execution plans.  Those
 //! responsibilities stay in `service.rs`'s `run_prepared()` coordinator.
 
-use super::events::{EventLocator, EventOptions};
+use super::events::{EventOptions, PreparedEventOptions};
 use crate::{
-    dynamics::{dynamics::DynamicsModel, integrators::EventFn},
+    dynamics::{
+        dynamics::DynamicsModel,
+        events::SurfaceEvent,
+        integrators::{EventFn, RefinedEventHit},
+    },
     math::numerics::rootfinding::brent_try,
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -38,12 +42,26 @@ pub(crate) struct EventCrossing {
 pub(crate) struct RefinedEvent {
     /// Index into the `EventDispatcher`'s locator list.
     pub(crate) event_index: usize,
-    /// Refined epoch of the event crossing.
-    pub(crate) t_event: f64,
-    /// Full state vector at the refined event epoch.
-    pub(crate) state: Vec<f64>,
-    /// Zero-crossing direction: +1 rising, -1 falling, 0 unknown.
-    pub(crate) direction: i32,
+    hit: RefinedEventHit,
+}
+
+impl RefinedEvent {
+    pub(crate) fn epoch(&self) -> f64 {
+        self.hit.epoch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &[f64] {
+        self.hit.state()
+    }
+
+    pub(crate) fn direction(&self) -> i32 {
+        match self.hit.edge() {
+            crate::dynamics::events::EventEdge::Rising => 1,
+            crate::dynamics::events::EventEdge::Falling => -1,
+            crate::dynamics::events::EventEdge::AtSurface => 0,
+        }
+    }
 }
 
 /// Action to take after processing an event.
@@ -53,15 +71,52 @@ pub(crate) enum EventAction {
     Continue,
     /// Terminate the propagation.
     Stop,
-    /// Replace the current propagation state and continue.
-    ResetState(Vec<f64>),
+}
+
+/// Bounded dense-output floor for a sub-span of one validated propagation
+/// request.
+///
+/// The requested grid remains authoritative: every requested epoch inside a
+/// segment is always retained. This value object controls only the number of
+/// additional evenly-spaced rows generated when a segment contains too few
+/// requested epochs. Scaling that floor by the segment's share of the full
+/// request prevents incremental tick coasts from each inheriting the full-run
+/// grid length.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SegmentOutputSizing {
+    full_span_s: f64,
+    full_grid_rows: usize,
+}
+
+impl SegmentOutputSizing {
+    pub(crate) fn from_requested_grid(requested_t_eval: &[f64]) -> Self {
+        let full_span_s = requested_t_eval
+            .first()
+            .zip(requested_t_eval.last())
+            .map_or(0.0, |(start, end)| end - start);
+        Self {
+            full_span_s,
+            full_grid_rows: requested_t_eval.len().max(2),
+        }
+    }
+
+    /// Minimum output-row count for a segment, bounded to `[2, full_grid]`.
+    pub(crate) fn minimum_rows_for_span(self, start_time_s: f64, end_time_s: f64) -> usize {
+        if self.full_span_s > 0.0 {
+            ((((end_time_s - start_time_s) / self.full_span_s) * self.full_grid_rows as f64).ceil()
+                as usize)
+                .clamp(2, self.full_grid_rows)
+        } else {
+            self.full_grid_rows
+        }
+    }
 }
 
 pub(crate) fn segment_output_grid(
     requested_t_eval: &[f64],
     t_start: f64,
     t_end: f64,
-    min_steps: usize,
+    minimum_rows: usize,
 ) -> Vec<f64> {
     let mut times: Vec<f64> = requested_t_eval
         .iter()
@@ -71,9 +126,11 @@ pub(crate) fn segment_output_grid(
     times.insert(0, t_start);
     times.push(t_end);
 
-    if times.len() < min_steps {
+    if times.len() < minimum_rows {
         times.extend(crate::dynamics::maneuvers::segment::linspace(
-            t_start, t_end, min_steps,
+            t_start,
+            t_end,
+            minimum_rows,
         ));
     }
 
@@ -103,20 +160,20 @@ pub(crate) fn segment_output_grid(
 /// It does NOT own coast segments, command queues, or execution plans.
 /// Those coordination responsibilities remain in `service.rs`.
 pub(crate) struct EventDispatcher {
-    locators: Vec<EventLocator>,
-    options: EventOptions,
+    surfaces: Vec<SurfaceEvent>,
+    options: PreparedEventOptions,
     /// When enabled, detected events are refined via
     /// [`check_crossings`](Self::check_crossings)/[`refine`](Self::refine) and
-    /// characterized into an [`EventAction::ResetState`] so the enriched
-    /// crossing state is recorded. Disabled by default so the integrator's
+    /// characterized so the enriched crossing metadata is recorded. Disabled
+    /// by default so the integrator's
     /// built-in event detection remains the sole per-step hot path.
     refined_events: bool,
 }
 
 impl EventDispatcher {
-    pub(crate) fn new(locators: Vec<EventLocator>, options: EventOptions) -> Self {
+    pub(crate) fn new(surfaces: Vec<SurfaceEvent>, options: PreparedEventOptions) -> Self {
         Self {
-            locators,
+            surfaces,
             options,
             refined_events: false,
         }
@@ -145,7 +202,7 @@ impl EventDispatcher {
     /// supports a single event function per segment, so an armed coast is
     /// rejected when locators exist rather than silently masking them.
     pub(crate) fn has_locators(&self) -> bool {
-        !self.locators.is_empty()
+        !self.surfaces.is_empty()
     }
 
     /// Enrich an already-detected event using the dispatcher's
@@ -159,11 +216,9 @@ impl EventDispatcher {
     /// decide the follow-up [`EventAction`]. It operates purely on
     /// already-computed state and does not touch the integrator hot loop.
     ///
-    /// Returns `Ok(None)` when no crossing is bracketed (e.g. the direction
-    /// filter rejected it), in which case the caller keeps its built-in record.
-    ///
     /// # Errors
-    /// Propagates any error returned by `dynamics.rhs` during refinement.
+    /// Returns an error when the supplied interval does not contain a valid
+    /// crossing or when dynamics/root refinement fails.
     pub(crate) fn enrich_event(
         &self,
         dynamics: &dyn DynamicsModel,
@@ -172,14 +227,17 @@ impl EventDispatcher {
         t_curr: f64,
         y_curr: &[f64],
         scratch: &mut Vec<EventCrossing>,
-    ) -> LeibnizResult<Option<(RefinedEvent, EventAction)>> {
-        self.check_crossings(t_prev, y_prev, t_curr, y_curr, scratch);
+    ) -> LeibnizResult<(RefinedEvent, EventAction)> {
+        self.check_crossings(t_prev, y_prev, t_curr, y_curr, scratch)?;
         let Some(crossing) = scratch.first() else {
-            return Ok(None);
+            return Err(LeibnizError::integration(format!(
+                "event enrichment found no crossing in bracket [{t_prev}, {t_curr}] for {} locator(s)",
+                self.surfaces.len()
+            )));
         };
         let refined = self.refine(crossing, dynamics, y_prev, y_curr)?;
         let action = self.characterize(&refined);
-        Ok(Some((refined, action)))
+        Ok((refined, action))
     }
 
     /// Build an `EventFn` from the first locator for use with the
@@ -188,21 +246,29 @@ impl EventDispatcher {
         &self,
         model_dim: usize,
     ) -> LeibnizResult<Option<EventFn<'static>>> {
-        self.locators
+        self.surfaces
             .first()
-            .map(|locator| locator.build_event_fn(model_dim))
+            .map(|surface| {
+                if surface.expected_dim() != model_dim {
+                    return Err(LeibnizError::dimension_mismatch(
+                        "prepared propagation event surface",
+                        surface.expected_dim(),
+                        model_dim,
+                    ));
+                }
+                Ok(EventFn::Surface(surface.clone()))
+            })
             .transpose()
     }
 
     /// Return a reference to the event options.
     pub(crate) fn options(&self) -> &EventOptions {
-        &self.options
+        self.options.raw()
     }
 
     /// Check for event crossings between two integration steps.
     ///
-    /// Populates a caller-provided buffer to avoid per-step allocation
-    /// in the integration hot path. This method is infallible.
+    /// Populates a caller-provided buffer to avoid per-step allocation.
     pub(crate) fn check_crossings(
         &self,
         t_prev: f64,
@@ -210,29 +276,44 @@ impl EventDispatcher {
         t_curr: f64,
         y_curr: &[f64],
         out: &mut Vec<EventCrossing>,
-    ) {
+    ) -> LeibnizResult<()> {
         out.clear();
-        for (event_index, locator) in self.locators.iter().enumerate() {
-            // Build a surface event from the locator and evaluate at both states.
-            // All EventLocator variants produce EventFn::Surface which evaluates
-            // infallibly via SurfaceEvent::eval.
-            let event_fn = locator.build_event_fn_unchecked();
-            let (g_prev, g_curr) = match &event_fn {
-                crate::dynamics::integrators::EventFn::Surface(surface) => {
-                    (surface.eval(t_prev, y_prev), surface.eval(t_curr, y_curr))
-                }
-                // Custom event functions cannot be evaluated infallibly, but
-                // all EventLocator-produced EventFns are Surface variants.
-                _ => continue,
-            };
+        if !t_prev.is_finite() || !t_curr.is_finite() || t_curr <= t_prev {
+            return Err(LeibnizError::integration(format!(
+                "event crossing bracket must have finite increasing epochs, got [{t_prev}, {t_curr}]"
+            )));
+        }
+        if y_prev.is_empty() {
+            return Err(LeibnizError::integration(
+                "event crossing bracket states must be non-empty",
+            ));
+        }
+        if y_prev.len() != y_curr.len() {
+            return Err(LeibnizError::dimension_mismatch(
+                "event crossing bracket states",
+                y_prev.len(),
+                y_curr.len(),
+            ));
+        }
+        if y_prev
+            .iter()
+            .chain(y_curr)
+            .any(|component| !component.is_finite())
+        {
+            return Err(LeibnizError::integration(
+                "event crossing bracket states must be finite",
+            ));
+        }
+        for (event_index, surface) in self.surfaces.iter().enumerate() {
+            let (g_prev, g_curr) = (surface.eval(t_prev, y_prev)?, surface.eval(t_curr, y_curr)?);
+            if !g_prev.is_finite() || !g_curr.is_finite() {
+                return Err(LeibnizError::integration(format!(
+                    "event locator {event_index} produced non-finite bracket values in [{t_prev}, {t_curr}]"
+                )));
+            }
             // Sign change indicates a zero-crossing
             if g_prev * g_curr < 0.0 {
-                // Check direction filter
-                let direction_ok = match self.options.direction {
-                    1 => g_curr > g_prev,  // rising
-                    -1 => g_curr < g_prev, // falling
-                    _ => true,             // any
-                };
+                let direction_ok = self.options.direction().crossed(g_prev, g_curr);
                 if direction_ok {
                     out.push(EventCrossing {
                         event_index,
@@ -244,6 +325,7 @@ impl EventDispatcher {
                 }
             }
         }
+        Ok(())
     }
 
     /// Refine a detected crossing to the specified tolerance.
@@ -268,22 +350,79 @@ impl EventDispatcher {
         y_prev: &[f64],
         y_curr: &[f64],
     ) -> LeibnizResult<RefinedEvent> {
-        let locator = &self.locators[crossing.event_index];
-        let event_fn = locator.build_event_fn_unchecked();
-        let xtol = self.options.xtol;
+        let surface = self.surfaces.get(crossing.event_index).ok_or_else(|| {
+            LeibnizError::integration(format!(
+                "event refinement references missing locator {}",
+                crossing.event_index
+            ))
+        })?;
+        if !crossing.t_prev.is_finite()
+            || !crossing.t_curr.is_finite()
+            || crossing.t_curr <= crossing.t_prev
+            || !crossing.g_prev.is_finite()
+            || !crossing.g_curr.is_finite()
+        {
+            return Err(LeibnizError::integration(format!(
+                "event locator {} has invalid bracket [{}, {}] with values [{}, {}]",
+                crossing.event_index,
+                crossing.t_prev,
+                crossing.t_curr,
+                crossing.g_prev,
+                crossing.g_curr
+            )));
+        }
+        let dim = dynamics.dim();
+        if dim == 0 {
+            return Err(LeibnizError::integration(
+                "event refinement dynamics dimension must be positive",
+            ));
+        }
+        if y_prev.len() != dim {
+            return Err(LeibnizError::dimension_mismatch(
+                "event refinement lower state",
+                dim,
+                y_prev.len(),
+            ));
+        }
+        if y_curr.len() != dim {
+            return Err(LeibnizError::dimension_mismatch(
+                "event refinement upper state",
+                dim,
+                y_curr.len(),
+            ));
+        }
+        if y_prev
+            .iter()
+            .chain(y_curr)
+            .any(|component| !component.is_finite())
+        {
+            return Err(LeibnizError::integration(format!(
+                "event locator {} bracket states must be finite",
+                crossing.event_index
+            )));
+        }
+        if surface.expected_dim() != dim {
+            return Err(LeibnizError::dimension_mismatch(
+                "prepared event-refinement surface",
+                surface.expected_dim(),
+                dim,
+            ));
+        }
+        let xtol = self.options.xtol();
+        if !xtol.is_finite() || xtol <= 0.0 {
+            return Err(LeibnizError::integration(format!(
+                "event locator {} requires a positive finite refinement tolerance",
+                crossing.event_index
+            )));
+        }
 
-        let dim = y_prev.len();
         let t_prev = crossing.t_prev;
         let t_curr = crossing.t_curr;
         let span = t_curr - t_prev;
 
         // Interpolate the state linearly at time `t` between the bracket ends.
         let interpolate_state = |t: f64, buf: &mut [f64]| {
-            let frac = if span.abs() > 1.0e-30 {
-                (t - t_prev) / span
-            } else {
-                0.5
-            };
+            let frac = (t - t_prev) / span;
             for i in 0..dim {
                 buf[i] = y_prev[i] + frac * (y_curr[i] - y_prev[i]);
             }
@@ -296,54 +435,77 @@ impl EventDispatcher {
         let mut g_at = |t: f64| -> LeibnizResult<f64> {
             interpolate_state(t, &mut state_buf);
             dynamics.rhs(t, &state_buf, &mut dy_buf)?;
-            let g = match &event_fn {
-                crate::dynamics::integrators::EventFn::Surface(surface) => {
-                    surface.eval(t, &state_buf)
-                }
-                _ => 0.0,
-            };
+            if dy_buf.iter().any(|component| !component.is_finite()) {
+                return Err(LeibnizError::integration(format!(
+                    "event locator {} dynamics returned a non-finite derivative at {t}",
+                    crossing.event_index
+                )));
+            }
+            let g = surface.eval(t, &state_buf)?;
+            if !g.is_finite() {
+                return Err(LeibnizError::integration(format!(
+                    "event locator {} produced non-finite value at {t}",
+                    crossing.event_index
+                )));
+            }
             Ok(g)
         };
 
         // Shared bracketed root finder over [t_prev, t_curr].
-        let t_event = brent_try(&mut g_at, t_prev, t_curr, xtol, 50)?.unwrap_or(t_curr);
+        let t_event = brent_try(&mut g_at, t_prev, t_curr, xtol, 50)?.ok_or_else(|| {
+            LeibnizError::integration(format!(
+                "event locator {} refinement failed inside bracket [{t_prev}, {t_curr}]",
+                crossing.event_index
+            ))
+        })?;
 
         // Refined state at the located crossing time.
         let mut best_state = vec![0.0; dim];
         interpolate_state(t_event, &mut best_state);
-
-        let direction = if crossing.g_curr > crossing.g_prev {
-            1
+        let value = surface.eval(t_event, &best_state)?;
+        let edge = if crossing.g_curr > crossing.g_prev {
+            crate::dynamics::events::EventEdge::Rising
         } else if crossing.g_curr < crossing.g_prev {
-            -1
+            crate::dynamics::events::EventEdge::Falling
         } else {
-            0
+            crate::dynamics::events::EventEdge::AtSurface
         };
+        let hit = RefinedEventHit::new(dim, t_event, best_state, edge, value)?;
 
         Ok(RefinedEvent {
             event_index: crossing.event_index,
-            t_event,
-            state: best_state,
-            direction,
+            hit,
         })
     }
 
     /// Characterize a refined event into the action the propagator should take.
     ///
     /// A terminal event stops propagation ([`EventAction::Stop`]). A
-    /// non-terminal event continues past the crossing; when the dispatcher is
-    /// in refined-event mode the refined state is threaded back into the
-    /// propagation via [`EventAction::ResetState`] so downstream consumers see
-    /// the exact crossing state, otherwise it is a plain
-    /// [`EventAction::Continue`]. This method is infallible.
-    pub(crate) fn characterize(&self, event: &RefinedEvent) -> EventAction {
-        if self.options.terminal {
+    /// non-terminal event continues past the crossing. Refinement enriches
+    /// event metadata only; it does not claim a state reset after the
+    /// integrator has already advanced past the crossing. This method is
+    /// infallible.
+    pub(crate) fn characterize(&self, _event: &RefinedEvent) -> EventAction {
+        if self.options.terminal() {
             EventAction::Stop
-        } else if self.refined_events {
-            EventAction::ResetState(event.state.clone())
         } else {
             EventAction::Continue
         }
+    }
+}
+
+#[cfg(test)]
+impl EventDispatcher {
+    pub(crate) fn from_locators(
+        locators: Vec<super::events::EventLocator>,
+        options: EventOptions,
+        model_dim: usize,
+    ) -> LeibnizResult<Self> {
+        let surfaces = locators
+            .iter()
+            .map(|locator| locator.build_surface(model_dim))
+            .collect::<LeibnizResult<Vec<_>>>()?;
+        Ok(Self::new(surfaces, options.prepare()?))
     }
 }
 
@@ -352,12 +514,36 @@ mod tests {
     use super::*;
     use crate::dynamics::{
         dynamics::{DynamicsModel, context::DynamicsContext},
-        propagation::events::EventOptions,
+        propagation::events::{EventLocator, EventOptions},
     };
 
     /// Minimal linear-drift model: constant velocity, so `x(t) = x0 + vx*t`.
     /// The `plane_crossing` event on component 0 has a single zero-crossing.
     struct LinearDriftModel;
+
+    #[test]
+    fn segment_output_sizing_scales_one_grid_interval_to_two_rows() {
+        let requested_t_eval: Vec<f64> = (0..=1_000).map(|index| index as f64).collect();
+        let sizing = SegmentOutputSizing::from_requested_grid(&requested_t_eval);
+
+        assert_eq!(sizing.minimum_rows_for_span(499.0, 500.0), 2);
+    }
+
+    #[test]
+    fn segment_output_sizing_keeps_the_full_grid_as_its_upper_bound() {
+        let requested_t_eval: Vec<f64> = (0..=1_000).map(|index| index as f64).collect();
+        let sizing = SegmentOutputSizing::from_requested_grid(&requested_t_eval);
+
+        assert_eq!(sizing.minimum_rows_for_span(0.0, 1_000.0), 1_001);
+    }
+
+    #[test]
+    fn segment_output_grid_preserves_requested_rows_and_exact_segment_endpoints() {
+        let requested_t_eval = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let output = segment_output_grid(&requested_t_eval, 0.5, 3.5, 2);
+
+        assert_eq!(output, vec![0.5, 1.0, 2.0, 3.0, 3.5]);
+    }
 
     impl DynamicsModel for LinearDriftModel {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -383,14 +569,14 @@ mod tests {
             Ok(())
         }
         fn context(&self) -> DynamicsContext {
-            DynamicsContext::inertial_translational()
+            DynamicsContext::inertial_translational(crate::environment::frames::InertialAxes::J2000)
         }
     }
 
     #[test]
-    fn enrich_event_refines_and_resets_state_for_non_terminal_events() {
-        // plane_crossing at x = 0; non-terminal so characterize yields ResetState.
-        let dispatcher = EventDispatcher::new(
+    fn enrich_event_refines_metadata_without_claiming_a_state_reset() {
+        // Plane crossing at x = 0; a non-terminal observation continues.
+        let dispatcher = EventDispatcher::from_locators(
             vec![EventLocator::PlaneCrossing {
                 component: 0,
                 value: 0.0,
@@ -401,7 +587,9 @@ mod tests {
                 xtol: 1.0e-12,
                 gtol: 1.0e-12,
             },
+            6,
         )
+        .unwrap()
         .with_refined_events(true);
         assert!(dispatcher.refined_events_enabled());
 
@@ -413,30 +601,64 @@ mod tests {
         let mut scratch = Vec::new();
         let (refined, action) = dispatcher
             .enrich_event(&model, 0.0, &y_prev, 2.0, &y_curr, &mut scratch)
-            .expect("enrichment should not error")
-            .expect("a crossing should be bracketed");
+            .expect("a crossing should be refined");
 
         // brent_try (shared solver) should locate the crossing near t = 1.
         assert!(
-            (refined.t_event - 1.0).abs() < 1.0e-6,
+            (refined.epoch() - 1.0).abs() < 1.0e-6,
             "refined event time should be ~1.0, got {}",
-            refined.t_event
+            refined.epoch()
         );
         // Refined state on the plane: x ~ 0.
-        assert!(refined.state[0].abs() < 1.0e-6);
-        // Non-terminal + refined mode => ResetState carrying the refined state.
-        match action {
-            EventAction::ResetState(state) => {
-                assert_eq!(state.len(), 6);
-                assert!(state[0].abs() < 1.0e-6);
-            }
-            other => panic!("expected ResetState, got {other:?}"),
-        }
+        assert!(refined.state()[0].abs() < 1.0e-6);
+        assert_eq!(action, EventAction::Continue);
+    }
+
+    #[test]
+    fn event_refinement_failure_never_uses_bracket_endpoint() {
+        let dispatcher = EventDispatcher::from_locators(
+            vec![EventLocator::PlaneCrossing {
+                component: 0,
+                value: 0.0,
+            }],
+            EventOptions {
+                direction: 0,
+                terminal: true,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+            6,
+        )
+        .unwrap();
+        let claimed_crossing = EventCrossing {
+            event_index: 0,
+            t_prev: 0.0,
+            t_curr: 2.0,
+            g_prev: -1.0,
+            g_curr: 1.0,
+        };
+        let state_before = [1.0, 0.0, 0.0, -1.0, 0.0, 0.0];
+        let state_after = [2.0, 0.0, 0.0, -1.0, 0.0, 0.0];
+
+        let error = dispatcher
+            .refine(
+                &claimed_crossing,
+                &LinearDriftModel,
+                &state_before,
+                &state_after,
+            )
+            .expect_err("an invalid actual bracket must not select its upper endpoint");
+
+        assert!(
+            error
+                .to_string()
+                .contains("refinement failed inside bracket")
+        );
     }
 
     #[test]
     fn characterize_stops_on_terminal_regardless_of_refined_mode() {
-        let dispatcher = EventDispatcher::new(
+        let dispatcher = EventDispatcher::from_locators(
             Vec::new(),
             EventOptions {
                 direction: 0,
@@ -444,13 +666,20 @@ mod tests {
                 xtol: 1.0e-12,
                 gtol: 1.0e-12,
             },
+            6,
         )
+        .unwrap()
         .with_refined_events(true);
         let event = RefinedEvent {
             event_index: 0,
-            t_event: 1.0,
-            state: vec![0.0; 6],
-            direction: 1,
+            hit: RefinedEventHit::new(
+                6,
+                1.0,
+                vec![0.0; 6],
+                crate::dynamics::events::EventEdge::Rising,
+                0.0,
+            )
+            .unwrap(),
         };
         assert_eq!(dispatcher.characterize(&event), EventAction::Stop);
     }
@@ -482,21 +711,26 @@ mod tests {
     fn refined_event_carries_full_state() {
         let refined = RefinedEvent {
             event_index: 0,
-            t_event: 5.0,
-            state: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-            direction: 1,
+            hit: RefinedEventHit::new(
+                6,
+                5.0,
+                vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                crate::dynamics::events::EventEdge::Rising,
+                0.0,
+            )
+            .unwrap(),
         };
         assert_eq!(refined.event_index, 0);
-        assert_eq!(refined.t_event, 5.0);
-        assert_eq!(refined.state.len(), 6);
-        assert_eq!(refined.direction, 1);
+        assert_eq!(refined.epoch(), 5.0);
+        assert_eq!(refined.state().len(), 6);
+        assert_eq!(refined.direction(), 1);
     }
 
     #[test]
     fn check_crossings_output_buffer_pattern() {
         // Verify the output buffer pattern: check_crossings takes &mut Vec
-        // and is infallible (no Result return)
-        let dispatcher = EventDispatcher::new(
+        // and validates its bracket before filling it.
+        let dispatcher = EventDispatcher::from_locators(
             Vec::new(),
             EventOptions {
                 direction: 0,
@@ -504,20 +738,24 @@ mod tests {
                 xtol: 1.0e-12,
                 gtol: 1.0e-12,
             },
-        );
+            6,
+        )
+        .unwrap();
 
         let mut out = Vec::new();
         let y_prev = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let y_curr = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
 
         // With no locators, no crossings should be found
-        dispatcher.check_crossings(0.0, &y_prev, 1.0, &y_curr, &mut out);
+        dispatcher
+            .check_crossings(0.0, &y_prev, 1.0, &y_curr, &mut out)
+            .unwrap();
         assert!(out.is_empty());
     }
 
     #[test]
     fn characterize_refined_event_is_infallible() {
-        let dispatcher = EventDispatcher::new(
+        let dispatcher = EventDispatcher::from_locators(
             Vec::new(),
             EventOptions {
                 direction: 0,
@@ -525,13 +763,20 @@ mod tests {
                 xtol: 1.0e-12,
                 gtol: 1.0e-12,
             },
-        );
+            6,
+        )
+        .unwrap();
 
         let event = RefinedEvent {
             event_index: 0,
-            t_event: 5.0,
-            state: vec![1.0; 6],
-            direction: 1,
+            hit: RefinedEventHit::new(
+                6,
+                5.0,
+                vec![1.0; 6],
+                crate::dynamics::events::EventEdge::Rising,
+                0.0,
+            )
+            .unwrap(),
         };
 
         // characterize takes &RefinedEvent and returns EventAction (no Result)
@@ -542,7 +787,10 @@ mod tests {
     #[test]
     fn event_dispatch_has_spec_types() {
         let source = include_str!("event_dispatch.rs");
-        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let production_source = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
 
         // EventCrossing must be lightweight per spec
         assert!(
@@ -588,7 +836,10 @@ mod tests {
     #[test]
     fn dispatcher_routes_trigger_search_through_shared_event_search() {
         let source = include_str!("event_dispatch.rs");
-        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let production_source = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
 
         // Legacy methods removed -- no execute_plan or coast_segment
         assert!(

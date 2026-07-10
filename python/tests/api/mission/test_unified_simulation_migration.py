@@ -10,7 +10,14 @@ from types import SimpleNamespace
 import numpy as np
 
 import leibniz._native as _native
-from leibniz.api import CommsAnalyzer, Context, Scenario, Simulation, Spacecraft, SpacecraftState
+from leibniz.api import (
+    CommsAnalyzer,
+    Context,
+    Scenario,
+    Simulation,
+    Spacecraft,
+    SpacecraftState,
+)
 from leibniz.api.comms.specs import (
     Antenna,
     CommsSubsystem,
@@ -32,7 +39,9 @@ def _ctx() -> Context:
 
 
 def _leo_scenario() -> Scenario:
-    return Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    return (
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    )
 
 
 def _leo_state() -> SpacecraftState:
@@ -59,9 +68,8 @@ def _native_response(num_points: int = 2):
         trajectory=trajectory,
         event=None,
         accel_diagnostics=None,
+        torque_diagnostics=None,
         maneuver_report=None,
-        provider_cache_stats=SimpleNamespace(sun=None, central_body=None, rotation=None),
-        egm_cache_stats=SimpleNamespace(hits=0, misses=0, evictions=0, entries=0),
     )
 
 
@@ -154,7 +162,10 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         # reappear as a keyword.
         assert "propa" + "gate" not in extra
         assert not extra
-        assert dynamics == {"sat-a": "scenario", "sat-b": "scenario"}
+        assert dynamics == {
+            "sat-a": {"model": {"type": "scenario"}},
+            "sat-b": {"model": {"type": "scenario"}},
+        }
         return _simulation_run(spacecraft, num_points=num_points)
 
     monkeypatch.setattr(simulation_api, "run_simulation", fake_run_simulation)

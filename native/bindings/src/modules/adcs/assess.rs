@@ -15,7 +15,7 @@
 //! two-body base), and the achieved-access targets are analytic Kepler
 //! orbits or fixed inertial states — the operation consults no ephemeris,
 //! no frame rotations, and no time conversions (the registry entry declares
-//! `needs_spice: false`). The vendored [`NullSpice`] backend (copied from
+//! `backend_requirement: analytic_or_full`). The vendored [`NullSpice`] backend (copied from
 //! `native/cli/src/runtime.rs`) therefore satisfies the `Context` plumbing
 //! without ever being exercised.
 //!
@@ -25,36 +25,53 @@
 
 use leibniz_config::registry::Backend;
 use native_core::{
-    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    environment::{
+        bodies::BodyRegistry,
+        spice::{SpiceBackend, SpiceCapabilities},
+    },
     runtime::{context::Context, errors::LeibnizResult},
 };
 use pyo3::prelude::*;
 
 use crate::support::json_ops::run_json_operation;
 
-/// A SPICE backend that returns identity transforms and zero-state vectors.
+/// A restricted backend that permits only same-frame identities.
 ///
-/// Vendored from `native/cli/src/runtime.rs` (`publish = false`, so it
-/// cannot be depended on as a library): identity `pxform`/`sxform`, zero
-/// `spkezr`, `IAU_<BODY>` frame names, err-free kernel loading. `furnsh`,
-/// `utc2et`, `et2utc` and `spk_coverage` keep the trait's erroring
-/// defaults — the assess op consults none of them.
+/// The assess operation is analytic by construction and never asks for
+/// ephemerides or cross-frame transforms. Those calls fail loudly so a future
+/// dependency expansion cannot silently fabricate physics.
 struct NullSpice;
 
 impl SpiceBackend for NullSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::NONE
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
 
-    fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
-        Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+    fn validate_body_fixed_frame(&self, _body_name: &str) -> LeibnizResult<String> {
+        Err(native_core::runtime::errors::LeibnizError::runtime(
+            "assess analytic context does not provide body-fixed frames",
+        ))
     }
 
-    fn pxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    fn pxform(&self, from_frame: &str, to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+        if from_frame.eq_ignore_ascii_case(to_frame) {
+            return Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        }
+        Err(native_core::runtime::errors::LeibnizError::runtime(
+            "assess analytic context does not provide cross-frame transforms",
+        ))
     }
 
-    fn sxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+    fn sxform(&self, from_frame: &str, to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+        if !from_frame.eq_ignore_ascii_case(to_frame) {
+            return Err(native_core::runtime::errors::LeibnizError::runtime(
+                "assess analytic context does not provide cross-frame transforms",
+            ));
+        }
         let mut m = [[0.0f64; 6]; 6];
         for (i, row) in m.iter_mut().enumerate() {
             row[i] = 1.0;
@@ -70,7 +87,9 @@ impl SpiceBackend for NullSpice {
         _abcorr: &str,
         _observer: &str,
     ) -> LeibnizResult<[f64; 6]> {
-        Ok([0.0; 6])
+        Err(native_core::runtime::errors::LeibnizError::runtime(
+            "assess analytic context does not provide ephemeris states",
+        ))
     }
 }
 

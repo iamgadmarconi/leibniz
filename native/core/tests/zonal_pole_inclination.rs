@@ -1,31 +1,39 @@
-//! Regression gate for the Earth zonal-harmonics pole orientation.
+//! Regression gates for zonal gravity's frame contract.
 //!
-//! The body catalog previously carried Earth's pole as `(RA 0.0, Dec 66.56)`
-//! — the pole's ECLIPTIC latitude (90 - 23.44 deg obliquity) — instead of the
-//! IAU/WGCCRE J2000 EQUATORIAL pole `(RA 0.0, Dec 90.0)`. J2 is symmetric
-//! about the body spin axis, so tilting that axis 23.44 deg off the true pole
-//! injected a spurious out-of-plane forcing that showed up as secular
-//! inclination drift on inclined orbits.
+//! Zonal harmonics are evaluated on body-fixed axes. Propagated positions and
+//! returned accelerations remain on the scenario's exact inertial axes, so the
+//! resolved scenario-to-body-fixed transform must be applied in both
+//! directions at the evaluation epoch. Catalog pole metadata must never
+//! override that resolved transform: its historical coordinates were J2000
+//! specific and tilted ECLIPJ2000 scenarios by the obliquity.
 //!
 //! Physical criterion (FROZEN re-baselining policy: physics, not bit-parity):
 //! under a correctly-oriented J2 field the osculating inclination of a
 //! circular 53 deg LEO only exhibits short-period oscillations of order
 //! `J2 * sin(2i) ~ 0.06 deg` peak-to-peak; there is NO secular term. Two
 //! orbits must therefore keep the sampled inclination inside a 0.1 deg band.
-//! With the tilted pole the drift blows through that band within the same
-//! window (the companion test pins the discriminating power).
+//! The companion test changes catalog pole metadata while keeping the
+//! resolved transform fixed and proves that metadata cannot override it.
+
+use std::sync::Arc;
 
 use native_core::{
     dynamics::{
-        integrators::{IntegratorConfig, IntegratorMethod},
-        propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
+        dynamics::perturbations::{
+            Perturbation, gravity::ZonalHarmonics, rotation::RotationProvider,
         },
+        integrators::{IntegratorConfig, IntegratorMethod},
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
-    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    environment::{
+        bodies::BodyRegistry,
+        frames::ecliptic::{eclipj2000_to_j2000_matrix, j2000_to_eclipj2000_matrix},
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
     mission::{
-        scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
+        scenario::{
+            BodyRegistryKey, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
+        },
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -33,19 +41,85 @@ use native_core::{
         errors::{LeibnizError, LeibnizResult},
         validation::Validated,
     },
+    simulation::{
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationRun,
+        SimulationSpec,
+    },
 };
 
 const MU_EARTH_KM3_S2: f64 = 398600.4418;
 const ORBIT_RADIUS_KM: f64 = 7000.0;
 const INCLINATION_DEG: f64 = 53.0;
 
-/// No-op SPICE backend: the J2 pole rotation is analytic
-/// (`RotationProvider::from_pole_ra_dec` built from the body catalog), so no
-/// ephemeris or frame kernels are consulted.
 #[derive(Clone, Copy)]
-struct NoOpSpice;
+enum RotationBehavior {
+    Identity,
+    Physical,
+    Unavailable,
+    Incompatible,
+}
 
-impl SpiceBackend for NoOpSpice {
+#[derive(Clone, Copy)]
+struct TestSpice {
+    behavior: RotationBehavior,
+}
+
+impl TestSpice {
+    const fn identity() -> Self {
+        Self {
+            behavior: RotationBehavior::Identity,
+        }
+    }
+
+    const fn physical() -> Self {
+        Self {
+            behavior: RotationBehavior::Physical,
+        }
+    }
+
+    const fn unavailable() -> Self {
+        Self {
+            behavior: RotationBehavior::Unavailable,
+        }
+    }
+
+    const fn incompatible() -> Self {
+        Self {
+            behavior: RotationBehavior::Incompatible,
+        }
+    }
+}
+
+fn multiply_matrices(lhs: [[f64; 3]; 3], rhs: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            (0..3)
+                .map(|inner| lhs[row][inner] * rhs[inner][column])
+                .sum()
+        })
+    })
+}
+
+fn rotate_vector(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|row| {
+        matrix[row][0] * vector[0] + matrix[row][1] * vector[1] + matrix[row][2] * vector[2]
+    })
+}
+
+fn j2000_to_body_fixed(et: f64) -> [[f64; 3]; 3] {
+    let (sin_angle, cos_angle) = (0.3 + 1.0e-3 * et).sin_cos();
+    [
+        [cos_angle, sin_angle, 0.0],
+        [-sin_angle, cos_angle, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+}
+
+impl SpiceBackend for TestSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -54,8 +128,34 @@ impl SpiceBackend for NoOpSpice {
         Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
     }
 
-    fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    fn pxform(&self, from: &str, to: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+        if to != "IAU_EARTH" {
+            return Err(LeibnizError::runtime(format!(
+                "test backend only provides transforms to IAU_EARTH, got '{to}'"
+            )));
+        }
+        match self.behavior {
+            RotationBehavior::Identity => Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            RotationBehavior::Physical => {
+                let j2000_to_fixed = j2000_to_body_fixed(et);
+                match from {
+                    "J2000" | "ICRF" => Ok(j2000_to_fixed),
+                    "ECLIPJ2000" => Ok(multiply_matrices(
+                        j2000_to_fixed,
+                        eclipj2000_to_j2000_matrix(),
+                    )),
+                    other => Err(LeibnizError::runtime(format!(
+                        "test backend has no transform from '{other}'"
+                    ))),
+                }
+            }
+            RotationBehavior::Unavailable => Err(LeibnizError::runtime(
+                "scenario-to-body-fixed transform intentionally unavailable",
+            )),
+            RotationBehavior::Incompatible => {
+                Ok([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+            }
+        }
     }
 
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
@@ -78,20 +178,20 @@ impl SpiceBackend for NoOpSpice {
         _observer: &str,
     ) -> LeibnizResult<[f64; 6]> {
         Err(LeibnizError::runtime(
-            "NoOpSpice does not provide ephemeris states",
+            "TestSpice does not provide ephemeris states",
         ))
     }
 }
 
-fn earth_j2_scenario() -> Validated<ScenarioSpec> {
+fn earth_j2_scenario(frame: &str) -> Validated<ScenarioSpec> {
     ScenarioSpec::new(
         DynamicsSpec::TwoBody,
-        "J2000",
+        frame,
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth id is valid")),
-        vec![BodyId::new("earth").expect("earth id is valid")],
+        Some(BodyRegistryKey::new("earth").expect("earth id is valid")),
+        vec![BodyRegistryKey::new("earth").expect("earth id is valid")],
         vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
-            body: BodyId::new("earth").expect("earth id is valid"),
+            body: BodyRegistryKey::new("earth").expect("earth id is valid"),
             degree: 2,
         })],
     )
@@ -135,20 +235,24 @@ fn two_orbit_inclination_range_deg(bodies: &BodyRegistry) -> f64 {
         DiagnosticsOptions::default(),
     )
     .expect("options validate");
-    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        earth_j2_scenario(),
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("zonal-spacecraft").expect("object id should build"),
         spacecraft,
         state,
-        options,
-        Default::default(),
+        LaneDynamicsSpec::scenario(),
     )
-    .expect("request builds");
+    .expect("zonal simulation lane should build");
+    let spec = SimulationSpec::new(earth_j2_scenario("J2000"), vec![object], options)
+        .expect("zonal simulation spec should build");
 
-    let spice = NoOpSpice;
+    let spice = TestSpice::identity();
     let ctx = Context::new(&spice, bodies);
-    let response = PropagationService::propagate(request, ctx).expect("J2 propagation runs");
+    let run = Simulation::run(spec, ctx, None).expect("J2 simulation runs");
 
-    let trajectory = &response.trajectory;
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory("zonal-spacecraft")
+        .expect("zonal trajectory should exist");
     let dim = trajectory.dim();
     let states = trajectory.states_flat();
     let mut min_i_deg = f64::INFINITY;
@@ -169,44 +273,219 @@ fn two_orbit_inclination_range_deg(bodies: &BodyRegistry) -> f64 {
     max_i_deg - min_i_deg
 }
 
-/// The catalog Earth pole must be the J2000 EQUATORIAL pole: a J2-only run at
-/// 53 deg inclination has no secular inclination drift, so two orbits stay
-/// within a 0.1 deg band (short-period J2 wobble is ~0.06 deg peak-to-peak).
+fn zonal_response(
+    frame: &str,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    spice: &impl SpiceBackend,
+) -> LeibnizResult<SimulationRun> {
+    let state = SpacecraftState::translational(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical(frame),
+        position,
+        velocity,
+    )?;
+    let spacecraft = Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?)?;
+    let options = PropagationOptions::new(
+        vec![0.0, 120.0],
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 8,
+            rtol: 1.0e-11,
+            atol: 1.0e-12,
+            max_step: 20.0,
+            min_step: 1.0e-9,
+            max_steps: 100_000,
+        },
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions {
+            return_accel_diagnostics: true,
+            return_torque_diagnostics: false,
+            max_points: 2,
+        },
+    )?;
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("zonal-spacecraft")?,
+        spacecraft,
+        state,
+        LaneDynamicsSpec::scenario(),
+    )?;
+    let spec = SimulationSpec::new(earth_j2_scenario(frame), vec![object], options)?;
+    let bodies = BodyRegistry::default_solar_system();
+    Simulation::run(spec, Context::new(spice, &bodies), None)
+}
+
+fn zonal_acceleration(run: &SimulationRun, sample_index: usize) -> [f64; 3] {
+    let diagnostics = run
+        .spacecraft_by_id("zonal-spacecraft")
+        .and_then(|spacecraft| spacecraft.accel_diagnostics())
+        .expect("zonal acceptance run requests acceleration diagnostics");
+    let term_index = diagnostics
+        .term_ids()
+        .iter()
+        .position(|term| term == "pert.gravity.zonal.0")
+        .expect("zonal diagnostic term should be present");
+    let offset = (sample_index * diagnostics.term_ids().len() + term_index) * 3;
+    diagnostics.values_flat()[offset..offset + 3]
+        .try_into()
+        .expect("one acceleration diagnostic contains three components")
+}
+
+fn assert_transform_equivalent(actual: [f64; 3], expected: [f64; 3], tolerance: f64) {
+    for component in 0..3 {
+        let error = (actual[component] - expected[component]).abs();
+        let scale = expected[component].abs().max(1.0e-30);
+        assert!(
+            error <= tolerance * scale,
+            "component {component}: actual={:.16e}, expected={:.16e}, relative error={:.3e}",
+            actual[component],
+            expected[component],
+            error / scale
+        );
+    }
+}
+
+fn flattened_rotations(matrices: impl IntoIterator<Item = [[f64; 3]; 3]>) -> Arc<[f64]> {
+    matrices
+        .into_iter()
+        .flat_map(|matrix| matrix.into_iter().flatten())
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// A J2-only run using an equator-aligned resolved body-fixed transform has no
+/// secular inclination drift, so two orbits stay within a 0.1 deg band
+/// (short-period J2 wobble is ~0.06 deg peak-to-peak).
 #[test]
 fn j2_at_53_deg_inclination_has_no_secular_inclination_drift() {
     let bodies = BodyRegistry::default_solar_system();
-    let earth = bodies.get("earth").expect("earth is in the catalog");
-    assert_eq!(
-        (earth.physical.pole_ra_deg, earth.physical.pole_dec_deg),
-        (0.0, 90.0),
-        "catalog Earth pole must be the IAU J2000 equatorial pole"
-    );
-
     let range_deg = two_orbit_inclination_range_deg(&bodies);
     assert!(
         range_deg < 0.1,
-        "two-orbit inclination range must stay under 0.1 deg with a correctly \
-         oriented J2 pole, got {range_deg} deg"
+        "two-orbit inclination range must stay under 0.1 deg with the resolved \
+         body-fixed transform, got {range_deg} deg"
     );
 }
 
-/// Discriminating power: with the old ecliptic-latitude pole (Dec 66.56) the
-/// same run blows through the 0.1 deg band, so the gate above genuinely pins
-/// the pole orientation and not just the integrator.
+/// Catalog pole metadata is not a frame transform. Even deliberately tilting
+/// it must not replace the resolved scenario-to-body-fixed provider.
 #[test]
-fn tilted_j2_pole_regression_is_caught_by_the_inclination_gate() {
+fn catalog_pole_metadata_does_not_override_resolved_zonal_rotation() {
     let mut bodies = BodyRegistry::default_solar_system();
     let mut tilted_earth = bodies
         .get("earth")
         .expect("earth is in the catalog")
         .clone();
     tilted_earth.physical.pole_dec_deg = 66.56;
-    bodies.register(tilted_earth);
+    bodies
+        .register(
+            tilted_earth,
+            native_core::environment::bodies::RegistrationPolicy::ReplaceExplicit,
+        )
+        .expect("explicit Earth replacement should succeed");
 
     let range_deg = two_orbit_inclination_range_deg(&bodies);
     assert!(
-        range_deg > 0.1,
-        "a 23.44 deg pole tilt must produce an inclination excursion beyond the \
-         0.1 deg gate within two orbits, got {range_deg} deg"
+        range_deg < 0.1,
+        "resolved body-fixed rotation must remain authoritative over unqualified \
+         catalog pole metadata, got {range_deg} deg"
     );
+}
+
+#[test]
+fn zonal_acceleration_is_frame_equivalent_between_j2000_and_eclipj2000() {
+    let spice = TestSpice::physical();
+    let position_j2000 = [7000.0, 1200.0, 1800.0];
+    let velocity_j2000 = [-1.2, 6.8, 2.4];
+    let j2000_to_eclip = j2000_to_eclipj2000_matrix();
+    let position_eclip = rotate_vector(j2000_to_eclip, position_j2000);
+    let velocity_eclip = rotate_vector(j2000_to_eclip, velocity_j2000);
+
+    let j2000 = zonal_response("J2000", position_j2000, velocity_j2000, &spice)
+        .expect("J2000 zonal scenario should propagate");
+    let eclip = zonal_response("ECLIPJ2000", position_eclip, velocity_eclip, &spice)
+        .expect("ECLIPJ2000 zonal scenario should propagate");
+    let expected_eclip = rotate_vector(j2000_to_eclip, zonal_acceleration(&j2000, 0));
+
+    assert_transform_equivalent(zonal_acceleration(&eclip, 0), expected_eclip, 1.0e-12);
+}
+
+#[test]
+fn time_varying_body_fixed_orientation_remains_frame_equivalent() {
+    let sample_times: Arc<[f64]> = vec![0.0, 120.0].into();
+    let eclip_to_j2000 = eclipj2000_to_j2000_matrix();
+    let j2000_to_eclip = j2000_to_eclipj2000_matrix();
+    let j2000_rotations = [j2000_to_body_fixed(0.0), j2000_to_body_fixed(120.0)];
+    let eclip_rotations =
+        j2000_rotations.map(|rotation| multiply_matrices(rotation, eclip_to_j2000));
+    let j2000_model = ZonalHarmonics::new(
+        MU_EARTH_KM3_S2,
+        6378.1363,
+        vec![1.08262668e-3, -2.532153e-6, -1.6109876e-6],
+        Arc::new(
+            RotationProvider::new_sampled(
+                flattened_rotations(j2000_rotations),
+                sample_times.clone(),
+            )
+            .expect("J2000 sampled rotations should be valid"),
+        ),
+        None,
+    )
+    .expect("valid J2000 zonal model");
+    let eclip_model = ZonalHarmonics::new(
+        MU_EARTH_KM3_S2,
+        6378.1363,
+        vec![1.08262668e-3, -2.532153e-6, -1.6109876e-6],
+        Arc::new(
+            RotationProvider::new_sampled(flattened_rotations(eclip_rotations), sample_times)
+                .expect("ECLIPJ2000 sampled rotations should be valid"),
+        ),
+        None,
+    )
+    .expect("valid ECLIPJ2000 zonal model");
+    let position_j2000 = [7000.0, 1200.0, 1800.0];
+    let position_eclip = rotate_vector(j2000_to_eclip, position_j2000);
+
+    for epoch in [0.0, 120.0] {
+        let mut acceleration_j2000 = [0.0; 3];
+        j2000_model
+            .acceleration(epoch, &position_j2000, &[0.0; 3], &mut acceleration_j2000)
+            .expect("J2000 zonal acceleration should evaluate");
+        let mut acceleration_eclip = [0.0; 3];
+        eclip_model
+            .acceleration(epoch, &position_eclip, &[0.0; 3], &mut acceleration_eclip)
+            .expect("ECLIPJ2000 zonal acceleration should evaluate");
+        let expected_eclip = rotate_vector(j2000_to_eclip, acceleration_j2000);
+        assert_transform_equivalent(acceleration_eclip, expected_eclip, 1.0e-12);
+    }
+}
+
+#[test]
+fn zonal_resolution_rejects_unavailable_scenario_transform() {
+    let error = zonal_response(
+        "J2000",
+        [7000.0, 1200.0, 1800.0],
+        [-1.2, 6.8, 2.4],
+        &TestSpice::unavailable(),
+    )
+    .err()
+    .expect("an unavailable scenario-to-body-fixed transform must fail");
+    let message = error.to_string();
+
+    assert!(message.contains("scenario-to-body-fixed transform"));
+    assert!(message.contains("unavailable"));
+}
+
+#[test]
+fn zonal_resolution_rejects_incompatible_scenario_transform() {
+    let error = zonal_response(
+        "J2000",
+        [7000.0, 1200.0, 1800.0],
+        [-1.2, 6.8, 2.4],
+        &TestSpice::incompatible(),
+    )
+    .err()
+    .expect("a non-rotation scenario-to-body-fixed transform must fail");
+
+    assert!(error.to_string().contains("incompatible"));
 }

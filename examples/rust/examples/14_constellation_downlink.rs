@@ -20,7 +20,7 @@
 //! Demonstrates:
 //!   - Hand-constructed overlapping contact windows for 4 spacecraft
 //!     over 2 stations across a 6 h span (`analysis::access`
-//!     `AccessWindow` values).
+//!     `AccessPass` values).
 //!   - `opportunities_from_windows` with distinct priorities, then
 //!     `GreedyPriorityScheduler` against per-station `StationCapacity`
 //!     (1 antenna, 60 s setup, 60 s teardown).
@@ -34,7 +34,10 @@
 //! `cargo run -p leibniz-examples --example 14_constellation_downlink`
 
 use native_core::{
-    analysis::access::AccessWindow,
+    analysis::{
+        access::{AccessCharacterization, AccessPass},
+        interval::EphemerisInterval,
+    },
     comms::{
         contacts::ContactSamplePoint,
         intervals::intersect_windows,
@@ -64,32 +67,26 @@ const GENERATION_RATE_BPS: f64 = 2.0e6;
 /// Onboard recorder capacity, bits (2 Gbit).
 const RECORDER_CAPACITY_BITS: f64 = 2.0e9;
 
-/// One hand-built pass: an `analysis::access::AccessWindow` over
+/// One hand-built pass: an `analysis::access::AccessPass` over
 /// `[start, end]` with the midpoint as the (synthetic) TCA.
-fn window(start_et_s: f64, end_et_s: f64) -> AccessWindow {
-    AccessWindow {
-        start_epoch_et: start_et_s,
-        end_epoch_et: end_et_s,
-        duration_s: end_et_s - start_et_s,
-        tca_epoch_et: 0.5 * (start_et_s + end_et_s),
-        tca_range_km: 1200.0,
-        max_elevation_rad: None,
-        observer_id: None,
-        target_id: None,
-    }
+fn window(start_et_s: f64, end_et_s: f64) -> AccessPass {
+    let interval = EphemerisInterval::new(start_et_s, end_et_s).expect("valid example interval");
+    let characterization = AccessCharacterization::new(0.5 * (start_et_s + end_et_s), 1200.0, None)
+        .expect("valid example characterization");
+    AccessPass::new(interval, Some(characterization)).expect("characterization lies in interval")
 }
 
 /// A synthetic achieved-rate series over a window: samples every
 /// `STEP_S` with a triangular rate profile peaking at the pass center
 /// (low rungs at the horizon, the top rung at closest approach — the
 /// shape an ACM ladder produces).
-fn triangular_series(windows: &[AccessWindow], peak_rate_bps: f64) -> Vec<ContactSamplePoint> {
+fn triangular_series(windows: &[AccessPass], peak_rate_bps: f64) -> Vec<ContactSamplePoint> {
     let mut series = Vec::new();
     for w in windows {
-        let half_s = 0.5 * (w.end_epoch_et - w.start_epoch_et);
-        let center = w.tca_epoch_et;
-        let mut t = w.start_epoch_et;
-        while t <= w.end_epoch_et {
+        let half_s = 0.5 * w.duration_s();
+        let center = w.tca_epoch_et().expect("example pass is characterized");
+        let mut t = w.start_epoch_et();
+        while t <= w.end_epoch_et() {
             let fraction = 1.0 - (t - center).abs() / half_s;
             let rate_bps = peak_rate_bps * (0.25 + 0.75 * fraction);
             series.push(ContactSamplePoint {
@@ -120,7 +117,7 @@ struct PairPasses {
     station_id: &'static str,
     priority: f64,
     peak_rate_bps: f64,
-    windows: Vec<AccessWindow>,
+    windows: Vec<AccessPass>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -314,12 +311,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // intervals are its placed contacts; intersect through the
     // single-home interval math.
     println!("\n=== Data Flow: sat-a (2.0 Mbit/s generation, 2 Gbit recorder) ===\n");
-    let closed_windows: Vec<AccessWindow> = pairs
+    let closed_windows: Vec<AccessPass> = pairs
         .iter()
         .filter(|p| p.spacecraft_id == "sat-a")
         .flat_map(|p| p.windows.clone())
         .collect();
-    let scheduled_windows: Vec<AccessWindow> = schedule
+    let scheduled_windows: Vec<AccessPass> = schedule
         .contacts
         .iter()
         .filter(|c| c.spacecraft_id == "sat-a")
@@ -328,7 +325,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drain_windows = intersect_windows(&closed_windows, &scheduled_windows);
     println!("drain-eligible (scheduled intersect closed) intervals:");
     for w in &drain_windows {
-        println!("  [{:>8.0}, {:>8.0}] s", w.start_epoch_et, w.end_epoch_et);
+        println!(
+            "  [{:>8.0}, {:>8.0}] s",
+            w.start_epoch_et(),
+            w.end_epoch_et()
+        );
     }
 
     // March grid: every 60 s across the 6 h span; the gate and drain
@@ -341,7 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|&t| {
             drain_windows
                 .iter()
-                .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+                .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
         })
         .collect();
     let drain_rate_bps: Vec<f64> = times_s

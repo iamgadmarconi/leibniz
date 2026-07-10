@@ -2,28 +2,26 @@
 //!
 //! Demonstrates:
 //!   - Creating an impulsive burn (Hohmann-like apoapsis raise)
-//!   - Attaching a maneuver plan to a propagation request
+//!   - Attaching a maneuver plan to lane dynamics
 //!   - Inspecting the maneuver execution report
 //!
 //! Run with: `cargo run --example 02_orbital_maneuvers`
 
 use std::f64::consts::PI;
 
-use leibniz_examples::{NullSpice, default_bodies};
+use leibniz_examples::{NullSpice, default_bodies, run_single_spacecraft};
 use native_core::{
     dynamics::{
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        propagation::{
-            DiagnosticsOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
-            PropagationService,
-        },
+        propagation::{DiagnosticsOptions, NativeEventConfig, PropagationOptions},
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::context::Context,
+    simulation::LaneDynamicsSpec,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,8 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )?;
 
@@ -112,16 +110,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let request =
-        PropagationRequest::new(spacecraft, state, scenario, options)?.with_plan(plan.into_inner());
-
-    let response = PropagationService::propagate(request, ctx)?;
-    let traj = &response.trajectory;
+    let run = run_single_spacecraft(
+        "spacecraft",
+        spacecraft,
+        state,
+        scenario,
+        options,
+        LaneDynamicsSpec::scenario().with_maneuver_plan(plan.into_inner()),
+        ctx,
+    )?;
+    let traj = run.trajectory_analysis().trajectory("spacecraft")?;
 
     // ── 5. Inspect results ─────────────────────────────────────────────
     println!("\nTrajectory: {} points", traj.n_points());
 
-    if let Some(report) = &response.maneuver_report {
+    if let Some(report) = run
+        .spacecraft_by_id("spacecraft")
+        .and_then(|spacecraft| spacecraft.maneuver_report())
+    {
         println!("\n--- Maneuver execution report ---");
         println!(
             "  Total executed dV: {:.4} km/s",

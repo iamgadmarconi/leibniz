@@ -3,17 +3,17 @@
 //! This is the spacecraft-centric config surface over
 //! [`native_core::simulation`]: deserialize one scenario plus a list of named
 //! spacecraft, lower through [`native_core::simulation::SimulationSpec`], run
-//! [`native_core::simulation::SimulationKernel`], and shape per-spacecraft
+//! [`native_core::simulation::Simulation`], and shape per-spacecraft
 //! telemetry for JSON/NDJSON output.
 
-use native_core::{runtime::context::Context, simulation::SimulationKernel};
+use native_core::{runtime::context::Context, simulation::Simulation};
 use serde_json::{Value, json};
 
 use crate::{
     dto::SimulationDto,
-    error::CliError,
+    error::{CliError, deserialize_spec},
     output::build_simulation_output,
-    registry::{Backend, OperationOutput},
+    registry::{Backend, OperationOutput, OutputProjection},
     translate::{scenario_analytic_backend_gap, simulation_spec_from_dto},
 };
 
@@ -24,8 +24,7 @@ fn spec_from_value(
     native_core::runtime::validation::Validated<native_core::simulation::SimulationSpec>,
     CliError,
 > {
-    let dto: SimulationDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto: SimulationDto = deserialize_spec(spec)?;
     if !backend.is_full()
         && let Some(reason) = scenario_analytic_backend_gap(&dto.scenario)
     {
@@ -41,14 +40,44 @@ fn spec_from_value(
 
 /// Run a unified spacecraft-centric simulation.
 pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
-    let spec = spec_from_value(spec, backend)?;
-    let run = SimulationKernel::run(spec, ctx, None).map_err(CliError::from)?;
-    build_simulation_output(run)
+    run_with_projection(spec, ctx, backend, OutputProjection::CanonicalJson)
 }
 
-/// Validate a unified simulation spec without invoking the service.
-pub fn validate(spec: Value) -> Result<(), CliError> {
+/// Run a unified simulation and construct only the selected transport
+/// projection.
+pub(crate) fn run_with_projection(
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    let run = run_core(spec, ctx, backend)?;
+    build_simulation_output(run, projection)
+}
+
+/// Run the transport-neutral core simulation. Output adapters use this seam
+/// when an explicitly selected schema version is required.
+pub fn run_core(
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<native_core::simulation::SimulationRun, CliError> {
+    let spec = spec_from_value(spec, backend)?;
+    Simulation::run(spec, ctx, None).map_err(|error| CliError::from(error).at("/spec"))
+}
+
+/// Validate only the serialized and domain structure of a unified simulation.
+///
+/// This level deliberately does not claim that kernel compilation succeeds.
+pub fn validate_structural(spec: Value) -> Result<(), CliError> {
     spec_from_value(spec, Backend::Full).map(|_| ())
+}
+
+/// Validate a unified simulation through the same executable preparation gates
+/// and runtime capabilities as [`run`], without advancing simulation time.
+pub fn validate(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<(), CliError> {
+    let spec = spec_from_value(spec, backend)?;
+    Simulation::validate(spec, ctx).map_err(|error| CliError::from(error).at("/spec"))
 }
 
 /// Canonical example envelope for the unified `simulate` operation.
@@ -83,9 +112,8 @@ pub fn example() -> Value {
                             "velocity_kms": [0.0, 7.72585, 0.0]
                         }
                     },
-                    "components": [
-                        { "type": "trajectory" }
-                    ]
+                    "components": [],
+                    "dynamics": { "model": { "type": "scenario" } }
                 },
                 {
                     "id": "target",
@@ -104,9 +132,8 @@ pub fn example() -> Value {
                             "velocity_kms": [0.0, 7.61268, 0.0]
                         }
                     },
-                    "components": [
-                        { "type": "trajectory" }
-                    ]
+                    "components": [],
+                    "dynamics": { "model": { "type": "scenario" } }
                 }
             ],
             "options": {
@@ -133,6 +160,18 @@ mod tests {
     };
 
     use super::*;
+    use crate::output::SimulationRowIter;
+
+    fn simulation_rows(output: &OperationOutput) -> Vec<Value> {
+        assert!(output.rows.is_none(), "simulation rows must stay lazy");
+        let run = output
+            .simulation_row_source()
+            .expect("NDJSON simulation output retains its typed run");
+        SimulationRowIter::new(run)
+            .expect("row source should validate")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows should materialize one at a time")
+    }
 
     struct NullSpice;
 
@@ -181,6 +220,18 @@ mod tests {
 
     fn example_spec() -> Value {
         example()["spec"].clone()
+    }
+
+    fn validate_spec(spec: Value) -> Result<(), CliError> {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        crate::registry::validate(
+            "simulate",
+            spec,
+            Context::new(&spice, &bodies),
+            Backend::AnalyticOnly,
+            &crate::OutputOptions::default(),
+        )
     }
 
     fn mixed_component_spec() -> Value {
@@ -261,9 +312,8 @@ mod tests {
                 "id": "rpo-target",
                 "spacecraft": adcs_spacecraft,
                 "initial_state": translational_initial_state,
-                "components": [
-                    { "type": "trajectory" }
-                ]
+                "components": [],
+                "dynamics": { "model": { "type": "scenario" } }
             }
         ]);
         spec["options"]["t_eval_s"] = json!([0.0, 6.0]);
@@ -272,11 +322,87 @@ mod tests {
 
     #[test]
     fn validate_accepts_unified_example_spec() {
-        validate(example_spec()).expect("unified example spec should validate");
+        validate_spec(example_spec()).expect("unified example spec should validate");
     }
 
     #[test]
-    fn run_emits_per_spacecraft_results_and_rows() {
+    fn matching_adcs_and_rpo_clock_inputs_are_accepted() {
+        validate_spec(mixed_component_spec())
+            .expect("both FSW components match the six-second simulation span");
+    }
+
+    #[test]
+    fn simulation_schema_rejects_noncanonical_output_sampling_field_identically() {
+        let mut spec = mixed_component_spec();
+        spec["options"]["output_sampling"] = json!("runtime_accepted_steps");
+        let validate_error =
+            validate_spec(spec.clone()).expect_err("simulation schema has one sampling contract");
+
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let run_error = run(spec, Context::new(&spice, &bodies), Backend::AnalyticOnly)
+            .expect_err("simulation execution uses the same closed schema");
+
+        assert_eq!(run_error.kind, validate_error.kind);
+        assert_eq!(run_error.kind, crate::error::ErrorKind::Parse);
+        assert_eq!(run_error.path, validate_error.path);
+        assert_eq!(run_error.message, validate_error.message);
+        assert!(
+            run_error.message.contains("output_sampling"),
+            "unexpected canonical rejection: {run_error}"
+        );
+    }
+
+    #[test]
+    fn adcs_and_rpo_clock_conflicts_use_the_same_rule() {
+        let mut adcs_conflict = mixed_component_spec();
+        adcs_conflict["spacecraft"][0]["components"][0]["spec"]["run"]["tick_count"] = json!(4);
+        let adcs_error =
+            validate_spec(adcs_conflict).expect_err("four ADCS ticks must conflict with the span");
+
+        let mut rpo_conflict = mixed_component_spec();
+        rpo_conflict["spacecraft"][1]["components"][0]["spec"]["run"]["tick_count"] = json!(4);
+        let rpo_error =
+            validate_spec(rpo_conflict).expect_err("four RPO ticks must conflict with the span");
+
+        assert_eq!(adcs_error.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(rpo_error.kind, adcs_error.kind);
+        assert_eq!(
+            adcs_error.path.as_deref(),
+            Some("/spec/spacecraft/0/components/0/spec/run/tick_count"),
+        );
+        assert_eq!(
+            rpo_error.path.as_deref(),
+            Some("/spec/spacecraft/1/components/0/spec/run/tick_count"),
+        );
+        assert_eq!(rpo_error.message, adcs_error.message);
+        assert!(adcs_error.message.contains("expected 3"));
+    }
+
+    #[test]
+    fn executable_validate_and_run_reject_missing_rpo_target_identically() {
+        let mut spec = mixed_component_spec();
+        spec["spacecraft"][1]["components"][0]["spec"]["target"]["object_id"] =
+            json!("missing-target");
+
+        let validate_error = validate_spec(spec.clone())
+            .expect_err("kernel preparation must reject the missing target");
+
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let run_error = run(spec, Context::new(&spice, &bodies), Backend::AnalyticOnly)
+            .expect_err("run must reject the same missing target during preparation");
+
+        assert_eq!(validate_error.kind, run_error.kind);
+        assert_eq!(validate_error.path, run_error.path);
+        assert_eq!(validate_error.message, run_error.message);
+        assert_eq!(validate_error.path.as_deref(), Some("/spec"));
+        assert!(validate_error.message.contains("missing-target"));
+        assert!(validate_error.message.contains("was not found"));
+    }
+
+    #[test]
+    fn canonical_projection_emits_per_spacecraft_results_without_rows() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -290,7 +416,30 @@ mod tests {
             output.json["time_grid_s"],
             json!([0.0, 200.0, 400.0, 600.0])
         );
-        let rows = output.rows.expect("simulate emits ndjson rows");
+        for spacecraft in output.json["spacecraft"]
+            .as_array()
+            .expect("simulate spacecraft output should be an array")
+        {
+            assert_eq!(spacecraft["valid_until_s"], json!(600.0));
+        }
+        assert!(output.rows.is_none());
+    }
+
+    #[test]
+    fn ndjson_projection_retains_typed_run_and_iterates_rows_lazily() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let output = run_with_projection(
+            example_spec(),
+            ctx,
+            Backend::AnalyticOnly,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("example row projection should succeed");
+
+        assert_eq!(output.json, json!({ "ok": true }));
+        let rows = simulation_rows(&output);
         assert_eq!(rows.len(), 8);
         assert_eq!(rows[0]["spacecraft_id"], "observer");
         assert_eq!(rows[4]["spacecraft_id"], "target");
@@ -300,7 +449,7 @@ mod tests {
     fn duplicate_spacecraft_ids_are_rejected_loudly() {
         let mut spec = example_spec();
         spec["spacecraft"][1]["id"] = json!("observer");
-        let err = validate(spec).expect_err("duplicate ids must be rejected");
+        let err = validate_spec(spec).expect_err("duplicate ids must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec"));
         assert!(err.message.contains("duplicate 'observer'"));
@@ -309,16 +458,56 @@ mod tests {
     #[test]
     fn validate_accepts_per_spacecraft_maneuver_plan() {
         let mut spec = example_spec();
-        spec["spacecraft"][0]["components"][0] = json!({
-            "type": "trajectory",
-            "maneuvers": {
-                "commands": [
-                    { "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }
-                ]
-            }
+        spec["spacecraft"][0]["dynamics"]["maneuvers"] = json!({
+            "commands": [
+                {
+                    "type": "impulsive",
+                    "trigger": { "type": "epoch", "epoch_s": 100.0 },
+                    "delta_v_kms": [0.0, 0.01, 0.0],
+                    "frame": {
+                        "basis": "inertial",
+                        "origin": { "type": "integration_origin" }
+                    }
+                }
+            ]
         });
 
-        validate(spec).expect("per-spacecraft maneuver plan should validate");
+        validate_spec(spec).expect("per-spacecraft maneuver plan should validate");
+    }
+
+    #[test]
+    fn validate_accepts_finite_maneuver_with_declared_propulsion() {
+        let mut spec = example_spec();
+        spec["spacecraft"][0]["spacecraft"]["propulsion"] = json!({
+            "thrusters": [{
+                "name": "main",
+                "position_b": [0.0, 0.0, 0.0],
+                "direction_b": [1.0, 0.0, 0.0],
+                "max_thrust_n": 5.0,
+                "isp_s": 300.0
+            }],
+            "tanks": [{ "name": "primary", "fuel_mass_kg": 20.0 }],
+            "thruster_tank_map": [0]
+        });
+        spec["spacecraft"][0]["dynamics"]["maneuvers"] = json!({
+            "commands": [{
+                "type": "finite",
+                "thruster_throttles": [{ "name": "main", "throttle": 0.75 }],
+                "trigger": { "type": "epoch", "epoch_s": 100.0 },
+                "duration": { "type": "fixed_seconds", "seconds": 20.0 },
+                "frame": {
+                    "basis": "inertial",
+                    "origin": { "type": "integration_origin" }
+                },
+                "guidance": {
+                    "type": "fixed",
+                    "direction": [1.0, 0.0, 0.0],
+                    "throttle": 0.5
+                }
+            }]
+        });
+
+        validate_spec(spec).expect("finite maneuver should pass executable validation");
     }
 
     #[test]
@@ -329,7 +518,8 @@ mod tests {
         spec["spacecraft"][0]["components"][0]["spec"]["truth"] =
             json!({ "type": "coupled", "mu_km3_s2": 398600.4418 });
 
-        let err = validate(spec).expect_err("a legacy embedded ADCS truth key must be rejected");
+        let err =
+            validate_spec(spec).expect_err("a legacy embedded ADCS truth key must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Parse);
         assert!(
             err.message.contains("truth") || err.message.contains("unknown field"),
@@ -346,7 +536,7 @@ mod tests {
             .expect("spacecraft is object")
             .remove("attitude");
 
-        let err = validate(spec).expect_err("embedded ADCS needs parent attitude hardware");
+        let err = validate_spec(spec).expect_err("embedded ADCS needs parent attitude hardware");
         assert_eq!(
             err.path.as_deref(),
             Some("/spec/spacecraft/0/spacecraft"),
@@ -355,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn run_emits_adcs_and_rpo_component_outputs_on_unified_spacecraft_results() {
+    fn canonical_projection_emits_adcs_and_rpo_component_outputs() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -378,19 +568,40 @@ mod tests {
         assert_eq!(adcs_component["id"], json!("adcs"));
         assert_eq!(adcs_component["kind"], json!("adcs"));
         assert_eq!(adcs_component["channel"], json!("attitude"));
-        assert!(
-            adcs_component["payload_type"]
-                .as_str()
-                .unwrap()
-                .contains("AocsComponentRunResponse")
+        assert_eq!(adcs_component["payload_type"], json!("adcs_component_run"));
+        assert_eq!(
+            adcs_component["payload"]["nav"]["times_s"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
         );
-        assert_eq!(adcs_component["payload"]["tick_count"], json!(3));
+        assert_eq!(
+            adcs_component["payload"]["telemetry"]["wheel_count"],
+            json!(3)
+        );
         assert_eq!(rpo_component["id"], json!("rpo"));
         assert_eq!(rpo_component["kind"], json!("rpo"));
         assert_eq!(rpo_component["channel"], json!("relative_motion"));
         assert_eq!(rpo_component["payload"]["outcome"], json!("span_complete"));
 
-        let rows = output.rows.expect("simulate emits mixed rows");
+        assert!(output.rows.is_none());
+    }
+
+    #[test]
+    fn ndjson_projection_emits_component_rows_without_canonical_components() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let output = run_with_projection(
+            mixed_component_spec(),
+            ctx,
+            Backend::AnalyticOnly,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("mixed component row projection should succeed");
+
+        assert_eq!(output.json, json!({ "ok": true }));
+        let rows = simulation_rows(&output);
         assert!(
             rows.iter()
                 .any(|row| { row["spacecraft_id"] == "adcs-sat" && row["component"] == "adcs" }),
@@ -416,18 +627,21 @@ mod tests {
 
         let sat = &validated.spacecraft()[0];
         assert_eq!(sat.id().as_str(), "adcs-sat");
-        let dynamics = sat.dynamics().expect("lane dynamics should be attached");
+        let dynamics = sat.dynamics();
         assert!(matches!(
             dynamics.model,
             native_core::simulation::LaneDynamicsModel::TwoBody { .. }
         ));
         assert_eq!(dynamics.torques.len(), 1);
-        // Sibling lanes without a dynamics block keep None.
-        assert!(validated.spacecraft()[2].dynamics().is_none());
+        // Sibling lanes also carry an explicit required dynamics spec.
+        assert!(matches!(
+            validated.spacecraft()[2].dynamics().model,
+            native_core::simulation::LaneDynamicsModel::Scenario
+        ));
     }
 
     #[test]
-    fn run_preserves_component_identity_as_generic_output_key() {
+    fn canonical_projection_preserves_component_identity_as_generic_output_key() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -446,10 +660,35 @@ mod tests {
         let component = &output.json["spacecraft"][0]["components"]["body-loop"];
         assert_eq!(component["id"], json!("body-loop"));
         assert_eq!(component["kind"], json!("adcs"));
-        assert_eq!(component["payload"]["tick_count"], json!(3));
+        assert_eq!(component["payload_type"], json!("adcs_component_run"));
+        assert_eq!(
+            component["payload"]["nav"]["times_s"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
         assert!(output.json["spacecraft"][0]["components"]["adcs"].is_null());
 
-        let rows = output.rows.expect("simulate emits mixed rows");
+        assert!(output.rows.is_none());
+    }
+
+    #[test]
+    fn ndjson_projection_preserves_component_identity_in_rows() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let mut spec = mixed_component_spec();
+        spec["spacecraft"][0]["components"][0]["id"] = json!("body-loop");
+        let output = run_with_projection(
+            spec,
+            ctx,
+            Backend::AnalyticOnly,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("custom-id ADCS row projection should succeed");
+
+        assert_eq!(output.json, json!({ "ok": true }));
+        let rows = simulation_rows(&output);
         assert!(
             rows.iter().any(|row| {
                 row["spacecraft_id"] == "adcs-sat" && row["component"] == "body-loop"

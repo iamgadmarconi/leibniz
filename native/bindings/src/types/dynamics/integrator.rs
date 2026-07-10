@@ -1,33 +1,6 @@
 use native_core::dynamics::integrators::{IntegratorConfig, IntegratorMethod};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-#[pyclass(eq, eq_int, from_py_object)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntegrationMethod {
-    Fixed = 0,
-    RK4 = 1,
-    RK45 = 2,
-    RK78 = 3,
-    DOP853 = 4,
-}
-
-#[pymethods]
-impl IntegrationMethod {
-    #[staticmethod]
-    fn from_str(s: &str) -> PyResult<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "fixed" => Ok(Self::Fixed),
-            "rk4" => Ok(Self::RK4),
-            "rk45" => Ok(Self::RK45),
-            "rk78" => Ok(Self::RK78),
-            "dop853" => Ok(Self::DOP853),
-            _ => Err(PyValueError::new_err(format!(
-                "unknown integration method '{s}'"
-            ))),
-        }
-    }
-}
-
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Integrator {
@@ -37,7 +10,7 @@ pub struct Integrator {
 #[pymethods]
 impl Integrator {
     #[new]
-    #[pyo3(signature = (method="dop853", rtol=1e-9, atol=1e-9, max_step=1e300, min_step=1e-12, max_steps=1_000_000, order=4))]
+    #[pyo3(signature = (method="dop853", rtol=1e-9, atol=1e-9, max_step=1e300, min_step=1e-12, max_steps=100_000, order=4))]
     fn new(
         method: &str,
         rtol: f64,

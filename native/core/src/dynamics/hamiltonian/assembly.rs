@@ -4,10 +4,7 @@
 /// terms into the complete CR3BP rotating-frame Hamiltonian for both
 /// collinear (L1-L3) and triangular (L4-L5) libration points.
 use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
-use super::recurrences::{
-    CollinearRecurrences, TriangularRecurrences, build_collinear_recurrences,
-    build_triangular_recurrences,
-};
+use super::recurrences::{TriangularRecurrences, build_t_recurrence, build_triangular_recurrences};
 use crate::math::polynomial::{
     algebra::C64,
     base::IndexTables,
@@ -55,15 +52,15 @@ pub(super) fn build_rotational_terms(max_degree: usize, tables: &IndexTables) ->
 /// U = -sum_{n>=2} c_n T_n
 fn build_collinear_potential_hamiltonian(
     point: &CollinearPointData,
-    recurrences: &CollinearRecurrences,
+    t_recurrence: &[Poly],
     max_degree: usize,
     tables: &IndexTables,
 ) -> Poly {
     let mut poly_u = ops::zero_list(max_degree, tables);
     for n in 2..=max_degree {
-        if n < recurrences.t.len() {
+        if n < t_recurrence.len() {
             let cn = point.cn(n);
-            ops::add_inplace(&mut poly_u, &recurrences.t[n], C64::new(-cn, 0.0), None);
+            ops::add_inplace(&mut poly_u, &t_recurrence[n], C64::new(-cn, 0.0), None);
         }
     }
     poly_u
@@ -109,8 +106,8 @@ pub(super) fn build_potential_hamiltonian(
 ) -> Poly {
     match point {
         LibrationPoint::Collinear(data) => {
-            let recurrences = build_collinear_recurrences(max_degree, tables);
-            build_collinear_potential_hamiltonian(data, &recurrences, max_degree, tables)
+            let t_recurrence = build_t_recurrence(max_degree, tables);
+            build_collinear_potential_hamiltonian(data, &t_recurrence, max_degree, tables)
         }
         LibrationPoint::Triangular(data) => {
             let recurrences = build_triangular_recurrences(data.sign, max_degree, tables);
@@ -142,55 +139,13 @@ fn assemble_components(
     h
 }
 
-/// Unified CR3BP Hamiltonian assembly dispatching on point type.
-///
-/// This is the single public entry point for callers outside the module.
-pub fn assemble_cr3bp_hamiltonian(point: &LibrationPoint, max_degree: usize) -> Poly {
+/// Unified CR3BP Hamiltonian assembly for the validated normal-form pipeline.
+pub(crate) fn assemble_cr3bp_hamiltonian(point: &LibrationPoint, max_degree: usize) -> Poly {
     let tables = IndexTables::new(max_degree);
     let kinetic = build_kinetic_hamiltonian(max_degree, &tables);
     let rotation = build_rotational_terms(max_degree, &tables);
     let potential = build_potential_hamiltonian(point, max_degree, &tables);
     assemble_components(&kinetic, &potential, &rotation, max_degree, &tables)
-}
-
-// ---------------------------------------------------------------------------
-// Lindstedt-Poincare RHS polynomials
-// ---------------------------------------------------------------------------
-
-pub(super) fn build_lindstedt_poincare_rhs_from_recurrences(
-    point: &CollinearPointData,
-    recurrences: &CollinearRecurrences,
-    max_degree: usize,
-    tables: &IndexTables,
-) -> (Poly, Poly, Poly) {
-    let (position, _) = build_canonical_basis(max_degree, tables);
-    let mut rhs_x = ops::zero_list(max_degree, tables);
-    let mut sum_yz = ops::zero_list(max_degree, tables);
-
-    for n in 2..=max_degree {
-        let cn1 = point.cn(n + 1);
-        let coeff = cn1 * (n + 1) as f64;
-        if n < recurrences.t.len() {
-            ops::add_inplace(&mut rhs_x, &recurrences.t[n], C64::new(coeff, 0.0), None);
-        }
-        if (n - 1) < recurrences.r.len() {
-            ops::add_inplace(&mut sum_yz, &recurrences.r[n - 1], C64::new(cn1, 0.0), None);
-        }
-    }
-
-    let rhs_y = ops::multiply(&position[1], &sum_yz, max_degree, tables);
-    let rhs_z = ops::multiply(&position[2], &sum_yz, max_degree, tables);
-    (rhs_x, rhs_y, rhs_z)
-}
-
-/// Compute the LP right-hand side polynomials (rhs_x, rhs_y, rhs_z).
-pub(super) fn build_lindstedt_poincare_rhs(
-    point: &CollinearPointData,
-    max_degree: usize,
-) -> (Poly, Poly, Poly) {
-    let tables = IndexTables::new(max_degree);
-    let recurrences = build_collinear_recurrences(max_degree, &tables);
-    build_lindstedt_poincare_rhs_from_recurrences(point, &recurrences, max_degree, &tables)
 }
 
 #[cfg(test)]
@@ -199,11 +154,14 @@ mod tests {
         super::{
             COEFF_ZERO_TOL,
             point::{CollinearPointData, LibrationPoint},
-            recurrences::build_collinear_recurrences,
         },
         *,
     };
-    use crate::math::polynomial::{algebra::C64, base::IndexTables, ops};
+    use crate::math::polynomial::{
+        algebra::C64,
+        base::{IndexTables, encode_multiindex},
+        ops::{self, Poly},
+    };
 
     fn sample_collinear_data() -> CollinearPointData {
         CollinearPointData {
@@ -261,40 +219,66 @@ mod tests {
         assert!(h[0][0].norm() < COEFF_ZERO_TOL);
     }
 
-    #[test]
-    fn lindstedt_poincare_rhs_matches_recurrence_backed_builder() {
-        let point = sample_collinear_data();
-        let tables = IndexTables::new(4);
-        let recurrences = build_collinear_recurrences(4, &tables);
-        let expected =
-            build_lindstedt_poincare_rhs_from_recurrences(&point, &recurrences, 4, &tables);
-        let actual = build_lindstedt_poincare_rhs(&point, 4);
-        let sample = [
-            C64::new(0.1, 0.0),
-            C64::new(-0.2, 0.0),
-            C64::new(0.3, 0.0),
-            C64::new(0.0, 0.0),
-            C64::new(0.0, 0.0),
-            C64::new(0.0, 0.0),
-        ];
+    fn coefficient_bit_fingerprint(poly: &Poly) -> u64 {
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
+        for coefficient in poly.iter().flatten() {
+            for bits in [coefficient.re.to_bits(), coefficient.im.to_bits()] {
+                for byte in bits.to_le_bytes() {
+                    fingerprint ^= u64::from(byte);
+                    fingerprint = fingerprint.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        fingerprint
+    }
 
-        assert!(
-            (ops::evaluate(&actual.0, &sample, &tables)
-                - ops::evaluate(&expected.0, &sample, &tables))
-            .norm()
-                < COEFF_ZERO_TOL
+    fn coefficient(poly: &Poly, degree: usize, powers: [usize; 6], tables: &IndexTables) -> C64 {
+        let index = encode_multiindex(&powers, degree, tables).expect("coefficient should exist");
+        poly[degree][index]
+    }
+
+    #[test]
+    fn cr3bp_hamiltonian_assembly_builds_only_recurrences_consumed_by_normal_form() {
+        let recurrence_source = include_str!("recurrences.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production recurrence source");
+        let assembly_source = include_str!("assembly.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production assembly source");
+
+        assert!(assembly_source.contains("build_t_recurrence(max_degree, tables)"));
+        assert!(!recurrence_source.contains(&["build_", "r_recurrence"].concat()));
+        assert!(!recurrence_source.contains(&["Collinear", "Recurrences"].concat()));
+        assert!(!assembly_source.contains(&["lindstedt", "_poincare"].concat()));
+    }
+
+    #[test]
+    fn collinear_hamiltonian_coefficients_remain_bit_exact_after_recurrence_pruning() {
+        let h = assemble_cr3bp_hamiltonian(&sample_collinear_point(), 4);
+        let tables = IndexTables::new(4);
+
+        assert_eq!(coefficient_bit_fingerprint(&h), 0x60bf_d839_78d0_27e2);
+        assert_eq!(
+            coefficient(&h, 2, [2, 0, 0, 0, 0, 0], &tables).re.to_bits(),
+            0xbff4_0000_0000_0000
         );
-        assert!(
-            (ops::evaluate(&actual.1, &sample, &tables)
-                - ops::evaluate(&expected.1, &sample, &tables))
-            .norm()
-                < COEFF_ZERO_TOL
+        assert_eq!(
+            coefficient(&h, 2, [0, 2, 0, 0, 0, 0], &tables).re.to_bits(),
+            0x3fe4_0000_0000_0000
         );
-        assert!(
-            (ops::evaluate(&actual.2, &sample, &tables)
-                - ops::evaluate(&expected.2, &sample, &tables))
-            .norm()
-                < COEFF_ZERO_TOL
+        assert_eq!(
+            coefficient(&h, 2, [0, 0, 0, 2, 0, 0], &tables).re.to_bits(),
+            0x3fe0_0000_0000_0000
+        );
+        assert_eq!(
+            coefficient(&h, 2, [0, 1, 0, 1, 0, 0], &tables).re.to_bits(),
+            0x3ff0_0000_0000_0000
+        );
+        assert_eq!(
+            coefficient(&h, 2, [1, 0, 0, 0, 1, 0], &tables).re.to_bits(),
+            0xbff0_0000_0000_0000
         );
     }
 }

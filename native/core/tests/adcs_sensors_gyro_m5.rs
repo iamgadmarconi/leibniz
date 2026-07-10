@@ -73,6 +73,7 @@ fn arw_ensemble_angle_variance_grows_linearly() {
                     &NullAocsEnvironment,
                     &mut rng,
                 )
+                .expect("gyro sampling should succeed")
                 .expect("gyro never drops out on finite truth");
             let omega_meas = gyro_rate(&measurement);
             for axis in 0..3 {
@@ -130,6 +131,7 @@ fn rrw_ensemble_bias_variance_grows_linearly() {
                     &NullAocsEnvironment,
                     &mut rng,
                 )
+                .expect("gyro sampling should succeed")
                 .expect("gyro never drops out on finite truth");
             let omega_meas = gyro_rate(&measurement);
 
@@ -198,6 +200,7 @@ fn initial_bias_ensemble_variance() {
         let mut rng = SeededRng::substream(0xA5C3, &format!("bias.{run}"));
         let measurement = sensor
             .sample(&truth_at(0.0, [0.0; 3]), &NullAocsEnvironment, &mut rng)
+            .expect("gyro sampling should succeed")
             .expect("gyro never drops out on finite truth");
         first_rates[run] = gyro_rate(&measurement);
     }
@@ -233,9 +236,11 @@ fn draw_order_is_bit_frozen() {
     let omega = [0.02, -0.01, 0.005];
     let first = sensor
         .sample(&truth_at(0.0, omega), &NullAocsEnvironment, &mut rng)
+        .unwrap()
         .unwrap();
     let second = sensor
         .sample(&truth_at(DT_S, omega), &NullAocsEnvironment, &mut rng)
+        .unwrap()
         .unwrap();
     let measured_first = gyro_rate(&first);
     let measured_second = gyro_rate(&second);

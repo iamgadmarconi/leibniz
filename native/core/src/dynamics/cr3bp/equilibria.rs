@@ -56,13 +56,44 @@ impl Cr3bpLibrationPointId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cr3bpLinearModes {
+    real: Option<f64>,
+    oscillatory: [f64; 2],
+}
+
+impl Cr3bpLinearModes {
+    fn new(real: Option<f64>, oscillatory: [f64; 2]) -> LeibnizResult<Self> {
+        if real.is_some_and(|value| !value.is_finite())
+            || oscillatory.iter().any(|value| !value.is_finite())
+        {
+            return Err(LeibnizError::Runtime(
+                "CR3BP linear modes must be finite when available".into(),
+            ));
+        }
+        Ok(Self { real, oscillatory })
+    }
+
+    /// Real growth/decay rate for a hyperbolic mode, when one exists.
+    pub fn real(self) -> Option<f64> {
+        self.real
+    }
+
+    /// Two signed oscillatory modal frequencies.
+    pub fn oscillatory(self) -> [f64; 2] {
+        self.oscillatory
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cr3bpEquilibriumPoint {
     pub id: Cr3bpLibrationPointId,
     pub position_rot_nd: [f64; 3],
     pub jacobi: f64,
     pub energy: f64,
     pub gamma: Option<f64>,
-    pub linear_modes: (Option<f64>, f64, f64),
+    /// Locally linearized modes, or `None` when the position remains valid but
+    /// the mode solve is numerically unavailable for the requested mass ratio.
+    pub linear_modes: Option<Cr3bpLinearModes>,
 }
 
 impl Cr3bpEquilibriumPoint {
@@ -83,24 +114,14 @@ pub(crate) fn libration_point(
     validate_mu(mu)?;
     match id {
         Cr3bpLibrationPointId::L1 | Cr3bpLibrationPointId::L2 | Cr3bpLibrationPointId::L3 => {
-            let point = collinear_point_data(mu, id, 6).ok();
-            let (position_x, gamma, linear_modes) = if let Some(point) = point {
-                (
-                    position_from_collinear(&point),
-                    Some(point.gamma),
-                    (
-                        Some(point.linear_modes.0),
-                        point.linear_modes.1,
-                        point.linear_modes.2,
-                    ),
-                )
-            } else {
-                let gamma = solve_gamma(mu, id)?;
-                (
-                    collinear_position_x(mu, id, gamma)?,
-                    Some(gamma),
-                    (None, f64::NAN, f64::NAN),
-                )
+            let gamma = solve_gamma(mu, id)?;
+            let position_x = collinear_position_x(mu, id, gamma)?;
+            // The equilibrium position is independently well-defined at mass
+            // ratios where the eigen solve becomes ill-conditioned. Preserve
+            // that position while representing unavailable modes explicitly.
+            let linear_modes = match collinear_equilibrium_modes(mu, id, gamma) {
+                Ok(modes) => Some(modes),
+                Err(_) => None,
             };
             let state = [position_x, 0.0, 0.0, 0.0, 0.0, 0.0];
             let energy = crtbp_energy(&state, mu);
@@ -109,7 +130,7 @@ pub(crate) fn libration_point(
                 position_rot_nd: [state[0], 0.0, 0.0],
                 jacobi: energy_to_jacobi(energy),
                 energy,
-                gamma,
+                gamma: Some(gamma),
                 linear_modes,
             })
         }
@@ -125,10 +146,25 @@ pub(crate) fn libration_point(
                 jacobi: energy_to_jacobi(energy),
                 energy,
                 gamma: None,
-                linear_modes: (None, point.linear_modes.0, point.linear_modes.1),
+                linear_modes: Some(Cr3bpLinearModes::new(
+                    None,
+                    [point.linear_modes.0, point.linear_modes.1],
+                )?),
             })
         }
     }
+}
+
+fn collinear_equilibrium_modes(
+    mu: f64,
+    id: Cr3bpLibrationPointId,
+    gamma: f64,
+) -> LeibnizResult<Cr3bpLinearModes> {
+    let cn_coeffs = (0..=2)
+        .map(|n| collinear_cn(mu, id, gamma, n))
+        .collect::<LeibnizResult<Vec<_>>>()?;
+    let (real, oscillatory_1, oscillatory_2) = collinear_linear_modes(&cn_coeffs)?;
+    Cr3bpLinearModes::new(Some(real), [oscillatory_1, oscillatory_2])
 }
 
 pub(crate) fn libration_points(mu: f64) -> LeibnizResult<Vec<Cr3bpEquilibriumPoint>> {
@@ -227,12 +263,6 @@ fn validate_mu(mu: f64) -> LeibnizResult<()> {
         )));
     }
     Ok(())
-}
-
-fn position_from_collinear(point: &CollinearPointData) -> f64 {
-    let syn =
-        crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(point, &[0.0; 6]);
-    syn[0]
 }
 
 fn collinear_position_x(mu: f64, id: Cr3bpLibrationPointId, gamma: f64) -> LeibnizResult<f64> {
@@ -363,7 +393,7 @@ fn collinear_linear_modes(cn_coeffs: &[f64]) -> LeibnizResult<(f64, f64, f64)> {
     );
     a[4 * 6 + 5] = omega2_expected;
     a[5 * 6 + 4] = -omega2_expected;
-    let eig = eigenvalue_decomposition(&a, 1.0e-12, false);
+    let eig = eigenvalue_decomposition(&a, 1.0e-12, false)?;
     let mut reals = Vec::new();
     let mut imags = Vec::new();
     for value in eig.eigenvalues {
@@ -601,5 +631,23 @@ mod tests {
         assert!(points.iter().all(|point| {
             point.position_rot_nd.iter().all(|value| value.is_finite()) && point.jacobi.is_finite()
         }));
+    }
+
+    #[test]
+    fn libration_point_mode_failure_is_typed_absence_or_error_never_nan_success() {
+        assert!(
+            Cr3bpLinearModes::new(Some(f64::NAN), [1.0, 2.0]).is_err(),
+            "invalid available modes must be a typed error"
+        );
+
+        let points = libration_points(6.552617160741009e-9)
+            .expect("tiny-mu positions remain valid even when a mode solve is unavailable");
+        for point in points {
+            let Some(modes) = point.linear_modes else {
+                continue;
+            };
+            assert!(modes.real().is_none_or(f64::is_finite));
+            assert!(modes.oscillatory().into_iter().all(f64::is_finite));
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! M10 RCS finite-burn tests (owned by the rpo-rcs-finite-burns package):
 //! pseudoinverse exactness, frozen duration-formula bit-exactness,
 //! whole-tick decomposition, unreachable-direction rejections, the
-//! realized-delta-v truth test through `PropagationService`, THE plan key
+//! realized-delta-v truth test through the internal propagation runtime, THE plan key
 //! test (attitude error corrupts burn accuracy), and the commanded-delta-v
 //! ledger extension.
 //!
@@ -10,7 +10,7 @@
 //! ledger counts COMMANDED delta-v; the planner's only km/s-to-m/s
 //! conversion is the named point in `plan()` step (f).
 
-use native_core::{
+use crate::{
     dynamics::{
         attitude::{ActuatorCommands, ActuatorSuiteSpec, RigidBodySpec, ZohCommandSchedule},
         integrators::{IntegratorConfig, IntegratorMethod},
@@ -34,7 +34,7 @@ use native_core::{
     },
     mission::{
         attitude::MassProperties,
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{
             FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft, SpacecraftState,
             ThrusterSpec, TimeTag,
@@ -335,7 +335,7 @@ fn planar_force_span_rejected_and_one_sided_set_rejects_opposite_direction() {
 }
 
 // ---------------------------------------------------------------------------
-// Truth harness (PropagationService, mock-SPICE pattern from
+// Truth harness (internal propagation runtime, mock-SPICE pattern from
 // tests/attitude_cmg_rcs_m6.rs; a tiny-mu central body isolates the burn
 // delta-v from gravity)
 // ---------------------------------------------------------------------------
@@ -380,15 +380,20 @@ impl SpiceBackend for AuditSpice {
 /// the realized burn delta-v to well below the assertion tolerances.
 fn tiny_mu_registry() -> BodyRegistry {
     let mut registry = BodyRegistry::new();
-    registry.register(CelestialBody {
-        key: "testbody".to_string(),
-        name: "Testbody".to_string(),
-        naif_id: 9_999_999,
-        mu_km3_s2: 1.0e-8,
-        radius_km: 1.0,
-        physical: BodyPhysicalData::default(),
-        ephemeris: EphemerisSource::Spice,
-    });
+    registry
+        .register(
+            CelestialBody {
+                key: BodyRegistryKey::from_static("testbody"),
+                name: "Testbody".to_string(),
+                naif_id: 9_999_999,
+                mu_km3_s2: 1.0e-8,
+                radius_km: 1.0,
+                physical: BodyPhysicalData::default(),
+                ephemeris: EphemerisSource::Spice,
+            },
+            crate::environment::bodies::RegistrationPolicy::RejectExisting,
+        )
+        .expect("tiny-mu test body should register");
     registry
 }
 
@@ -397,8 +402,8 @@ fn scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("testbody").expect("body id builds")),
-        vec![BodyId::new("testbody").expect("body id builds")],
+        Some(BodyRegistryKey::new("testbody").expect("body id builds")),
+        vec![BodyRegistryKey::new("testbody").expect("body id builds")],
         Vec::new(),
     )
     .expect("two-body scenario builds")
@@ -538,7 +543,7 @@ fn angle_between_rad(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: realized-delta-v truth test through PropagationService
+// Test 5: realized-delta-v truth test through the internal runtime
 // ---------------------------------------------------------------------------
 
 #[test]

@@ -13,7 +13,7 @@ use crate::{
         add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
         split_pos_vel, sub3,
     },
-    mission::objectives::types::{PlanningContext, StepResult, TransferMetadata},
+    mission::objectives::types::{PreparedPlanningContext, StepResult, TransferMetadata},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -24,7 +24,7 @@ use crate::{
 /// Single tangential burn to change SMA to a target value.
 /// Uses vis-viva directly — no optimizer, no propagation, no element singularities.
 pub(crate) fn solve_tangential_burn(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     target_sma: f64,
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
@@ -43,7 +43,7 @@ pub(crate) fn solve_tangential_burn(
     }
 
     // vis-viva: v² = μ(2/r - 1/a)
-    let v_needed_sq = ctx.mu * (2.0 / r_mag - 1.0 / target_sma);
+    let v_needed_sq = ctx.mu() * (2.0 / r_mag - 1.0 / target_sma);
     if v_needed_sq < 0.0 {
         return Err(LeibnizError::validation(format!(
             "target SMA {target_sma:.1} km unreachable from r = {r_mag:.1} km (hyperbolic)"
@@ -52,7 +52,7 @@ pub(crate) fn solve_tangential_burn(
     let v_needed = v_needed_sq.sqrt();
     let dv_mag = v_needed - v_mag;
 
-    let dv = tangential_burn(v, dv_mag);
+    let dv = tangential_burn(v, dv_mag)?;
     let burns = vec![ImpulsiveBurnSpec::with_frame(
         ctx.epoch,
         [dv_mag, 0.0, 0.0],
@@ -71,7 +71,7 @@ pub(crate) fn solve_tangential_burn(
 }
 
 /// Single burn to circularize at the current radius.
-pub(crate) fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
+pub(crate) fn solve_circularize(ctx: &PreparedPlanningContext) -> LeibnizResult<StepResult> {
     let r = position(&ctx.state);
     let r_mag = norm3(r);
     // Target SMA = current radius (circular orbit at this altitude)
@@ -84,18 +84,17 @@ pub(crate) fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResu
 
 /// Solve a Hohmann transfer in the actual inertial frame.
 ///
-/// Instead of using the canonical-frame burns from `impulsive::hohmann_transfer`,
-/// we compute the scalar delta-v magnitudes from vis-viva and apply them along
-/// the velocity direction at each burn point.
+/// Computes scalar delta-v magnitudes from vis-viva and applies them along the
+/// actual velocity direction at each burn point.
 pub(crate) fn solve_hohmann(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     target_radius: f64,
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let r1 = norm3(r);
     let v_actual = norm3(v);
     let r2 = target_radius;
-    let mu = ctx.mu;
+    let mu = ctx.mu();
 
     if r1 <= 0.0 || r2 <= 0.0 {
         return Err(LeibnizError::validation("radii must be positive"));
@@ -111,17 +110,17 @@ pub(crate) fn solve_hohmann(
     let tof = PI * (a_t.powi(3) / mu).sqrt();
 
     // Burn 1: tangential at current state
-    let dv1 = tangential_burn(v, dv1_mag);
+    let dv1 = tangential_burn(v, dv1_mag)?;
     let burn1 = ImpulsiveBurnSpec::with_frame(ctx.epoch, [dv1_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     // Propagate to burn 2 epoch (on the transfer orbit, so add dv1 first)
     let v_after_burn1 = add3(v, dv1);
-    let (r2_actual, v2_pre) = propagate_coast(r, v_after_burn1, tof, ctx, ctx.epoch);
+    let (r2_actual, v2_pre) = propagate_coast(r, v_after_burn1, tof, ctx, ctx.epoch)?;
 
     // Burn 2: circularize at actual arrival radius using actual arrival speed
     let v_c2_actual = (mu / norm3(r2_actual)).sqrt();
     let dv2_mag = v_c2_actual - norm3(v2_pre);
-    let dv2 = tangential_burn(v2_pre, dv2_mag);
+    let dv2 = tangential_burn(v2_pre, dv2_mag)?;
     let burn2 = ImpulsiveBurnSpec::with_frame(ctx.epoch + tof, [dv2_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     let burns = vec![burn1, burn2];
@@ -142,7 +141,7 @@ pub(crate) fn solve_hohmann(
 
 /// Solve a bi-elliptic transfer in the actual inertial frame.
 pub fn solve_bielliptic(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     target_radius: f64,
     intermediate_radius: f64,
 ) -> LeibnizResult<StepResult> {
@@ -151,7 +150,7 @@ pub fn solve_bielliptic(
     let v_actual = norm3(v);
     let r2 = target_radius;
     let r_b = intermediate_radius;
-    let mu = ctx.mu;
+    let mu = ctx.mu();
 
     if r_b <= r1 || r_b <= r2 {
         return Err(LeibnizError::validation(
@@ -170,28 +169,28 @@ pub fn solve_bielliptic(
 
     // Burn 1: use actual velocity, not circular assumption
     let dv1_mag = v_t1 - v_actual;
-    let dv1 = tangential_burn(v, dv1_mag);
+    let dv1 = tangential_burn(v, dv1_mag)?;
     let burn1 = ImpulsiveBurnSpec::with_frame(ctx.epoch, [dv1_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     // Propagate to burn 2
     let v_after1 = add3(v, dv1);
-    let (r_at_b, v_at_b) = propagate_coast(r, v_after1, tof1, ctx, ctx.epoch);
+    let (r_at_b, v_at_b) = propagate_coast(r, v_after1, tof1, ctx, ctx.epoch)?;
 
     // Burn 2: transition from first to second transfer ellipse at actual state
     let v_t2_b = (mu * (2.0 / norm3(r_at_b) - 1.0 / a_2)).sqrt();
     let dv2_mag = v_t2_b - norm3(v_at_b);
-    let dv2 = tangential_burn(v_at_b, dv2_mag);
+    let dv2 = tangential_burn(v_at_b, dv2_mag)?;
     let burn2 =
         ImpulsiveBurnSpec::with_frame(ctx.epoch + tof1, [dv2_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     // Propagate to burn 3
     let v_after2 = add3(v_at_b, dv2);
-    let (r_at_r2, v_at_r2) = propagate_coast(r_at_b, v_after2, tof2, ctx, ctx.epoch + tof1);
+    let (r_at_r2, v_at_r2) = propagate_coast(r_at_b, v_after2, tof2, ctx, ctx.epoch + tof1)?;
 
     // Burn 3: circularize at actual arrival radius
     let v_c2_actual = (mu / norm3(r_at_r2)).sqrt();
     let dv3_mag = v_c2_actual - norm3(v_at_r2);
-    let dv3 = tangential_burn(v_at_r2, dv3_mag);
+    let dv3 = tangential_burn(v_at_r2, dv3_mag)?;
     let burn3 =
         ImpulsiveBurnSpec::with_frame(ctx.epoch + tof1 + tof2, [dv3_mag, 0.0, 0.0], BurnFrame::Vnb);
 
@@ -211,59 +210,41 @@ pub fn solve_bielliptic(
 // Plane change
 // ---------------------------------------------------------------------------
 
-/// Solve a plane change in the actual inertial frame.
-///
-/// The delta-v has two components relative to the orbit:
-/// - Along-track (velocity direction): v·(cos(Δi) - 1)
-/// - Cross-track (orbit normal direction): v·sin(Δi)
-pub(crate) fn solve_plane_change(
-    ctx: &PlanningContext,
-    delta_inc_rad: f64,
-) -> LeibnizResult<StepResult> {
-    let (r, v) = split_pos_vel(&ctx.state);
-    let v_mag = norm3(v);
+#[derive(Debug, Clone, Copy)]
+struct OrbitalBasis {
+    velocity_magnitude: f64,
+    velocity_hat: [f64; 3],
+    normal_hat: [f64; 3],
+    binormal_hat: [f64; 3],
+}
 
-    if v_mag < 1.0e-15 {
-        return Err(LeibnizError::validation("velocity magnitude is zero"));
+fn orbital_basis(
+    position: [f64; 3],
+    velocity: [f64; 3],
+    operation: &str,
+) -> LeibnizResult<OrbitalBasis> {
+    let velocity_magnitude = norm3(velocity);
+    if !velocity_magnitude.is_finite() || velocity_magnitude < 1.0e-15 {
+        return Err(LeibnizError::validation(format!(
+            "{operation} requires a finite non-zero velocity"
+        )));
     }
-
-    // Velocity unit vector (along-track)
-    let v_hat = scale3(v, 1.0 / v_mag);
-
-    // Orbit normal: h = r × v, then h_hat
-    let h = cross3(r, v);
-    let h_mag = norm3(h);
-    let h_hat = if h_mag > 1.0e-15 {
-        scale3(h, 1.0 / h_mag)
-    } else {
-        [0.0, 0.0, 1.0] // fallback for degenerate case
-    };
-
-    // Delta-v components in the orbit frame
-    let dv_along = v_mag * (delta_inc_rad.cos() - 1.0);
-    let dv_normal = v_mag * delta_inc_rad.sin();
-
-    // Project into inertial frame: dv = dv_along * v_hat + dv_normal * h_hat
-    let dv = [
-        dv_along * v_hat[0] + dv_normal * h_hat[0],
-        dv_along * v_hat[1] + dv_normal * h_hat[1],
-        dv_along * v_hat[2] + dv_normal * h_hat[2],
-    ];
-
-    let burns = vec![ImpulsiveBurnSpec::with_frame(
-        ctx.epoch,
-        [dv_along, dv_normal, 0.0],
-        BurnFrame::Vnb,
-    )];
-    let v_final = add3(v, dv);
-
-    StepResult::from_impulsive_burns(
-        format!("Plane change Δi = {:.2}°", delta_inc_rad.to_degrees()),
-        burns,
-        join_state(r, v_final),
-        ctx.epoch,
-        None,
-    )
+    let angular_momentum = cross3(position, velocity);
+    let angular_momentum_magnitude = norm3(angular_momentum);
+    if !angular_momentum_magnitude.is_finite() || angular_momentum_magnitude < 1.0e-15 {
+        return Err(LeibnizError::validation(format!(
+            "{operation} requires finite non-zero angular momentum"
+        )));
+    }
+    let velocity_hat = scale3(velocity, 1.0 / velocity_magnitude);
+    let normal_hat = scale3(angular_momentum, 1.0 / angular_momentum_magnitude);
+    let binormal_hat = cross3(velocity_hat, normal_hat);
+    Ok(OrbitalBasis {
+        velocity_magnitude,
+        velocity_hat,
+        normal_hat,
+        binormal_hat,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -280,20 +261,23 @@ pub(crate) fn solve_plane_change(
 ///
 /// `target_h_hat`: unit orbit-normal of the target plane.
 pub fn solve_match_plane(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     target_h_hat: [f64; 3],
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
-    let v_mag = norm3(v);
-
-    if v_mag < 1.0e-15 {
-        return Err(LeibnizError::validation("velocity magnitude is zero"));
+    let basis = orbital_basis(r, v, "plane match")?;
+    let target_h_hat = normalize3(target_h_hat).ok_or_else(|| {
+        LeibnizError::validation("target orbit normal must be finite and non-zero")
+    })?;
+    let radial_hat = normalize3(r)
+        .ok_or_else(|| LeibnizError::validation("plane matching requires non-zero position"))?;
+    if dot3(radial_hat, target_h_hat).abs() > 1.0e-9 {
+        return Err(LeibnizError::validation(
+            "plane-change burn must occur at the intersection of the current and target planes",
+        ));
     }
-
-    // Current orbit normal
-    let h = cross3(r, v);
-    let h1 = normalize3(h)
-        .ok_or_else(|| LeibnizError::validation("degenerate orbit: angular momentum is zero"))?;
+    let v_mag = basis.velocity_magnitude;
+    let h1 = basis.normal_hat;
 
     // Angle between the two planes
     let cos_theta = dot3(h1, target_h_hat).clamp(-1.0, 1.0);
@@ -302,8 +286,8 @@ pub fn solve_match_plane(
     if (1.0 - cos_theta.abs()) < 1.0e-12 {
         // Check if anti-parallel (180° plane change)
         if cos_theta < 0.0 {
-            // Can't do a 180° plane change analytically in a single burn
-            // at an arbitrary position; fall back to the scalar formula.
+            // Reversing velocity exactly reverses the orbit normal at the
+            // current position without choosing an arbitrary rotation axis.
             let dv_mag = 2.0 * v_mag;
             let v_hat = scale3(v, 1.0 / v_mag);
             let dv = scale3(v_hat, -dv_mag);
@@ -339,9 +323,11 @@ pub fn solve_match_plane(
 
     let dv = sub3(v_new, v);
     // Decompose dv into VNB components
-    let v_hat_vnb = scale3(v, 1.0 / v_mag);
-    let b_hat_vnb = cross3(v_hat_vnb, h1);
-    let dv_vnb = [dot3(dv, v_hat_vnb), dot3(dv, h1), dot3(dv, b_hat_vnb)];
+    let dv_vnb = [
+        dot3(dv, basis.velocity_hat),
+        dot3(dv, basis.normal_hat),
+        dot3(dv, basis.binormal_hat),
+    ];
 
     StepResult::from_impulsive_burns(
         format!("Match orbital plane (Δθ = {:.2}°)", theta.to_degrees()),
@@ -360,22 +346,74 @@ pub fn solve_match_plane(
 // Escape
 // ---------------------------------------------------------------------------
 
+const ASYMPTOTE_GEOMETRY_TOLERANCE: f64 = 1.0e-8;
+
+fn validate_asymptote_direction(direction: [f64; 3]) -> LeibnizResult<[f64; 3]> {
+    if direction.iter().any(|component| !component.is_finite()) {
+        return Err(LeibnizError::validation(
+            "escape asymptote direction must be finite and non-zero",
+        ));
+    }
+    normalize3(direction).ok_or_else(|| {
+        LeibnizError::validation("escape asymptote direction must be finite and non-zero")
+    })
+}
+
+fn requested_periapsis_velocity_direction(
+    position_hat: [f64; 3],
+    current_normal_hat: [f64; 3],
+    requested_asymptote_hat: [f64; 3],
+    eccentricity: f64,
+) -> LeibnizResult<[f64; 3]> {
+    let required_radial_projection = -1.0 / eccentricity;
+    let actual_radial_projection = dot3(position_hat, requested_asymptote_hat);
+    if (actual_radial_projection - required_radial_projection).abs() > ASYMPTOTE_GEOMETRY_TOLERANCE
+    {
+        return Err(LeibnizError::validation(format!(
+            "requested escape asymptote is incompatible with the periapsis radius and C3: r_hat dot S_hat is {actual_radial_projection:.12}, expected {required_radial_projection:.12}"
+        )));
+    }
+
+    let transverse_projection =
+        (1.0 - required_radial_projection * required_radial_projection).sqrt();
+    let target_normal_hat = if transverse_projection <= ASYMPTOTE_GEOMETRY_TOLERANCE {
+        current_normal_hat
+    } else {
+        normalize3(cross3(position_hat, requested_asymptote_hat)).ok_or_else(|| {
+            LeibnizError::validation("requested escape asymptote plane is undefined")
+        })?
+    };
+    normalize3(cross3(target_normal_hat, position_hat)).ok_or_else(|| {
+        LeibnizError::validation("requested escape periapsis velocity direction is undefined")
+    })
+}
+
 /// Escape burn to achieve a target C3 (characteristic energy).
 ///
-/// Coasts to periapsis before burning to exploit the Oberth effect. When an
-/// `asymptote_direction` is provided (the **outbound** v-infinity direction,
-/// per Battin §11.2), the burn aligns with the periapsis velocity of the
-/// departure hyperbola via Rodrigues rotation.
+/// Coasts to periapsis before burning to exploit the Oberth effect. A supplied
+/// `asymptote_direction` is the outbound v-infinity direction and must be
+/// compatible with the requested C3 and fixed periapsis position. Without a
+/// supplied direction, the explicit policy is a tangential burn in the
+/// current orbit plane.
 ///
 /// In n-body mode, the coast to periapsis uses event detection under multi-body
 /// dynamics. The burn sizing (vis-viva) is the same in both modes.
 pub fn solve_escape(
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     c3: f64,
     asymptote_direction: Option<[f64; 3]>,
 ) -> LeibnizResult<StepResult> {
+    if !c3.is_finite() || c3 < 0.0 {
+        return Err(LeibnizError::validation(
+            "escape C3 must be finite and nonnegative",
+        ));
+    }
+    let requested_asymptote = asymptote_direction
+        .map(validate_asymptote_direction)
+        .transpose()?;
     let (r, v) = split_pos_vel(&ctx.state);
-    let mu = ctx.mu;
+    let mu = ctx.mu();
+    orbital_basis(r, v, "escape")?;
 
     // Check if already at periapsis (|r·v| < threshold).
     let rdot = dot3(r, v);
@@ -385,76 +423,62 @@ pub fn solve_escape(
     let (r_peri, v_peri, dt_to_peri) = if at_periapsis {
         (r, v, 0.0)
     } else {
-        coast_to_periapsis(r, v, ctx)
+        coast_to_periapsis(r, v, ctx)?
     };
 
     let peri_epoch = ctx.epoch + dt_to_peri;
     let r_peri_mag = norm3(r_peri);
-    let v_peri_mag = norm3(v_peri);
+    if !r_peri_mag.is_finite() || r_peri_mag < 1.0e-10 {
+        return Err(LeibnizError::validation(
+            "escape periapsis radius must be finite and non-zero",
+        ));
+    }
+    let basis = orbital_basis(r_peri, v_peri, "escape periapsis")?;
+    let normalized_radial_velocity = dot3(r_peri, v_peri) / (r_peri_mag * basis.velocity_magnitude);
+    if !normalized_radial_velocity.is_finite()
+        || normalized_radial_velocity.abs() > ASYMPTOTE_GEOMETRY_TOLERANCE
+    {
+        return Err(LeibnizError::validation(
+            "escape burn requires a tangential periapsis velocity",
+        ));
+    }
 
     // Vis-viva: v² = 2μ/r + C3
     let v_needed_sq = 2.0 * mu / r_peri_mag + c3;
-    if v_needed_sq <= 0.0 {
-        return StepResult::from_impulsive_burns(
-            "Escape (already on escape trajectory)".to_string(),
-            vec![],
-            ctx.state,
-            ctx.epoch,
-            None,
-        );
+    if !v_needed_sq.is_finite() || v_needed_sq <= 0.0 {
+        return Err(LeibnizError::validation(
+            "escape periapsis speed is undefined for the requested state and C3",
+        ));
     }
 
     let v_needed = v_needed_sq.sqrt();
-    let dv_mag = v_needed - v_peri_mag;
+    let dv_mag = v_needed - basis.velocity_magnitude;
+    let eccentricity = 1.0 + r_peri_mag * c3 / mu;
+    if !eccentricity.is_finite() || eccentricity < 1.0 {
+        return Err(LeibnizError::validation(
+            "escape hyperbola eccentricity is undefined for the requested state and C3",
+        ));
+    }
 
-    // Compute inertial delta-v at periapsis.
-    //
-    // When an asymptote direction is provided, the burn aligns with the
-    // periapsis velocity of the departure hyperbola whose outbound asymptote
-    // points along `asymptote_direction`. The rotation follows Battin §11.2:
-    //
-    //   S_hat = asymptote_direction / |asymptote_direction|
-    //   e     = 1 + r_p * v_inf^2 / mu
-    //   delta = arcsin(1/e)                     (half turn angle)
-    //   h_hat = normalize(S_hat × v_parking)    (orbit plane normal)
-    //   v_p   = R(h_hat, delta - π/2) · S_hat   (periapsis velocity direction)
-    //   dv    = v_needed * v_p - v_peri          (delta-v vector)
-    let dv_inertial = if let Some(dir) = asymptote_direction {
-        let v_inf_sq = c3.max(0.0);
-        let v_inf_mag = v_inf_sq.sqrt();
-        if v_inf_mag > 1e-12 {
-            if let (Some(s_hat), Some(v_park_hat)) = (normalize3(dir), normalize3(v_peri)) {
-                let h_cross = cross3(s_hat, v_park_hat);
-                if let Some(h_hat) = normalize3(h_cross) {
-                    let e_dep = 1.0 + r_peri_mag * v_inf_sq / mu;
-                    let delta = (1.0 / e_dep).clamp(0.0, 1.0).asin();
-                    let angle = delta - PI / 2.0;
-                    let v_dir = rodrigues_rotation(s_hat, h_hat, angle.cos(), angle.sin());
-                    let v_hyp_peri = scale3(v_dir, v_needed);
-                    sub3(v_hyp_peri, v_peri)
-                } else {
-                    tangential_burn(v_peri, dv_mag) // S ∥ v — degenerate
-                }
-            } else {
-                tangential_burn(v_peri, dv_mag)
-            }
-        } else {
-            tangential_burn(v_peri, dv_mag) // C3 ≈ 0
-        }
+    let dv_inertial = if let Some(asymptote_hat) = requested_asymptote {
+        let position_hat = scale3(r_peri, 1.0 / r_peri_mag);
+        let target_velocity_hat = requested_periapsis_velocity_direction(
+            position_hat,
+            basis.normal_hat,
+            asymptote_hat,
+            eccentricity,
+        )?;
+        sub3(scale3(target_velocity_hat, v_needed), v_peri)
     } else {
-        tangential_burn(v_peri, dv_mag) // no asymptote — tangential
+        tangential_burn(v_peri, dv_mag)?
     };
 
     // Decompose into VNB components so that `burns` and `final_state` derive
     // from the same inertial delta-v vector.
-    let v_hat = normalize3(v_peri).unwrap_or([1.0, 0.0, 0.0]);
-    let h_vec = cross3(r_peri, v_peri);
-    let n_hat = normalize3(h_vec).unwrap_or([0.0, 0.0, 1.0]);
-    let b_hat = cross3(v_hat, n_hat);
     let dv_vnb = [
-        dot3(dv_inertial, v_hat),
-        dot3(dv_inertial, n_hat),
-        dot3(dv_inertial, b_hat),
+        dot3(dv_inertial, basis.velocity_hat),
+        dot3(dv_inertial, basis.normal_hat),
+        dot3(dv_inertial, basis.binormal_hat),
     ];
 
     // frame_origin/frame_body set by planner post-solve (planner.rs:117-121).
@@ -466,16 +490,13 @@ pub fn solve_escape(
     let v_post = add3(v_peri, dv_inertial);
 
     // Build departure metadata.
-    let v_inf_mag = c3.max(0.0).sqrt();
-    let v_inf_dep = asymptote_direction
-        .and_then(normalize3)
-        .map(|d| scale3(d, v_inf_mag));
-    let e_dep = if r_peri_mag > 0.0 && v_inf_mag > 0.0 {
-        Some(1.0 + r_peri_mag * c3.max(0.0) / mu)
+    let v_inf_mag = c3.sqrt();
+    let v_inf_dep = requested_asymptote.map(|direction| scale3(direction, v_inf_mag));
+    let (dla, rla) = if let Some(v_inf) = v_inf_dep {
+        dla_rla(v_inf)
     } else {
-        None
+        (None, None)
     };
-    let (dla, rla) = v_inf_dep.map(dla_rla).unwrap_or((None, None));
 
     StepResult::from_impulsive_burns(
         format!("Escape burn at periapsis (C3 = {c3:.2} km²/s²)"),
@@ -487,8 +508,96 @@ pub fn solve_escape(
             v_inf_departure: v_inf_dep,
             dla,
             rla,
-            e_departure: e_dep,
+            e_departure: Some(eccentricity),
             ..Default::default()
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        dynamics::{
+            dynamics::{
+                ModelSpec,
+                providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
+            },
+            integrators::{IntegratorConfig, IntegratorMethod},
+        },
+        mission::objectives::types::TimeWindow,
+        runtime::units::GravitationalParameterKm3S2,
+    };
+
+    const TEST_MU: f64 = 4.282_837_362_069_91e4;
+
+    fn plane_change_context(state: [f64; 6]) -> PreparedPlanningContext {
+        let mu = GravitationalParameterKm3S2::new(TEST_MU)
+            .expect("test gravitational parameter should be valid");
+        let environment: Arc<dyn EnvironmentQuery> = Arc::new(ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu },
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+        ));
+
+        PreparedPlanningContext::new(
+            state,
+            0.0,
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 0,
+                rtol: 1.0e-12,
+                atol: 1.0e-14,
+                max_step: 86_400.0,
+                min_step: 1.0e-6,
+                max_steps: 100_000,
+            },
+            TimeWindow::new(0.0, 86_400.0).expect("test planning window should be valid"),
+            ModelSpec::TwoBody { mu },
+            0.0,
+            environment,
+        )
+        .expect("two-body plane-change context should be internally consistent")
+    }
+
+    fn assert_validation_without_maneuver(
+        result: LeibnizResult<StepResult>,
+        expected_message: &str,
+    ) {
+        match result {
+            Err(LeibnizError::Validation(message)) => {
+                assert_eq!(message, expected_message);
+            }
+            Err(error) => panic!("expected validation error without a maneuver, got {error}"),
+            Ok(step) => panic!(
+                "invalid plane-change state emitted {} maneuver(s)",
+                step.plan.commands().len()
+            ),
+        }
+    }
+
+    #[test]
+    fn plane_change_rejects_radial_state_instead_of_inventing_normal() {
+        let context = plane_change_context([7_000.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+        assert_validation_without_maneuver(
+            solve_match_plane(&context, [0.0, 0.0, 1.0]),
+            "plane match requires finite non-zero angular momentum",
+        );
+    }
+
+    #[test]
+    fn plane_change_rejects_zero_velocity_instead_of_emitting_maneuver() {
+        let context = plane_change_context([7_000.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        assert_validation_without_maneuver(
+            solve_match_plane(&context, [0.0, 0.0, 1.0]),
+            "plane match requires a finite non-zero velocity",
+        );
+    }
 }

@@ -52,7 +52,10 @@ impl PyManeuverCommand {
         body = None,
         frame_origin = None
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     pub(crate) fn finite(
         thruster_throttles: Vec<(String, f64)>,
         trigger: PyBurnTrigger,
@@ -92,19 +95,25 @@ impl PyManeuverCommand {
         };
 
         let guidance = match guidance.to_ascii_lowercase().as_str() {
-            "fixed" => Arc::new(FixedGuidance {
-                direction: direction.ok_or_else(|| {
-                    PyValueError::new_err("fixed finite guidance requires a direction vector")
-                })?,
-                throttle,
-            }) as _,
+            "fixed" => Arc::new(
+                FixedGuidance::new(
+                    direction.ok_or_else(|| {
+                        PyValueError::new_err("fixed finite guidance requires a direction vector")
+                    })?,
+                    throttle,
+                )
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            ) as _,
             "velocity_aligned" | "velocity-aligned" | "velocityaligned" => {
                 if direction.is_some() {
                     return Err(PyValueError::new_err(
                         "velocity_aligned finite guidance does not accept an explicit direction vector",
                     ));
                 }
-                Arc::new(VelocityAlignedGuidance { throttle }) as _
+                Arc::new(
+                    VelocityAlignedGuidance::new(throttle)
+                        .map_err(|error| PyValueError::new_err(error.to_string()))?,
+                ) as _
             }
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -181,6 +190,7 @@ mod tests {
     use native_core::dynamics::maneuvers::types::{
         BurnFrame, BurnTrigger, FiniteBurnDuration, ManeuverCommand,
     };
+    use pyo3::Python;
 
     use super::PyManeuverCommand;
     use crate::types::dynamics::burn::{PyBurnTrigger, PyEventTrigger, PyImpulsiveBurn};
@@ -225,8 +235,11 @@ mod tests {
                 assert_eq!(burn.trigger, BurnTrigger::Epoch(30.0));
                 assert_eq!(burn.duration, FiniteBurnDuration::FixedSeconds(45.0));
                 assert_eq!(burn.frame, BurnFrame::Vnb);
-                assert_eq!(burn.guidance.throttle(12.0, &[1.0; 6]), 0.5);
-                assert_eq!(burn.guidance.direction(12.0, &[1.0; 6]), [0.0, 1.0, 0.0]);
+                assert_eq!(burn.guidance.throttle(12.0, &[1.0; 6]).unwrap(), 0.5);
+                assert_eq!(
+                    burn.guidance.direction(12.0, &[1.0; 6]).unwrap(),
+                    [0.0, 1.0, 0.0]
+                );
             }
             other => panic!("expected finite command, got {other:?}"),
         }
@@ -234,6 +247,7 @@ mod tests {
 
     #[test]
     fn finite_constructor_rejects_stop_trigger_runtime_metadata() {
+        Python::initialize();
         let err = PyManeuverCommand::finite(
             vec![("main".to_string(), 1.0)],
             PyBurnTrigger::epoch(30.0).expect("epoch trigger should build"),
@@ -253,6 +267,50 @@ mod tests {
             err.to_string().contains("stop_trigger"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn finite_constructor_rejects_zero_fixed_guidance_direction() {
+        Python::initialize();
+        let error = PyManeuverCommand::finite(
+            vec![("main".to_string(), 1.0)],
+            PyBurnTrigger::epoch(30.0).expect("epoch trigger should build"),
+            "vnb",
+            "fixed",
+            Some([0.0; 3]),
+            0.5,
+            Some(45.0),
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect_err("zero fixed direction must fail at the binding boundary");
+
+        assert!(error.to_string().contains("direction"));
+    }
+
+    #[test]
+    fn finite_constructor_rejects_nonfinite_or_out_of_range_guidance_throttle() {
+        Python::initialize();
+        for throttle in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let error = PyManeuverCommand::finite(
+                vec![("main".to_string(), 1.0)],
+                PyBurnTrigger::epoch(30.0).expect("epoch trigger should build"),
+                "vnb",
+                "velocity_aligned",
+                None,
+                throttle,
+                Some(45.0),
+                None,
+                false,
+                None,
+                None,
+            )
+            .expect_err("invalid guidance throttle must fail at the binding boundary");
+
+            assert!(error.to_string().contains("throttle"));
+        }
     }
 
     #[test]

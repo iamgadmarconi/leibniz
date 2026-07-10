@@ -15,9 +15,139 @@
 //! FROZEN deg-in convention: angles are degrees at the DTO boundary and
 //! radians in core (lowering converts).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
-use crate::dto::analysis::{AccessConfigDto, AccessConstraintDto, AnalysisPropagationDto};
+use crate::dto::{
+    analysis::{AccessConfigDto, AccessConstraintDto, AnalysisPropagationDto},
+    deserialize_bounded_vec,
+};
+
+fn deserialize_schedule_spacecraft<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ScheduleSpacecraftDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::comms::MAX_CONTACT_BATCH_SIZE }>(deserializer)
+}
+
+fn deserialize_contact_terminals<'de, D>(
+    deserializer: D,
+) -> Result<Vec<GroundTerminalDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::comms::MAX_CONTACT_BATCH_SIZE }>(deserializer)
+}
+
+#[cfg(feature = "schema")]
+fn schema_schedule_spacecraft(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        ScheduleSpacecraftDto,
+        { native_core::comms::MAX_CONTACT_BATCH_SIZE },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_contact_terminals(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        GroundTerminalDto,
+        { native_core::comms::MAX_CONTACT_BATCH_SIZE },
+    >(generator)
+}
+
+macro_rules! bounded_vec_helpers {
+    ($deserialize:ident, $schema:ident, $item:ty, $maximum:expr) => {
+        fn $deserialize<'de, D>(deserializer: D) -> Result<Vec<$item>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserialize_bounded_vec::<_, _, { $maximum }>(deserializer)
+        }
+
+        #[cfg(feature = "schema")]
+        fn $schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+            crate::dto::bounded_vec_schema::<$item, { $maximum }>(generator)
+        }
+    };
+}
+
+bounded_vec_helpers!(
+    deserialize_modcods,
+    schema_modcods,
+    String,
+    native_core::comms::MAX_MODEM_MODCODS
+);
+bounded_vec_helpers!(
+    deserialize_antennas,
+    schema_antennas,
+    AntennaDto,
+    native_core::comms::MAX_RF_COMPONENTS_PER_KIND
+);
+bounded_vec_helpers!(
+    deserialize_transmitters,
+    schema_transmitters,
+    TransmitterDto,
+    native_core::comms::MAX_RF_COMPONENTS_PER_KIND
+);
+bounded_vec_helpers!(
+    deserialize_receivers,
+    schema_receivers,
+    ReceiverDto,
+    native_core::comms::MAX_RF_COMPONENTS_PER_KIND
+);
+bounded_vec_helpers!(
+    deserialize_transponders,
+    schema_transponders,
+    TransponderDto,
+    native_core::comms::MAX_RF_COMPONENTS_PER_KIND
+);
+bounded_vec_helpers!(
+    deserialize_gain_points,
+    schema_gain_points,
+    (f64, f64),
+    native_core::comms::MAX_GAIN_PATTERN_POINTS
+);
+bounded_vec_helpers!(
+    deserialize_attitude_times,
+    schema_attitude_times,
+    f64,
+    native_core::analysis::adcs::MAX_ATTITUDE_SOURCE_SAMPLES
+);
+bounded_vec_helpers!(
+    deserialize_attitude_quaternions,
+    schema_attitude_quaternions,
+    [f64; 4],
+    native_core::analysis::adcs::MAX_ATTITUDE_SOURCE_SAMPLES
+);
+bounded_vec_helpers!(
+    deserialize_extra_constraints,
+    schema_extra_constraints,
+    AccessConstraintDto,
+    native_core::comms::MAX_CONTACT_EXTRA_CONSTRAINTS
+);
+bounded_vec_helpers!(
+    deserialize_relay_legs,
+    schema_relay_legs,
+    RelayLegDto,
+    native_core::comms::MAX_RELAY_LEGS
+);
+bounded_vec_helpers!(
+    deserialize_relay_transponders,
+    schema_relay_transponders,
+    String,
+    native_core::comms::MAX_RELAY_TRANSPONDERS
+);
+bounded_vec_helpers!(
+    deserialize_relay_occluders,
+    schema_relay_occluders,
+    String,
+    native_core::analysis::budget::MAX_OCCLUSION_BODIES
+);
 
 /// Top-level mirror DTO for the `comms-link-budget` operation.
 #[derive(Debug, Clone, Deserialize)]
@@ -72,6 +202,8 @@ pub struct ModemDto {
     pub symbol_rate_hz: f64,
     /// MODCOD ladder ids from the embedded `ModCodRegistry` table,
     /// ordered most-robust first.
+    #[serde(deserialize_with = "deserialize_modcods")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_modcods"))]
     pub modcods: Vec<String>,
     /// ACM switching policy over the ladder.
     pub acm: AcmDto,
@@ -129,13 +261,16 @@ pub struct GroundTerminalDto {
     /// Station geometry (id, lat/lon/alt, elevation mask, body).
     pub station: GroundStationDto,
     /// Ground antennas (empty allowed by core).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_antennas")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_antennas"))]
     pub antennas: Vec<AntennaDto>,
     /// Ground transmitters.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_transmitters")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_transmitters"))]
     pub transmitters: Vec<TransmitterDto>,
     /// Ground receivers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_receivers")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_receivers"))]
     pub receivers: Vec<ReceiverDto>,
     /// C8 scheduling capacity: number of independently steerable antennas
     /// (simultaneous-contact capacity); defaults to 1; core validation
@@ -201,17 +336,21 @@ fn default_earth_radius_km() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct CommsSubsystemDto {
     /// Spacecraft antennas.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_antennas")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_antennas"))]
     pub antennas: Vec<AntennaDto>,
     /// Spacecraft transmitters.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_transmitters")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_transmitters"))]
     pub transmitters: Vec<TransmitterDto>,
     /// Spacecraft receivers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_receivers")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_receivers"))]
     pub receivers: Vec<ReceiverDto>,
     /// Transparent bent-pipe transponders (C5); the relay junction
     /// transponder names of `RelayDto` resolve against this list.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_transponders")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_transponders"))]
     pub transponders: Vec<TransponderDto>,
 }
 
@@ -278,7 +417,11 @@ pub enum GainPatternDto {
         aperture_efficiency: f64,
     },
     /// Tabulated `(off_boresight_deg, gain_dbi)` sample points.
-    Tabulated { points: Vec<(f64, f64)> },
+    Tabulated {
+        #[serde(deserialize_with = "deserialize_gain_points")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_gain_points"))]
+        points: Vec<(f64, f64)>,
+    },
 }
 
 /// Mirror of [`native_core::mission::comms::Polarization`].
@@ -441,9 +584,16 @@ fn default_rain_height_km() -> f64 {
 pub struct AttitudeTelemetryDto {
     /// Sample times, seconds, strictly increasing; relative to
     /// `epoch_et_s`.
+    #[serde(deserialize_with = "deserialize_attitude_times")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_attitude_times"))]
     pub times_s: Vec<f64>,
     /// Body-to-inertial quaternion per sample, scalar-first Hamilton
     /// `[qw, qx, qy, qz]`, unit within 1e-9, parallel to `times_s`.
+    #[serde(deserialize_with = "deserialize_attitude_quaternions")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_attitude_quaternions")
+    )]
     pub q_true_bi: Vec<[f64; 4]>,
     /// Absolute TDB `et` offset (seconds past J2000) added to every
     /// `times_s` entry; defaults to 0.0, meaning `times_s` are already
@@ -481,6 +631,8 @@ pub struct CommsContactsDto {
     /// Ground terminals (station geometry plus RF chain); one contact
     /// search per terminal (station mode), or the resolution set for the
     /// `Ground` relay leg ends (relay mode).
+    #[serde(deserialize_with = "deserialize_contact_terminals")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_contact_terminals"))]
     pub ground_terminals: Vec<GroundTerminalDto>,
     /// Spacecraft RF chain (the relay spacecraft's chain in relay mode).
     pub spacecraft_comms: CommsSubsystemDto,
@@ -521,7 +673,8 @@ pub struct CommsContactsDto {
     #[serde(default)]
     pub closure_threshold_db: f64,
     /// Extra access constraints ANDed with elevation and link closure.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_extra_constraints")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_extra_constraints"))]
     pub extra_constraints: Vec<AccessConstraintDto>,
     /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
     /// the propagated trajectory span).
@@ -558,10 +711,17 @@ pub struct CommsContactsDto {
 #[serde(deny_unknown_fields)]
 pub struct RelayDto {
     /// Legs in signal order (transmit origin first); at least 2.
+    #[serde(deserialize_with = "deserialize_relay_legs")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_relay_legs"))]
     pub legs: Vec<RelayLegDto>,
     /// Junction transponder names, one per junction
     /// (`legs.len() - 1` of them), resolved in the relay spacecraft's
     /// comms subsystem (`spacecraft_comms.transponders`).
+    #[serde(deserialize_with = "deserialize_relay_transponders")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_relay_transponders")
+    )]
     pub transponders: Vec<String>,
     /// End-to-end information bit rate, bit/s (FROZEN v1: the single
     /// end-to-end rate — copied into every leg).
@@ -572,7 +732,8 @@ pub struct RelayDto {
     /// Occluder body keys for the crosslink legs (e.g. `["earth"]` or
     /// `["earth", "moon"]`); empty (the default) means the crosslink
     /// geometry is never blocked.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_relay_occluders")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_relay_occluders"))]
     pub occluders: Vec<String>,
     /// Grazing altitude added to each occluder radius, km (line-of-sight
     /// skimming margin; defaults to 0.0).
@@ -647,9 +808,16 @@ pub enum RelayEndDto {
 #[serde(deny_unknown_fields)]
 pub struct CommsScheduleDto {
     /// Constellation spacecraft (id, priority, propagation, RF chain).
+    #[serde(deserialize_with = "deserialize_schedule_spacecraft")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_schedule_spacecraft")
+    )]
     pub spacecraft: Vec<ScheduleSpacecraftDto>,
     /// Ground terminals (station geometry, RF chain, and C8 scheduling
     /// capacity); one contact search per spacecraft-terminal pair.
+    #[serde(deserialize_with = "deserialize_contact_terminals")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_contact_terminals"))]
     pub ground_terminals: Vec<GroundTerminalDto>,
     /// Link selection (direction, ends, rate, requirement), shared by
     /// every spacecraft-terminal pair.
@@ -708,4 +876,97 @@ pub struct ScheduleSpacecraftDto {
     pub propagation: AnalysisPropagationDto,
     /// Spacecraft RF chain.
     pub comms: CommsSubsystemDto,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, de::DeserializeOwned};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    macro_rules! bounded_wrapper {
+        ($name:ident, $deserialize:literal, $item:ty) => {
+            #[derive(Debug, Deserialize)]
+            struct $name {
+                #[serde(rename = "values")]
+                #[serde(deserialize_with = $deserialize)]
+                _values: Vec<$item>,
+            }
+        };
+    }
+
+    bounded_wrapper!(ModcodValues, "deserialize_modcods", String);
+    bounded_wrapper!(AntennaValues, "deserialize_antennas", AntennaDto);
+    bounded_wrapper!(GainPointValues, "deserialize_gain_points", (f64, f64));
+    bounded_wrapper!(AttitudeTimeValues, "deserialize_attitude_times", f64);
+    bounded_wrapper!(
+        ExtraConstraintValues,
+        "deserialize_extra_constraints",
+        AccessConstraintDto
+    );
+    bounded_wrapper!(RelayLegValues, "deserialize_relay_legs", RelayLegDto);
+    bounded_wrapper!(
+        RelayTransponderValues,
+        "deserialize_relay_transponders",
+        String
+    );
+    bounded_wrapper!(RelayOccluderValues, "deserialize_relay_occluders", String);
+
+    fn assert_rejects_limit_plus_one<T: DeserializeOwned + core::fmt::Debug>(maximum: usize) {
+        let error = serde_json::from_value::<T>(json!({
+            "values": vec![Value::Null; maximum + 1]
+        }))
+        .expect_err("bounded comms vector must reject limit + 1 at deserialization");
+        assert!(
+            error
+                .to_string()
+                .contains(crate::dto::RETAINED_DATA_LIMIT_ERROR),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn nested_comms_vectors_reject_limit_plus_one_during_deserialization() {
+        assert_rejects_limit_plus_one::<ModcodValues>(native_core::comms::MAX_MODEM_MODCODS);
+        assert_rejects_limit_plus_one::<AntennaValues>(
+            native_core::comms::MAX_RF_COMPONENTS_PER_KIND,
+        );
+        assert_rejects_limit_plus_one::<GainPointValues>(
+            native_core::comms::MAX_GAIN_PATTERN_POINTS,
+        );
+        assert_rejects_limit_plus_one::<AttitudeTimeValues>(
+            native_core::analysis::adcs::MAX_ATTITUDE_SOURCE_SAMPLES,
+        );
+        assert_rejects_limit_plus_one::<ExtraConstraintValues>(
+            native_core::comms::MAX_CONTACT_EXTRA_CONSTRAINTS,
+        );
+        assert_rejects_limit_plus_one::<RelayLegValues>(native_core::comms::MAX_RELAY_LEGS);
+        assert_rejects_limit_plus_one::<RelayTransponderValues>(
+            native_core::comms::MAX_RELAY_TRANSPONDERS,
+        );
+        assert_rejects_limit_plus_one::<RelayOccluderValues>(
+            native_core::analysis::budget::MAX_OCCLUSION_BODIES,
+        );
+    }
+
+    #[test]
+    fn nested_extra_constraint_occluders_are_bounded_during_deserialization() {
+        let error = serde_json::from_value::<ExtraConstraintValues>(json!({
+            "values": [{
+                "type": "occlusion",
+                "bodies": vec![
+                    "earth";
+                    native_core::analysis::budget::MAX_OCCLUSION_BODIES + 1
+                ]
+            }]
+        }))
+        .expect_err("nested occluder limit + 1 must fail at deserialization");
+        assert!(
+            error
+                .to_string()
+                .contains(crate::dto::RETAINED_DATA_LIMIT_ERROR),
+            "{error}"
+        );
+    }
 }

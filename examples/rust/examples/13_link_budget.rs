@@ -136,8 +136,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let breakdowns: Vec<_> = RANGES_KM
         .iter()
-        .map(|&range_km| budget.evaluate(&LinkSample::ideal_free_space(range_km)))
-        .collect();
+        .map(|&range_km| {
+            LinkSample::ideal_free_space(range_km).and_then(|sample| budget.evaluate(&sample))
+        })
+        .collect::<Result<_, _>>()?;
 
     // One row per chain term, one column per slant range.
     print!("{:<22}", "term");
@@ -193,7 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  gain at {:<10} ({:>5.2} deg off): {:>7.3} dBi",
             label,
             theta_rad.to_degrees(),
-            gaussian.gain_dbi(theta_rad, FREQUENCY_HZ)
+            gaussian.gain_dbi(theta_rad, FREQUENCY_HZ)?
         );
     }
     println!("  (exactly -3 dB at HPBW/2 and -12 dB at HPBW — the frozen Gaussian oracle)\n");
@@ -209,7 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  d = {:>6.0} km, f = 8.425 GHz: fspl_db = {:>9.4} dB (identity form {:>9.4} dB)",
             range_km,
-            fspl_db(range_km, FREQUENCY_HZ),
+            fspl_db(range_km, FREQUENCY_HZ)?,
             identity_form
         );
     }

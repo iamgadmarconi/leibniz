@@ -1,14 +1,14 @@
 pub mod api;
-pub mod calc;
-pub mod constants;
-pub mod dfn;
+mod calc;
+mod constants;
+mod dfn;
 pub mod error;
-pub mod gfn;
-pub(crate) mod parameter_adapter;
-pub mod params;
-pub mod state;
-pub mod tfn;
-pub mod utils;
+mod gfn;
+mod parameter_adapter;
+mod params;
+mod state;
+mod tfn;
+mod utils;
 
 pub use api::{MsisInput, MsisModel, MsisOutput, SpaceWeather};
 pub use error::Nrlmsis21Error;

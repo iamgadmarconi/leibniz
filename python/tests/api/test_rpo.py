@@ -20,6 +20,7 @@ from leibniz.api.adcs import (
 )
 from leibniz.api.mission.rpo import (
     ElapsedInPhase,
+    GlideslopeImpulsive,
     HoldPoint,
     Phase,
     TargetLvlhHold,
@@ -91,6 +92,31 @@ def test_time_span_materializes_run_block_for_unified_simulation() -> None:
     assert spec["run"]["seed"] == 12
 
 
+def test_time_span_and_tick_count_must_describe_the_same_rpo_clock() -> None:
+    with pytest.raises(
+        ValueError,
+        match="RPO tick_count does not match time_span and control_dt_s",
+    ):
+        build_sim().to_component_spec_dict(
+            time_span=(10.0, 70.0),
+            tick_count=29,
+        )
+
+
+@pytest.mark.parametrize("value", [True, 3.9])
+def test_rpo_integer_fields_reject_bool_and_lossy_coercion(value: object) -> None:
+    with pytest.raises(ValueError, match="integer"):
+        build_sim().to_component_spec_dict(tick_count=TICK_COUNT, seed=value)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="integer"):
+        GlideslopeImpulsive(
+            target_lvlh_km=[0.0, 0.0, 0.0],
+            rho_dot_0_km_s=-0.002,
+            rho_dot_t_km_s=-0.0001,
+            impulse_count=value,  # type: ignore[arg-type]
+        ).to_dict()
+
+
 def test_component_spec_uses_object_target() -> None:
     spec = build_sim().to_component_spec_dict(
         time_span=(10.0, 70.0),
@@ -102,6 +128,34 @@ def test_component_spec_uses_object_target() -> None:
     assert "r0_km" not in spec["target"]
     assert "v0_km_s" not in spec["target"]
     assert "port" not in spec["target"]
+
+
+def test_omitted_target_attitude_emits_no_implicit_hold_override() -> None:
+    spec = (
+        RpoComponentSpec()
+        .target(mu_km3_s2=MU_KM3_S2)
+        .fsw(
+            control_dt_s=CONTROL_DT_S,
+            estimator=PerfectNav(),
+            controller=Pd(KP, KD),
+        )
+        .phases(
+            [
+                Phase(
+                    name="live-target",
+                    translational=HoldPoint(HOLD_LVLH_KM, correction_period_s=400.0),
+                    attitude=LvlhHold(),
+                    exit=[ElapsedInPhase(60.0)],
+                )
+            ]
+        )
+        .to_component_spec_dict(tick_count=TICK_COUNT)
+    )
+
+    assert spec["target"] == {
+        "object_id": "target",
+        "mu_km3_s2": MU_KM3_S2,
+    }
 
 
 def test_target_docking_port_is_a_name_resolved_on_the_target_object() -> None:

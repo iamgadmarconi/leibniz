@@ -71,28 +71,30 @@ impl AttitudeSensor for SunSensor {
         truth: &AttitudeTruth,
         env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement> {
+    ) -> LeibnizResult<Option<Measurement>> {
         // Dropout checks, FROZEN order, zero draws each.
         //
         // (a) No sun model configured.
-        let s_i = env.sun_direction_i(truth.t_s)?;
+        let Some(s_i) = env.sun_direction_i(truth.t_s) else {
+            return Ok(None);
+        };
 
         // (b) Eclipse-aware via the shared shadow function: penumbra beyond
         // half occultation blinds the coarse sensor (FROZEN threshold 0.5).
-        if env.shadow_factor(truth.t_s, truth.position_i_km) < SHADOW_BLIND_THRESHOLD {
-            return None;
+        if env.shadow_factor(truth.t_s, truth.position_i_km)? < SHADOW_BLIND_THRESHOLD {
+            return Ok(None);
         }
 
         // (c) Field of view: true body sun direction versus the boresight.
         let s_true_b = quat_rotate_inv(truth.q_bi, s_i);
         let angle = dot3(s_true_b, self.boresight_b).clamp(-1.0, 1.0).acos();
         if angle > self.fov_half_angle_rad {
-            return None;
+            return Ok(None);
         }
 
         // (d) Non-finite truth quaternion or position.
         if truth.q_bi.iter().any(|c| !c.is_finite()) || !is_finite_vec3(truth.position_i_km) {
-            return None;
+            return Ok(None);
         }
 
         // EXACTLY 3 Gaussian draws, one per body axis; renormalize
@@ -103,9 +105,11 @@ impl AttitudeSensor for SunSensor {
             rng.gaussian_scaled(self.sigma_rad),
             rng.gaussian_scaled(self.sigma_rad),
         ];
-        let s_meas_b = normalize3(add3(s_true_b, noise))?;
+        let Some(s_meas_b) = normalize3(add3(s_true_b, noise)) else {
+            return Ok(None);
+        };
 
-        Some(Measurement {
+        Ok(Some(Measurement {
             t_s: truth.t_s,
             sensor: self.name.clone(),
             kind: MeasurementKind::SunVector {
@@ -113,7 +117,7 @@ impl AttitudeSensor for SunSensor {
                 s_ref_i: s_i,
                 sigma_rad: self.sigma_rad,
             },
-        })
+        }))
     }
 }
 
@@ -132,12 +136,12 @@ mod tests {
             self.sun_direction_i
         }
 
-        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
-            self.shadow
+        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<f64> {
+            Ok(self.shadow)
         }
 
-        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-            None
+        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+            Ok(None)
         }
     }
 
@@ -167,7 +171,10 @@ mod tests {
         let truth = truth();
         let mut rng = SeededRng::substream(17, "adcs.sensors.css");
         let mut replay = rng.clone();
-        let measurement = sensor.sample(&truth, &env, &mut rng).expect("sample");
+        let measurement = sensor
+            .sample(&truth, &env, &mut rng)
+            .expect("sampling should succeed")
+            .expect("sample");
 
         let s_i: [f64; 3] = [1.0, 0.0, 0.0];
         let s_true_b = quat_rotate_inv(truth.q_bi, s_i);
@@ -205,7 +212,12 @@ mod tests {
             shadow: 1.0,
         };
         let mut rng = SeededRng::substream(23, "adcs.sensors.css");
-        assert!(sensor.sample(&truth(), &env, &mut rng).is_none());
+        assert!(
+            sensor
+                .sample(&truth(), &env, &mut rng)
+                .expect("sampling should succeed")
+                .is_none()
+        );
 
         let mut fresh = SeededRng::substream(23, "adcs.sensors.css");
         assert_eq!(rng.uniform().to_bits(), fresh.uniform().to_bits());
@@ -221,7 +233,12 @@ mod tests {
         let mut truth = truth();
         truth.q_bi = [f64::NAN, 0.0, 0.0, 0.0];
         let mut rng = SeededRng::substream(29, "adcs.sensors.css");
-        assert!(sensor.sample(&truth, &env, &mut rng).is_none());
+        assert!(
+            sensor
+                .sample(&truth, &env, &mut rng)
+                .expect("sampling should succeed")
+                .is_none()
+        );
 
         let mut fresh = SeededRng::substream(29, "adcs.sensors.css");
         assert_eq!(rng.uniform().to_bits(), fresh.uniform().to_bits());

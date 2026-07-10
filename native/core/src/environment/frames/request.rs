@@ -23,51 +23,33 @@ impl FrameRequest {
         sample_times: Option<Vec<f64>>,
         trajectory_times: Option<Vec<f64>>,
     ) -> LeibnizResult<Self> {
-        let body_names = body_ephemeris.body_names();
-        let n_times = body_names
-            .first()
-            .and_then(|name| body_ephemeris.body_positions(name))
-            .map_or(0, |positions| positions.len());
-
+        let sample_times = sample_times.ok_or_else(|| {
+            LeibnizError::ValueError(
+                "sample_times must be supplied explicitly with frame ephemeris".into(),
+            )
+        })?;
+        let n_times = sample_times.len();
         validate_len_limit("sample_times", n_times, MAX_FRAME_TIME_SAMPLES)?;
-        if let Some(sample_times) = sample_times.as_ref() {
-            validate_len_limit("sample_times", sample_times.len(), MAX_FRAME_TIME_SAMPLES)?;
-            if sample_times.len() != n_times {
+        super::validate_frame_epochs("sample_times", &sample_times, n_times)?;
+        for body in body_ephemeris.bodies() {
+            if body.positions.len() != n_times {
                 return Err(LeibnizError::ValueError(format!(
-                    "sample_times length {} does not match ephemeris length {}",
-                    sample_times.len(),
-                    n_times
+                    "frame body '{}' position count {} does not match sample_times count {n_times}",
+                    body.name,
+                    body.positions.len()
                 )));
             }
         }
-        if let Some(states) = trajectory_states.as_ref() {
-            validate_len_limit(
-                "trajectory_states rows",
-                states.len(),
-                MAX_FRAME_TRAJECTORY_STATES,
-            )?;
-        }
-        if let (Some(states), Some(traj_times)) =
-            (trajectory_states.as_ref(), trajectory_times.as_ref())
-        {
-            validate_len_limit(
-                "trajectory_times",
-                traj_times.len(),
-                MAX_FRAME_TRAJECTORY_STATES,
-            )?;
-            if traj_times.len() != states.len() {
-                return Err(LeibnizError::ValueError(format!(
-                    "trajectory_times length {} does not match trajectory_states length {}",
-                    traj_times.len(),
-                    states.len()
-                )));
-            }
-        }
+        validate_optional_state_series(
+            "trajectory",
+            trajectory_states.as_deref(),
+            trajectory_times.as_deref(),
+        )?;
 
         Ok(Self {
             body_ephemeris,
             trajectory_states,
-            sample_times,
+            sample_times: Some(sample_times),
             trajectory_times,
             reference_states: None,
             reference_times: None,
@@ -79,15 +61,16 @@ impl FrameRequest {
         mut self,
         states: Option<Vec<Vec<f64>>>,
         times: Option<Vec<f64>>,
-    ) -> Self {
+    ) -> LeibnizResult<Self> {
+        validate_optional_state_series("reference", states.as_deref(), times.as_deref())?;
         self.reference_states = states;
         self.reference_times = times;
-        self
+        Ok(self)
     }
 
     /// Build a request by resolving body ephemeris from the injected context.
     /// The required bodies are derived from `frame` via
-    /// [`Frame::required_body_names`].
+    /// [`Frame::required_body_keys`].
     pub(crate) fn from_frame(
         frame: &Frame,
         sample_times: &[f64],
@@ -97,18 +80,17 @@ impl FrameRequest {
         reference_times: Option<Vec<f64>>,
         ctx: &Context<'_>,
     ) -> LeibnizResult<Self> {
-        let body_names = frame.required_body_names();
-        let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+        let body_keys = frame.required_body_keys();
         let bundle = ctx
             .bodies()
-            .build_frame_bundle(&name_refs, sample_times, ctx)?;
+            .build_frame_bundle(&body_keys, sample_times, ctx)?;
         let req = Self::new(
             bundle,
             trajectory_states,
             Some(sample_times.to_vec()),
             trajectory_times,
         )?;
-        Ok(req.with_reference(reference_states, reference_times))
+        req.with_reference(reference_states, reference_times)
     }
 
     pub(crate) fn context(&self) -> FrameContext<'_> {
@@ -124,6 +106,53 @@ impl FrameRequest {
                 reference_times: self.reference_times.as_deref(),
             },
         }
+    }
+}
+
+pub(super) fn validate_optional_state_series(
+    label: &str,
+    states: Option<&[Vec<f64>]>,
+    times: Option<&[f64]>,
+) -> LeibnizResult<()> {
+    match (states, times) {
+        (None, None) => Ok(()),
+        (Some(states), Some(times)) => {
+            if states.is_empty() {
+                return Err(LeibnizError::ValueError(format!(
+                    "{label}_states must contain at least one sample"
+                )));
+            }
+            validate_len_limit(
+                &format!("{label}_states rows"),
+                states.len(),
+                MAX_FRAME_TRAJECTORY_STATES,
+            )?;
+            validate_len_limit(
+                &format!("{label}_times"),
+                times.len(),
+                MAX_FRAME_TRAJECTORY_STATES,
+            )?;
+            super::validate_frame_epochs(&format!("{label}_times"), times, states.len())?;
+            for (index, state) in states.iter().enumerate() {
+                if state.len() < 3 {
+                    return Err(LeibnizError::ValueError(format!(
+                        "{label}_states[{index}] requires at least three position components"
+                    )));
+                }
+                if state.iter().any(|component| !component.is_finite()) {
+                    return Err(LeibnizError::ValueError(format!(
+                        "{label}_states[{index}] must contain only finite values"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        (Some(_), None) => Err(LeibnizError::ValueError(format!(
+            "{label}_times must be supplied explicitly with {label}_states"
+        ))),
+        (None, Some(_)) => Err(LeibnizError::ValueError(format!(
+            "{label}_states must be supplied with {label}_times"
+        ))),
     }
 }
 

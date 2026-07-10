@@ -15,18 +15,162 @@ use rayon::prelude::*;
 
 use super::opportunity::ContactOpportunity;
 use crate::{
-    analysis::access::AccessWindow,
-    comms::contacts::{ContactRequest, ContactSamplePoint, ContactService},
+    analysis::access::AccessPass,
+    comms::{
+        contacts::{ContactRequest, ContactSamplePoint, ContactService},
+        link::service::{MAX_LINK_BUDGET_SAMPLES, sample_count},
+    },
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
         observability::run_observed,
+        parallelism::ParallelismLimit,
     },
 };
 
 /// Maximum number of items in a single contact batch (per-item cost is
 /// one full contact search, matching the coverage-batch calibration).
 pub const MAX_CONTACT_BATCH_SIZE: usize = 1_000;
+
+/// Maximum aggregate sample evaluations across a contact-operation batch.
+///
+/// This matches the single-request row budget: batching partitions that
+/// budget; it does not multiply it once per terminal. An attitude-aware
+/// station analysis performs both geometric and achieved-contact passes and
+/// therefore declares two service runs per item.
+pub const MAX_CONTACT_BATCH_SAMPLE_WORK: usize = MAX_LINK_BUDGET_SAMPLES;
+
+/// Checked Cartesian shape of a spacecraft-by-terminal contact batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContactBatchShape {
+    item_count: usize,
+    sample_work: Option<usize>,
+}
+
+impl ContactBatchShape {
+    /// Validate the Cartesian product without materializing any batch items.
+    pub fn new(spacecraft_count: usize, terminal_count: usize) -> LeibnizResult<Self> {
+        if spacecraft_count == 0 {
+            return Err(LeibnizError::validation(
+                "contact batch requires at least one spacecraft",
+            ));
+        }
+        if terminal_count == 0 {
+            return Err(LeibnizError::validation(
+                "contact batch requires at least one ground terminal",
+            ));
+        }
+        let item_count = spacecraft_count.checked_mul(terminal_count).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "contact batch size arithmetic overflow for {spacecraft_count} spacecraft and {terminal_count} ground terminals"
+            ))
+        })?;
+        if item_count > MAX_CONTACT_BATCH_SIZE {
+            return Err(LeibnizError::validation(format!(
+                "contact batch size ({spacecraft_count} spacecraft x {terminal_count} ground terminals = {item_count} contact searches) exceeds the supported limit of {MAX_CONTACT_BATCH_SIZE}"
+            )));
+        }
+        Ok(Self {
+            item_count,
+            sample_work: None,
+        })
+    }
+
+    /// Number of flattened batch items implied by the validated shape.
+    pub const fn item_count(self) -> usize {
+        self.item_count
+    }
+
+    fn samples_per_run(time_span: (f64, f64), sample_step_s: f64) -> LeibnizResult<usize> {
+        let (start, end) = time_span;
+        if !start.is_finite() || !end.is_finite() || start >= end {
+            return Err(LeibnizError::validation(format!(
+                "contact batch time span must be finite with start < end, got [{start}, {end}]"
+            )));
+        }
+        if !sample_step_s.is_finite() || sample_step_s <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "contact batch sample_step_s must be finite and positive, got {sample_step_s}"
+            )));
+        }
+        let samples_per_run = sample_count(start, end, sample_step_s);
+        if !samples_per_run.is_finite()
+            || samples_per_run < 1.0
+            || samples_per_run > MAX_LINK_BUDGET_SAMPLES as f64
+        {
+            return Err(LeibnizError::validation(format!(
+                "contact batch samples per service run ({samples_per_run}) must be in 1..={MAX_LINK_BUDGET_SAMPLES}"
+            )));
+        }
+        Ok(samples_per_run as usize)
+    }
+
+    /// Bind possibly heterogeneous item grids to this shape. The iterator
+    /// must describe exactly one grid per flattened item.
+    pub fn with_item_sample_work<I>(mut self, grids: I) -> LeibnizResult<Self>
+    where
+        I: IntoIterator<Item = ((f64, f64), f64, usize)>,
+    {
+        let mut grid_count = 0usize;
+        let mut sample_work = 0usize;
+        for (time_span, sample_step_s, service_runs) in grids {
+            if service_runs == 0 {
+                return Err(LeibnizError::validation(
+                    "contact batch service runs per item must be at least one",
+                ));
+            }
+            grid_count = grid_count.checked_add(1).ok_or_else(|| {
+                LeibnizError::validation("contact batch grid count overflowed usize")
+            })?;
+            if grid_count > self.item_count {
+                return Err(LeibnizError::validation(format!(
+                    "contact batch grid count exceeds item count {}",
+                    self.item_count
+                )));
+            }
+            let item_work = Self::samples_per_run(time_span, sample_step_s)?
+                .checked_mul(service_runs)
+                .ok_or_else(|| {
+                    LeibnizError::validation("contact batch per-item sample work overflowed usize")
+                })?;
+            sample_work = sample_work.checked_add(item_work).ok_or_else(|| {
+                LeibnizError::validation("contact batch aggregate sample work overflowed usize")
+            })?;
+            if sample_work > MAX_CONTACT_BATCH_SAMPLE_WORK {
+                return Err(LeibnizError::validation(format!(
+                    "contact batch aggregate sample work {sample_work} exceeds the supported limit of {MAX_CONTACT_BATCH_SAMPLE_WORK}"
+                )));
+            }
+        }
+        if grid_count != self.item_count {
+            return Err(LeibnizError::validation(format!(
+                "contact batch grid count {grid_count} does not match item count {}",
+                self.item_count
+            )));
+        }
+        self.sample_work = Some(sample_work);
+        Ok(self)
+    }
+
+    /// Bind a uniform sample grid and per-item service-run multiplier to the
+    /// already validated Cartesian shape, before any batch allocation or
+    /// service loop begins.
+    pub fn with_sample_work(
+        self,
+        time_span: (f64, f64),
+        sample_step_s: f64,
+        service_runs_per_item: usize,
+    ) -> LeibnizResult<Self> {
+        let item_count = self.item_count;
+        self.with_item_sample_work(
+            (0..item_count).map(|_| (time_span, sample_step_s, service_runs_per_item)),
+        )
+    }
+
+    pub const fn sample_work(self) -> Option<usize> {
+        self.sample_work
+    }
+}
 
 /// One spacecraft-station contact search within a batch.
 #[derive(Debug, Clone)]
@@ -133,6 +277,7 @@ impl ContactBatchService {
         ctx: Context<'_>,
         max_threads: Option<usize>,
     ) -> LeibnizResult<ContactBatchResponse> {
+        let parallelism = ParallelismLimit::new(max_threads)?;
         if items.is_empty() {
             return Ok(ContactBatchResponse {
                 results: Vec::new(),
@@ -145,7 +290,17 @@ impl ContactBatchService {
                 items.len()
             )));
         }
+        ContactBatchShape::new(1, items.len())?.with_item_sample_work(items.iter().map(
+            |item| {
+                (
+                    item.request.link.time_span,
+                    item.request.link.sample_step_s,
+                    1,
+                )
+            },
+        ))?;
 
+        let max_threads = parallelism.effective_for_work_items(items.len());
         run_observed("comms.contacts.batch", || {
             Self::run_inner(items, ctx, max_threads)
         })
@@ -158,9 +313,9 @@ impl ContactBatchService {
     ) -> LeibnizResult<ContactBatchResponse> {
         let started = Instant::now();
 
-        // `Context` is `Copy`, so it moves into the rayon closures.
+        // Each item gets a cheap clone of the immutable context handles.
         let run_one = move |item: ContactBatchItem| -> ContactBatchItemResult {
-            match Self::process_item(item, ctx) {
+            match Self::process_item(item, ctx.clone()) {
                 Ok(resp) => ContactBatchItemResult::Ok(resp),
                 Err(e) => ContactBatchItemResult::Err(e),
             }
@@ -199,7 +354,7 @@ impl ContactBatchService {
         } = item;
         // Read the station id and the modem-absent fallback rate BEFORE
         // the request moves into the contact service.
-        let station_id = request.link.terminal.station().id.clone();
+        let station_id = request.link.terminal.station().id().to_owned();
         let fallback_rate_bps = request.link.bit_rate_bps;
 
         // The contact service validates the request internally (loud).
@@ -219,6 +374,42 @@ impl ContactBatchService {
             station_id,
             opportunities,
         })
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn contact_batch_shape_accepts_exact_limit_and_rejects_plus_one_and_overflow() {
+        assert_eq!(ContactBatchShape::new(10, 100).unwrap().item_count(), 1_000);
+        assert!(ContactBatchShape::new(1, 1_001).is_err());
+        assert!(ContactBatchShape::new(usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn contact_batch_shape_bounds_aggregate_sample_work_before_batch_allocation() {
+        let exact = ContactBatchShape::new(1, 10)
+            .unwrap()
+            .with_sample_work((0.0, 99_999.0), 1.0, 1)
+            .expect("ten terminals and one hundred thousand samples each reach the limit");
+        assert_eq!(exact.sample_work(), Some(MAX_CONTACT_BATCH_SAMPLE_WORK));
+
+        assert!(
+            ContactBatchShape::new(1, 10)
+                .unwrap()
+                .with_sample_work((0.0, 99_999.0), 1.0, 2)
+                .is_err(),
+            "the attitude two-pass multiplier must count toward aggregate work"
+        );
+        assert!(
+            ContactBatchShape::new(1, 1)
+                .unwrap()
+                .with_sample_work((0.0, f64::MAX), f64::MIN_POSITIVE, 1)
+                .is_err(),
+            "non-representable sample grids must fail before integer conversion"
+        );
     }
 }
 
@@ -254,7 +445,7 @@ pub fn opportunities_from_windows(
     spacecraft_id: &str,
     station_id: &str,
     priority: f64,
-    windows: &[AccessWindow],
+    windows: &[AccessPass],
     series: &[ContactSamplePoint],
     fallback_rate_bps: f64,
 ) -> Vec<ContactOpportunity> {
@@ -277,8 +468,8 @@ pub fn opportunities_from_windows(
             |(window, (mean_rate_bps, peak_rate_bps))| ContactOpportunity {
                 spacecraft_id: spacecraft_id.to_string(),
                 station_id: station_id.to_string(),
-                start_et_s: window.start_epoch_et,
-                end_et_s: window.end_epoch_et,
+                start_et_s: window.start_epoch_et(),
+                end_et_s: window.end_epoch_et(),
                 mean_rate_bps,
                 peak_rate_bps,
                 priority,
@@ -306,7 +497,7 @@ pub fn opportunities_from_windows(
 /// - an empty sample view falls back to `fallback_rate_bps` for both —
 ///   documented defensive, never a panic.
 pub fn window_mean_peak_rates(
-    windows: &[AccessWindow],
+    windows: &[AccessPass],
     samples: &[(f64, f64)],
     fallback_rate_bps: f64,
 ) -> Vec<(f64, f64)> {
@@ -318,7 +509,7 @@ pub fn window_mean_peak_rates(
             let mut peak_bps = f64::NEG_INFINITY;
             for &(t_et_s, rate_bps) in samples {
                 // FROZEN membership: both endpoints inclusive.
-                if t_et_s >= window.start_epoch_et && t_et_s <= window.end_epoch_et {
+                if t_et_s >= window.start_epoch_et() && t_et_s <= window.end_epoch_et() {
                     count += 1;
                     sum_bps += rate_bps;
                     peak_bps = peak_bps.max(rate_bps);
@@ -333,7 +524,7 @@ pub fn window_mean_peak_rates(
             } else {
                 // Nearest-to-midpoint fallback, exact-distance ties to
                 // the EARLIER sample (strict `<` in series order).
-                let midpoint_et_s = 0.5 * (window.start_epoch_et + window.end_epoch_et);
+                let midpoint_et_s = 0.5 * (window.start_epoch_et() + window.end_epoch_et());
                 let mut best: Option<(f64, f64)> = None;
                 for &(t_et_s, rate_bps) in samples {
                     let distance_s = (t_et_s - midpoint_et_s).abs();
@@ -401,17 +592,19 @@ mod tests {
         }
     }
 
-    fn window(start_et_s: f64, end_et_s: f64) -> AccessWindow {
-        AccessWindow {
-            start_epoch_et: start_et_s,
-            end_epoch_et: end_et_s,
-            duration_s: end_et_s - start_et_s,
-            tca_epoch_et: 0.5 * (start_et_s + end_et_s),
-            tca_range_km: 1000.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        }
+    fn window(start_et_s: f64, end_et_s: f64) -> AccessPass {
+        AccessPass::new(
+            crate::analysis::interval::EphemerisInterval::new(start_et_s, end_et_s).unwrap(),
+            Some(
+                crate::analysis::access::AccessCharacterization::new(
+                    0.5 * (start_et_s + end_et_s),
+                    1000.0,
+                    None,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
     }
 
     /// Hand-built oracle for the FROZEN mean/peak derivation: inclusive
@@ -569,6 +762,12 @@ mod tests {
     /// oracle.
     struct IdentitySpice;
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -612,7 +811,8 @@ mod tests {
 
     fn ground_terminal_with_mask(min_elevation_deg: f64) -> GroundTerminalSpec {
         let station =
-            GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(min_elevation_deg);
+            GroundStationSpec::new("gs", 0.0, 0.0, 0.0, min_elevation_deg, "earth", 6378.137)
+                .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -797,6 +997,16 @@ mod tests {
         assert!(err.to_string().contains("exceeds the supported limit"));
     }
 
+    #[test]
+    fn batch_rejects_zero_parallelism_even_when_empty() {
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let error = ContactBatchService::run_with_parallelism(vec![], ctx, Some(0))
+            .expect_err("zero parallelism must be rejected before the empty fast path");
+        assert!(error.to_string().contains("max_threads"));
+    }
+
     // -----------------------------------------------------------------
     // Engine-backed batch behavior
     // -----------------------------------------------------------------
@@ -847,7 +1057,7 @@ mod tests {
             ]
         };
 
-        let seq = ContactBatchService::run_with_parallelism(make_items(), ctx, Some(1))
+        let seq = ContactBatchService::run_with_parallelism(make_items(), ctx.clone(), Some(1))
             .expect("sequential batch should succeed");
         let par = ContactBatchService::run_with_parallelism(make_items(), ctx, None)
             .expect("parallel batch should succeed");
@@ -912,7 +1122,7 @@ mod tests {
 
         let resp = ContactBatchService::run(
             vec![item("sc", 4.0, flyby_contact_request(30.0, true))],
-            ctx,
+            ctx.clone(),
         )
         .expect("batch should succeed");
         let response = match &resp.results[0] {
@@ -938,12 +1148,12 @@ mod tests {
         {
             assert_eq!(
                 opportunity.start_et_s.to_bits(),
-                window.start_epoch_et.to_bits(),
+                window.start_epoch_et().to_bits(),
                 "opportunity {i} start"
             );
             assert_eq!(
                 opportunity.end_et_s.to_bits(),
-                window.end_epoch_et.to_bits(),
+                window.end_epoch_et().to_bits(),
                 "opportunity {i} end"
             );
             assert_eq!(opportunity.priority.to_bits(), 4.0_f64.to_bits());
@@ -951,7 +1161,9 @@ mod tests {
             let rates: Vec<f64> = direct
                 .series
                 .iter()
-                .filter(|s| s.t_et_s >= window.start_epoch_et && s.t_et_s <= window.end_epoch_et)
+                .filter(|s| {
+                    s.t_et_s >= window.start_epoch_et() && s.t_et_s <= window.end_epoch_et()
+                })
                 .map(|s| s.achieved_info_rate_bps.unwrap_or(BIT_RATE_BPS))
                 .collect();
             assert!(

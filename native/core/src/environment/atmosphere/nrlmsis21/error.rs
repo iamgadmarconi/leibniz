@@ -11,6 +11,18 @@ use crate::runtime::errors::LeibnizError;
 /// Errors produced while initializing or evaluating the NRLMSIS2.1 model.
 #[derive(Debug, thiserror::Error)]
 pub enum Nrlmsis21Error {
+    /// Model construction violated an invariant required by evaluation.
+    #[error("invalid NRLMSIS2.1 configuration: {0}")]
+    InvalidConfiguration(String),
+
+    /// Space-weather construction or sampling violated its declared contract.
+    #[error("invalid space weather: {0}")]
+    InvalidSpaceWeather(String),
+
+    /// A model evaluation input was not finite.
+    #[error("invalid NRLMSIS2.1 input '{field}': {value}")]
+    InvalidInput { field: &'static str, value: f64 },
+
     /// The MSIS parameter file could not be located.
     #[error("{0}")]
     ParameterFileNotFound(String),

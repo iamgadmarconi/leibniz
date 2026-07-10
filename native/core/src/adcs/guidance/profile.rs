@@ -22,6 +22,8 @@ use crate::{
 
 /// Maximum allowed deviation of a configured knot quaternion norm from unity.
 const UNIT_QUAT_TOL: f64 = 1e-9;
+/// Maximum knots compiled into one ADCS quaternion guidance profile.
+pub const MAX_ADCS_GUIDANCE_PROFILE_POINTS: usize = 10_000;
 
 /// Segment rotation angles at or below this threshold are treated as holds.
 const HOLD_ANGLE_RAD: f64 = 1e-12;
@@ -67,6 +69,12 @@ impl QuaternionProfile {
             return Err(LeibnizError::validation(
                 "quaternion profile requires at least 2 knots",
             ));
+        }
+        if times_s.len() > MAX_ADCS_GUIDANCE_PROFILE_POINTS {
+            return Err(LeibnizError::validation(format!(
+                "quaternion profile declares {} knots, exceeding the supported limit of {MAX_ADCS_GUIDANCE_PROFILE_POINTS}",
+                times_s.len()
+            )));
         }
         require_strictly_increasing(&times_s, "quaternion profile knot times")?;
 
@@ -186,7 +194,10 @@ pub struct Detumble;
 
 impl Detumble {
     /// New detumble mode (no configuration).
-    #[allow(clippy::new_without_default)] // Package-owned internals; construction stays explicit.
+    #[allow(
+        clippy::new_without_default,
+        reason = "This package-owned profile keeps construction explicit instead of implying a public default policy."
+    )]
     pub fn new() -> Self {
         Self
     }

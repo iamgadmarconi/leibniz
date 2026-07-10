@@ -8,6 +8,7 @@ from typing import Optional
 import numpy as np
 
 import leibniz._native as _native
+from leibniz.core.errors import NativeError
 
 
 def _epoch_dict(et: float | None) -> dict | None:
@@ -20,10 +21,20 @@ def _epoch_dict(et: float | None) -> dict | None:
 def _nullable_grid(grid) -> list[list[float | None]]:
     """Convert a numpy grid to a JSON-compatible list, replacing non-finite values with None."""
     arr = np.asarray(grid, dtype=np.float64)
-    return [
-        [None if not np.isfinite(v) else float(v) for v in row]
-        for row in arr
-    ]
+    return [[None if not np.isfinite(v) else float(v) for v in row] for row in arr]
+
+
+def _optional_finite_native_metric(name: str, value: object) -> float | None:
+    """Preserve legitimate absence while enforcing the native best-cell invariant."""
+    if value is None:
+        return None
+    metric = float(value)
+    if not np.isfinite(metric):
+        raise NativeError(
+            f"native porkchop result invariant violated: {name} must be finite "
+            f"when present, got {metric}"
+        )
+    return metric
 
 
 # ---------------------------------------------------------------------------
@@ -105,27 +116,21 @@ class LambertPorkchopResult:
 
     @property
     def best_c3_departure(self) -> Optional[float]:
-        v = self._native.best_c3_departure
-        if v is None:
-            return None
-        f = float(v)
-        return None if not np.isfinite(f) else f
+        return _optional_finite_native_metric(
+            "best_c3_departure", self._native.best_c3_departure
+        )
 
     @property
     def best_v_inf_arrival(self) -> Optional[float]:
-        v = self._native.best_v_inf_arrival
-        if v is None:
-            return None
-        f = float(v)
-        return None if not np.isfinite(f) else f
+        return _optional_finite_native_metric(
+            "best_v_inf_arrival", self._native.best_v_inf_arrival
+        )
 
     @property
     def best_tof_days(self) -> Optional[float]:
-        v = self._native.best_tof_days
-        if v is None:
-            return None
-        f = float(v)
-        return None if not np.isfinite(f) else f
+        return _optional_finite_native_metric(
+            "best_tof_days", self._native.best_tof_days
+        )
 
     # -- Context properties ---------------------------------------------------
 
@@ -660,6 +665,5 @@ class MGAPropagation:
 
     def __repr__(self) -> str:
         return (
-            f"MGAPropagation(sequence={self.sequence}, "
-            f"tof={self.total_tof_days:.1f}d)"
+            f"MGAPropagation(sequence={self.sequence}, tof={self.total_tof_days:.1f}d)"
         )

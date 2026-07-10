@@ -10,6 +10,7 @@ pub use request::{ContinuationRequest, Cr3bpPeriodicOrbitContinuationRequest};
 pub use service::ContinuationService;
 pub use types::{
     ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPoint,
-    ContinuationPointDiagnostics, ContinuationPredictor, ContinuationResult, ContinuationSpec,
+    ContinuationPointConvergence, ContinuationPointDiagnostics, ContinuationPredictor,
+    ContinuationResult, ContinuationSpec, ContinuationTermination,
     Cr3bpPeriodicOrbitContinuationSpec, PseudoArclengthOptions,
 };

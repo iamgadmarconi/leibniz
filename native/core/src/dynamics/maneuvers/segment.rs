@@ -5,11 +5,10 @@ use super::{
 use crate::{
     dynamics::{
         dynamics::DynamicsModel,
-        integrators::{self, EventFn, IntegratorConfig},
+        integrators::{self, EventFn, IntegratorConfig, RefinedEventHit},
         propagation::EventOptions,
     },
-    environment::frames::{rsw_basis_from_rv, vnb_basis_from_rv},
-    math::numerics::math::{mul_mat3_vec3, transpose3},
+    environment::frames::LocalOrbitalBasis,
     runtime::errors::LeibnizResult,
 };
 
@@ -20,11 +19,7 @@ pub(crate) struct SegmentResult {
     pub(crate) final_state: Vec<f64>,
     pub(crate) accepted_steps: usize,
     pub(crate) rejected_steps: usize,
-    pub(crate) event_hit: bool,
-    pub(crate) event_time: Option<f64>,
-    pub(crate) event_state: Option<Vec<f64>>,
-    pub(crate) event_edge: Option<crate::dynamics::events::EventEdge>,
-    pub(crate) event_value: Option<f64>,
+    pub(crate) event: Option<RefinedEventHit>,
 }
 
 pub(crate) fn propagate_segment(
@@ -49,10 +44,10 @@ pub(crate) fn propagate_segment(
     )?;
 
     let n_states = result.times.len();
-    let final_state = if result.event_hit {
+    let final_state = if event_options.terminal {
         result
-            .event_state
-            .clone()
+            .event()
+            .map(|event| event.state().to_vec())
             .unwrap_or_else(|| result.states_flat[(n_states - 1) * dim..n_states * dim].to_vec())
     } else {
         result.states_flat[(n_states - 1) * dim..n_states * dim].to_vec()
@@ -65,11 +60,7 @@ pub(crate) fn propagate_segment(
         final_state,
         accepted_steps: result.accepted_steps,
         rejected_steps: result.rejected_steps,
-        event_hit: result.event_hit,
-        event_time: result.event_time,
-        event_state: result.event_state,
-        event_edge: result.event_edge,
-        event_value: result.event_value,
+        event: result.event,
     })
 }
 
@@ -77,14 +68,14 @@ pub(crate) fn propagate_segment(
 ///
 /// Priority:
 /// 1. If the burn's event condition references a specific body, use that body.
-/// 2. Otherwise, use `resolve_frame_origin` (dominant SOI → central body → static).
+/// 2. Otherwise, use the frame resolver frozen when the command was prepared.
 pub(crate) fn resolve_burn_origin(
     resolver: &PreparedFrameResolver,
     state: &[f64],
     t: f64,
     _frame: &FrameReference,
 ) -> LeibnizResult<[f64; 6]> {
-    Ok(resolve_frame_origin(resolver, state, t))
+    resolve_frame_origin(resolver, state, t)
 }
 
 /// Rotate delta-V from the specified burn frame into the inertial frame.
@@ -93,9 +84,9 @@ pub(crate) fn resolve_dv(
     dv: &[f64; 3],
     frame: &FrameReference,
     frame_origin: &[f64; 6],
-) -> [f64; 3] {
+) -> LeibnizResult<[f64; 3]> {
     match frame.basis {
-        BurnFrame::Inertial => *dv,
+        BurnFrame::Inertial => Ok(*dv),
         BurnFrame::Lvlh => {
             let r = [
                 state[0] - frame_origin[0],
@@ -107,10 +98,7 @@ pub(crate) fn resolve_dv(
                 state[4] - frame_origin[4],
                 state[5] - frame_origin[5],
             ];
-            // basis rows are [R, S, W] in inertial coords (inertial→LOF).
-            // Transpose to get LOF→inertial for rotating dv into inertial.
-            let dcm = transpose3(rsw_basis_from_rv(r, v));
-            mul_mat3_vec3(dcm, *dv)
+            Ok(LocalOrbitalBasis::rsw(r, v)?.local_to_source(*dv))
         }
         BurnFrame::Vnb => {
             let r = [
@@ -123,10 +111,7 @@ pub(crate) fn resolve_dv(
                 state[4] - frame_origin[4],
                 state[5] - frame_origin[5],
             ];
-            // basis rows are [V, N, B] in inertial coords (inertial→LOF).
-            // Transpose to get LOF→inertial for rotating dv into inertial.
-            let dcm = transpose3(vnb_basis_from_rv(r, v));
-            mul_mat3_vec3(dcm, *dv)
+            Ok(LocalOrbitalBasis::vnb(r, v)?.local_to_source(*dv))
         }
     }
 }
@@ -140,5 +125,15 @@ pub(crate) fn apply_dv(state: &mut [f64], dv: &[f64; 3]) {
 pub(crate) fn linspace(start: f64, end: f64, n: usize) -> Vec<f64> {
     let n = n.max(2);
     let step = (end - start) / (n - 1) as f64;
-    (0..n).map(|i| start + i as f64 * step).collect()
+    (0..n)
+        .map(|i| {
+            if i == 0 {
+                start
+            } else if i + 1 == n {
+                end
+            } else {
+                start + i as f64 * step
+            }
+        })
+        .collect()
 }

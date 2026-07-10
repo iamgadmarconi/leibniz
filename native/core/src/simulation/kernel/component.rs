@@ -1,14 +1,22 @@
 //! Component contracts for the spacecraft-centered simulation kernel.
 //!
 //! Components are the only executable domain units inside the kernel. They
-//! declare the state channels they read and write so scheduling stays explicit
-//! and cross-domain coupling does not become hidden service-to-service calls.
+//! declare exact producer, quantity, payload, and timing ports for every read
+//! and write so scheduling stays explicit and cross-domain coupling does not
+//! become hidden service-to-service calls.
+
+use std::sync::Arc;
 
 use super::{
-    state::{ObjectStateSnapshot, ObjectStateStore, SimulationStateSnapshot},
+    environment::ResolvedSimulationEnvironment,
+    state::{
+        ActuatorCommandSample, EventArmingSample, LocatedEventSample, ObjectStateSample,
+        ObjectStateSnapshot, ObjectStateStore, SimulationStateSnapshot, StatePort, StateRecord,
+        TrajectoryInterval, TranslationalCommandSample,
+    },
     unit_of_work::StateUnitOfWork,
 };
-use crate::runtime::errors::LeibnizResult;
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Stable component family understood by the kernel scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,10 +29,6 @@ pub enum ComponentKind {
     Rpo,
     /// Stateful communication terminal behavior.
     CommsTerminal,
-    /// Post-run or sampled visualization trace producer.
-    Trace,
-    /// Domain extension not modeled by a built-in kind.
-    Extension,
 }
 
 impl ComponentKind {
@@ -35,8 +39,6 @@ impl ComponentKind {
             Self::Adcs => "adcs",
             Self::Rpo => "rpo",
             Self::CommsTerminal => "comms_terminal",
-            Self::Trace => "trace",
-            Self::Extension => "extension",
         }
     }
 }
@@ -62,10 +64,8 @@ pub enum SimulationPhase {
     Payload,
     /// Communication terminal state updates.
     CommsTerminal,
-    /// Authoritative truth integration; ALWAYS the last executable phase before Trace.
+    /// Authoritative truth integration; always the last executable phase.
     Integrate,
-    /// Trace capture.
-    Trace,
 }
 
 impl SimulationPhase {
@@ -82,7 +82,6 @@ impl SimulationPhase {
             Self::Payload => "payload",
             Self::CommsTerminal => "comms_terminal",
             Self::Integrate => "integrate",
-            Self::Trace => "trace",
         }
     }
 }
@@ -112,8 +111,6 @@ pub enum StateChannel {
     Events,
     /// Diagnostics and execution metadata.
     Diagnostics,
-    /// Visualization trace records.
-    Trace,
 }
 
 impl StateChannel {
@@ -131,14 +128,13 @@ impl StateChannel {
             Self::Payload => "payload",
             Self::Events => "events",
             Self::Diagnostics => "diagnostics",
-            Self::Trace => "trace",
         }
     }
 }
 
 /// Time boundary a component requires when reading a state channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum StateReadTiming {
+pub(crate) enum StateReadTiming {
     /// Read the newest state committed before the component phase begins.
     LatestAvailable,
     /// Read a state value produced earlier in the current scheduler tick.
@@ -146,63 +142,69 @@ pub enum StateReadTiming {
 }
 
 /// Kernel-visible local state read dependency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StateReadDependency {
-    channel: StateChannel,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct StateReadDependency {
+    port: StatePort,
     timing: StateReadTiming,
 }
 
 impl StateReadDependency {
     /// Build a latest-available read dependency.
-    pub fn new(channel: StateChannel) -> Self {
+    pub fn new(port: StatePort) -> Self {
         Self {
-            channel,
+            port,
             timing: StateReadTiming::LatestAvailable,
         }
     }
 
     /// Build a same-tick read dependency.
-    pub fn same_tick(channel: StateChannel) -> Self {
+    pub fn same_tick(port: StatePort) -> Self {
         Self {
-            channel,
+            port,
             timing: StateReadTiming::SameTick,
         }
     }
 
+    /// Exact state port read by the component.
+    pub fn port(&self) -> &StatePort {
+        &self.port
+    }
+
     /// State channel read by the component.
-    pub fn channel(self) -> StateChannel {
-        self.channel
+    pub fn channel(&self) -> StateChannel {
+        self.port.channel()
     }
 
     /// Required read timing boundary.
-    pub fn timing(self) -> StateReadTiming {
+    pub fn timing(&self) -> StateReadTiming {
         self.timing
     }
 }
 
 /// Kernel-visible read dependency on another simulation object's state.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CrossObjectStateRead {
+pub(crate) struct CrossObjectStateRead {
     object_id: String,
-    channel: StateChannel,
+    port: StatePort,
     timing: StateReadTiming,
 }
 
 impl CrossObjectStateRead {
     /// Build a cross-object state read dependency.
-    pub fn new(object_id: impl Into<String>, channel: StateChannel) -> Self {
+    pub fn new(object_id: impl Into<String>, port: StatePort) -> Self {
         Self {
             object_id: object_id.into(),
-            channel,
+            port,
             timing: StateReadTiming::LatestAvailable,
         }
     }
 
     /// Build a cross-object dependency that requires a same-tick producer.
-    pub fn new_same_tick(object_id: impl Into<String>, channel: StateChannel) -> Self {
+    #[cfg(test)]
+    pub fn new_same_tick(object_id: impl Into<String>, port: StatePort) -> Self {
         Self {
             object_id: object_id.into(),
-            channel,
+            port,
             timing: StateReadTiming::SameTick,
         }
     }
@@ -214,7 +216,12 @@ impl CrossObjectStateRead {
 
     /// Source state channel read by the component.
     pub fn channel(&self) -> StateChannel {
-        self.channel
+        self.port.channel()
+    }
+
+    /// Exact state port read on the source object.
+    pub fn port(&self) -> &StatePort {
+        &self.port
     }
 
     /// Required read timing boundary.
@@ -225,15 +232,14 @@ impl CrossObjectStateRead {
 
 /// Execution metadata declared by every kernel component.
 #[derive(Debug, Clone)]
-pub struct ComponentContract {
-    id: String,
+pub(crate) struct ComponentContract {
+    id: Arc<str>,
     kind: ComponentKind,
     phase: SimulationPhase,
     cadence: ComponentCadence,
-    reads: Vec<StateChannel>,
-    read_dependencies: Vec<StateReadDependency>,
-    cross_object_reads: Vec<CrossObjectStateRead>,
-    writes: Vec<StateChannel>,
+    read_dependencies: Arc<[StateReadDependency]>,
+    cross_object_reads: Arc<[CrossObjectStateRead]>,
+    writes: Arc<[StatePort]>,
     sub_cadence: Option<std::num::NonZeroU32>,
     seeds_tick_zero_trajectory: bool,
 }
@@ -245,29 +251,23 @@ impl ComponentContract {
         kind: ComponentKind,
         phase: SimulationPhase,
         cadence: ComponentCadence,
-        reads: Vec<StateChannel>,
-        writes: Vec<StateChannel>,
+        reads: Vec<StateReadDependency>,
+        writes: Vec<StatePort>,
     ) -> Self {
-        let read_dependencies = reads
-            .iter()
-            .copied()
-            .map(StateReadDependency::new)
-            .collect();
         Self {
-            id: id.into(),
+            id: Arc::from(id.into()),
             kind,
             phase,
             cadence,
-            reads,
-            read_dependencies,
-            cross_object_reads: Vec::new(),
-            writes,
+            read_dependencies: Arc::from(reads),
+            cross_object_reads: Arc::from(Vec::new()),
+            writes: Arc::from(writes),
             sub_cadence: None,
             seeds_tick_zero_trajectory: false,
         }
     }
 
-    /// Declare that this component's compile-time seed hook stages a tick-0
+    /// Declare that this component's execution seed hook stages a tick-0
     /// `Trajectory` interval (`[t_0, t_1]`) plus one-interval lookahead, so a
     /// latest-available `Trajectory` read is satisfiable at every tick even
     /// when this producer's phase runs after the reader's.
@@ -292,28 +292,25 @@ impl ComponentContract {
     }
 
     /// Require same-tick state for the listed local channels.
-    pub fn with_same_tick_reads(mut self, reads: Vec<StateChannel>) -> Self {
-        for channel in reads {
-            if !self.reads.contains(&channel) {
-                self.reads.push(channel);
-            }
-            if let Some(dependency) = self
-                .read_dependencies
+    pub fn with_same_tick_reads(mut self, reads: Vec<StatePort>) -> Self {
+        let mut dependencies = self.read_dependencies.to_vec();
+        for port in reads {
+            if let Some(dependency) = dependencies
                 .iter_mut()
-                .find(|dependency| dependency.channel == channel)
+                .find(|dependency| dependency.port == port)
             {
                 dependency.timing = StateReadTiming::SameTick;
             } else {
-                self.read_dependencies
-                    .push(StateReadDependency::same_tick(channel));
+                dependencies.push(StateReadDependency::same_tick(port));
             }
         }
+        self.read_dependencies = Arc::from(dependencies);
         self
     }
 
     /// Attach cross-object read dependencies to this component contract.
     pub fn with_cross_object_reads(mut self, reads: Vec<CrossObjectStateRead>) -> Self {
-        self.cross_object_reads = reads;
+        self.cross_object_reads = Arc::from(reads);
         self
     }
 
@@ -337,11 +334,6 @@ impl ComponentContract {
         self.cadence
     }
 
-    /// State channels read by the component.
-    pub fn reads(&self) -> &[StateChannel] {
-        &self.reads
-    }
-
     /// Local state read dependencies declared by the component.
     pub fn read_dependencies(&self) -> &[StateReadDependency] {
         &self.read_dependencies
@@ -353,8 +345,21 @@ impl ComponentContract {
     }
 
     /// State channels written by the component.
-    pub fn writes(&self) -> &[StateChannel] {
+    pub fn writes(&self) -> &[StatePort] {
         &self.writes
+    }
+
+    /// Whether this contract writes any exact port on `channel`.
+    pub fn writes_channel(&self, channel: StateChannel) -> bool {
+        self.writes.iter().any(|port| port.channel() == channel)
+    }
+
+    pub(crate) fn reader_scope(&self) -> ComponentReaderScope {
+        ComponentReaderScope {
+            component_id: Arc::clone(&self.id),
+            local_reads: Arc::clone(&self.read_dependencies),
+            cross_object_reads: Arc::clone(&self.cross_object_reads),
+        }
     }
 
     /// Declared interior sub-cadence, when the component samples or integrates
@@ -375,11 +380,269 @@ impl ComponentContract {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ComponentReaderScope {
+    component_id: Arc<str>,
+    local_reads: Arc<[StateReadDependency]>,
+    cross_object_reads: Arc<[CrossObjectStateRead]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StateReaderSource<'a> {
+    Store(&'a ObjectStateStore),
+    Snapshot(&'a ObjectStateSnapshot),
+}
+
+impl<'a> StateReaderSource<'a> {
+    fn latest(self, port: &StatePort) -> Option<&'a StateRecord> {
+        match self {
+            Self::Store(state) => state.latest(port.key()),
+            Self::Snapshot(state) => state.latest(port.key()),
+        }
+    }
+
+    fn located_event_samples(self) -> &'a [Arc<LocatedEventSample>] {
+        match self {
+            Self::Store(state) => state.located_event_samples(),
+            Self::Snapshot(state) => state.located_event_samples(),
+        }
+    }
+
+    fn valid_until_s(self) -> Option<f64> {
+        match self {
+            Self::Store(state) => state.valid_until_s(),
+            Self::Snapshot(state) => state.valid_until_s(),
+        }
+    }
+
+    fn is_valid_at(self, time_s: f64) -> bool {
+        match self {
+            Self::Store(state) => state.is_valid_at(time_s),
+            Self::Snapshot(state) => state.is_valid_at(time_s),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ReaderLocation {
+    Local,
+    CrossObject(String),
+}
+
+/// Exact, contract-scoped read capability handed to one component.
+#[derive(Debug, Clone)]
+pub(crate) struct ComponentStateReader<'a> {
+    scope: ComponentReaderScope,
+    location: ReaderLocation,
+    source: StateReaderSource<'a>,
+}
+
+impl<'a> ComponentStateReader<'a> {
+    pub(crate) fn from_store(scope: ComponentReaderScope, state: &'a ObjectStateStore) -> Self {
+        Self {
+            scope,
+            location: ReaderLocation::Local,
+            source: StateReaderSource::Store(state),
+        }
+    }
+
+    fn from_snapshot(
+        scope: ComponentReaderScope,
+        location: ReaderLocation,
+        state: &'a ObjectStateSnapshot,
+    ) -> Self {
+        Self {
+            scope,
+            location,
+            source: StateReaderSource::Snapshot(state),
+        }
+    }
+
+    fn require_declared(&self, port: &StatePort) -> LeibnizResult<()> {
+        let declared = match &self.location {
+            ReaderLocation::Local => self
+                .scope
+                .local_reads
+                .iter()
+                .any(|dependency| dependency.port() == port),
+            ReaderLocation::CrossObject(object_id) => {
+                self.scope.cross_object_reads.iter().any(|dependency| {
+                    dependency.object_id() == object_id && dependency.port() == port
+                })
+            }
+        };
+        if declared {
+            return Ok(());
+        }
+        let location = match &self.location {
+            ReaderLocation::Local => "local object".to_string(),
+            ReaderLocation::CrossObject(object_id) => format!("object '{object_id}'"),
+        };
+        Err(LeibnizError::runtime(format!(
+            "component '{}' attempted an undeclared read from {location}: {}",
+            self.scope.component_id,
+            port.describe()
+        )))
+    }
+
+    /// Require the source lane to remain physically valid at `time_s`.
+    ///
+    /// Cross-lane consumers call this before using sampled state or an
+    /// interval that reaches into `time_s`; it prevents a terminated lane's
+    /// final state from masquerading as live state on later shared ticks.
+    pub(crate) fn require_lane_valid_at(&self, time_s: f64) -> LeibnizResult<()> {
+        if self.source.is_valid_at(time_s) {
+            return Ok(());
+        }
+        let location = match &self.location {
+            ReaderLocation::Local => "local object".to_string(),
+            ReaderLocation::CrossObject(object_id) => format!("object '{object_id}'"),
+        };
+        let valid_until_s = self
+            .source
+            .valid_until_s()
+            .expect("an invalid finite-time lane read must have a validity boundary");
+        Err(LeibnizError::runtime(format!(
+            "component '{}' cannot consume {location} state at {time_s} s: the lane is valid only through {valid_until_s} s",
+            self.scope.component_id
+        )))
+    }
+
+    fn latest_typed<T>(&self, port: &StatePort) -> LeibnizResult<Option<&'a T>>
+    where
+        T: 'static,
+    {
+        self.require_declared(port)?;
+        let requested_payload = std::any::type_name::<T>();
+        if requested_payload != port.payload_type_name() {
+            return Err(LeibnizError::runtime(format!(
+                "component '{}' read port {} as payload '{}'; the port declares '{}'",
+                self.scope.component_id,
+                port.describe(),
+                requested_payload,
+                port.payload_type_name()
+            )));
+        }
+        let Some(record) = self.source.latest(port) else {
+            return Ok(None);
+        };
+        if record.provenance().component_id.as_ref() != port.producer_id() {
+            return Err(LeibnizError::runtime(format!(
+                "component '{}' read {} but the latest record was produced by '{}'",
+                self.scope.component_id,
+                port.describe(),
+                record.provenance().component_id
+            )));
+        }
+        if record.value().port_payload_type_name() != port.payload_type_name() {
+            return Err(LeibnizError::runtime(format!(
+                "component '{}' read {} but the latest record stores payload '{}'",
+                self.scope.component_id,
+                port.describe(),
+                record.value().port_payload_type_name()
+            )));
+        }
+        record.payload::<T>().map(Some).ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "component '{}' could not materialize declared read payload '{}'",
+                self.scope.component_id,
+                port.payload_type_name()
+            ))
+        })
+    }
+
+    pub(crate) fn latest_object_state_sample(
+        &self,
+        producer_id: &str,
+    ) -> LeibnizResult<Option<&'a ObjectStateSample>> {
+        self.latest_typed(&StatePort::object_state(producer_id))
+    }
+
+    pub(crate) fn latest_trajectory_interval(
+        &self,
+        producer_id: &str,
+    ) -> LeibnizResult<Option<&'a TrajectoryInterval>> {
+        self.latest_typed(&StatePort::trajectory_interval(producer_id))
+    }
+
+    pub(crate) fn latest_actuator_command_sample(
+        &self,
+        producer_id: &str,
+    ) -> LeibnizResult<Option<&'a ActuatorCommandSample>> {
+        self.latest_typed(&StatePort::actuator_command(producer_id))
+    }
+
+    pub(crate) fn latest_translational_command_sample(
+        &self,
+        producer_id: &str,
+    ) -> LeibnizResult<Option<&'a TranslationalCommandSample>> {
+        self.latest_typed(&StatePort::translational_command(producer_id))
+    }
+
+    pub(crate) fn latest_event_arming_sample(
+        &self,
+        producer_id: &str,
+    ) -> LeibnizResult<Option<&'a EventArmingSample>> {
+        self.latest_typed(&StatePort::event_arming(producer_id))
+    }
+
+    pub(crate) fn located_event_samples(
+        &self,
+        producer_id: &str,
+    ) -> LeibnizResult<&'a [Arc<LocatedEventSample>]> {
+        self.require_declared(&StatePort::located_event(producer_id))?;
+        Ok(self.source.located_event_samples())
+    }
+}
+
+/// Cross-object reader scoped to one component's declared dependencies.
+#[derive(Debug, Clone)]
+pub(crate) struct SimulationStateReader<'a> {
+    scope: ComponentReaderScope,
+    state: &'a SimulationStateSnapshot,
+}
+
+impl<'a> SimulationStateReader<'a> {
+    pub(crate) fn object_state(
+        &self,
+        object_id: &str,
+    ) -> LeibnizResult<Option<ComponentStateReader<'a>>> {
+        if !self
+            .scope
+            .cross_object_reads
+            .iter()
+            .any(|dependency| dependency.object_id() == object_id)
+        {
+            return Err(LeibnizError::runtime(format!(
+                "component '{}' attempted an undeclared cross-object read from object '{}'",
+                self.scope.component_id, object_id
+            )));
+        }
+        Ok(self.state.object_state(object_id).map(|state| {
+            ComponentStateReader::from_snapshot(
+                self.scope.clone(),
+                ReaderLocation::CrossObject(object_id.to_string()),
+                state,
+            )
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_trajectory_interval(
+        &self,
+        object_id: &str,
+        producer_id: &str,
+    ) -> LeibnizResult<Option<&'a TrajectoryInterval>> {
+        let Some(reader) = self.object_state(object_id)? else {
+            return Ok(None);
+        };
+        reader.latest_trajectory_interval(producer_id)
+    }
+}
+
 /// Component cadence relative to the simulation time authority.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ComponentCadence {
-    /// Component materializes during finalization.
-    Finalize,
+pub(crate) enum ComponentCadence {
     /// Component runs once per kernel control tick.
     ControlTick { dt_s: f64, tick_count: usize },
     /// Component observes output samples only.
@@ -388,7 +651,7 @@ pub enum ComponentCadence {
 
 /// One scheduler tick in the shared kernel time authority.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SimulationTick {
+pub(crate) struct SimulationTick {
     /// Zero-based kernel tick index.
     pub index: usize,
     /// Time at the start of this tick, seconds in the run's simulation timebase.
@@ -396,9 +659,10 @@ pub struct SimulationTick {
 }
 
 /// Read context visible to a component during one scheduler tick.
-#[derive(Debug, Clone, Copy)]
-pub struct SimulationTickContext<'a> {
+#[derive(Debug, Clone)]
+pub(crate) struct SimulationTickContext<'a> {
     tick: SimulationTick,
+    reader_scope: ComponentReaderScope,
     local_state: &'a ObjectStateSnapshot,
     simulation_state: &'a SimulationStateSnapshot,
 }
@@ -406,43 +670,79 @@ pub struct SimulationTickContext<'a> {
 impl<'a> SimulationTickContext<'a> {
     pub(crate) fn new(
         tick: SimulationTick,
+        reader_scope: ComponentReaderScope,
         local_state: &'a ObjectStateSnapshot,
         simulation_state: &'a SimulationStateSnapshot,
     ) -> Self {
         Self {
             tick,
+            reader_scope,
             local_state,
             simulation_state,
         }
     }
 
     /// Current shared scheduler tick.
-    pub fn tick(self) -> SimulationTick {
+    pub fn tick(&self) -> SimulationTick {
         self.tick
     }
 
     /// Local object state captured at the current phase barrier.
-    pub fn local_state(self) -> &'a ObjectStateSnapshot {
-        self.local_state
+    pub fn local_state(&self) -> ComponentStateReader<'a> {
+        ComponentStateReader::from_snapshot(
+            self.reader_scope.clone(),
+            ReaderLocation::Local,
+            self.local_state,
+        )
     }
 
     /// Simulation-wide latest-value snapshot captured at the current phase barrier.
-    pub fn simulation_state(self) -> &'a SimulationStateSnapshot {
-        self.simulation_state
+    pub fn simulation_state(&self) -> SimulationStateReader<'a> {
+        SimulationStateReader {
+            scope: self.reader_scope.clone(),
+            state: self.simulation_state,
+        }
     }
 }
 
+/// Explicit result of one component tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComponentTickOutcome {
+    /// The component remains eligible for its next scheduled cadence tick.
+    Continue,
+    /// The component completed early; the lane may continue without reticking it.
+    Complete,
+    /// The component terminated the entire lane.
+    LaneTerminated,
+}
+
 /// Executable simulation component.
-pub trait SimulationComponent: Send {
+pub(crate) trait SimulationComponent: Send {
     /// Static scheduler contract for this component.
     fn contract(&self) -> &ComponentContract;
 
-    /// Stage compile-time seed products before the first kernel tick.
+    /// Initialize execution-only runtime state immediately before seeding.
     ///
-    /// Invoked once by the compiler right after the kernel seeds the lane's
-    /// initial object state. A command-free dynamics component uses this to
-    /// stage its tick-0 products (`sample(t_0)`, the dense interval
-    /// `[t_0, t_1]`, and a buffered `t_1` sample) so a one-interval lookahead
+    /// Kernel compilation may assemble and validate immutable plans, but it
+    /// must not initialize stateful FSW pipelines, resolve runtime providers,
+    /// or integrate truth. Those operations begin here, after the caller has
+    /// explicitly entered [`crate::simulation::Simulation::run`]. The default
+    /// is a no-op for components whose prepared representation is already
+    /// execution-ready.
+    fn initialize(
+        &mut self,
+        _environment: &ResolvedSimulationEnvironment,
+        _writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        Ok(())
+    }
+
+    /// Stage execution seed products before the first kernel tick.
+    ///
+    /// Invoked exactly once by the scheduler right after the kernel-seeded
+    /// initial object state enters execution. A command-free dynamics
+    /// component uses this to stage its tick-0 products (`sample(t_0)`, the
+    /// dense interval `[t_0, t_1]`, and a buffered `t_1` sample) so a one-interval lookahead
     /// keeps the latest committed interval equal to `[t_k, t_{k+1}]` at every
     /// phase of tick k. The default is a no-op.
     ///
@@ -450,7 +750,7 @@ pub trait SimulationComponent: Send {
     /// so a dynamics component can avoid re-publishing `t_0` object state.
     fn seed(
         &mut self,
-        _state: &ObjectStateStore,
+        _state: ComponentStateReader<'_>,
         _writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
         Ok(())
@@ -461,14 +761,17 @@ pub trait SimulationComponent: Send {
         &mut self,
         _context: SimulationTickContext<'_>,
         _writes: &mut StateUnitOfWork,
-    ) -> LeibnizResult<bool> {
-        Ok(false)
+    ) -> LeibnizResult<ComponentTickOutcome> {
+        Ok(ComponentTickOutcome::Continue)
     }
 
-    /// Finalize this component and stage final state/output writes.
+    /// Consume and finalize this component, staging final state/output writes.
+    ///
+    /// Consuming `Box<Self>` makes exactly-once finalization structural: only
+    /// the scheduler owns the box and it can take that box only once.
     fn finalize(
-        &mut self,
-        state: &ObjectStateStore,
+        self: Box<Self>,
+        state: ComponentStateReader<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()>;
 }
@@ -488,8 +791,10 @@ mod tests {
                 dt_s: 1.0,
                 tick_count: 10,
             },
-            vec![StateChannel::ObjectState],
-            vec![StateChannel::Actuation],
+            vec![StateReadDependency::new(StatePort::object_state(
+                "trajectory",
+            ))],
+            vec![StatePort::actuator_command("adcs")],
         )
     }
 
@@ -509,7 +814,132 @@ mod tests {
         let contract = sample_contract().with_sub_cadence(NonZeroU32::new(3).unwrap());
         assert_eq!(contract.kind(), ComponentKind::Adcs);
         assert_eq!(contract.phase(), SimulationPhase::Control);
-        assert_eq!(contract.reads(), &[StateChannel::ObjectState]);
-        assert_eq!(contract.writes(), &[StateChannel::Actuation]);
+        assert_eq!(
+            contract.read_dependencies(),
+            &[StateReadDependency::new(StatePort::object_state(
+                "trajectory"
+            ))]
+        );
+        assert_eq!(contract.writes(), &[StatePort::actuator_command("adcs")]);
+    }
+
+    #[test]
+    fn kernel_vocabulary_contains_only_executable_component_kinds_phases_channels_and_cadences() {
+        let production_prefix = |source: &'static str| {
+            source
+                .split("\n#[cfg(test)]")
+                .next()
+                .expect("production source prefix")
+        };
+        for (source_name, source, forbidden) in [
+            (
+                "component.rs",
+                production_prefix(include_str!("component.rs")),
+                &[
+                    "ComponentKind::Trace",
+                    "SimulationPhase::Trace",
+                    "StateChannel::Trace",
+                    "ComponentCadence::Finalize",
+                ][..],
+            ),
+            (
+                "compile.rs",
+                production_prefix(include_str!("compile.rs")),
+                &["ComponentCadence::Finalize"][..],
+            ),
+            (
+                "lane.rs",
+                production_prefix(include_str!("lane.rs")),
+                &["ComponentCadence::Finalize"][..],
+            ),
+            ("kernel/mod.rs", include_str!("mod.rs"), &["mod trace"][..]),
+        ] {
+            for spelling in forbidden {
+                assert!(
+                    !source.contains(spelling),
+                    "{source_name} reintroduced non-executable vocabulary {spelling:?}",
+                );
+            }
+        }
+
+        assert_eq!(
+            [
+                ComponentKind::Trajectory,
+                ComponentKind::Adcs,
+                ComponentKind::Rpo,
+                ComponentKind::CommsTerminal,
+            ]
+            .map(ComponentKind::as_str),
+            ["trajectory", "adcs", "rpo", "comms_terminal"],
+        );
+        assert_eq!(
+            [
+                SimulationPhase::Environment,
+                SimulationPhase::Sensor,
+                SimulationPhase::Estimation,
+                SimulationPhase::Guidance,
+                SimulationPhase::Control,
+                SimulationPhase::Actuation,
+                SimulationPhase::Power,
+                SimulationPhase::Payload,
+                SimulationPhase::CommsTerminal,
+                SimulationPhase::Integrate,
+            ]
+            .map(SimulationPhase::as_str),
+            [
+                "environment",
+                "sensor",
+                "estimation",
+                "guidance",
+                "control",
+                "actuation",
+                "power",
+                "payload",
+                "comms_terminal",
+                "integrate",
+            ],
+        );
+        assert_eq!(
+            [
+                StateChannel::ObjectState,
+                StateChannel::Trajectory,
+                StateChannel::Maneuver,
+                StateChannel::Actuation,
+                StateChannel::Attitude,
+                StateChannel::RelativeMotion,
+                StateChannel::Power,
+                StateChannel::Comms,
+                StateChannel::Payload,
+                StateChannel::Events,
+                StateChannel::Diagnostics,
+            ]
+            .map(StateChannel::as_str),
+            [
+                "object_state",
+                "trajectory",
+                "maneuver",
+                "actuation",
+                "attitude",
+                "relative_motion",
+                "power",
+                "comms",
+                "payload",
+                "events",
+                "diagnostics",
+            ],
+        );
+
+        let cadence_tags = [
+            ComponentCadence::ControlTick {
+                dt_s: 1.0,
+                tick_count: 1,
+            },
+            ComponentCadence::OutputSample,
+        ]
+        .map(|cadence| match cadence {
+            ComponentCadence::ControlTick { .. } => "control_tick",
+            ComponentCadence::OutputSample => "output_sample",
+        });
+        assert_eq!(cadence_tags, ["control_tick", "output_sample"]);
     }
 }

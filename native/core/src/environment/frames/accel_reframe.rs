@@ -1,13 +1,11 @@
 use crate::{
-    dynamics::dynamics::perturbations::AccelDiagnostics,
+    dynamics::dynamics::perturbations::{AccelDiagnostics, AccelDiagnosticsBatchBudget},
     environment::frames::{
         Frame, FrameBundle,
         frame::{FrameAxes, InertialAxes},
+        sample_vec3_series, validate_frame_epochs,
     },
-    math::numerics::{
-        interpolation::interp_vector_at,
-        math::{mul_mat3_vec3, sub3},
-    },
+    math::numerics::math::{mul_mat3_vec3, sub3},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -50,6 +48,7 @@ pub(crate) fn batch_reframe_accel_diagnostics(
     ctx: &Context<'_>,
     request: &BatchAccelReframeRequest<'_>,
 ) -> LeibnizResult<Vec<Option<AccelDiagnostics>>> {
+    AccelDiagnosticsBatchBudget.validate(request.diagnostics_list)?;
     // Identity frames: clone everything unchanged.
     if is_identity_frame(request.frame) {
         return Ok(request.diagnostics_list.iter().map(|d| d.clone()).collect());
@@ -61,16 +60,21 @@ pub(crate) fn batch_reframe_accel_diagnostics(
     //
     // Collect the unique sample-time slices (by pointer equality first,
     // then by value).
-    let first_diag = request.diagnostics_list.iter().find_map(|d| d.as_ref());
+    let first_diag = request
+        .diagnostics_list
+        .iter()
+        .filter_map(|diagnostics| diagnostics.as_ref())
+        .find(|diagnostics| !diagnostics_is_empty(diagnostics));
     let Some(first) = first_diag else {
         // All None -- nothing to reframe.
         return Ok(request.diagnostics_list.iter().map(|d| d.clone()).collect());
     };
 
-    let shared_times = &first.sample_times;
+    let shared_times = first.sample_times();
     let all_share_times = request.diagnostics_list.iter().all(|d| {
-        d.as_ref()
-            .map_or(true, |diag| diag.sample_times == *shared_times)
+        d.as_ref().map_or(true, |diag| {
+            diagnostics_is_empty(diag) || diag.sample_times() == shared_times
+        })
     });
 
     if all_share_times {
@@ -89,7 +93,13 @@ pub(crate) fn batch_reframe_accel_diagnostics(
             .iter()
             .map(|d| {
                 d.as_ref()
-                    .map(|diag| apply_rotations(diag, &rotations))
+                    .map(|diag| {
+                        if diagnostics_is_empty(diag) {
+                            Ok(diag.clone())
+                        } else {
+                            apply_rotations(diag, &rotations)
+                        }
+                    })
                     .transpose()
             })
             .collect()
@@ -102,12 +112,15 @@ pub(crate) fn batch_reframe_accel_diagnostics(
                 let Some(diag) = d else {
                     return Ok(None);
                 };
+                if diagnostics_is_empty(diag) {
+                    return Ok(Some(diag.clone()));
+                }
                 let rotations = compute_rotation_matrices(
                     ctx,
                     request.frame,
                     request.body_ephemeris,
                     request.ephemeris_times,
-                    &diag.sample_times,
+                    diag.sample_times(),
                     request.reference_states,
                     request.reference_times,
                 )?;
@@ -115,6 +128,12 @@ pub(crate) fn batch_reframe_accel_diagnostics(
             })
             .collect()
     }
+}
+
+fn diagnostics_is_empty(diagnostics: &AccelDiagnostics) -> bool {
+    diagnostics.sample_times().is_empty()
+        && diagnostics.term_ids().is_empty()
+        && diagnostics.values_flat().is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -134,58 +153,19 @@ pub(crate) fn reframe_accel_constant(
     to_axes: &FrameAxes,
     epoch_et: f64,
 ) -> LeibnizResult<AccelDiagnostics> {
-    if diagnostics.sample_times.is_empty()
-        || diagnostics.term_ids.is_empty()
-        || diagnostics.values_flat.is_empty()
+    diagnostics.validate()?;
+    if diagnostics.sample_times().is_empty()
+        || diagnostics.term_ids().is_empty()
+        || diagnostics.values_flat().is_empty()
     {
         return Ok(diagnostics.clone());
     }
     let rot = crate::environment::frames::orientation::rotation_between(
         from_axes, to_axes, epoch_et, ctx, None,
     )?;
-    let n_samples = diagnostics.sample_times.len();
+    let n_samples = diagnostics.sample_times().len();
     let rotations = vec![rot; n_samples];
     apply_rotations(diagnostics, &rotations)
-}
-
-// ---------------------------------------------------------------------------
-// Single-trajectory entry point (thin wrapper)
-// ---------------------------------------------------------------------------
-
-/// Input context for reframing a single trajectory's acceleration diagnostics.
-pub(crate) struct AccelReframeContext<'a> {
-    pub diagnostics: &'a AccelDiagnostics,
-    pub frame: &'a Frame,
-    pub body_ephemeris: &'a FrameBundle,
-    pub ephemeris_times: &'a [f64],
-    pub trajectory_states: Option<&'a [Vec<f64>]>,
-    pub trajectory_times: Option<&'a [f64]>,
-}
-
-/// Rotate a single trajectory's acceleration diagnostics into the target frame.
-pub(crate) fn reframe_accel_diagnostics(
-    ctx: &Context<'_>,
-    reframe_ctx: &AccelReframeContext<'_>,
-) -> LeibnizResult<AccelDiagnostics> {
-    let diag = reframe_ctx.diagnostics;
-    if diag.sample_times.is_empty() || diag.term_ids.is_empty() || diag.values_flat.is_empty() {
-        return Ok(diag.clone());
-    }
-
-    if is_identity_frame(reframe_ctx.frame) {
-        return Ok(diag.clone());
-    }
-
-    let rotations = compute_rotation_matrices(
-        ctx,
-        reframe_ctx.frame,
-        reframe_ctx.body_ephemeris,
-        reframe_ctx.ephemeris_times,
-        &diag.sample_times,
-        reframe_ctx.trajectory_states,
-        reframe_ctx.trajectory_times,
-    )?;
-    apply_rotations(diag, &rotations)
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +197,11 @@ fn compute_rotation_matrices(
     reference_times: Option<&[f64]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     let source_axes = FrameAxes::Inertial(InertialAxes::EclipJ2000);
+    validate_frame_epochs(
+        "acceleration diagnostic epochs",
+        diag_times,
+        diag_times.len(),
+    )?;
 
     // Fast path: ECLIPJ2000 is the propagation frame — identity.
     // (Also handled by rotation_between's short-circuit, but avoids SPICE requirement.)
@@ -231,7 +216,7 @@ fn compute_rotation_matrices(
     // trajectory and body ephemeris so we can compute the relative spacecraft
     // state at each diagnostic time.
     let lo_context = if let FrameAxes::LocalOrbital(_) = &frame.axes {
-        let reference_body = frame.origin.body_name().ok_or_else(|| {
+        let reference_body = frame.origin.body_key().ok_or_else(|| {
             LeibnizError::ValueError("local orbital frame requires a reference body".into())
         })?;
         let ref_states = reference_states.ok_or_else(|| {
@@ -251,25 +236,75 @@ fn compute_rotation_matrices(
                     "reference body '{reference_body}' not in cached ephemeris"
                 ))
             })?;
-        let ref_velocities = body_ephemeris.body_velocities(reference_body);
-        let sc_positions: Vec<[f64; 3]> = ref_states.iter().map(|s| [s[0], s[1], s[2]]).collect();
-        let sc_velocities: Vec<[f64; 3]> = ref_states
-            .iter()
-            .map(|s| {
-                if s.len() >= 6 {
-                    [s[3], s[4], s[5]]
-                } else {
-                    [0.0; 3]
-                }
-            })
-            .collect();
-        Some((
-            sc_positions,
-            sc_velocities,
-            ref_positions,
-            ref_velocities,
+        validate_frame_epochs(
+            "local-orbital reference epochs",
             ref_times,
+            ref_states.len(),
+        )?;
+        validate_frame_epochs(
+            "local-orbital ephemeris epochs",
             ephemeris_times,
+            ref_positions.len(),
+        )?;
+        let ref_velocities = body_ephemeris
+            .body_velocities(reference_body)
+            .ok_or_else(|| {
+                LeibnizError::ValueError(format!(
+                    "reference body '{reference_body}' requires authoritative velocity samples"
+                ))
+            })?;
+        if ref_velocities.len() != ref_positions.len() {
+            return Err(LeibnizError::ValueError(format!(
+                "reference body '{reference_body}' velocity count {} does not match position count {}",
+                ref_velocities.len(),
+                ref_positions.len()
+            )));
+        }
+        let mut sc_positions = Vec::with_capacity(ref_states.len());
+        let mut sc_velocities = Vec::with_capacity(ref_states.len());
+        for (index, state) in ref_states.iter().enumerate() {
+            if state.len() < 6 {
+                return Err(LeibnizError::ValueError(format!(
+                    "local-orbital reference_states[{index}] requires six position/velocity components"
+                )));
+            }
+            if state[..6].iter().any(|component| !component.is_finite()) {
+                return Err(LeibnizError::ValueError(format!(
+                    "local-orbital reference_states[{index}] must contain finite position/velocity components"
+                )));
+            }
+            sc_positions.push([state[0], state[1], state[2]]);
+            sc_velocities.push([state[3], state[4], state[5]]);
+        }
+        let sampled_sc_positions = sample_vec3_series(
+            "local-orbital spacecraft positions",
+            &sc_positions,
+            ref_times,
+            diag_times,
+        )?;
+        let sampled_sc_velocities = sample_vec3_series(
+            "local-orbital spacecraft velocities",
+            &sc_velocities,
+            ref_times,
+            diag_times,
+        )?;
+        let sampled_ref_positions = sample_vec3_series(
+            "local-orbital reference-body positions",
+            ref_positions,
+            ephemeris_times,
+            diag_times,
+        )?;
+        let sampled_ref_velocities = sample_vec3_series(
+            "local-orbital reference-body velocities",
+            ref_velocities,
+            ephemeris_times,
+            diag_times,
+        )?;
+        Some((
+            sampled_sc_positions,
+            sampled_sc_velocities,
+            sampled_ref_positions,
+            sampled_ref_velocities,
         ))
     } else {
         None
@@ -277,34 +312,26 @@ fn compute_rotation_matrices(
 
     diag_times
         .iter()
-        .map(|&t| {
+        .enumerate()
+        .map(|(index, &t)| {
             // For LocalOrbital, compute the relative spacecraft state via
             // interpolation (spacecraft minus reference body).
             let sc_state_buf;
-            let sc_state = if let Some((
-                sc_pos_arr,
-                sc_vel_arr,
-                body_pos_arr,
-                body_vel_opt,
-                traj_times,
-                eph_times,
-            )) = &lo_context
-            {
-                let sc_pos = interp_vector_at(sc_pos_arr, traj_times, t);
-                let sc_vel = interp_vector_at(sc_vel_arr, traj_times, t);
-                let ref_pos = interp_vector_at(body_pos_arr, eph_times, t);
-                let ref_vel = body_vel_opt
-                    .map(|v| interp_vector_at(v, eph_times, t))
-                    .unwrap_or([0.0; 3]);
-                let rel_pos = sub3(sc_pos, ref_pos);
-                let rel_vel = sub3(sc_vel, ref_vel);
-                sc_state_buf = [
-                    rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
-                ];
-                Some(&sc_state_buf)
-            } else {
-                None
-            };
+            let sc_state =
+                if let Some((sc_pos_arr, sc_vel_arr, body_pos_arr, body_vel_arr)) = &lo_context {
+                    let sc_pos = sc_pos_arr[index];
+                    let sc_vel = sc_vel_arr[index];
+                    let ref_pos = body_pos_arr[index];
+                    let ref_vel = body_vel_arr[index];
+                    let rel_pos = sub3(sc_pos, ref_pos);
+                    let rel_vel = sub3(sc_vel, ref_vel);
+                    sc_state_buf = [
+                        rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
+                    ];
+                    Some(&sc_state_buf)
+                } else {
+                    None
+                };
 
             crate::environment::frames::orientation::rotation_between(
                 &source_axes,
@@ -329,48 +356,53 @@ fn compute_rotation_matrices(
 ///
 /// # Errors
 ///
-/// Returns [`LeibnizError::ValueError`] when `diag.values_flat.len()` does not
-/// equal `sample_times.len() * term_ids.len() * 3`. `AccelDiagnostics` has
-/// all-public fields and no enforced invariant tying these lengths together, so
-/// a caller-constructed diagnostics with a mismatched buffer is validated here
-/// rather than triggering an out-of-bounds slice index.
+/// Returns [`LeibnizError::ValueError`] when the rotation count does not match
+/// the diagnostics' canonical sample shape. The diagnostics constructor owns
+/// all remaining shape and finiteness invariants.
 fn apply_rotations(
     diag: &AccelDiagnostics,
     rotations: &[[[f64; 3]; 3]],
 ) -> LeibnizResult<AccelDiagnostics> {
-    let n_terms = diag.term_ids.len();
-    let n_samples = diag.sample_times.len();
+    let n_terms = diag.term_ids().len();
+    let n_samples = diag.sample_times().len();
+    if rotations.len() != n_samples {
+        return Err(LeibnizError::ValueError(format!(
+            "rotation count {} does not match diagnostic sample count {n_samples}",
+            rotations.len()
+        )));
+    }
     let expected_len = n_samples * n_terms * 3;
-    if diag.values_flat.len() != expected_len {
+    if diag.values_flat().len() != expected_len {
         return Err(LeibnizError::ValueError(format!(
             "AccelDiagnostics values_flat length {} does not match sample_times ({}) * term_ids ({}) * 3 = {}",
-            diag.values_flat.len(),
+            diag.values_flat().len(),
             n_samples,
             n_terms,
             expected_len
         )));
     }
 
-    let mut values_flat = Vec::with_capacity(diag.values_flat.len());
+    let mut values_flat = Vec::with_capacity(diag.values_flat().len());
 
     for (i, rotation) in rotations.iter().enumerate().take(n_samples) {
         for j in 0..n_terms {
             let offset = (i * n_terms + j) * 3;
             let accel = [
-                diag.values_flat[offset],
-                diag.values_flat[offset + 1],
-                diag.values_flat[offset + 2],
+                diag.values_flat()[offset],
+                diag.values_flat()[offset + 1],
+                diag.values_flat()[offset + 2],
             ];
             let rotated = mul_mat3_vec3(*rotation, accel);
             values_flat.extend_from_slice(&rotated);
         }
     }
 
-    Ok(AccelDiagnostics {
-        sample_times: diag.sample_times.clone(),
-        term_ids: diag.term_ids.clone(),
+    AccelDiagnostics::try_new(
+        diag.sample_times().to_vec(),
+        diag.term_ids().to_vec(),
         values_flat,
-    })
+        diag.density_provenance().to_vec(),
+    )
 }
 
 #[cfg(test)]
@@ -387,11 +419,20 @@ mod tests {
         term_ids: Vec<String>,
         values_flat: Vec<f64>,
     ) -> AccelDiagnostics {
-        AccelDiagnostics {
-            sample_times,
-            term_ids,
-            values_flat,
-        }
+        AccelDiagnostics::try_new(sample_times, term_ids, values_flat, Vec::new())
+            .expect("diagnostics fixture should validate")
+    }
+
+    #[test]
+    fn malformed_diagnostics_cannot_reach_identity_fast_path() {
+        let error = AccelDiagnostics::try_new(
+            vec![0.0],
+            vec!["gravity".to_owned()],
+            vec![0.0; 2],
+            Vec::new(),
+        )
+        .expect_err("malformed diagnostics must fail canonical construction");
+        assert!(error.to_string().contains("expected 3"));
     }
 
     /// Mock SPICE backend for synodic tests.
@@ -402,6 +443,12 @@ mod tests {
     /// rotation.
     struct SynodicMockSpice;
     impl SpiceBackend for SynodicMockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -443,6 +490,29 @@ mod tests {
         Context::new(spice, bodies)
     }
 
+    fn batch_one(
+        ctx: &Context<'_>,
+        diagnostics: &AccelDiagnostics,
+        frame: &Frame,
+        body_ephemeris: &FrameBundle,
+        ephemeris_times: &[f64],
+        reference_states: Option<&[Vec<f64>]>,
+        reference_times: Option<&[f64]>,
+    ) -> LeibnizResult<Option<AccelDiagnostics>> {
+        let diagnostics_list = [Some(diagnostics.clone())];
+        let request = BatchAccelReframeRequest {
+            frame,
+            body_ephemeris,
+            ephemeris_times,
+            diagnostics_list: &diagnostics_list,
+            reference_states,
+            reference_times,
+        };
+        Ok(batch_reframe_accel_diagnostics(ctx, &request)?
+            .pop()
+            .flatten())
+    }
+
     #[test]
     fn identity_for_eclipj2000() {
         let domain_ctx = domain_context();
@@ -457,16 +527,10 @@ mod tests {
             FrameOrigin::Sun,
             FrameAxes::Inertial(crate::environment::frames::frame::InertialAxes::EclipJ2000),
         );
-        let ctx = AccelReframeContext {
-            diagnostics: &diag,
-            frame: &frame,
-            body_ephemeris: &bundle,
-            ephemeris_times: &[],
-            trajectory_states: None,
-            trajectory_times: None,
-        };
-        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
-        assert_eq!(result.values_flat, diag.values_flat);
+        let result = batch_one(&domain_ctx, &diag, &frame, &bundle, &[], None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.values_flat(), diag.values_flat());
     }
 
     #[test]
@@ -479,17 +543,11 @@ mod tests {
             FrameOrigin::Sun,
             FrameAxes::Inertial(crate::environment::frames::frame::InertialAxes::J2000),
         );
-        let ctx = AccelReframeContext {
-            diagnostics: &diag,
-            frame: &frame,
-            body_ephemeris: &bundle,
-            ephemeris_times: &[],
-            trajectory_states: None,
-            trajectory_times: None,
-        };
-        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
+        let result = batch_one(&domain_ctx, &diag, &frame, &bundle, &[], None, None)
+            .unwrap()
+            .unwrap();
         // Mock pxform returns identity, so values unchanged
-        assert_eq!(result.values_flat, diag.values_flat);
+        assert_eq!(result.values_flat(), diag.values_flat());
     }
 
     #[test]
@@ -512,9 +570,9 @@ mod tests {
         };
         let results = batch_reframe_accel_diagnostics(&domain_ctx, &req).unwrap();
         assert_eq!(results.len(), 3);
-        assert_eq!(results[0].as_ref().unwrap().values_flat, d1.values_flat);
+        assert_eq!(results[0].as_ref().unwrap().values_flat(), d1.values_flat());
         assert!(results[1].is_none());
-        assert_eq!(results[2].as_ref().unwrap().values_flat, d2.values_flat);
+        assert_eq!(results[2].as_ref().unwrap().values_flat(), d2.values_flat());
     }
 
     #[test]
@@ -544,14 +602,14 @@ mod tests {
         assert_eq!(results.len(), 2);
         // Both should be rotated; norms preserved
         let n1 = norm3([
-            results[0].as_ref().unwrap().values_flat[0],
-            results[0].as_ref().unwrap().values_flat[1],
-            results[0].as_ref().unwrap().values_flat[2],
+            results[0].as_ref().unwrap().values_flat()[0],
+            results[0].as_ref().unwrap().values_flat()[1],
+            results[0].as_ref().unwrap().values_flat()[2],
         ]);
         let n2 = norm3([
-            results[1].as_ref().unwrap().values_flat[0],
-            results[1].as_ref().unwrap().values_flat[1],
-            results[1].as_ref().unwrap().values_flat[2],
+            results[1].as_ref().unwrap().values_flat()[0],
+            results[1].as_ref().unwrap().values_flat()[1],
+            results[1].as_ref().unwrap().values_flat()[2],
         ]);
         assert!((n1 - 1.0).abs() < 1e-12);
         assert!((n2 - 1.0).abs() < 1e-12);
@@ -572,19 +630,13 @@ mod tests {
         );
         let times = [100.0];
         let domain_ctx = domain_context();
-        let ctx = AccelReframeContext {
-            diagnostics: &diag,
-            frame: &frame,
-            body_ephemeris: &bundle,
-            ephemeris_times: &times,
-            trajectory_states: None,
-            trajectory_times: None,
-        };
-        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
+        let result = batch_one(&domain_ctx, &diag, &frame, &bundle, &times, None, None)
+            .unwrap()
+            .unwrap();
         let rotated_norm = norm3([
-            result.values_flat[0],
-            result.values_flat[1],
-            result.values_flat[2],
+            result.values_flat()[0],
+            result.values_flat()[1],
+            result.values_flat()[2],
         ]);
         assert!((rotated_norm - orig_norm).abs() < 1e-12);
     }
@@ -594,9 +646,65 @@ mod tests {
         let diag = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 0.0, 0.0]);
         let rotations = vec![[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]];
         let result = apply_rotations(&diag, &rotations).unwrap();
-        assert!((result.values_flat[0] - 0.0).abs() < 1e-12);
-        assert!((result.values_flat[1] - 1.0).abs() < 1e-12);
-        assert!((result.values_flat[2] - 0.0).abs() < 1e-12);
+        assert!((result.values_flat()[0] - 0.0).abs() < 1e-12);
+        assert!((result.values_flat()[1] - 1.0).abs() < 1e-12);
+        assert!((result.values_flat()[2] - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn local_orbital_accel_reframe_requires_authoritative_aligned_motion_series() {
+        let domain_ctx = domain_context();
+        let frame = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::LocalOrbital(crate::environment::frames::frame::LocalOrbitalType::Lvlh),
+        );
+        let reference_states = vec![
+            vec![7_000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+            vec![7_000.0, 7.5, 0.0, 0.0, 7.5, 0.0],
+        ];
+        let reference_times = [0.0, 1.0];
+        let diagnostics = make_diagnostics(vec![0.5], vec!["total".into()], vec![1.0, 0.0, 0.0]);
+
+        let missing_velocity_bundle =
+            FrameBundle::new(vec![crate::environment::frames::FrameBody {
+                name: "earth".into(),
+                positions: vec![[0.0; 3]; 2],
+                velocities: None,
+            }])
+            .unwrap();
+        assert!(
+            batch_one(
+                &domain_ctx,
+                &diagnostics,
+                &frame,
+                &missing_velocity_bundle,
+                &reference_times,
+                Some(&reference_states),
+                Some(&reference_times),
+            )
+            .is_err()
+        );
+
+        let aligned_bundle = FrameBundle::new(vec![crate::environment::frames::FrameBody {
+            name: "earth".into(),
+            positions: vec![[0.0; 3]; 2],
+            velocities: Some(vec![[0.0; 3]; 2]),
+        }])
+        .unwrap();
+        let out_of_range_diagnostics =
+            make_diagnostics(vec![1.1], vec!["total".into()], vec![1.0, 0.0, 0.0]);
+        assert!(
+            batch_one(
+                &domain_ctx,
+                &out_of_range_diagnostics,
+                &frame,
+                &aligned_bundle,
+                &reference_times,
+                Some(&reference_states),
+                Some(&reference_times),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -608,16 +716,10 @@ mod tests {
             FrameOrigin::Sun,
             FrameAxes::Inertial(crate::environment::frames::frame::InertialAxes::J2000),
         );
-        let ctx = AccelReframeContext {
-            diagnostics: &diag,
-            frame: &frame,
-            body_ephemeris: &bundle,
-            ephemeris_times: &[],
-            trajectory_states: None,
-            trajectory_times: None,
-        };
-        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
-        assert!(result.values_flat.is_empty());
+        let result = batch_one(&domain_ctx, &diag, &frame, &bundle, &[], None, None)
+            .unwrap()
+            .unwrap();
+        assert!(result.values_flat().is_empty());
     }
 
     #[test]
@@ -629,7 +731,7 @@ mod tests {
         );
         let identity = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
         let result = apply_rotations(&diag, &identity).unwrap();
-        assert_eq!(result.values_flat, diag.values_flat);
+        assert_eq!(result.values_flat(), diag.values_flat());
     }
 
     #[test]
@@ -642,6 +744,12 @@ mod tests {
         // We want the result to be Rz(90°), so sxform must return R^T in upper-left.
         struct MockSpice;
         impl SpiceBackend for MockSpice {
+            fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+                crate::environment::spice::SpiceCapabilities::only(
+                    crate::environment::spice::SpiceCapability::EphemerisStates,
+                )
+                .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+            }
             fn load_kernels(&self) -> LeibnizResult<()> {
                 Ok(())
             }
@@ -689,20 +797,26 @@ mod tests {
         let result = reframe_accel_constant(&domain_ctx, &diag, &from, &to, 0.0).unwrap();
 
         // [1,0,0] rotated 90 degrees about Z => [0,1,0]
-        assert!((result.values_flat[0]).abs() < 1e-12);
-        assert!((result.values_flat[1] - 1.0).abs() < 1e-12);
-        assert!((result.values_flat[2]).abs() < 1e-12);
+        assert!((result.values_flat()[0]).abs() < 1e-12);
+        assert!((result.values_flat()[1] - 1.0).abs() < 1e-12);
+        assert!((result.values_flat()[2]).abs() < 1e-12);
 
         // [0,1,0] rotated 90 degrees about Z => [-1,0,0]
-        assert!((result.values_flat[3] + 1.0).abs() < 1e-12);
-        assert!((result.values_flat[4]).abs() < 1e-12);
-        assert!((result.values_flat[5]).abs() < 1e-12);
+        assert!((result.values_flat()[3] + 1.0).abs() < 1e-12);
+        assert!((result.values_flat()[4]).abs() < 1e-12);
+        assert!((result.values_flat()[5]).abs() < 1e-12);
     }
 
     #[test]
     fn synodic_requires_successful_spice_lookup() {
         struct FailingSpice;
         impl SpiceBackend for FailingSpice {
+            fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+                crate::environment::spice::SpiceCapabilities::only(
+                    crate::environment::spice::SpiceCapability::EphemerisStates,
+                )
+                .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+            }
             fn load_kernels(&self) -> LeibnizResult<()> {
                 Ok(())
             }
@@ -743,18 +857,10 @@ mod tests {
             },
         );
         let diag = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 0.0, 0.0]);
-        let ctx = AccelReframeContext {
-            diagnostics: &diag,
-            frame: &frame,
-            body_ephemeris: &bundle,
-            ephemeris_times: &[0.0],
-            trajectory_states: None,
-            trajectory_times: None,
-        };
         let spice: &'static FailingSpice = Box::leak(Box::new(FailingSpice));
         let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
         let failing_ctx = Context::new(spice, bodies);
-        let result = reframe_accel_diagnostics(&failing_ctx, &ctx);
+        let result = batch_one(&failing_ctx, &diag, &frame, &bundle, &[0.0], None, None);
         assert!(result.is_err());
     }
 }

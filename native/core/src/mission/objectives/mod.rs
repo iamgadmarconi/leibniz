@@ -9,9 +9,11 @@ pub mod types;
 pub use service::PlanningService;
 pub use types::{
     AltitudeOrRadius, ArrivalType, BurnTimingHint, C3OrVinf, CircularizeLocation,
-    DepartureDirection, DynamicsMode, ElementRepr, ElementTarget, EpochRef, ManeuverObjective,
-    ObjectiveConstraints, OrbitalElement, PlanningReport, PlanningResult, SolverStrategy,
-    TimeWindow, TourLeg, WaitCondition,
+    DepartureDirection, DynamicsMode, ElementRepr, ElementTarget, EpochRef,
+    MAX_OBJECTIVE_ELEMENT_TARGETS, MAX_OBJECTIVE_SOLVER_WORK, MAX_OBJECTIVE_TREE_DEPTH,
+    MAX_OBJECTIVE_TREE_ELEMENT_TARGETS, MAX_OBJECTIVE_TREE_LEAVES, MAX_OBJECTIVE_TREE_NODES,
+    ManeuverObjective, ObjectiveConstraints, ObjectiveTreeBudget, OrbitalElement, PlanningReport,
+    PlanningResult, SolverStrategy, TimeWindow, TourLeg, WaitCondition,
 };
 
 pub use self::request::PlanningRequest;

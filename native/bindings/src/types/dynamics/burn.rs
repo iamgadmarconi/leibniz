@@ -1,7 +1,10 @@
-use native_core::dynamics::maneuvers::types::{
-    BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection, EventBodyRef,
-    EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, FrameOriginRef,
-    FrameReference, ImpulsiveBurnSpec,
+use native_core::{
+    dynamics::maneuvers::types::{
+        BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection, EventBodyRef,
+        EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, FrameOriginRef,
+        FrameReference, ImpulsiveBurnSpec,
+    },
+    environment::bodies::BodyRegistryKey,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -13,22 +16,14 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // Variant names are part of the public Python API; keep the flight-dynamics
 // acronym spellings (LVLH, VNB) rather than the clippy-preferred casing.
-#[expect(clippy::upper_case_acronyms)]
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "The Python API preserves the canonical SOI domain acronym in this exported enum variant."
+)]
 pub enum BurnFrame {
     Inertial = 0,
     LVLH = 1,
     VNB = 2,
-}
-
-impl BurnFrame {
-    #[expect(dead_code)]
-    pub(crate) fn to_core(self) -> CoreBurnFrame {
-        match self {
-            Self::Inertial => CoreBurnFrame::Inertial,
-            Self::LVLH => CoreBurnFrame::Lvlh,
-            Self::VNB => CoreBurnFrame::Vnb,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -68,15 +63,21 @@ pub(crate) fn parse_frame_origin(
             Ok(FrameOriginRef::IntegrationOrigin)
         }
         Some(origin) if origin == "body" => {
-            Ok(FrameOriginRef::Body(body.map(str::to_owned).ok_or_else(
-                || PyValueError::new_err("frame_origin='body' requires an explicit body"),
+            let body = body.ok_or_else(|| {
+                PyValueError::new_err("frame_origin='body' requires an explicit body")
+            })?;
+            Ok(FrameOriginRef::Body(BodyRegistryKey::new(body).map_err(
+                |error| PyValueError::new_err(error.to_string()),
             )?))
         }
         Some(other) => Err(PyValueError::new_err(format!(
             "unknown frame_origin '{other}'; expected 'integration_origin', 'central_body', or 'body'"
         ))),
         None => Ok(match body {
-            Some(body) => FrameOriginRef::Body(body.to_owned()),
+            Some(body) => FrameOriginRef::Body(
+                BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            ),
             None => FrameOriginRef::IntegrationOrigin,
         }),
     }
@@ -92,6 +93,9 @@ pub(crate) enum EventConditionKind {
     Apoapsis,
     AscendingNode,
     DescendingNode,
+    PlaneCrossing {
+        normal: [f64; 3],
+    },
     TrueAnomaly {
         angle_deg: f64,
     },
@@ -100,21 +104,21 @@ pub(crate) enum EventConditionKind {
         direction: CrossingDirection,
     },
     ClosestApproach {
-        body_name: String,
+        body_name: BodyRegistryKey,
     },
     SoiEntry {
-        body_name: String,
+        body_name: BodyRegistryKey,
     },
     SoiExit {
-        body_name: String,
+        body_name: BodyRegistryKey,
     },
     EclipseEntry {
-        occulting_body_name: String,
-        sun_name: String,
+        occulting_body_name: BodyRegistryKey,
+        sun_name: BodyRegistryKey,
     },
     EclipseExit {
-        occulting_body_name: String,
-        sun_name: String,
+        occulting_body_name: BodyRegistryKey,
+        sun_name: BodyRegistryKey,
     },
 }
 
@@ -153,6 +157,9 @@ impl PyEventTrigger {
             EventConditionKind::Apoapsis => CoreEventCondition::Apoapsis,
             EventConditionKind::AscendingNode => CoreEventCondition::AscendingNode,
             EventConditionKind::DescendingNode => CoreEventCondition::DescendingNode,
+            EventConditionKind::PlaneCrossing { normal } => {
+                CoreEventCondition::PlaneCrossing { normal: *normal }
+            }
             EventConditionKind::TrueAnomaly { angle_deg } => CoreEventCondition::TrueAnomaly {
                 angle_deg: *angle_deg,
             },
@@ -255,6 +262,31 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (normal, *, occurrence=None, offset=None, window=None))]
+    pub(crate) fn plane_crossing(
+        normal: [f64; 3],
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> PyResult<Self> {
+        let norm_squared: f64 = normal.iter().map(|component| component * component).sum();
+        if normal.iter().any(|component| !component.is_finite())
+            || !norm_squared.is_finite()
+            || norm_squared <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "plane-crossing normal must be finite and non-zero",
+            ));
+        }
+        Ok(Self::new_simple(
+            EventConditionKind::PlaneCrossing { normal },
+            occurrence,
+            offset,
+            window,
+        ))
+    }
+
+    #[staticmethod]
     #[pyo3(signature = (angle_deg, *, occurrence=None, offset=None, window=None))]
     pub(crate) fn true_anomaly(
         angle_deg: f64,
@@ -310,15 +342,16 @@ impl PyEventTrigger {
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Ok(Self::new_simple(
             EventConditionKind::ClosestApproach {
-                body_name: body.to_owned(),
+                body_name: BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
             },
             occurrence,
             offset,
             window,
-        )
+        ))
     }
 
     #[staticmethod]
@@ -328,15 +361,16 @@ impl PyEventTrigger {
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Ok(Self::new_simple(
             EventConditionKind::SoiEntry {
-                body_name: body.to_owned(),
+                body_name: BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
             },
             occurrence,
             offset,
             window,
-        )
+        ))
     }
 
     #[staticmethod]
@@ -346,15 +380,16 @@ impl PyEventTrigger {
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Ok(Self::new_simple(
             EventConditionKind::SoiExit {
-                body_name: body.to_owned(),
+                body_name: BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
             },
             occurrence,
             offset,
             window,
-        )
+        ))
     }
 
     #[staticmethod]
@@ -365,16 +400,18 @@ impl PyEventTrigger {
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Ok(Self::new_simple(
             EventConditionKind::EclipseEntry {
-                occulting_body_name: body.to_owned(),
-                sun_name: sun.to_owned(),
+                occulting_body_name: BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+                sun_name: BodyRegistryKey::new(sun)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
             },
             occurrence,
             offset,
             window,
-        )
+        ))
     }
 
     #[staticmethod]
@@ -385,16 +422,18 @@ impl PyEventTrigger {
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Ok(Self::new_simple(
             EventConditionKind::EclipseExit {
-                occulting_body_name: body.to_owned(),
-                sun_name: sun.to_owned(),
+                occulting_body_name: BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+                sun_name: BodyRegistryKey::new(sun)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
             },
             occurrence,
             offset,
             window,
-        )
+        ))
     }
 
     fn __repr__(&self) -> String {
@@ -403,6 +442,9 @@ impl PyEventTrigger {
             EventConditionKind::Apoapsis => "Apoapsis".to_owned(),
             EventConditionKind::AscendingNode => "AscendingNode".to_owned(),
             EventConditionKind::DescendingNode => "DescendingNode".to_owned(),
+            EventConditionKind::PlaneCrossing { normal } => {
+                format!("PlaneCrossing({normal:?})")
+            }
             EventConditionKind::TrueAnomaly { angle_deg } => {
                 format!("TrueAnomaly({angle_deg})")
             }
@@ -613,7 +655,8 @@ mod tests {
 
     #[test]
     fn to_core_preserves_symbolic_event_body_refs() {
-        let trigger = PyEventTrigger::closest_approach("moon", None, None, None);
+        let trigger = PyEventTrigger::closest_approach("moon", None, None, None)
+            .expect("closest-approach trigger should build");
         let burn = PyImpulsiveBurn::new(
             [0.0, 0.1, 0.0],
             "lvlh",
@@ -642,7 +685,8 @@ mod tests {
 
     #[test]
     fn soi_trigger_to_core_preserves_symbolic_body_without_context() {
-        let trigger = PyEventTrigger::soi_entry("moon", None, None, None);
+        let trigger =
+            PyEventTrigger::soi_entry("moon", None, None, None).expect("SOI trigger should build");
         let core = trigger
             .to_core_trigger()
             .expect("symbolic SOI trigger should convert without context");
@@ -664,8 +708,22 @@ mod tests {
     }
 
     #[test]
+    fn plane_crossing_trigger_validates_and_preserves_normal() {
+        assert!(PyEventTrigger::plane_crossing([0.0; 3], None, None, None).is_err());
+        let trigger = PyEventTrigger::plane_crossing([0.0, 2.0, 0.0], None, None, None)
+            .expect("finite non-zero plane normal should build");
+        match trigger.to_core_condition() {
+            CoreEventCondition::PlaneCrossing { normal } => {
+                assert_eq!(normal, [0.0, 2.0, 0.0]);
+            }
+            other => panic!("expected plane-crossing event, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn eclipse_trigger_to_core_preserves_explicit_sun_reference() {
-        let trigger = PyEventTrigger::eclipse_entry("moon", "sun", None, None, None);
+        let trigger = PyEventTrigger::eclipse_entry("moon", "sun", None, None, None)
+            .expect("eclipse trigger should build");
         let core = trigger
             .to_core_trigger()
             .expect("eclipse trigger should preserve explicit symbolic body refs");
@@ -684,7 +742,8 @@ mod tests {
 
     #[test]
     fn event_triggered_burn_requires_explicit_body_when_frame_origin_requests_body() {
-        let trigger = PyEventTrigger::closest_approach("moon", None, None, None);
+        let trigger = PyEventTrigger::closest_approach("moon", None, None, None)
+            .expect("closest-approach trigger should build");
         let err = PyImpulsiveBurn::new(
             [0.0, 0.1, 0.0],
             "lvlh",

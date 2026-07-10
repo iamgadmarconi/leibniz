@@ -34,7 +34,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessConstraint, AccessWindow},
+        access::{AccessConfig, AccessConstraint, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -55,7 +55,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -92,6 +92,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -142,7 +146,8 @@ fn gaussian(peak_gain_dbi: f64, half_power_beamwidth_rad: f64) -> GainPattern {
 /// Ground terminal at (0, 0) with a 30 deg elevation mask: 60 dBi Gaussian
 /// dish, 100 K temperature-path receiver, zero rx line loss.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(30.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 30.0, "earth", R_FIXED_KM)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -266,8 +271,10 @@ fn flyby_budget() -> LinkBudget {
 /// at ranges up to 1500 km, strictly binding inside the 30 deg elevation
 /// window.
 fn flyby_closure_threshold_db() -> f64 {
+    let sample = LinkSample::ideal_free_space(1500.0).expect("valid free-space sample");
     flyby_budget()
-        .evaluate(&LinkSample::ideal_free_space(1500.0))
+        .evaluate(&sample)
+        .expect("valid flyby budget evaluation")
         .margin_db
 }
 
@@ -331,8 +338,10 @@ const MODEM_LADDER_IDS: [&str; 4] = [
 /// up-step clears the 3.0 dB threshold by at least 0.7 dB, far above f64
 /// noise).
 fn tuned_symbol_rate_hz() -> f64 {
+    let sample = LinkSample::ideal_free_space(FLYBY_ALT_KM).expect("valid TCA sample");
     let cn0_tca_dbhz = flyby_budget()
-        .evaluate(&LinkSample::ideal_free_space(FLYBY_ALT_KM))
+        .evaluate(&sample)
+        .expect("valid TCA budget evaluation")
         .cn0_dbhz;
     let rung0 = ModCodRegistry::find(MODEM_LADDER_IDS[0]).expect("embedded rung 0");
     undb(cn0_tca_dbhz - rung0.required_ebn0_db - 12.0) / rung0.spectral_efficiency_bits_hz
@@ -419,8 +428,12 @@ fn milestone_tracking_limit_clips_contact_window() {
         "the shift bound must clip the pass to exactly one window, got {:?}",
         result.windows
     );
-    assert_edge(result.windows[0].start_epoch_et, 450.0, "shift-clip start");
-    assert_edge(result.windows[0].end_epoch_et, 750.0, "shift-clip end");
+    assert_edge(
+        result.windows[0].start_epoch_et(),
+        450.0,
+        "shift-clip start",
+    );
+    assert_edge(result.windows[0].end_epoch_et(), 750.0, "shift-clip end");
 }
 
 // ---------------------------------------------------------------------------
@@ -456,22 +469,22 @@ fn rate_cap_splits_window_at_tca() {
     );
     let (elev_lo_s, elev_hi_s) = elevation_edges_s();
     assert_edge(
-        result.windows[0].start_epoch_et,
+        result.windows[0].start_epoch_et(),
         elev_lo_s,
         "rate-cap window 0 start (elevation-only edge)",
     );
     assert_edge(
-        result.windows[0].end_epoch_et,
+        result.windows[0].end_epoch_et(),
         450.0,
         "rate-cap window 0 end",
     );
     assert_edge(
-        result.windows[1].start_epoch_et,
+        result.windows[1].start_epoch_et(),
         750.0,
         "rate-cap window 1 start",
     );
     assert_edge(
-        result.windows[1].end_epoch_et,
+        result.windows[1].end_epoch_et(),
         elev_hi_s,
         "rate-cap window 1 end (elevation-only edge)",
     );
@@ -483,14 +496,14 @@ fn rate_cap_splits_window_at_tca() {
 
 /// Window fields as bits (start/end/duration/tca epoch/tca range/max
 /// elevation).
-fn window_bits(w: &AccessWindow) -> [Option<u64>; 6] {
+fn window_bits(w: &AccessPass) -> [Option<u64>; 6] {
     [
-        Some(w.start_epoch_et.to_bits()),
-        Some(w.end_epoch_et.to_bits()),
-        Some(w.duration_s.to_bits()),
-        Some(w.tca_epoch_et.to_bits()),
-        Some(w.tca_range_km.to_bits()),
-        w.max_elevation_rad.map(f64::to_bits),
+        Some(w.start_epoch_et().to_bits()),
+        Some(w.end_epoch_et().to_bits()),
+        Some(w.duration_s().to_bits()),
+        w.tca_epoch_et().map(f64::to_bits),
+        w.tca_range_km().map(f64::to_bits),
+        w.max_elevation_rad().map(f64::to_bits),
     ]
 }
 
@@ -529,8 +542,8 @@ fn huge_limits_equivalent_to_no_constraint() {
             window_bits(b),
             "window {i} must be to_bits-identical with huge limits"
         );
-        assert_eq!(a.observer_id, b.observer_id, "window {i} observer id");
-        assert_eq!(a.target_id, b.target_id, "window {i} target id");
+        assert_eq!(a.observer_id(), b.observer_id(), "window {i} observer id");
+        assert_eq!(a.target_id(), b.target_id(), "window {i} target id");
     }
 }
 
@@ -655,8 +668,11 @@ fn acm_ladder_walks_up_and_matches_public_recompute() {
         // C/N0 at this range (FreeSpaceOnly = ideal_free_space, bit-exact)
         // minus db(Rs * efficiency) is the selected rung's Eb/N0.
         let entry = ModCodRegistry::find(id).expect("embedded table entry");
+        let link_sample = LinkSample::ideal_free_space(sample.range_km)
+            .expect("computed range must make a valid free-space sample");
         let cn0_dbhz = budget
-            .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+            .evaluate(&link_sample)
+            .expect("valid free-space budget evaluation")
             .cn0_dbhz;
         let ebn0_db = cn0_dbhz - db(symbol_rate_hz * entry.spectral_efficiency_bits_hz);
         let fer = frame_error_rate(ber_for_modcod(entry, ebn0_db), entry.frame_bits);
@@ -762,7 +778,7 @@ fn milestone_modem_tracking_runs_bit_identical() {
     );
     for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
         assert_eq!(window_bits(a), window_bits(b), "window {i} differs");
-        assert_eq!(a.observer_id, b.observer_id, "window {i} observer id");
-        assert_eq!(a.target_id, b.target_id, "window {i} target id");
+        assert_eq!(a.observer_id(), b.observer_id(), "window {i} observer id");
+        assert_eq!(a.target_id(), b.target_id(), "window {i} target id");
     }
 }

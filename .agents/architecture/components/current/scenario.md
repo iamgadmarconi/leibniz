@@ -13,11 +13,11 @@ Declarative world model for propagation and planning. Core owns the validated ty
 ### Public Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `BodyId` | `native/core/src/mission/scenario.rs:11` | Canonicalized body identifier (lowercase, underscored) |
+| `BodyRegistryKey` | `native/core/src/environment/bodies/mod.rs:43` | Canonical validated body identity reused across scenarios, registries, providers, frames, and adapters |
 | `DynamicsSpec` | `native/core/src/mission/scenario.rs:35` | Enum: TwoBody, Cr3bp, NBody, Hamiltonian |
 | `AtmosphereModelId` | `native/core/src/mission/scenario.rs:122` | Enum: Exponential, Nrlmsis21 |
 | `GravityPerturbationDecl` | `native/core/src/mission/scenario.rs:149` | Zonal harmonics perturbation declaration |
-| `Egm2008PerturbationDecl` | `native/core/src/mission/scenario.rs:163` | EGM2008 gravity perturbation declaration |
+| `SphericalHarmonicsPerturbationDecl` | `native/core/src/mission/scenario.rs` | EGM2008 declaration owning one validated `SphericalHarmonicTruncation` |
 | `DragPerturbationDecl` | `native/core/src/mission/scenario.rs:178` | Atmospheric drag perturbation declaration |
 | `SrpPerturbationDecl` | `native/core/src/mission/scenario.rs:192` | Solar radiation pressure perturbation declaration |
 | `PerturbationSpec` | `native/core/src/mission/scenario.rs:206` | Enum over all perturbation declarations |
@@ -27,8 +27,8 @@ Declarative world model for propagation and planning. Core owns the validated ty
 ### Public API
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `BodyId::new()` | `native/core/src/mission/scenario.rs:14` | Canonicalizes input to lowercase underscore form |
-| `BodyId::as_str()` | `native/core/src/mission/scenario.rs:29` | Returns canonical string slice |
+| `BodyRegistryKey::new()` | `native/core/src/environment/bodies/mod.rs:46` | Validates and canonicalizes an external body identifier at the boundary |
+| `BodyRegistryKey::as_str()` | `native/core/src/environment/bodies/mod.rs` | Returns the canonical identity string |
 | `DynamicsSpec::expected_dim()` | `native/core/src/mission/scenario.rs:94` | Returns state dimension (always 6) |
 | `AtmosphereModelId::parse()` | `native/core/src/mission/scenario.rs:128` | Parses string to atmosphere model variant |
 | `AtmosphereModelId::as_str()` | `native/core/src/mission/scenario.rs:136` | Returns canonical string identifier |
@@ -63,7 +63,7 @@ Declarative world model for propagation and planning. Core owns the validated ty
 | Binding Type | Location | Maps To |
 |--------------|----------|---------|
 | `PyScenarioZonalHarmonics` | `native/bindings/src/types/mission/scenario_spec.rs:21` | `GravityPerturbationDecl` |
-| `PyScenarioEgm2008` | `native/bindings/src/types/mission/scenario_spec.rs:50` | `Egm2008PerturbationDecl` |
+| `PyScenarioSphericalHarmonics` | `native/bindings/src/types/mission/scenario_spec.rs` | `SphericalHarmonicsPerturbationDecl` through the shared native truncation |
 | `PyScenarioAtmosphericDrag` | `native/bindings/src/types/mission/scenario_spec.rs:81` | `DragPerturbationDecl` |
 | `PyScenarioSolarRadiationPressure` | `native/bindings/src/types/mission/scenario_spec.rs:121` | `SrpPerturbationDecl` |
 | `PyScenarioPerturbationTransport` | `native/bindings/src/types/mission/scenario_spec.rs:155` | `PerturbationSpec` (enum) |
@@ -75,7 +75,7 @@ Declarative world model for propagation and planning. Core owns the validated ty
 | Function | Location | Description |
 |----------|----------|-------------|
 | `PyScenarioZonalHarmonics::declarative()` | `native/bindings/src/types/mission/scenario_spec.rs:36` | Factory for zonal gravity DTO |
-| `PyScenarioEgm2008::declarative()` | `native/bindings/src/types/mission/scenario_spec.rs:66` | Factory for EGM2008 gravity DTO |
+| `PyScenarioSphericalHarmonics::declarative()` | `native/bindings/src/types/mission/scenario_spec.rs` | Factory that validates EGM2008 degree/order through the native truncation authority |
 | `PyScenarioAtmosphericDrag::declarative()` | `native/bindings/src/types/mission/scenario_spec.rs:96` | Factory for drag DTO with atmosphere model |
 | `PyScenarioSolarRadiationPressure::declarative()` | `native/bindings/src/types/mission/scenario_spec.rs:136` | Factory for SRP DTO with eclipse model |
 | `PyDynamicsSpec::two_body()` | `native/bindings/src/types/mission/scenario_spec.rs:184` | Static constructor for two-body dynamics |
@@ -135,7 +135,18 @@ Enforced in `ScenarioSpec::validate()` at `native/core/src/mission/scenario.rs:3
 - TwoBody and NBody require non-empty `body_ids` and `central_body` in that list (line 360)
 - CR3BP validates its system and requires barycentric bodies in `body_ids` (line 377)
 - Hamiltonian rejects scenario perturbations (line 392)
-- Individual perturbation validation: zonal degree >= 2 (line 240), EGM2008 degree >= 2 and order <= degree (line 248)
+- Individual perturbation validation: zonal degree >= 2; EGM2008 degree is
+  within 2..=360 and order is at most degree. Config and Python delegate to
+  the same native `SphericalHarmonicTruncation` constructor.
+
+## Hamiltonian Polynomial Boundary (N14/N15)
+
+Hamiltonian scenarios lower through the single fallible `PolynomialSystem`
+constructor. Its private layout requires six variables, exact outer/inner
+cardinality, finite coefficients, unique valid packed exponents, and bounded
+degree and term work before evaluation. Config and PyO3 do not construct a
+parallel unchecked representation. Symplectic execution accepts only a
+validated bounded order and checked aggregate stage budget.
 
 ## Cross-References
 

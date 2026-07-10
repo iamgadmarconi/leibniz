@@ -145,7 +145,10 @@ pub struct PerfectNav {
 
 impl PerfectNav {
     /// New perfect-navigation estimator with no ingested truth.
-    #[allow(clippy::new_without_default)] // House precedent: infallible new(), like AttitudeSubsystem::new.
+    #[allow(
+        clippy::new_without_default,
+        reason = "Construction is intentionally explicit and follows the infallible AttitudeSubsystem constructor contract."
+    )]
     pub fn new() -> Self {
         Self { sample: None }
     }

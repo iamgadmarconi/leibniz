@@ -8,7 +8,7 @@
 //! benchmark machine, and the recorded matched-lineage medians put POST-K7
 //! ~1.7% SLOWER than PRE-K7 (integrator-dominated workload; record below).
 //!
-//! Baseline record (median of 5 timed `SimulationKernel::run` calls after 1
+//! Baseline record (median of 5 timed `Simulation::run` calls after 1
 //! warm-up per mode, dev profile, benchmark machine, 6P+12E cores).
 //!
 //!   MATCHED LINEAGE COMPARISON (2026-07-08): THIS harness was run against
@@ -60,8 +60,8 @@ use std::time::Instant;
 
 use native_core::{
     adcs::{
-        AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, WheelAllocatorConfig,
+        AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
+        ModeTimelineEntry, PdGains, WheelAllocatorConfig,
     },
     dynamics::{
         attitude::torques::TorqueModelConfig,
@@ -72,7 +72,7 @@ use native_core::{
     math::numerics::quaternion::{quat_angle, quat_error, quat_from_axis_angle},
     mission::{
         attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -82,8 +82,8 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        AdcsSpacecraftConfig, LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationKernel, SimulationRun, SimulationSpec, SpacecraftComponentSpec,
+        AdcsSpacecraftConfig, LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation,
+        SimulationRun, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -184,8 +184,8 @@ fn earth_two_body_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth id is valid")),
-        vec![BodyId::new("earth").expect("earth id is valid")],
+        Some(BodyRegistryKey::new("earth").expect("earth id is valid")),
+        vec![BodyRegistryKey::new("earth").expect("earth id is valid")],
         Vec::new(),
     )
     .expect("scenario validates")
@@ -201,7 +201,9 @@ fn options() -> PropagationOptions {
             atol: 1.0e-9,
             max_step: 60.0,
             min_step: 1.0e-6,
-            max_steps: 1_000_000,
+            // Keep the ten-lane benchmark inside the aggregate force-stage
+            // ceiling while retaining orders of magnitude of step headroom.
+            max_steps: 50_000,
         },
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),
@@ -324,16 +326,13 @@ fn adcs_lane(index: usize) -> SimulatedSpacecraft {
         spacecraft,
         state,
         vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
-    )
-    .expect("base spacecraft validates")
-    .with_dynamics(
         LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2).with_torques(vec![
             TorqueModelConfig::GravityGradient {
                 mu_km3_s2: MU_EARTH_KM3_S2,
             },
         ]),
     )
-    .expect("two-body + GG lane dynamics attaches")
+    .expect("spacecraft with two-body + GG dynamics validates")
 }
 
 /// FROZEN 10-lane workload: 8 command-free two-body ring lanes + 2 ADCS
@@ -354,7 +353,7 @@ fn run_workload(parallelism: Option<usize>) -> SimulationRun {
         .expect("simulation spec validates");
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    SimulationKernel::run(spec, Context::new(&spice, &bodies), parallelism)
+    Simulation::run(spec, Context::new(&spice, &bodies), parallelism)
         .expect("K7 benchmark workload runs")
 }
 
@@ -560,7 +559,7 @@ fn adcs_lanes_converge() {
             .spacecraft_by_id(&id)
             .unwrap_or_else(|| panic!("lane {id} missing from run"));
         let response = sat
-            .component_payload::<AocsComponentRunResponse>("adcs")
+            .adcs_component("adcs")
             .unwrap_or_else(|| panic!("lane {id}: AocsComponentRunResponse payload present"));
         let view = &response.telemetry;
         let last = view.len() - 1;

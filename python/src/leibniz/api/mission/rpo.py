@@ -42,7 +42,7 @@ from typing import Sequence
 
 import numpy as np
 
-from .._time import tick_count_from_span
+from .._time import resolve_fsw_clock_inputs, validated_integer
 from ..adcs.hardware import _quat, _vec3
 
 # ── Target attitude profiles ─────────────────────────────────────────────────
@@ -176,12 +176,17 @@ class GlideslopeImpulsive:
     """Number of impulses along the glideslope (at least 2)."""
 
     def to_dict(self) -> dict:
+        impulse_count = validated_integer(
+            self.impulse_count,
+            label="glideslope impulse_count",
+            minimum=2,
+        )
         return {
             "type": "glideslope_impulsive",
             "target_lvlh_km": _vec3(self.target_lvlh_km),
             "rho_dot_0_km_s": float(self.rho_dot_0_km_s),
             "rho_dot_t_km_s": float(self.rho_dot_t_km_s),
-            "impulse_count": int(self.impulse_count),
+            "impulse_count": impulse_count,
         }
 
 
@@ -400,7 +405,11 @@ class AbortPolicy:
         if self.dv_budget_km_s is not None:
             out["dv_budget_km_s"] = float(self.dv_budget_km_s)
         if self.abort_phase_index is not None:
-            out["abort_phase_index"] = int(self.abort_phase_index)
+            out["abort_phase_index"] = validated_integer(
+                self.abort_phase_index,
+                label="RPO abort_phase_index",
+                minimum=0,
+            )
         return out
 
 
@@ -498,6 +507,16 @@ class RpoResult:
         ``r_meas_i_km`` / ``v_meas_i_km_s`` (``n x 3`` inertial km, km/s).
         Empty list = no sensors configured."""
         return list(self._native.sensors)
+
+    @property
+    def target_attitude_provenance(self) -> dict:
+        """Source of target attitude/rate used by RPO.
+
+        ``source`` is ``"authoritative_object_state"`` for live target
+        truth or ``"scripted_override"`` when an explicit target attitude
+        profile replaced it. Scripted provenance also carries ``mode``.
+        """
+        return dict(self._native.target_attitude_provenance)
 
     # ── Run summary ───────────────────────────────────────────────────────
 
@@ -737,23 +756,23 @@ class RpoComponentSpec:
             raise ValueError(
                 "RpoComponentSpec is missing required blocks: " + ", ".join(missing)
             )
-        if time_span is not None:
-            if len(time_span) != 2:
-                raise ValueError("RPO time_span must be a two-item tuple")
-            tick_count = tick_count_from_span(
-                start_s=float(time_span[0]),
-                end_s=float(time_span[1]),
-                control_dt_s=float(self._fsw["control_dt_s"]),
-                label="RPO",
-            )
-        if tick_count is None:
-            raise ValueError(
-                "RpoComponentSpec.to_component_spec_dict requires tick_count or time_span"
-            )
+        tick_count, _ = resolve_fsw_clock_inputs(
+            time_span=time_span,
+            tick_count=tick_count,
+            control_dt_s=float(self._fsw["control_dt_s"]),
+            label="RPO",
+            required=True,
+        )
+        assert tick_count is not None
         target = {"object_id": str(target_object_id), **self._target}
         run: dict = {
-            "tick_count": int(tick_count),
-            "seed": int(seed),
+            "tick_count": tick_count,
+            "seed": validated_integer(
+                seed,
+                label="RPO seed",
+                minimum=0,
+                maximum=(1 << 64) - 1,
+            ),
         }
         spec: dict = {
             "target": target,

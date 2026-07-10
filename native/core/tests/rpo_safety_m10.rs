@@ -160,14 +160,14 @@ fn sphere(radius_km: f64, policy: ViolationPolicy) -> SafetyConditionSpec {
 #[test]
 fn sphere_koz_margin_is_exact_signed_distance() {
     let shape = KeepOutZoneShape::Sphere { radius_km: 4.0 };
-    let margin = koz_margin(&shape, [3.0, 4.0, 0.0]);
+    let margin = koz_margin(&shape, [3.0, 4.0, 0.0]).expect("finite sphere margin");
     assert!(
         (margin - 1.0).abs() <= 1e-12,
         "sphere margin at norm-5 point with radius 4 should be 1.0, got {margin}"
     );
     // Boundary and inside.
-    assert!((koz_margin(&shape, [0.0, 4.0, 0.0])).abs() <= 1e-12);
-    assert!(koz_margin(&shape, [1.0, 0.0, 0.0]) < 0.0);
+    assert!(koz_margin(&shape, [0.0, 4.0, 0.0]).unwrap().abs() <= 1e-12);
+    assert!(koz_margin(&shape, [1.0, 0.0, 0.0]).unwrap() < 0.0);
 }
 
 #[test]
@@ -175,16 +175,21 @@ fn ellipsoid_koz_margin_is_zero_on_surface_and_sign_consistent() {
     let semi_axes_km = [2.0, 1.0, 0.5];
     let shape = KeepOutZoneShape::Ellipsoid { semi_axes_km };
     // Surface point [a1, 0, 0]: rho = 1 exactly.
-    let on_surface = koz_margin(&shape, [semi_axes_km[0], 0.0, 0.0]);
+    let on_surface = koz_margin(&shape, [semi_axes_km[0], 0.0, 0.0]).unwrap();
     assert!(
         on_surface.abs() <= 1e-12,
         "ellipsoid margin on the surface should be 0, got {on_surface}"
     );
     // Just outside / just inside along the same axis.
-    assert!(koz_margin(&shape, [semi_axes_km[0] + 1e-6, 0.0, 0.0]) > 0.0);
-    assert!(koz_margin(&shape, [semi_axes_km[0] - 1e-6, 0.0, 0.0]) < 0.0);
+    assert!(koz_margin(&shape, [semi_axes_km[0] + 1e-6, 0.0, 0.0]).unwrap() > 0.0);
+    assert!(koz_margin(&shape, [semi_axes_km[0] - 1e-6, 0.0, 0.0]).unwrap() < 0.0);
     // Other surface points too.
-    assert!(koz_margin(&shape, [0.0, 0.0, semi_axes_km[2]]).abs() <= 1e-12);
+    assert!(
+        koz_margin(&shape, [0.0, 0.0, semi_axes_km[2]])
+            .unwrap()
+            .abs()
+            <= 1e-12
+    );
 }
 
 #[test]
@@ -196,7 +201,7 @@ fn corridor_margin_on_cone_boundary_is_max_of_zero_and_range_gate() {
     // range): margin = max(0, 2 - 10) = 0.
     let range = 2.0;
     let p = [range * half_angle.cos(), range * half_angle.sin(), 0.0];
-    let margin = corridor_margin(axis, half_angle, applies_within, p);
+    let margin = corridor_margin(axis, half_angle, applies_within, p).unwrap();
     assert!(
         margin.abs() <= 1e-12,
         "on-cone margin inside the activation range should be 0, got {margin}"
@@ -209,13 +214,13 @@ fn corridor_margin_on_cone_boundary_is_max_of_zero_and_range_gate() {
         range_out * half_angle.sin(),
         0.0,
     ];
-    let margin_out = corridor_margin(axis, half_angle, applies_within, p_out);
+    let margin_out = corridor_margin(axis, half_angle, applies_within, p_out).unwrap();
     assert!(
         (margin_out - 2.0).abs() <= 1e-12,
         "on-cone margin outside the activation range should be 2.0, got {margin_out}"
     );
     // Degenerate position at the target counts as inside the corridor.
-    let degenerate = corridor_margin(axis, half_angle, applies_within, [0.0; 3]);
+    let degenerate = corridor_margin(axis, half_angle, applies_within, [0.0; 3]).unwrap();
     assert!((degenerate - half_angle).abs() <= 1e-15);
 }
 
@@ -226,21 +231,21 @@ fn closing_rate_margin_is_exact_at_knot_points() {
     // at 2 km, 1e-3 km/s at 1 km.
     let profile = ApproachProfile::new(vec![(2.0, -2e-3), (1.0, -1e-3)]).expect("profile");
     // Closing exactly at the envelope at a knot: margin 0 exactly.
-    let at_limit = closing_rate_margin(&profile, 1.0, -1e-3);
+    let at_limit = closing_rate_margin(&profile, 1.0, -1e-3).unwrap();
     assert!(
         at_limit.abs() <= 1e-12,
         "margin at the envelope limit should be 0, got {at_limit}"
     );
     // Holding (zero range rate) at a knot: full headroom.
-    let holding = closing_rate_margin(&profile, 2.0, 0.0);
+    let holding = closing_rate_margin(&profile, 2.0, 0.0).unwrap();
     assert!(
         (holding - 2e-3).abs() <= 1e-12,
         "holding margin at the 2 km knot should be 2e-3, got {holding}"
     );
     // Closing too fast: violated.
-    assert!(closing_rate_margin(&profile, 1.0, -2e-3) < 0.0);
+    assert!(closing_rate_margin(&profile, 1.0, -2e-3).unwrap() < 0.0);
     // Opening: safe.
-    assert!(closing_rate_margin(&profile, 1.0, 1e-3) > 0.0);
+    assert!(closing_rate_margin(&profile, 1.0, 1e-3).unwrap() > 0.0);
 }
 
 // -----------------------------------------------------------------------
@@ -258,7 +263,7 @@ fn bisection_locates_analytic_koz_crossing_epoch_to_nanoseconds() {
     // On the inbound leg (x above 0) this g IS the sphere koz margin.
     let shape = KeepOutZoneShape::Sphere { radius_km: radius };
     for t in [0.0, 500.0, 1400.0] {
-        let from_koz = koz_margin(&shape, [x0 - v * t, 0.0, 0.0]);
+        let from_koz = koz_margin(&shape, [x0 - v * t, 0.0, 0.0]).unwrap();
         assert!((g(t).unwrap() - from_koz).abs() <= 1e-15);
     }
     let g_lo = g(0.0).unwrap();
@@ -289,7 +294,7 @@ fn bisection_locates_analytic_cone_crossing_epoch_to_nanoseconds() {
     let g = |t: f64| -> Result<f64, LeibnizError> {
         let theta = w * t;
         let p = [range * theta.cos(), range * theta.sin(), 0.0];
-        Ok(corridor_margin(axis, half_angle, applies_within, p))
+        corridor_margin(axis, half_angle, applies_within, p)
     };
     let g_lo = g(0.0).unwrap();
     let g_hi = g(400.0).unwrap();
@@ -324,7 +329,17 @@ fn event_closure_margin_matches_koz_margin_over_real_ephemeris() {
     let monitor = SafetyMonitor::new(&config).expect("monitor builds");
     let snapshot = monitor.armed_snapshot();
     assert_eq!(snapshot.len(), 1);
-    let event_fn = build_safety_event_fn(snapshot, &ephemeris, layout);
+    assert!(
+        build_safety_event_fn(Vec::new(), &ephemeris, layout).is_err(),
+        "no armed condition is explicit absence, not an infinite event margin"
+    );
+    let attitude_only = RigidBodyLayout::new(false, false, 0, 0).expect("attitude-only layout");
+    assert!(
+        build_safety_event_fn(snapshot.clone(), &ephemeris, attitude_only).is_err(),
+        "an event closure cannot index translation from an attitude-only layout"
+    );
+    let event_fn = build_safety_event_fn(snapshot, &ephemeris, layout)
+        .expect("nonempty armed event closure builds");
 
     // Grid-time samples (exact trajectory rows): offset norms straddling
     // the sphere radius.
@@ -335,6 +350,11 @@ fn event_closure_margin_matches_koz_margin_over_real_ephemeris() {
 
     let margin_outside = event_fn(100.0, &y_outside).expect("closure evaluates");
     let margin_inside = event_fn(200.0, &y_inside).expect("closure evaluates");
+    assert!(event_fn(f64::NAN, &y_outside).is_err());
+    let mut nonfinite_state = y_outside.clone();
+    nonfinite_state[0] = f64::NAN;
+    assert!(event_fn(100.0, &nonfinite_state).is_err());
+    assert!(event_fn(100.0, &y_outside[..6]).is_err());
 
     assert!(
         margin_outside > 0.0 && margin_inside <= 0.0,
@@ -345,8 +365,8 @@ fn event_closure_margin_matches_koz_margin_over_real_ephemeris() {
     // Frame round-trip: closure margin equals the direct koz margin of the
     // constructed LVLH offset within 1e-9.
     let shape = KeepOutZoneShape::Sphere { radius_km: radius };
-    let expected_outside = koz_margin(&shape, outside_offset);
-    let expected_inside = koz_margin(&shape, inside_offset);
+    let expected_outside = koz_margin(&shape, outside_offset).unwrap();
+    let expected_inside = koz_margin(&shape, inside_offset).unwrap();
     assert!(
         (margin_outside - expected_outside).abs() <= 1e-9,
         "closure margin {margin_outside} vs constructed offset margin {expected_outside}"
@@ -371,7 +391,7 @@ fn boundary_step_terminate_fires_at_margin_exactly_zero() {
     // Range exactly on the sphere surface: margin 0 exactly, and
     // at-or-below-zero fires.
     let rel = rel_radial(4.0, 0.0);
-    let step = monitor.boundary_step(0.0, &rel);
+    let step = monitor.boundary_step(0.0, &rel).unwrap();
     assert_eq!(step.margins.len(), 1);
     assert_eq!(step.margins[0], 0.0, "on-surface margin must be exactly 0");
     assert_eq!(step.terminate, Some(0), "terminate fires at margin 0");
@@ -391,14 +411,14 @@ fn boundary_step_abort_fires_once_then_latches() {
     assert_eq!(monitor.armed_indices(), vec![0]);
 
     // Safe step first, so the violation step records a boundary crossing.
-    let step_safe = monitor.boundary_step(0.0, &rel_radial(2.0, 0.0));
+    let step_safe = monitor.boundary_step(0.0, &rel_radial(2.0, 0.0)).unwrap();
     assert_eq!(step_safe.abort, None);
     assert!(
         step_safe.events.is_empty(),
         "first step has no previous margin"
     );
 
-    let step_violated = monitor.boundary_step(10.0, &rel_radial(0.5, 0.0));
+    let step_violated = monitor.boundary_step(10.0, &rel_radial(0.5, 0.0)).unwrap();
     assert_eq!(step_violated.abort, Some(0), "abort fires on the violation");
     assert_eq!(step_violated.terminate, None);
     assert_eq!(
@@ -416,14 +436,17 @@ fn boundary_step_abort_fires_once_then_latches() {
 
     // The fired abort latches: still violated, but no re-fire and the
     // armed set shrinks.
-    let step_again = monitor.boundary_step(20.0, &rel_radial(0.5, 0.0));
+    let step_again = monitor.boundary_step(20.0, &rel_radial(0.5, 0.0)).unwrap();
     assert_eq!(step_again.abort, None, "latched abort never re-fires");
     assert!(
         monitor.armed_indices().is_empty(),
         "latched condition disarms"
     );
     assert!(
-        monitor.min_armed_margin(&rel_radial(0.5, 0.0)).is_none(),
+        monitor
+            .min_armed_margin(&rel_radial(0.5, 0.0))
+            .unwrap()
+            .is_none(),
         "no armed margin once everything is latched"
     );
 }
@@ -444,10 +467,10 @@ fn range_crossing_records_event_and_is_never_armed() {
         "range crossings never arm in-segment events"
     );
 
-    let step_outside = monitor.boundary_step(0.0, &rel_radial(6.0, 0.0));
+    let step_outside = monitor.boundary_step(0.0, &rel_radial(6.0, 0.0)).unwrap();
     assert!(step_outside.events.is_empty());
 
-    let step_inbound = monitor.boundary_step(10.0, &rel_radial(4.0, 0.0));
+    let step_inbound = monitor.boundary_step(10.0, &rel_radial(4.0, 0.0)).unwrap();
     assert_eq!(step_inbound.events.len(), 1, "inbound crossing recorded");
     let event = &step_inbound.events[0];
     assert_eq!(event.kind, SafetyEventKind::RangeCrossing);
@@ -457,7 +480,7 @@ fn range_crossing_records_event_and_is_never_armed() {
     assert_eq!(step_inbound.abort, None);
 
     // Moving back out is a rising crossing: direction -1 does not fire.
-    let step_outbound = monitor.boundary_step(20.0, &rel_radial(6.0, 0.0));
+    let step_outbound = monitor.boundary_step(20.0, &rel_radial(6.0, 0.0)).unwrap();
     assert!(step_outbound.events.is_empty());
 }
 
@@ -529,7 +552,9 @@ fn passive_abort_screen_matches_independent_cw_sample_minimum() {
     // sample states).
     let rel = rel_lvlh_offset([0.0, 2.0, 0.0], [0.0, -1e-2, 0.0]);
     let screen_config = config.passive_abort.as_ref().unwrap();
-    let result = passive_abort_min_margin(&cw, &rel, &monitor, screen_config).expect("screen runs");
+    let result = passive_abort_min_margin(&cw, &rel, &monitor, screen_config)
+        .expect("screen runs")
+        .expect("an unlatched keep-out zone is screened");
 
     // Independent check: the same CW closed-form samples' koz margins.
     let state0 = rel.lvlh_state6();
@@ -556,8 +581,9 @@ fn passive_abort_screen_matches_independent_cw_sample_minimum() {
         sample_count: 11,
         policy: ViolationPolicy::Log,
     };
-    let short_margin =
-        passive_abort_min_margin(&cw, &rel, &monitor, &short).expect("short screen runs");
+    let short_margin = passive_abort_min_margin(&cw, &rel, &monitor, &short)
+        .expect("short screen runs")
+        .expect("an unlatched keep-out zone is screened");
     assert!(
         short_margin > 0.0,
         "short-horizon screen should stay safe, got {short_margin}"

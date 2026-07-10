@@ -31,3 +31,4 @@ pub use reference_orbit::ReferenceOrbit;
 pub(crate) use rigid_body::RigidBodyDynamics;
 #[allow(unused_imports)]
 pub(crate) use state::RigidBodyState;
+pub use torques::MAX_TORQUE_MODELS;

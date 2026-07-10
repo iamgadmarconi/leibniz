@@ -131,11 +131,15 @@ pub trait MgaStateProvider: Send + Sync {
 pub type SharedStateProvider = Arc<dyn MgaStateProvider>;
 ```
 
-This trait is unchanged. Both `ExactStateProvider` and
-`CustomTargetStateAdapter` implement it. Existing impl
-`TableStateProvider` (line 25) also stays.
+This trait is retained through `TableStateProvider`. The optional custom-target
+provider seam was removed; current MGA construction accepts one exact table
+set and `create_state_provider` returns that table-backed implementation.
 
-### ExactStateProvider SRP Fix
+### Historical Rejected Proposal: Custom-Target Provider Split
+
+The following split was proposed before the custom-target seam was deleted. It
+is preserved only as historical design evidence and is not a current source
+map or implementation instruction.
 
 `native/core/src/dynamics/transfers/mga/provider.rs` line 40:
 

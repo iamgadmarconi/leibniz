@@ -1,10 +1,9 @@
 //! M1/M3 StateLayout::RigidBody public-API audit integration tests.
 //!
 //! Locks in the public-API reject/accept seams for the rigid-body layout:
-//! the propagation service rejects rigid-body initial states without an
-//! attached `RigidBodySpec` (which covers batch propagation transitively,
-//! since batch items never attach a spec), M3 coupled rigid-body requests
-//! with a ZOH actuator command schedule propagate end to end, trajectory
+//! unified preparation rejects rigid-body initial states without an attitude
+//! subsystem, M3 coupled rigid-body lanes with reaction-wheel hardware
+//! execute end to end, trajectory
 //! frame conversion stays closed (`supports_frame_conversion() == false`),
 //! typed trajectory point queries materialize rigid-body states, and the
 //! `SpacecraftState::rigid_body` codec seam stays open for M4.
@@ -14,14 +13,9 @@
 
 use native_core::{
     dynamics::{
-        attitude::{ActuatorCommands, ActuatorSuiteSpec, RigidBodySpec, ZohCommandSchedule},
         dynamics::context::UnitSystem,
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::ManeuverPlan,
-        propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
-        },
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         trajectory::{Trajectory, TrajectoryMetadata},
         transfers::{MultiRevBranch, TransferPath, TransferRequest, TransferSpec},
     },
@@ -32,13 +26,16 @@ use native_core::{
     },
     math::numerics::quaternion::quat_rotate,
     mission::{
-        attitude::{MassProperties, ReactionWheelSpec},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
         context::Context, errors::LeibnizResult, rigid_body_layout::RigidBodyLayout,
         state_layout::StateLayout, validation::Validated,
+    },
+    simulation::{
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationSpec,
     },
 };
 
@@ -100,8 +97,8 @@ fn earth_two_body_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth body id should build")),
-        vec![BodyId::new("earth").expect("earth body id should build")],
+        Some(BodyRegistryKey::new("earth").expect("earth body id should build")),
+        vec![BodyRegistryKey::new("earth").expect("earth body id should build")],
         Vec::new(),
     )
     .expect("audit two-body scenario should build")
@@ -210,24 +207,25 @@ fn rigid_body_trajectory() -> Trajectory {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn propagation_service_rejects_rigid_body_initial_state_without_spec() {
-    // Rigid-body requests attach their composition spec via the
-    // `with_rigid_body` builder AFTER aggregate construction, so the
-    // constructor defers validation; the service boundary re-validates and
-    // rejects the spec-less rigid-body state.
-    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        earth_two_body_scenario(),
+fn simulation_rejects_rigid_body_initial_state_without_attitude_subsystem() {
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("rigid-body").expect("object id should build"),
         spacecraft(),
         coupled_rigid_body_state(),
-        propagation_options(vec![0.0, 60.0]),
-        ManeuverPlan::default(),
+        LaneDynamicsSpec::scenario(),
     )
-    .expect("rigid-body construction defers request validation to the service boundary");
+    .expect("rigid-body lane construction defers composition to preparation");
+    let spec = SimulationSpec::new(
+        earth_two_body_scenario(),
+        vec![object],
+        propagation_options(vec![0.0, 60.0]),
+    )
+    .expect("simulation spec should build before preparation");
 
     let spice = AuditSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let err = match PropagationService::propagate(request, ctx) {
+    let err = match Simulation::validate(spec, ctx) {
         Ok(_) => panic!("rigid-body initial states without a spec must be rejected"),
         Err(err) => err,
     };
@@ -239,13 +237,12 @@ fn propagation_service_rejects_rigid_body_initial_state_without_spec() {
     );
 }
 
-/// M3 end-to-end coverage of the full public path: a coupled rigid-body spec
-/// with a 1-wheel actuator suite and a two-tick ZOH wheel-torque schedule
-/// (equal and opposite pulses) propagates over a two-body scenario and lands
-/// on the requested grid with finite states, unit output quaternions, zeroed
-/// net wheel momentum, and conserved inertial angular momentum.
+/// M3 end-to-end coverage of the full public path: a coupled rigid-body lane
+/// with one reaction wheel executes over a two-body scenario and lands on the
+/// requested grid with finite states, unit output quaternions, unchanged wheel
+/// momentum, and conserved inertial angular momentum.
 #[test]
-fn public_rigid_body_propagation_with_wheel_schedule_round_trips() {
+fn public_rigid_body_simulation_with_wheel_hardware_round_trips() {
     const INERTIA_DIAG: [f64; 3] = [120.0, 100.0, 80.0];
     const WHEEL_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
     const WHEEL_ROTOR_INERTIA_KG_M2: f64 = 0.05;
@@ -262,33 +259,12 @@ fn public_rigid_body_propagation_with_wheel_schedule_round_trips() {
         [0.0; 3],
     )
     .expect("SPD inertia should build");
-    let spec = RigidBodySpec {
-        mass_properties,
-        layout,
-        torques: Vec::new(),
-        reference_orbit: None,
-        actuators: Some(ActuatorSuiteSpec {
-            reaction_wheels: vec![
-                ReactionWheelSpec::new("rw-z", WHEEL_AXIS, 0.2, 5.0, WHEEL_ROTOR_INERTIA_KG_M2)
-                    .expect("wheel spec should build"),
-            ],
-            magnetorquers: Vec::new(),
-            magnetic_field: None,
-            rcs: None,
-            cmgs: Vec::new(),
-        }),
-    };
-    let wheel_command = |torque_nm: f64| ActuatorCommands {
-        wheel_torques_nm: vec![torque_nm],
-        mtq_dipoles_a_m2: Vec::new(),
-        rcs_throttles: Vec::new(),
-        cmg_gimbal_rates_rad_s: Vec::new(),
-    };
-    let schedule = ZohCommandSchedule::new(
-        vec![0.0, 60.0],
-        vec![wheel_command(0.05), wheel_command(-0.05)],
-    )
-    .expect("schedule should build");
+    let attitude = AttitudeSubsystem::new(mass_properties)
+        .with_reaction_wheels(vec![
+            ReactionWheelSpec::new("rw-z", WHEEL_AXIS, 0.2, 5.0, WHEEL_ROTOR_INERTIA_KG_M2)
+                .expect("wheel spec should build"),
+        ])
+        .expect("wheel hardware should attach");
 
     let (position, velocity) = circular_leo_translational();
     let initial_state = SpacecraftState::rigid_body(
@@ -304,12 +280,7 @@ fn public_rigid_body_propagation_with_wheel_schedule_round_trips() {
     )
     .expect("coupled 1-wheel rigid-body state should build");
 
-    // RK45 rather than DOP853, deliberately, for integrator-diversity
-    // coverage of the ZOH path: the service's per-segment command hold
-    // (documented on `ZohCommandSchedule`) resolves each segment's command
-    // once at the segment start, so the closed-form momentum cancellation
-    // below is exact for any integrator (final stages evaluated at the
-    // segment's right endpoint can no longer see the NEXT command).
+    // RK45 rather than DOP853, deliberately, for integrator diversity.
     let t_eval: Vec<f64> = (0..=6).map(|i| 20.0 * f64::from(i)).collect();
     let options = PropagationOptions::new(
         t_eval.clone(),
@@ -326,23 +297,28 @@ fn public_rigid_body_propagation_with_wheel_schedule_round_trips() {
         DiagnosticsOptions::default(),
     )
     .expect("audit rigid-body propagation options should build");
-    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        earth_two_body_scenario(),
-        spacecraft(),
+    let spacecraft = spacecraft()
+        .with_attitude(attitude)
+        .expect("attitude subsystem should attach");
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("rigid-body").expect("object id should build"),
+        spacecraft,
         initial_state,
-        options,
-        ManeuverPlan::default(),
+        LaneDynamicsSpec::scenario(),
     )
-    .expect("rigid-body construction defers request validation to the service boundary")
-    .with_rigid_body(spec)
-    .with_attitude_commands(schedule);
+    .expect("rigid-body simulation lane should build");
+    let simulation = SimulationSpec::new(earth_two_body_scenario(), vec![object], options)
+        .expect("rigid-body simulation spec should build");
 
     let spice = AuditSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let response = PropagationService::propagate(request, ctx)
-        .expect("public rigid-body ZOH propagation should succeed");
-    let trajectory = &response.trajectory;
+    let run = Simulation::run(simulation, ctx, None)
+        .expect("public rigid-body simulation should succeed");
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory("rigid-body")
+        .expect("rigid-body trajectory should exist");
 
     // The response lands exactly on the requested grid.
     assert_eq!(trajectory.times(), t_eval.as_slice());
@@ -405,8 +381,8 @@ fn public_rigid_body_propagation_with_wheel_schedule_round_trips() {
         );
     }
 
-    // Equal and opposite 60 s pulses at +/- 0.05 N*m return the wheel
-    // momentum to zero.
+    // No command-producing component is attached, so wheel momentum remains
+    // at its zero initial value.
     let final_row = &trajectory.states_flat()[(t_eval.len() - 1) * dim..t_eval.len() * dim];
     let final_wheel_momentum = final_row[wheel_offset];
     assert!(
@@ -573,8 +549,8 @@ fn rigid_body_state_vector_dimension_mismatches_reject() {
     )
     .expect_err("non-unit rigid-body quaternions must be rejected at the state boundary");
     assert!(
-        err.to_string().contains("unit-norm"),
-        "quaternion rejection should mention the unit-norm requirement, got: {err}"
+        err.to_string().contains("unit quaternion"),
+        "quaternion rejection should mention the unit-quaternion requirement, got: {err}"
     );
 }
 

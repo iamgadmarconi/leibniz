@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use native_core::{
     dynamics::transfers::kepler::MeanOrbitalElements,
     environment::{
-        bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource},
+        bodies::{BodyPhysicalData, BodyRegistry, BodyRegistryKey, CelestialBody, EphemerisSource},
         spice::{SpiceBackend, global_native_spice, init_native_spice},
     },
     runtime::context::Context,
@@ -67,15 +67,20 @@ fn keplerian_elements_track_yf4_kernel_states() {
     };
 
     let mut registry = BodyRegistry::default_solar_system();
-    registry.register(CelestialBody {
-        key: "yf4_kernel".to_string(),
-        name: "2024 YF4 (kernel)".to_string(),
-        naif_id: YF4_SPKID,
-        mu_km3_s2: 0.0,
-        radius_km: 0.05,
-        physical: BodyPhysicalData::default(),
-        ephemeris: EphemerisSource::Spice,
-    });
+    registry
+        .register(
+            CelestialBody {
+                key: BodyRegistryKey::from_static("yf4_kernel"),
+                name: "2024 YF4 (kernel)".to_string(),
+                naif_id: YF4_SPKID,
+                mu_km3_s2: 0.0,
+                radius_km: 0.05,
+                physical: BodyPhysicalData::default(),
+                ephemeris: EphemerisSource::Spice,
+            },
+            native_core::environment::bodies::RegistrationPolicy::RejectExisting,
+        )
+        .expect("kernel-backed YF4 body should register");
     registry
         .register_keplerian(
             "yf4_kep",
@@ -89,9 +94,11 @@ fn keplerian_elements_track_yf4_kernel_states() {
                 YF4_RAAN_DEG.to_radians(),
                 YF4_AOP_DEG.to_radians(),
                 YF4_MA_DEG.to_radians(),
-            ),
+            )
+            .expect("YF4 mean elements should be valid"),
             YF4_EPOCH_ET_S,
             "sun",
+            native_core::environment::bodies::RegistrationPolicy::RejectExisting,
         )
         .expect("registration should succeed");
 

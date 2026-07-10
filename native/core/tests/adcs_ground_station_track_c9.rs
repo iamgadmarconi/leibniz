@@ -40,10 +40,9 @@
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, AttitudeGuidance,
-        ControllerConfig, EstimatorConfig, GroundTargetTrack, GuidanceContext, GuidanceModeConfig,
-        ModeTimeline, ModeTimelineEntry, NavigationState, PdGains, SensorSuiteSpec,
-        WheelAllocatorConfig,
+        AocsComponentRunResponse, AocsEnvironmentSpec, AttitudeGuidance, ControllerConfig,
+        EstimatorConfig, GroundTargetTrack, GuidanceContext, GuidanceModeConfig, ModeTimeline,
+        ModeTimelineEntry, NavigationState, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -56,7 +55,8 @@ use native_core::{
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
+    run_adcs_component_attitude_only,
 };
 
 // ---------------------------------------------------------------------------

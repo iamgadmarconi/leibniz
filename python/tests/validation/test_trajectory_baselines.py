@@ -27,7 +27,9 @@ MANIFEST = BASELINES / "trajectory_cases.json"
 
 def _load_compare_tool() -> ModuleType:
     tool_path = ROOT / "validation" / "tools" / "compare_trajectories.py"
-    spec = importlib.util.spec_from_file_location("leibniz_validation_compare", tool_path)
+    spec = importlib.util.spec_from_file_location(
+        "leibniz_validation_compare", tool_path
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -92,7 +94,9 @@ def _generate_leibniz_propagation(generator: dict) -> list[list[float]]:
                 order=perturbation.get("order"),
             )
         elif kind == "drag":
-            scenario.add_drag(body, atmosphere=perturbation.get("atmosphere", "exponential"))
+            scenario.add_drag(
+                body, atmosphere=perturbation.get("atmosphere", "exponential")
+            )
         elif kind == "srp":
             scenario.add_srp(body, eclipse=perturbation.get("eclipse", "conical"))
         else:

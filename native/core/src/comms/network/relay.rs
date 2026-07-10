@@ -12,7 +12,10 @@
 //! (no RNG): bit-identical replay is a test invariant.
 
 use crate::{
-    comms::network::link::{LinkEnd, LinkSpec},
+    comms::{
+        input_budget::CommsInputBudget,
+        network::link::{LinkHardwareEnd, LinkHardwareSpec, LinkSpec},
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -23,57 +26,30 @@ use crate::{
 /// TRANSLATION_REL_TOL * |f_next|`.
 const TRANSLATION_REL_TOL: f64 = 1e-9;
 
-/// An ordered bent-pipe relay path: `legs[i]` feeds `legs[i + 1]` through
-/// `transponders[i]`, a named [`TransponderSpec`] resolved on the shared
-/// intermediate spacecraft end (so `transponders.len() == legs.len() - 1`).
+/// Trajectory-free definition of a bent-pipe relay path.
 ///
-/// [`TransponderSpec`]: crate::mission::comms::TransponderSpec
+/// The definition owns only borrowed RF-hardware views and names, so config
+/// lowering can validate every deterministic link, junction, transponder,
+/// wiring, and carrier rule before executing a trajectory provider. The
+/// executable [`RelayPath`] delegates to this same domain abstraction.
 #[derive(Debug, Clone)]
-pub struct RelayPath {
-    legs: Vec<LinkSpec>,
-    transponders: Vec<String>,
+pub struct RelayPathDefinition<'a> {
+    legs: Vec<LinkHardwareSpec<'a>>,
+    transponders: Vec<&'a str>,
 }
 
-impl RelayPath {
-    /// Build a validated relay path (legs in signal order, one named
-    /// transponder per intermediate spacecraft).
-    pub fn new(legs: Vec<LinkSpec>, transponders: Vec<String>) -> LeibnizResult<Self> {
-        let path = Self { legs, transponders };
-        path.validate()?;
-        Ok(path)
+impl<'a> RelayPathDefinition<'a> {
+    /// Build and validate a trajectory-free relay definition.
+    pub fn new(legs: Vec<LinkHardwareSpec<'a>>, transponders: Vec<&'a str>) -> LeibnizResult<Self> {
+        CommsInputBudget.validate_relay_path_shape(legs.len(), transponders.len())?;
+        let definition = Self { legs, transponders };
+        definition.validate()?;
+        Ok(definition)
     }
 
-    /// Validate the path: every leg valid, ends chained consistently,
-    /// every transponder name resolvable on its intermediate spacecraft
-    /// with the leg antennas matching its receive/transmit sides.
-    ///
-    /// Rules, in check order:
-    /// 1. at least 2 legs (a relay has at least one junction);
-    /// 2. exactly one junction transponder per relay node
-    ///    (`transponders.len() == legs.len() - 1`);
-    /// 3. every leg passes [`LinkSpec::validate`] (which also excludes
-    ///    ground-to-ground legs and enforces the FROZEN v1 `FreeSpaceOnly`
-    ///    rule on crosslink legs);
-    /// 4. at junction `i`, leg `i`'s receive end AND leg `i + 1`'s
-    ///    transmit end are both [`LinkEnd::SpacecraftAntenna`] carrying
-    ///    EQUAL `CommsSubsystem` values (derived `PartialEq` — the same
-    ///    relay node; `Trajectory` identity carries no equality and is NOT
-    ///    checkable, so callers must hand the same relay ephemeris to both
-    ///    ends);
-    /// 5. `transponders[i]` resolves via `CommsSubsystem::transponder` in
-    ///    that junction subsystem;
-    /// 6. wiring: the transponder's `receive_antenna` equals the antenna
-    ///    name of leg `i`'s RESOLVED receiver and its `transmit_antenna`
-    ///    equals the antenna name of leg `i + 1`'s RESOLVED transmitter
-    ///    (via [`LinkSpec::resolve`]);
-    /// 7. carrier translation consistency within [`TRANSLATION_REL_TOL`]
-    ///    (relative to the outgoing carrier);
-    /// 8. FROZEN v1 end-to-end properties: every leg's `bit_rate_bps` and
-    ///    `required_ebn0_db` are bit-equal across the path (one end-to-end
-    ///    information rate and requirement; per-leg overrides are
-    ///    deferred).
+    /// Validate all deterministic relay-path rules.
     pub fn validate(&self) -> LeibnizResult<()> {
-        // (1) A relay path needs at least two legs (one junction).
+        CommsInputBudget.validate_relay_path_shape(self.legs.len(), self.transponders.len())?;
         if self.legs.len() < 2 {
             return Err(LeibnizError::validation(format!(
                 "relay path must have at least 2 legs, got {}",
@@ -81,7 +57,6 @@ impl RelayPath {
             )));
         }
 
-        // (2) Exactly one junction transponder per relay node.
         if self.transponders.len() != self.legs.len() - 1 {
             return Err(LeibnizError::validation(format!(
                 "relay path with {} legs must name exactly {} junction transponders (one per \
@@ -92,16 +67,12 @@ impl RelayPath {
             )));
         }
 
-        // (3) Every leg is a valid unidirectional link on its own. This
-        //     also excludes ground-to-ground legs and enforces the FROZEN
-        //     v1 FreeSpaceOnly rule on crosslink legs.
         for (i, leg) in self.legs.iter().enumerate() {
-            leg.validate()
-                .map_err(|e| LeibnizError::validation(format!("relay path leg {i}: {e}")))?;
+            leg.validate().map_err(|error| {
+                LeibnizError::validation(format!("relay path leg {i}: {error}"))
+            })?;
         }
 
-        // (8) FROZEN v1 end-to-end properties: one end-to-end information
-        //     rate and one end-to-end requirement, bit-equal across legs.
         let first = &self.legs[0];
         for (i, leg) in self.legs.iter().enumerate().skip(1) {
             if leg.bit_rate_bps.to_bits() != first.bit_rate_bps.to_bits() {
@@ -121,39 +92,25 @@ impl RelayPath {
             }
         }
 
-        // (4)-(7) Junction checks: junction i joins legs[i] and
-        //         legs[i + 1] through transponders[i].
         for (junction, (pair, transponder_name)) in
             self.legs.windows(2).zip(&self.transponders).enumerate()
         {
             let leg_in = &pair[0];
             let leg_out = &pair[1];
 
-            // (4) Both junction-facing ends are spacecraft antennas...
-            let LinkEnd::SpacecraftAntenna {
-                comms: junction_comms,
-                ..
-            } = &leg_in.rx
-            else {
+            let LinkHardwareEnd::Spacecraft(junction_comms) = leg_in.rx else {
                 return Err(LeibnizError::validation(format!(
                     "relay path junction {junction}: leg {junction}'s receive end must be a \
                      spacecraft antenna (the relay node), got a ground terminal"
                 )));
             };
-            let LinkEnd::SpacecraftAntenna {
-                comms: out_comms, ..
-            } = &leg_out.tx
-            else {
+            let LinkHardwareEnd::Spacecraft(out_comms) = leg_out.tx else {
                 return Err(LeibnizError::validation(format!(
                     "relay path junction {junction}: leg {}'s transmit end must be a spacecraft \
                      antenna (the relay node), got a ground terminal",
                     junction + 1
                 )));
             };
-            // ...carrying EQUAL CommsSubsystem values (the same relay
-            // node). Trajectory identity carries no equality and is NOT
-            // checkable here; callers must hand the same relay ephemeris
-            // to both junction ends.
             if junction_comms != out_comms {
                 return Err(LeibnizError::validation(format!(
                     "relay path junction {junction}: leg {junction}'s receive end and leg {}'s \
@@ -162,8 +119,6 @@ impl RelayPath {
                 )));
             }
 
-            // (5) The named transponder resolves in the junction
-            //     subsystem.
             let Some(transponder) = junction_comms.transponder(transponder_name) else {
                 return Err(LeibnizError::validation(format!(
                     "relay path junction {junction}: transponder '{transponder_name}' not found \
@@ -171,9 +126,6 @@ impl RelayPath {
                 )));
             };
 
-            // (6) Wiring: the transponder receives on the incoming leg's
-            //     resolved receive antenna and retransmits on the outgoing
-            //     leg's resolved transmit antenna.
             let (in_transmitter, _, _, in_rx_antenna) = leg_in.resolve()?;
             let (out_transmitter, out_tx_antenna, _, _) = leg_out.resolve()?;
             if transponder.receive_antenna() != in_rx_antenna.name() {
@@ -195,9 +147,6 @@ impl RelayPath {
                 )));
             }
 
-            // (7) Carrier translation consistency: the outgoing carrier is
-            //     the incoming carrier shifted by the transponder's signed
-            //     local-oscillator translation.
             let f_prev = in_transmitter.frequency_hz();
             let f_next = out_transmitter.frequency_hz();
             let expected = f_prev + transponder.translation_frequency_hz();
@@ -215,6 +164,75 @@ impl RelayPath {
         Ok(())
     }
 
+    /// Link definitions in signal order.
+    pub fn legs(&self) -> &[LinkHardwareSpec<'a>] {
+        &self.legs
+    }
+
+    /// Junction transponder names in signal order.
+    pub fn transponders(&self) -> &[&'a str] {
+        &self.transponders
+    }
+}
+
+/// An ordered bent-pipe relay path: `legs[i]` feeds `legs[i + 1]` through
+/// `transponders[i]`, a named [`TransponderSpec`] resolved on the shared
+/// intermediate spacecraft end (so `transponders.len() == legs.len() - 1`).
+///
+/// [`TransponderSpec`]: crate::mission::comms::TransponderSpec
+#[derive(Debug, Clone)]
+pub struct RelayPath {
+    legs: Vec<LinkSpec>,
+    transponders: Vec<String>,
+}
+
+impl RelayPath {
+    /// Build a validated relay path (legs in signal order, one named
+    /// transponder per intermediate spacecraft).
+    pub fn new(legs: Vec<LinkSpec>, transponders: Vec<String>) -> LeibnizResult<Self> {
+        CommsInputBudget.validate_relay_path_shape(legs.len(), transponders.len())?;
+        let path = Self { legs, transponders };
+        path.validate()?;
+        Ok(path)
+    }
+
+    /// Validate the path: every leg valid, ends chained consistently,
+    /// every transponder name resolvable on its intermediate spacecraft
+    /// with the leg antennas matching its receive/transmit sides.
+    ///
+    /// Rules, in check order:
+    /// 1. at least 2 legs (a relay has at least one junction);
+    /// 2. exactly one junction transponder per relay node
+    ///    (`transponders.len() == legs.len() - 1`);
+    /// 3. every leg passes [`LinkSpec::validate`] (which also excludes
+    ///    ground-to-ground legs and enforces the FROZEN v1 `FreeSpaceOnly`
+    ///    rule on crosslink legs);
+    /// 4. at junction `i`, leg `i`'s receive end AND leg `i + 1`'s
+    ///    transmit end are both
+    ///    [`LinkEnd::SpacecraftAntenna`](crate::comms::network::LinkEnd::SpacecraftAntenna)
+    ///    carrying
+    ///    EQUAL `CommsSubsystem` values (derived `PartialEq` — the same
+    ///    relay node; `Trajectory` identity carries no equality and is NOT
+    ///    checkable, so callers must hand the same relay ephemeris to both
+    ///    ends);
+    /// 5. `transponders[i]` resolves via `CommsSubsystem::transponder` in
+    ///    that junction subsystem;
+    /// 6. wiring: the transponder's `receive_antenna` equals the antenna
+    ///    name of leg `i`'s RESOLVED receiver and its `transmit_antenna`
+    ///    equals the antenna name of leg `i + 1`'s RESOLVED transmitter
+    ///    (via [`LinkSpec::resolve`]);
+    /// 7. carrier translation consistency within [`TRANSLATION_REL_TOL`]
+    ///    (relative to the outgoing carrier);
+    /// 8. FROZEN v1 end-to-end properties: every leg's `bit_rate_bps` and
+    ///    `required_ebn0_db` are bit-equal across the path (one end-to-end
+    ///    information rate and requirement; per-leg overrides are
+    ///    deferred).
+    pub fn validate(&self) -> LeibnizResult<()> {
+        CommsInputBudget.validate_relay_path_shape(self.legs.len(), self.transponders.len())?;
+        let legs = self.legs.iter().map(LinkSpec::hardware).collect();
+        let transponders = self.transponders.iter().map(String::as_str).collect();
+        RelayPathDefinition::new(legs, transponders).map(drop)
+    }
     /// The legs, in signal order (transmit origin first).
     pub fn legs(&self) -> &[LinkSpec] {
         &self.legs
@@ -232,7 +250,10 @@ mod tests {
     use super::*;
     use crate::{
         analysis::coverage::station::GroundStationSpec,
-        comms::{link::pattern::GainPattern, network::terminal::GroundTerminalSpec},
+        comms::{
+            link::pattern::GainPattern,
+            network::{link::LinkEnd, terminal::GroundTerminalSpec},
+        },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
             trajectory::{Trajectory, TrajectoryMetadata},
@@ -279,7 +300,8 @@ mod tests {
     }
 
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![antenna("dish")])
             .expect("antennas should validate")
@@ -408,6 +430,34 @@ mod tests {
         vec!["xpond".to_string()]
     }
 
+    fn hardware_legs<'a>(
+        ground: &'a GroundTerminalSpec,
+        relay: &'a CommsSubsystem,
+    ) -> Vec<LinkHardwareSpec<'a>> {
+        vec![
+            LinkHardwareSpec {
+                tx: LinkHardwareEnd::Ground(ground),
+                transmitter: "gs-tx",
+                rx: LinkHardwareEnd::Spacecraft(relay),
+                receiver: "relay-rx",
+                bit_rate_bps: BIT_RATE_BPS,
+                required_ebn0_db: REQUIRED_EBN0_DB,
+                rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+                modem: None,
+            },
+            LinkHardwareSpec {
+                tx: LinkHardwareEnd::Spacecraft(relay),
+                transmitter: "relay-tx",
+                rx: LinkHardwareEnd::Ground(ground),
+                receiver: "gs-rx",
+                bit_rate_bps: BIT_RATE_BPS,
+                required_ebn0_db: REQUIRED_EBN0_DB,
+                rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+                modem: None,
+            },
+        ]
+    }
+
     fn expect_path_rejection_all(legs: Vec<LinkSpec>, transponders: Vec<String>, needles: &[&str]) {
         let err = RelayPath::new(legs, transponders)
             .map(|_| ())
@@ -428,6 +478,34 @@ mod tests {
     // -----------------------------------------------------------------
     // Tests: one per validation rule, by message substring
     // -----------------------------------------------------------------
+
+    #[test]
+    fn trajectory_free_definition_validates_without_runtime_state() {
+        let ground = ground_terminal();
+        let relay = relay_subsystem();
+
+        RelayPathDefinition::new(hardware_legs(&ground, &relay), vec!["xpond"])
+            .expect("hardware-only relay definition should validate");
+    }
+
+    #[test]
+    fn trajectory_free_definition_and_executable_path_share_rejections() {
+        let ground = ground_terminal();
+        let relay = relay_subsystem();
+        let mut hardware = hardware_legs(&ground, &relay);
+        hardware[0].receiver = "missing-receiver";
+        let definition_error = RelayPathDefinition::new(hardware, vec!["xpond"])
+            .expect_err("hardware-only definition must reject a missing receiver")
+            .to_string();
+
+        let mut executable = bent_pipe_legs();
+        executable[0].receiver = "missing-receiver".to_string();
+        let path_error = RelayPath::new(executable, xpond_names())
+            .expect_err("executable path must reject the same missing receiver")
+            .to_string();
+
+        assert_eq!(definition_error, path_error);
+    }
 
     /// Happy path: the two-leg ground-to-relay-to-ground bent pipe builds
     /// and the getters echo the construction inputs in signal order.

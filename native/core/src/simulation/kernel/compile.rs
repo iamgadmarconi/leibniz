@@ -2,16 +2,12 @@
 //!
 //! [`KernelCompiler::compile`] turns a validated [`SimulationSpec`] into a
 //! [`CompiledSimulation`]: the shared [`ClockPlan`], the object source catalog,
-//! and one executable [`SpacecraftLane`] per modeled object. All pre-run
+//! and one deferred-execution [`SpacecraftLane`] per modeled object. All static
 //! rejection paths (channel writer uniqueness, component cadence, component
 //! dependencies) run here at compile time so the scheduler only ever executes a
 //! structurally valid plan.
 
-use std::{
-    any::TypeId,
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
     clock::ClockPlan,
@@ -19,9 +15,8 @@ use super::{
         ComponentCadence, ComponentContract, ComponentKind, SimulationComponent, StateChannel,
         StateReadTiming,
     },
+    environment::SimulationEnvironmentPlan,
     lane::SpacecraftLane,
-    state::ObjectStateStore,
-    unit_of_work::StateUnitOfWork,
 };
 use crate::{
     dynamics::propagation::PropagationOptions,
@@ -36,44 +31,53 @@ use crate::{
     },
     simulation::{
         AdcsComponentConfig, LaneDynamicsModel, RpoComponentConfig, SimulatedObjectId,
-        SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint, SpacecraftComponentSpec,
+        SimulatedSpacecraft, SimulationSpec, SpacecraftComponentConfig, SpacecraftComponentSpec,
         adcs::AdcsComponent,
+        budget::fold_sub_cadence_multiplicities,
         lane_dynamics::LaneDynamicsSpec,
         rpo::{RpoComponent, RpoDynamicsSafetyArming},
-        trajectory::{
-            TrajectoryCommandBindings, TrajectoryComponent, TrajectoryComponentConfig,
-            TrajectoryPrepareParams,
-        },
+        trajectory::{TrajectoryCommandBindings, TrajectoryComponent, TrajectoryPrepareParams},
     },
 };
 
-/// Fully compiled, execution-ready simulation plan.
+/// Structurally compiled simulation plan with execution-only runtime state
+/// still deferred.
 ///
 /// Produced by [`KernelCompiler::compile`] and consumed by the scheduler; all
 /// rejection paths have already run by the time this value exists.
-pub(crate) struct CompiledSimulation {
+pub(crate) struct CompiledSimulation<'ctx> {
     pub(in crate::simulation::kernel) clock: ClockPlan,
-    pub(in crate::simulation::kernel) lanes: Vec<SpacecraftLane>,
+    pub(in crate::simulation::kernel) lanes: Vec<SpacecraftLane<'ctx>>,
+    pub(in crate::simulation::kernel) environment: SimulationEnvironmentPlan<'ctx>,
+}
+
+impl CompiledSimulation<'_> {
+    pub(in crate::simulation) fn time_grid_s(&self) -> &[f64] {
+        self.clock.samples_s()
+    }
+
+    pub(in crate::simulation) fn spacecraft_count(&self) -> usize {
+        self.lanes.len()
+    }
 }
 
 /// Compile-time front end for the simulation kernel.
 pub(crate) struct KernelCompiler;
 
 impl KernelCompiler {
-    /// Compile a validated simulation spec into an execution-ready plan.
+    /// Compile a validated simulation spec into a structurally ready plan.
     ///
     /// Builds the shared clock, object catalog, and per-object lanes, then runs
     /// every pre-run validation gate (channel writer uniqueness, component
-    /// cadence, component dependencies).
-    pub(crate) fn compile(
+    /// cadence, component dependencies). Runtime provider resolution and
+    /// stateful pipeline initialization remain scheduler-owned execution work.
+    pub(crate) fn compile<'ctx>(
         spec: Validated<SimulationSpec>,
-        ctx: Context<'_>,
-    ) -> LeibnizResult<CompiledSimulation> {
+        ctx: Context<'ctx>,
+    ) -> LeibnizResult<CompiledSimulation<'ctx>> {
         let (scenario, spacecraft, options) = spec.into_inner().into_parts();
         let clock = ClockPlan::from_options_and_spacecraft(&options, &spacecraft)?;
         let catalog = ObjectSourceCatalog::new(&spacecraft);
-        let runtime_registry = ComponentRuntimeRegistry::default_registry();
-
         let lanes = spacecraft
             .into_iter()
             .enumerate()
@@ -85,16 +89,25 @@ impl KernelCompiler {
                     options.clone(),
                     &clock,
                     &catalog,
-                    &runtime_registry,
-                    ctx,
                 )
             })
             .collect::<LeibnizResult<Vec<_>>>()?;
+        let environment = SimulationEnvironmentPlan::new(
+            Arc::clone(&scenario),
+            options.t_eval.clone(),
+            ctx,
+            lanes.iter().map(SpacecraftLane::environment_demand),
+        );
+        environment.validate_work()?;
 
         validate_component_cadences(&clock, &lanes)?;
         validate_component_dependencies(&lanes)?;
 
-        Ok(CompiledSimulation { clock, lanes })
+        Ok(CompiledSimulation {
+            clock,
+            lanes,
+            environment,
+        })
     }
 }
 
@@ -115,7 +128,7 @@ struct ChannelRegistry<'a> {
 }
 
 impl<'a> ChannelRegistry<'a> {
-    /// Register every blueprint-level channel writer declared by a lane's
+    /// Register every config-level channel writer declared by a lane's
     /// component specs, before any component runtime is constructed.
     fn from_component_specs(
         spacecraft_id: &'a SimulatedObjectId,
@@ -152,7 +165,6 @@ impl<'a> ChannelRegistry<'a> {
         Ok(TrajectoryCommandBindings {
             actuator_source,
             translational_source,
-            command_source_may_stop: false,
         })
     }
 
@@ -172,15 +184,15 @@ impl<'a> ChannelRegistry<'a> {
         }
     }
 
-    /// Reject a built component whose blueprint-level command declarations
-    /// disagree with its contract writes: a blueprint publishing actuator or
+    /// Reject a built component whose config-level command declarations
+    /// disagree with its contract writes: a config publishing actuator or
     /// translational commands must declare an `Actuation` contract write (or
     /// its staged commands would be rejected at commit time), and a contract
     /// writing `Actuation` must have declared its command outputs (or it
     /// would bypass the `trajectory_command_bindings` source arbitration).
     fn enforce_command_output_consistency(
         &self,
-        components: &[Box<dyn SimulationComponent>],
+        components: &[Box<dyn SimulationComponent + '_>],
     ) -> LeibnizResult<()> {
         for component in components {
             let contract = component.contract();
@@ -189,17 +201,17 @@ impl<'a> ChannelRegistry<'a> {
                 .iter()
                 .chain(&self.translational_command_sources)
                 .any(|source| source == contract.id());
-            let writes_actuation = contract.writes().contains(&StateChannel::Actuation);
+            let writes_actuation = contract.writes_channel(StateChannel::Actuation);
             if declares_command_outputs && !writes_actuation {
                 return Err(LeibnizError::validation(format!(
-                    "simulation spacecraft '{}' component '{}' declares blueprint command outputs, but its contract does not write channel 'actuation'; command declarations must match contract writes",
+                    "simulation spacecraft '{}' component '{}' declares config command outputs, but its contract does not write channel 'actuation'; command declarations must match contract writes",
                     self.spacecraft_id.as_str(),
                     contract.id()
                 )));
             }
             if writes_actuation && !declares_command_outputs {
                 return Err(LeibnizError::validation(format!(
-                    "simulation spacecraft '{}' component '{}' contract writes channel 'actuation', but its blueprint declares no command outputs; command declarations must match contract writes",
+                    "simulation spacecraft '{}' component '{}' contract writes channel 'actuation', but its config declares no command outputs; command declarations must match contract writes",
                     self.spacecraft_id.as_str(),
                     contract.id()
                 )));
@@ -213,14 +225,14 @@ impl<'a> ChannelRegistry<'a> {
     /// writers), checked over each built component's declared contract writes.
     fn enforce_exclusive_channel_writers(
         spacecraft_id: &SimulatedObjectId,
-        components: &[Box<dyn SimulationComponent>],
+        components: &[Box<dyn SimulationComponent + '_>],
     ) -> LeibnizResult<()> {
         const EXCLUSIVE_CHANNELS: [StateChannel; 2] =
             [StateChannel::ObjectState, StateChannel::Trajectory];
         for channel in EXCLUSIVE_CHANNELS {
             let writers = components
                 .iter()
-                .filter(|component| component.contract().writes().contains(&channel))
+                .filter(|component| component.contract().writes_channel(channel))
                 .map(|component| component.contract().id().to_string())
                 .collect::<Vec<_>>();
             if writers.len() > 1 {
@@ -271,7 +283,6 @@ impl ObjectSourceCatalog {
 
 struct ComponentBuildRequest<'a> {
     component_id: &'a str,
-    blueprint: &'a dyn SpacecraftComponentBlueprint,
     spacecraft: &'a Spacecraft,
     initial_state: &'a SpacecraftState,
     /// Scenario epoch anchor, when set. The kernel clock is epoch-RELATIVE
@@ -282,76 +293,30 @@ struct ComponentBuildRequest<'a> {
     scenario_epoch_et: Option<f64>,
     catalog: &'a ObjectSourceCatalog,
     clock: &'a ClockPlan,
-    /// Lane dynamics spec attached to this object, when present; the ADCS factory
+    /// Lane dynamics spec attached to this object; the ADCS factory
     /// extracts the attitude-only reference-orbit decode context from it.
-    dynamics: Option<&'a LaneDynamicsSpec>,
+    dynamics: &'a LaneDynamicsSpec,
 }
 
-type ComponentRuntimeFactory =
-    for<'a> fn(&ComponentBuildRequest<'a>) -> LeibnizResult<Box<dyn SimulationComponent>>;
-
-/// Open registry mapping a blueprint's concrete type to its runtime factory.
-///
-/// Keyed by [`TypeId`] of the blueprint's concrete type, so adding a new
-/// component kind (Extension, CommsTerminal, ...) is a single `register` call
-/// rather than a match-arm or array edit.
-pub(in crate::simulation::kernel) struct ComponentRuntimeRegistry {
-    factories: HashMap<TypeId, ComponentRuntimeFactory>,
-}
-
-impl ComponentRuntimeRegistry {
-    fn new() -> Self {
-        Self {
-            factories: HashMap::new(),
-        }
-    }
-
-    /// Register a runtime factory for the concrete blueprint type `C`.
-    fn register<C>(&mut self, factory: ComponentRuntimeFactory)
-    where
-        C: SpacecraftComponentBlueprint + 'static,
-    {
-        self.factories.insert(TypeId::of::<C>(), factory);
-    }
-
-    /// Registry with the built-in FSW component runtimes registered.
-    ///
-    /// The trajectory (universal dynamics) component is NOT registered here: it
-    /// is synthesized once per lane by [`build_dynamics_component`] so it can
-    /// observe sibling contracts before construction.
-    fn default_registry() -> Self {
-        let mut registry = Self::new();
-        registry.register::<AdcsComponentConfig>(build_adcs_component_runtime);
-        registry.register::<RpoComponentConfig>(build_rpo_component_runtime);
-        registry
-    }
-
-    fn build(
-        &self,
-        request: &ComponentBuildRequest<'_>,
-    ) -> LeibnizResult<Box<dyn SimulationComponent>> {
-        let type_id = request.blueprint.as_any().type_id();
-        match self.factories.get(&type_id) {
-            Some(factory) => factory(request),
-            None => Err(LeibnizError::validation(format!(
-                "simulation component '{}' kind '{}' has no registered runtime factory for blueprint '{}'",
-                request.component_id,
-                request.blueprint.kind().as_str(),
-                request.blueprint.blueprint_type_name()
-            ))),
-        }
+fn build_component_runtime(
+    config: SpacecraftComponentConfig,
+    request: &ComponentBuildRequest<'_>,
+) -> LeibnizResult<Box<dyn SimulationComponent>> {
+    match config {
+        SpacecraftComponentConfig::Adcs(config) => build_adcs_component_runtime(&config, request),
+        SpacecraftComponentConfig::Rpo(config) => build_rpo_component_runtime(&config, request),
     }
 }
 
 fn build_adcs_component_runtime(
+    config: &AdcsComponentConfig,
     request: &ComponentBuildRequest<'_>,
 ) -> LeibnizResult<Box<dyn SimulationComponent>> {
-    let config = downcast_blueprint::<AdcsComponentConfig>(request)?;
     // Attitude-only ADCS lanes decode position/velocity from the lane's
     // reference-orbit dynamics model; coupled lanes read r, v from the state
     // block and pass no reference orbit.
-    let reference_orbit = match request.dynamics.map(|dynamics| &dynamics.model) {
-        Some(LaneDynamicsModel::ReferenceOrbit { orbit }) => Some(orbit.clone()),
+    let reference_orbit = match &request.dynamics.model {
+        LaneDynamicsModel::ReferenceOrbit { orbit } => Some(orbit.clone()),
         _ => None,
     };
     AdcsComponent::prepare(
@@ -367,9 +332,9 @@ fn build_adcs_component_runtime(
 }
 
 fn build_rpo_component_runtime(
+    config: &RpoComponentConfig,
     request: &ComponentBuildRequest<'_>,
 ) -> LeibnizResult<Box<dyn SimulationComponent>> {
-    let config = downcast_blueprint::<RpoComponentConfig>(request)?;
     RpoComponent::prepare(
         request.component_id.to_string(),
         config.clone(),
@@ -382,21 +347,11 @@ fn build_rpo_component_runtime(
     .map(|component| Box::new(component) as Box<dyn SimulationComponent>)
 }
 
-fn downcast_blueprint<'a, C>(request: &ComponentBuildRequest<'a>) -> LeibnizResult<&'a C>
-where
-    C: SpacecraftComponentBlueprint + 'static,
-{
-    request.blueprint.downcast_ref::<C>().ok_or_else(|| {
-        LeibnizError::runtime(format!(
-            "simulation component '{}' runtime factory received a mismatched blueprint '{}'",
-            request.component_id,
-            request.blueprint.blueprint_type_name()
-        ))
-    })
-}
-
-impl SpacecraftLane {
-    #[allow(clippy::too_many_arguments)]
+impl<'ctx> SpacecraftLane<'ctx> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub(in crate::simulation::kernel) fn from_object(
         index: usize,
         object: SimulatedSpacecraft,
@@ -404,37 +359,10 @@ impl SpacecraftLane {
         options: PropagationOptions,
         clock: &ClockPlan,
         catalog: &ObjectSourceCatalog,
-        runtime_registry: &ComponentRuntimeRegistry,
-        ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let (id, spacecraft, initial_state, component_specs, dynamics) = object.into_parts();
         let registry = ChannelRegistry::from_component_specs(&id, &component_specs);
-        // Lane truth comes from the synthesized "trajectory" dynamics component
-        // or an explicit kind-Trajectory component spec
-        // (SimulatedSpacecraft::validate already rejected an explicit trajectory
-        // component alongside dynamics).
-        let has_truth_writer = dynamics.is_some()
-            || component_specs
-                .iter()
-                .any(|component| component.kind() == ComponentKind::Trajectory);
-        if !has_truth_writer {
-            return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' has no object-state authority; attach lane dynamics (SimulatedSpacecraft::with_dynamics) or a trajectory component",
-                id.as_str()
-            )));
-        }
-        let mut trajectory_command_bindings = registry.trajectory_command_bindings()?;
-        // K4: an RPO FSW may legitimately stop commanding mid-span after
-        // latching a terminal outcome (capture, budget abort, safety
-        // dispatch); the lane dynamics then coasts holding the last commands
-        // instead of hard-erroring on the stale sample.
-        trajectory_command_bindings.command_source_may_stop =
-            component_specs.iter().any(|component| {
-                component
-                    .blueprint()
-                    .downcast_ref::<RpoComponentConfig>()
-                    .is_some()
-            });
+        let trajectory_command_bindings = registry.trajectory_command_bindings()?;
         // K4: at most one RPO component hands its armed safety conditions to
         // the lane dynamics; collected before any component build so the
         // duplication rejection is deterministic and early.
@@ -443,25 +371,19 @@ impl SpacecraftLane {
         // Build every non-dynamics component first so the synthesized dynamics
         // component can observe sibling contracts (declared interior
         // sub-cadences) before it is constructed.
-        let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
-        let mut explicit_trajectory_spec: Option<SpacecraftComponentSpec> = None;
+        let mut components: Vec<Box<dyn SimulationComponent + 'ctx>> = Vec::new();
         for component_spec in component_specs {
-            if component_spec.kind() == ComponentKind::Trajectory {
-                explicit_trajectory_spec = Some(component_spec);
-                continue;
-            }
-            let (component_id, blueprint) = component_spec.into_parts();
+            let (component_id, config) = component_spec.into_parts();
             let request = ComponentBuildRequest {
                 component_id: component_id.as_str(),
-                blueprint: blueprint.as_ref(),
                 spacecraft: &spacecraft,
                 initial_state: &initial_state,
                 scenario_epoch_et: scenario.epoch_et(),
                 catalog,
                 clock,
-                dynamics: dynamics.as_ref(),
+                dynamics: &dynamics,
             };
-            components.push(runtime_registry.build(&request)?);
+            components.push(build_component_runtime(config, &request)?);
         }
 
         // Fold sibling sub-cadences with the LCM so every component's
@@ -476,58 +398,36 @@ impl SpacecraftLane {
                 .map(|samples| samples.get()),
         )?;
         let dynamics_component = build_dynamics_component(
-            &id,
             &spacecraft,
             &initial_state,
             &scenario,
             &options,
             clock,
-            ctx,
-            dynamics.as_ref(),
-            explicit_trajectory_spec.as_ref(),
+            &dynamics,
             trajectory_command_bindings,
             sub_cadence_multiplicity,
             safety_arming,
         )?;
-        // K6 (frozen convention: single truth writer, one flat layout per
-        // trace): seed tick 0 with the state the LANE RUNTIME will emit when
-        // its prepare-time layout promotion changed the flat dimension
-        // (`Translational6` to `TranslationalMass7` for mass-sensitive
-        // dynamics — drag/SRP/finite burns). When the dimensions agree the
-        // caller-supplied initial state is kept bit-identical.
-        let truth_seed_state = {
-            let truth_state = dynamics_component.initial_truth_state()?;
-            if truth_state.to_state_vector().len() == initial_state.to_state_vector().len() {
-                initial_state.clone()
-            } else {
-                truth_state
-            }
-        };
+        let environment_demand = dynamics_component.environment_demand().clone();
         components.push(Box::new(dynamics_component));
 
         components.sort_by_key(|component| component.contract().phase());
         ChannelRegistry::enforce_exclusive_channel_writers(&id, &components)?;
         registry.enforce_command_output_consistency(&components)?;
 
-        let mut state = ObjectStateStore::default();
-        let mut source_writes = StateUnitOfWork::new();
-        source_writes.put_object_state_sample(0, clock.t_start_s(), truth_seed_state);
-        source_writes.commit(&mut state)?;
-
-        // Run each component's compile-time seed hook right after the kernel's
-        // initial object-state seed, committed with the component's provenance.
-        for component in &mut components {
-            let mut seed_writes = StateUnitOfWork::new();
-            component.seed(&state, &mut seed_writes)?;
-            seed_writes.commit_from_component(&mut state, component.contract(), None)?;
-        }
-
-        Ok(Self {
+        let reference_orbit = match &dynamics.model {
+            LaneDynamicsModel::ReferenceOrbit { orbit } => Some(orbit.clone()),
+            LaneDynamicsModel::Scenario | LaneDynamicsModel::TwoBody { .. } => None,
+        };
+        Ok(Self::from_components(
             index,
             id,
             components,
-            state,
-        })
+            Default::default(),
+            clock.shared_samples_s(),
+        )
+        .with_reference_orbit(reference_orbit)
+        .with_environment_demand(environment_demand))
     }
 }
 
@@ -543,8 +443,9 @@ fn collect_rpo_safety_arming(
 ) -> LeibnizResult<Option<(String, RpoDynamicsSafetyArming)>> {
     let mut collected: Option<(String, RpoDynamicsSafetyArming)> = None;
     for component in component_specs {
-        let Some(config) = component.blueprint().downcast_ref::<RpoComponentConfig>() else {
-            continue;
+        let config = match component.config() {
+            SpacecraftComponentConfig::Adcs(_) => continue,
+            SpacecraftComponentConfig::Rpo(config) => config,
         };
         let Some(arming) = config.dynamics_safety_arming() else {
             continue;
@@ -562,123 +463,47 @@ fn collect_rpo_safety_arming(
     Ok(collected)
 }
 
-/// Fold declared sibling sub-cadences into one interval multiplicity via the
-/// least common multiple, so the enriched interval grid contains every
-/// component's exact interior sample points.
-fn fold_sub_cadence_multiplicities(
-    id: &SimulatedObjectId,
-    multiplicities: impl Iterator<Item = u32>,
-) -> LeibnizResult<u32> {
-    let overflow_error = || {
-        LeibnizError::validation(format!(
-            "simulation spacecraft '{}' declared sub-cadences whose least common multiple \
-             exceeds the supported interior grid density",
-            id.as_str()
-        ))
-    };
-    let mut folded: u64 = 1;
-    for multiplicity in multiplicities {
-        let multiplicity = u64::from(multiplicity.max(1));
-        // The division by the gcd is exact; only the multiplication can
-        // overflow, and it must surface as the validation error rather than
-        // wrapping in release builds.
-        folded = (folded / gcd(folded, multiplicity))
-            .checked_mul(multiplicity)
-            .ok_or_else(overflow_error)?;
-    }
-    u32::try_from(folded).map_err(|_| overflow_error())
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
-/// Build the single dynamics ("trajectory") component for a lane, from either an
-/// explicit trajectory component spec or a synthesized [`LaneDynamicsSpec`].
-#[allow(clippy::too_many_arguments)]
+/// Build the single dynamics ("trajectory") component synthesized from the
+/// lane's required [`LaneDynamicsSpec`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)]
 fn build_dynamics_component(
-    id: &SimulatedObjectId,
     spacecraft: &Spacecraft,
     initial_state: &SpacecraftState,
     scenario: &Arc<Validated<ScenarioSpec>>,
     options: &PropagationOptions,
     clock: &ClockPlan,
-    ctx: Context<'_>,
-    dynamics: Option<&LaneDynamicsSpec>,
-    explicit_trajectory_spec: Option<&SpacecraftComponentSpec>,
+    dynamics: &LaneDynamicsSpec,
     command_bindings: TrajectoryCommandBindings,
     sub_cadence_multiplicity: u32,
     safety_arming: Option<(String, RpoDynamicsSafetyArming)>,
 ) -> LeibnizResult<TrajectoryComponent> {
-    let (component_id, model, maneuver_plan, torques, truth_magnetic_field) = match dynamics {
-        Some(spec) => (
-            // Frozen K2 id so record provenance and command-binding behavior
-            // match the explicit-component path.
-            crate::simulation::trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID.to_string(),
-            spec.model.clone(),
-            spec.maneuver_plan.clone(),
-            spec.torques.clone(),
-            spec.truth_magnetic_field,
-        ),
-        None => {
-            let spec = explicit_trajectory_spec.ok_or_else(|| {
-                // Unreachable: `from_object` only calls this after its truth-writer
-                // check, which guarantees a lane dynamics spec or a kind-Trajectory
-                // component spec exists.
-                LeibnizError::validation(format!(
-                    "simulation spacecraft '{}' has a trajectory authority but neither a lane dynamics spec nor an explicit trajectory component",
-                    id.as_str()
-                ))
-            })?;
-            let config = spec
-                .blueprint()
-                .downcast_ref::<TrajectoryComponentConfig>()
-                .ok_or_else(|| {
-                    // User-reachable: a custom blueprint may declare kind
-                    // Trajectory; kind-Trajectory specs are rejected loudly,
-                    // never silently dropped.
-                    LeibnizError::validation(format!(
-                        "simulation spacecraft '{}' component '{}' has kind 'trajectory' but is not a trajectory component config; it cannot be lowered into the lane dynamics component",
-                        id.as_str(),
-                        spec.id()
-                    ))
-                })?;
-            (
-                spec.id().to_string(),
-                LaneDynamicsModel::Scenario,
-                config.maneuver_plan().clone(),
-                Vec::new(),
-                None,
-            )
-        }
-    };
     let component = TrajectoryComponent::prepare(
         TrajectoryPrepareParams {
-            component_id,
+            component_id: crate::simulation::trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID
+                .to_string(),
             spacecraft: spacecraft.clone(),
             initial_state: initial_state.clone(),
             scenario: Arc::clone(scenario),
             options: options.clone(),
-            model,
-            maneuver_plan,
-            torques,
-            truth_magnetic_field,
+            model: dynamics.model.clone(),
+            maneuver_plan: dynamics.maneuver_plan.clone(),
+            torques: dynamics.torques.clone(),
+            truth_magnetic_field: dynamics.truth_magnetic_field,
             sub_cadence_multiplicity,
             command_bindings,
             safety_arming,
         },
         clock,
-        ctx,
     )?;
     Ok(component)
 }
 
 pub(in crate::simulation::kernel) fn validate_component_cadences(
     clock: &ClockPlan,
-    lanes: &[SpacecraftLane],
+    lanes: &[SpacecraftLane<'_>],
 ) -> LeibnizResult<()> {
     for lane in lanes {
         for contract in lane.component_contracts() {
@@ -694,7 +519,6 @@ fn validate_component_cadence(
     contract: &ComponentContract,
 ) -> LeibnizResult<()> {
     match contract.cadence() {
-        ComponentCadence::Finalize => Ok(()),
         ComponentCadence::OutputSample => {
             if clock.control_dt_s().is_some() {
                 return Err(LeibnizError::validation(format!(
@@ -732,20 +556,18 @@ fn validate_component_cadence(
 }
 
 pub(in crate::simulation::kernel) fn validate_component_dependencies(
-    lanes: &[SpacecraftLane],
+    lanes: &[SpacecraftLane<'_>],
 ) -> LeibnizResult<()> {
     validate_local_component_dependencies(lanes)?;
     validate_cross_object_dependencies(lanes)
 }
 
-fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+fn validate_local_component_dependencies(lanes: &[SpacecraftLane<'_>]) -> LeibnizResult<()> {
     for lane in lanes {
-        let lane_has_trajectory = lane_has_trajectory_writer(lane);
         for contract in lane.component_contracts() {
             for dependency in contract.read_dependencies() {
-                let channel = dependency.channel();
                 if dependency.timing() == StateReadTiming::LatestAvailable
-                    && is_dynamics_seeded_read(channel, lane_has_trajectory)
+                    && is_dynamics_seeded_read(dependency.port(), lane)
                 {
                     continue;
                 }
@@ -755,7 +577,7 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                 let earliest_producer_phase = lane
                     .component_contracts()
                     .filter(|producer| producer.id() != contract.id())
-                    .filter(|producer| producer.writes().contains(&channel))
+                    .filter(|producer| producer.writes().contains(dependency.port()))
                     .map(ComponentContract::phase)
                     .min();
                 match dependency.timing() {
@@ -767,13 +589,13 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                     // one's own previous-tick output is well-defined).
                     StateReadTiming::LatestAvailable => {
                         if earliest_producer_phase.is_none()
-                            && !contract.writes().contains(&channel)
+                            && !contract.writes().contains(dependency.port())
                         {
                             return Err(LeibnizError::validation(format!(
-                                "simulation kernel: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
+                                "simulation kernel: component '{}' on object '{}' reads local exact port {}, but no component declares that write",
                                 contract.id(),
                                 lane.id.as_str(),
-                                channel.as_str()
+                                dependency.port().describe()
                             )));
                         }
                     }
@@ -783,18 +605,18 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                     StateReadTiming::SameTick => {
                         let Some(earliest_producer_phase) = earliest_producer_phase else {
                             return Err(LeibnizError::validation(format!(
-                                "simulation kernel: component '{}' on object '{}' requires same-tick local channel '{}', but no other component declares a write to that channel",
+                                "simulation kernel: component '{}' on object '{}' requires same-tick local exact port {}, but no other component declares that write",
                                 contract.id(),
                                 lane.id.as_str(),
-                                channel.as_str()
+                                dependency.port().describe()
                             )));
                         };
                         if earliest_producer_phase >= contract.phase() {
                             return Err(LeibnizError::validation(format!(
-                                "simulation kernel: component '{}' on object '{}' requires same-tick local channel '{}', but producer phase {:?} must run before reader phase {:?}",
+                                "simulation kernel: component '{}' on object '{}' requires same-tick local exact port {}, but producer phase {:?} must run before reader phase {:?}",
                                 contract.id(),
                                 lane.id.as_str(),
-                                channel.as_str(),
+                                dependency.port().describe(),
                                 earliest_producer_phase,
                                 contract.phase()
                             )));
@@ -807,19 +629,13 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
     Ok(())
 }
 
-/// Whether a lane declares the single dynamics ("trajectory") writer.
-fn lane_has_trajectory_writer(lane: &SpacecraftLane) -> bool {
-    lane.component_contracts()
-        .any(|contract| contract.kind() == ComponentKind::Trajectory)
-}
-
 /// Whether a lane's dynamics component seeds the tick-0 `Trajectory` interval
-/// at compile time (command-free run mode with one-interval lookahead).
+/// at execution start (command-free run mode with one-interval lookahead).
 ///
 /// Live-input dynamics lanes do NOT seed: their interval for tick k is
 /// committed during tick k's Integrate phase, so at tick 0 no interval exists
 /// until after the Integrate phase has run.
-fn lane_seeds_tick_zero_trajectory(lane: &SpacecraftLane) -> bool {
+fn lane_seeds_tick_zero_trajectory(lane: &SpacecraftLane<'_>) -> bool {
     lane.component_contracts().any(|contract| {
         contract.kind() == ComponentKind::Trajectory && contract.seeds_tick_zero_trajectory()
     })
@@ -834,12 +650,15 @@ fn lane_seeds_tick_zero_trajectory(lane: &SpacecraftLane) -> bool {
 /// tick k see the seeded/lookahead `[t_k, t_{k+1}]`; live-input readers see
 /// `[t_{k-1}, t_k]`, vacuously absent at tick 0, where FSW senses the
 /// kernel-seeded initial object state instead).
-fn is_dynamics_seeded_read(channel: StateChannel, producer_has_trajectory: bool) -> bool {
-    match channel {
-        StateChannel::ObjectState => true,
-        StateChannel::Trajectory => producer_has_trajectory,
-        _ => false,
-    }
+fn is_dynamics_seeded_read(
+    port: &super::state::StatePort,
+    producer_lane: &SpacecraftLane<'_>,
+) -> bool {
+    producer_lane.component_contracts().any(|producer| {
+        producer.kind() == ComponentKind::Trajectory
+            && producer.id() == port.producer_id()
+            && (port.is_object_state() || port.is_trajectory_interval())
+    })
 }
 
 /// Whether a CROSS-OBJECT `LatestAvailable` read is exempt from producer-phase
@@ -852,17 +671,18 @@ fn is_dynamics_seeded_read(channel: StateChannel, producer_has_trajectory: bool)
 /// phase runs after the reader are rejected at compile time instead of
 /// hard-failing at tick 0.
 fn is_cross_object_dynamics_seeded_read(
-    channel: StateChannel,
-    producer_lane: &SpacecraftLane,
+    port: &super::state::StatePort,
+    producer_lane: &SpacecraftLane<'_>,
 ) -> bool {
-    match channel {
-        StateChannel::ObjectState => true,
-        StateChannel::Trajectory => lane_seeds_tick_zero_trajectory(producer_lane),
-        _ => false,
-    }
+    let exact_dynamics_producer = producer_lane.component_contracts().any(|producer| {
+        producer.kind() == ComponentKind::Trajectory && producer.id() == port.producer_id()
+    });
+    exact_dynamics_producer
+        && (port.is_object_state()
+            || (port.is_trajectory_interval() && lane_seeds_tick_zero_trajectory(producer_lane)))
 }
 
-fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+fn validate_cross_object_dependencies(lanes: &[SpacecraftLane<'_>]) -> LeibnizResult<()> {
     for lane in lanes {
         for contract in lane.component_contracts() {
             for dependency in contract.cross_object_reads() {
@@ -879,26 +699,26 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                         ))
                     })?;
                 if dependency.timing() == StateReadTiming::LatestAvailable
-                    && is_cross_object_dynamics_seeded_read(dependency.channel(), producer_lane)
+                    && is_cross_object_dynamics_seeded_read(dependency.port(), producer_lane)
                 {
                     continue;
                 }
                 let earliest_writer_phase = producer_lane
                     .component_contracts()
-                    .filter(|producer| producer.writes().contains(&dependency.channel()))
+                    .filter(|producer| producer.writes().contains(dependency.port()))
                     .map(ComponentContract::phase)
                     .min();
                 let Some(earliest_writer_phase) = earliest_writer_phase else {
                     return Err(LeibnizError::validation(format!(
-                        "simulation kernel: component '{}' on object '{}' reads channel '{}' from object '{}', but that object has no component declaring a write to that channel",
+                        "simulation kernel: component '{}' on object '{}' reads exact port {} from object '{}', but that object has no component declaring that write",
                         contract.id(),
                         lane.id.as_str(),
-                        dependency.channel().as_str(),
+                        dependency.port().describe(),
                         dependency.object_id()
                     )));
                 };
                 if dependency.timing() == StateReadTiming::LatestAvailable
-                    && dependency.channel() == StateChannel::Trajectory
+                    && dependency.port().is_trajectory_interval()
                     && earliest_writer_phase > contract.phase()
                 {
                     return Err(LeibnizError::validation(format!(
@@ -912,10 +732,10 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                 }
                 if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
-                        "simulation kernel: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must not run after reader phase {:?}",
+                        "simulation kernel: component '{}' on object '{}' reads exact port {} from object '{}', but producer phase {:?} must not run after reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
-                        dependency.channel().as_str(),
+                        dependency.port().describe(),
                         dependency.object_id(),
                         earliest_writer_phase,
                         contract.phase()
@@ -925,10 +745,10 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                     && earliest_writer_phase >= contract.phase()
                 {
                     return Err(LeibnizError::validation(format!(
-                        "simulation kernel: component '{}' on object '{}' requires same-tick channel '{}' from object '{}', but producer phase {:?} must run before reader phase {:?}",
+                        "simulation kernel: component '{}' on object '{}' requires same-tick exact port {} from object '{}', but producer phase {:?} must run before reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
-                        dependency.channel().as_str(),
+                        dependency.port().describe(),
                         dependency.object_id(),
                         earliest_writer_phase,
                         contract.phase()
@@ -942,7 +762,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
 
 #[cfg(test)]
 mod tests {
-    use std::{any::Any, sync::Arc};
+    use std::sync::Arc;
 
     use super::{
         ChannelRegistry, KernelCompiler, validate_component_cadences,
@@ -951,14 +771,13 @@ mod tests {
     use crate::{
         dynamics::{
             integrators::{IntegratorConfig, IntegratorMethod},
-            maneuvers::types::ManeuverPlan,
             propagation::{
                 DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
             },
         },
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
         mission::{
-            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
         runtime::{
@@ -967,16 +786,16 @@ mod tests {
             validation::Validated,
         },
         simulation::{
-            ComponentClockRequirement, ComponentCommandOutputs, SimulatedObjectId,
-            SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint,
+            LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, SimulationSpec,
             SpacecraftComponentSpec,
             kernel::{
                 ClockPlan, SpacecraftLane,
                 component::{
-                    ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead,
-                    SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel,
+                    ComponentCadence, ComponentContract, ComponentKind, ComponentStateReader,
+                    ComponentTickOutcome, CrossObjectStateRead, SimulationComponent,
+                    SimulationPhase, SimulationTickContext, StateReadDependency,
                 },
-                state::ObjectStateStore,
+                state::{ObjectStateStore, StateKey, StatePort},
                 unit_of_work::StateUnitOfWork,
             },
         },
@@ -1040,8 +859,8 @@ mod tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("earth id should be valid")),
-            vec![BodyId::new("earth").expect("earth id should be valid")],
+            Some(BodyRegistryKey::new("earth").expect("earth id should be valid")),
+            vec![BodyRegistryKey::new("earth").expect("earth id should be valid")],
             Vec::new(),
         )
         .expect("scenario should validate")
@@ -1084,6 +903,7 @@ mod tests {
             spacecraft,
             state,
             components,
+            LaneDynamicsSpec::scenario(),
         )
         .expect("simulated spacecraft should validate")
     }
@@ -1092,56 +912,82 @@ mod tests {
         Context::new(spice, bodies)
     }
 
-    // --- Test-only blueprints ---------------------------------------------------
+    #[test]
+    fn bounded_large_grid_compile_has_explicit_grid_memory_ceiling() {
+        // A large grid remains useful for proving shared ownership while the
+        // canonical transport budget deliberately rejects maximum-width
+        // materialization before it can create a multi-hundred-MiB result.
+        const LANE_COUNT: usize = 1;
+        const RETAINED_TIME_ELEMENT_CEILING: usize = 10_000;
+        const RETAINED_TIME_PAYLOAD_CEILING_BYTES: usize =
+            RETAINED_TIME_ELEMENT_CEILING * std::mem::size_of::<f64>();
 
-    #[derive(Debug, Clone)]
-    struct UnregisteredExtensionComponentConfig;
+        let base = options();
+        let grid = (0..RETAINED_TIME_ELEMENT_CEILING)
+            .map(|index| index as f64)
+            .collect::<Vec<_>>();
+        let options = PropagationOptions::new(
+            grid,
+            IntegratorConfig {
+                // This compile-only probe isolates retained-grid sharing. A
+                // one-step bound per one-second kernel segment keeps the
+                // independent scenario force-stage budget in scope.
+                max_steps: 1,
+                ..base.integrator
+            },
+            base.event,
+            base.diagnostics,
+        )
+        .expect("bounded large grid should validate");
+        let source_grid = options.shared_t_eval();
+        let spacecraft = (0..LANE_COUNT)
+            .map(|index| spacecraft_with_components(&format!("sat-{index}"), Vec::new()))
+            .collect();
+        let spec = SimulationSpec::new(earth_two_body_scenario(), spacecraft, options)
+            .expect("bounded large-grid spec should validate");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
 
-    impl SpacecraftComponentBlueprint for UnregisteredExtensionComponentConfig {
-        fn as_any(&self) -> &dyn Any {
-            self
+        let compiled = KernelCompiler::compile(spec, context(&spice, &bodies))
+            .expect("bounded large-grid spec should compile without copying the grid");
+
+        assert!(Arc::ptr_eq(&compiled.clock.samples_s, &source_grid));
+        assert_eq!(compiled.lanes.len(), LANE_COUNT);
+        for lane in &compiled.lanes {
+            assert!(Arc::ptr_eq(&lane.time_grid_s, &source_grid));
         }
-
-        fn kind(&self) -> ComponentKind {
-            ComponentKind::Extension
-        }
-
-        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-            None
-        }
-
-        fn command_outputs(&self) -> ComponentCommandOutputs {
-            ComponentCommandOutputs::none()
-        }
-
-        fn validate(&self) -> LeibnizResult<()> {
-            Ok(())
-        }
+        // Structural accounting is deterministic: every schedule owner above
+        // points at one allocation, so unique retained grid elements equal N,
+        // not N * (clock + lanes + prepare payloads).
+        let retained_unique_time_elements = source_grid.len();
+        let retained_unique_time_payload_bytes =
+            retained_unique_time_elements * std::mem::size_of::<f64>();
+        assert_eq!(retained_unique_time_elements, RETAINED_TIME_ELEMENT_CEILING,);
+        assert_eq!(
+            retained_unique_time_payload_bytes,
+            RETAINED_TIME_PAYLOAD_CEILING_BYTES,
+        );
     }
 
-    #[derive(Debug, Clone)]
-    struct LiveCommandComponentConfig;
+    #[test]
+    fn compile_keeps_command_free_trajectory_execution_products_unseeded() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_components("sat-unseeded", Vec::new())],
+            options(),
+        )
+        .expect("command-free simulation spec should validate");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
 
-    impl SpacecraftComponentBlueprint for LiveCommandComponentConfig {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
+        let compiled = KernelCompiler::compile(spec, context(&spice, &bodies))
+            .expect("preparation should construct an unexecuted lane");
+        let state = &compiled.lanes[0].state;
 
-        fn kind(&self) -> ComponentKind {
-            ComponentKind::Extension
-        }
-
-        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-            None
-        }
-
-        fn command_outputs(&self) -> ComponentCommandOutputs {
-            ComponentCommandOutputs::actuator_and_translational()
-        }
-
-        fn validate(&self) -> LeibnizResult<()> {
-            Ok(())
-        }
+        assert!(state.latest_object_state_sample().is_none());
+        assert!(state.latest(&StateKey::trajectory_sample()).is_none());
+        assert!(state.latest(&StateKey::trajectory_interval()).is_none());
+        assert!(state.trajectory().is_none());
     }
 
     // --- Hand-built lane / contract probes for the validation gates -------------
@@ -1165,13 +1011,13 @@ mod tests {
             &mut self,
             _context: SimulationTickContext<'_>,
             _writes: &mut StateUnitOfWork,
-        ) -> LeibnizResult<bool> {
-            Ok(false)
+        ) -> LeibnizResult<ComponentTickOutcome> {
+            Ok(ComponentTickOutcome::Continue)
         }
 
         fn finalize(
-            &mut self,
-            _state: &ObjectStateStore,
+            self: Box<Self>,
+            _state: ComponentStateReader<'_>,
             _writes: &mut StateUnitOfWork,
         ) -> LeibnizResult<()> {
             Ok(())
@@ -1189,10 +1035,17 @@ mod tests {
         id: &str,
         phase: SimulationPhase,
         cadence: ComponentCadence,
-        reads: Vec<StateChannel>,
-        writes: Vec<StateChannel>,
+        reads: Vec<StateReadDependency>,
+        writes: Vec<StatePort>,
     ) -> ComponentContract {
-        ComponentContract::new(id, ComponentKind::Extension, phase, cadence, reads, writes)
+        ComponentContract::new(
+            id,
+            ComponentKind::CommsTerminal,
+            phase,
+            cadence,
+            reads,
+            writes,
+        )
     }
 
     fn control_clock() -> ClockPlan {
@@ -1207,46 +1060,14 @@ mod tests {
         index: usize,
         id: &str,
         components: Vec<Box<dyn SimulationComponent>>,
-    ) -> LeibnizResult<SpacecraftLane> {
-        Ok(SpacecraftLane {
+    ) -> LeibnizResult<SpacecraftLane<'static>> {
+        Ok(SpacecraftLane::from_components(
             index,
-            id: SimulatedObjectId::new(id)?,
+            SimulatedObjectId::new(id)?,
             components,
-            state: ObjectStateStore::default(),
-        })
-    }
-
-    // --- Zero-authority rejection ------------------------------------------------
-
-    #[test]
-    fn compile_rejects_lane_with_no_object_state_authority() {
-        // LiveCommandComponentConfig publishes commands only and owns no truth
-        // (translational+actuator command outputs — exactly the K4 RPO
-        // component shape) — so a lane with only this component and no lane
-        // dynamics has no truth writer and must be rejected.
-        let component = SpacecraftComponentSpec::new("cmd-only", LiveCommandComponentConfig)
-            .expect("live-command component should validate");
-        let spec = SimulationSpec::new(
-            earth_two_body_scenario(),
-            vec![spacecraft_with_components("sat-no-truth", vec![component])],
-            options(),
-        )
-        .expect("simulation spec should validate");
-
-        let spice = NoOpSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let err = KernelCompiler::compile(spec, context(&spice, &bodies))
-            .err()
-            .expect("a lane without an object-state authority must be rejected at compile");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("no object-state authority"),
-            "unexpected error: {msg}"
-        );
-        assert!(
-            msg.contains("sat-no-truth"),
-            "error should name the offending lane: {msg}"
-        );
+            ObjectStateStore::default(),
+            Arc::from([0.0, 1.0]),
+        ))
     }
 
     // --- K4 RPO safety-arming collection -----------------------------------------
@@ -1254,13 +1075,13 @@ mod tests {
     fn armed_rpo_component_config(target_id: &str) -> crate::simulation::RpoComponentConfig {
         use crate::{
             adcs::{
-                AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, PdGains,
-                WheelAllocatorConfig,
+                AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig,
+                PdGains, WheelAllocatorConfig,
             },
             dynamics::rpo::{
                 KeepOutZoneShape, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
-                RpoTargetAttitudeConfig, SafetyConditionSpec, SafetyConfig, ScriptedAttitudeMode,
-                ViolationPolicy,
+                RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConditionSpec, SafetyConfig,
+                ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
             },
             simulation::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource},
         };
@@ -1273,7 +1094,13 @@ mod tests {
                 )),
                 docking_port_name: None,
             },
-            phases: Vec::new(),
+            phases: vec![RpoPhaseSpec {
+                name: "coast".to_string(),
+                translational: TranslationalGuidanceConfig::Coast,
+                attitude: GuidanceModeConfig::LvlhHold,
+                exit: Vec::new(),
+                max_duration_s: None,
+            }],
             abort: RpoAbortPolicy::default(),
             navigation: RelativeNavConfig::Truth,
             safety: SafetyConfig {
@@ -1286,7 +1113,7 @@ mod tests {
             docking: None,
             burn_model: RpoBurnModelConfig::Impulsive,
             control_dt_s: 1.0,
-            tick_count: 4,
+            tick_count: 60,
             estimator: EstimatorConfig::PerfectNav,
             environment: AocsEnvironmentSpec::default(),
             controller: ControllerConfig::QuaternionFeedbackPd {
@@ -1308,10 +1135,10 @@ mod tests {
     #[test]
     fn collect_rpo_safety_arming_collects_the_single_arming_source() -> LeibnizResult<()> {
         let id = SimulatedObjectId::new("chaser")?;
-        let specs = vec![
-            SpacecraftComponentSpec::new("cmd-only", LiveCommandComponentConfig)?,
-            SpacecraftComponentSpec::new("rpo", armed_rpo_component_config("rpo-target"))?,
-        ];
+        let specs = vec![SpacecraftComponentSpec::rpo(
+            "rpo",
+            armed_rpo_component_config("rpo-target"),
+        )?];
         let (source, arming) = super::collect_rpo_safety_arming(&id, &specs)?
             .expect("an armable RPO component must hand arming to the lane dynamics");
         assert_eq!(source, "rpo");
@@ -1323,8 +1150,8 @@ mod tests {
     fn collect_rpo_safety_arming_rejects_two_arming_rpo_components() -> LeibnizResult<()> {
         let id = SimulatedObjectId::new("chaser")?;
         let specs = vec![
-            SpacecraftComponentSpec::new("rpo-a", armed_rpo_component_config("rpo-target"))?,
-            SpacecraftComponentSpec::new("rpo-b", armed_rpo_component_config("rpo-target"))?,
+            SpacecraftComponentSpec::rpo("rpo-a", armed_rpo_component_config("rpo-target"))?,
+            SpacecraftComponentSpec::rpo("rpo-b", armed_rpo_component_config("rpo-target"))?,
         ];
         let err = super::collect_rpo_safety_arming(&id, &specs)
             .expect_err("two RPO arming sources on one lane must be rejected");
@@ -1403,7 +1230,10 @@ mod tests {
             SimulationPhase::Integrate,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::ObjectState, StateChannel::Trajectory],
+            vec![
+                StatePort::object_state("trajectory"),
+                StatePort::trajectory_interval("trajectory"),
+            ],
         );
         if seeded {
             contract.with_tick_zero_trajectory_seed()
@@ -1415,15 +1245,15 @@ mod tests {
     fn cross_trajectory_reader_contract(phase: SimulationPhase) -> ComponentContract {
         ComponentContract::new(
             "chaser-fsw",
-            ComponentKind::Extension,
+            ComponentKind::CommsTerminal,
             phase,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::Diagnostics],
+            vec![StatePort::accel_diagnostics("chaser-fsw")],
         )
         .with_cross_object_reads(vec![CrossObjectStateRead::new(
             "target",
-            StateChannel::Trajectory,
+            StatePort::trajectory_interval("trajectory"),
         )])
     }
 
@@ -1477,150 +1307,21 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn cross_object_trajectory_read_after_integrate_is_allowed_for_unseeded_producer()
-    -> LeibnizResult<()> {
-        // A reader at/after the Integrate phase sees the same-tick interval, so
-        // an unseeded producer is fine.
-        let producer = probe_lane(
-            0,
-            "target",
-            vec![ProbeComponent::boxed(trajectory_writer_contract(false))],
-        )?;
-        let reader = probe_lane(
-            1,
-            "chaser",
-            vec![ProbeComponent::boxed(cross_trajectory_reader_contract(
-                SimulationPhase::Trace,
-            ))],
-        )?;
-
-        validate_component_dependencies(&[producer, reader])
-            .expect("post-Integrate readers observe the same-tick interval");
-        Ok(())
-    }
-
-    // --- Unknown-blueprint rejection (ported from mod.rs) -----------------------
-
-    #[test]
-    fn compile_rejects_unregistered_component_blueprints() {
-        // A truth writer is required so the lane reaches the runtime-registry
-        // build (the truth-writer check runs first).
-        let trajectory = SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
-            .expect("trajectory component should validate");
-        let component =
-            SpacecraftComponentSpec::new("extension", UnregisteredExtensionComponentConfig)
-                .expect("extension component should validate");
-        let spec = SimulationSpec::new(
-            earth_two_body_scenario(),
-            vec![spacecraft_with_components(
-                "sat-extension",
-                vec![trajectory, component],
-            )],
-            options(),
-        )
-        .expect("simulation spec should validate");
-
-        let spice = NoOpSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let err = KernelCompiler::compile(spec, context(&spice, &bodies))
-            .err()
-            .expect("unregistered component blueprints must fail loudly");
-        let msg = err.to_string();
-
-        assert!(
-            msg.contains("no registered runtime factory"),
-            "unexpected error: {msg}"
-        );
-        assert!(
-            msg.contains("kind 'extension'"),
-            "error should include the generic component kind: {msg}"
-        );
-    }
-
-    // --- Non-config kind-Trajectory blueprint rejection --------------------------
-
-    #[derive(Debug, Clone)]
-    struct FakeTrajectoryBlueprintConfig;
-
-    impl SpacecraftComponentBlueprint for FakeTrajectoryBlueprintConfig {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        fn kind(&self) -> ComponentKind {
-            ComponentKind::Trajectory
-        }
-
-        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-            None
-        }
-
-        fn command_outputs(&self) -> ComponentCommandOutputs {
-            ComponentCommandOutputs::none()
-        }
-
-        fn validate(&self) -> LeibnizResult<()> {
-            Ok(())
-        }
-    }
-
-    /// Pins the not-silently-dropped guarantee that replaced the deleted role
-    /// check: a kind-Trajectory blueprint that is not a
-    /// `TrajectoryComponentConfig` is rejected loudly at compile.
-    #[test]
-    fn compile_rejects_kind_trajectory_blueprint_that_is_not_a_trajectory_config() {
-        let component =
-            SpacecraftComponentSpec::new("fake-trajectory", FakeTrajectoryBlueprintConfig)
-                .expect("fake trajectory component should validate");
-        let spec = SimulationSpec::new(
-            earth_two_body_scenario(),
-            vec![spacecraft_with_components("sat-fake-traj", vec![component])],
-            options(),
-        )
-        .expect("simulation spec should validate");
-
-        let spice = NoOpSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let err = KernelCompiler::compile(spec, context(&spice, &bodies))
-            .err()
-            .expect("a non-config kind-Trajectory blueprint must be rejected at compile");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("sat-fake-traj"),
-            "error should name the offending lane: {msg}"
-        );
-        assert!(
-            msg.contains("fake-trajectory"),
-            "error should name the offending component: {msg}"
-        );
-        assert!(msg.contains("cannot be lowered"), "unexpected error: {msg}");
-    }
-
     // --- Duplicate-writer rejection --------------------------------------------
 
     #[test]
     fn compile_rejects_multiple_translational_command_sources() {
-        let spec = SimulationSpec::new(
-            earth_two_body_scenario(),
-            vec![spacecraft_with_components(
-                "sat-arbitration",
-                vec![
-                    SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
-                        .expect("trajectory component should validate"),
-                    SpacecraftComponentSpec::new("cmd-a", LiveCommandComponentConfig)
-                        .expect("first live-command component should validate"),
-                    SpacecraftComponentSpec::new("cmd-b", LiveCommandComponentConfig)
-                        .expect("second live-command component should validate"),
-                ],
-            )],
-            options(),
-        )
-        .expect("simulation spec should validate");
-
-        let spice = NoOpSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let err = KernelCompiler::compile(spec, context(&spice, &bodies))
+        let spacecraft_id =
+            SimulatedObjectId::new("sat-arbitration").expect("spacecraft id should validate");
+        let components = vec![
+            SpacecraftComponentSpec::rpo("cmd-a", armed_rpo_component_config("rpo-target"))
+                .expect("first RPO component should validate"),
+            SpacecraftComponentSpec::rpo("cmd-b", armed_rpo_component_config("rpo-target"))
+                .expect("second RPO component should validate"),
+        ];
+        let registry = ChannelRegistry::from_component_specs(&spacecraft_id, &components);
+        let err = registry
+            .trajectory_command_bindings()
             .err()
             .expect("two translational command sources must require explicit arbitration");
         let msg = err.to_string();
@@ -1643,14 +1344,14 @@ mod tests {
                 SimulationPhase::Integrate,
                 control_tick(2),
                 Vec::new(),
-                vec![StateChannel::ObjectState],
+                vec![StatePort::object_state("dyn-a")],
             )),
             ProbeComponent::boxed(probe_contract(
                 "dyn-b",
                 SimulationPhase::Integrate,
                 control_tick(2),
                 Vec::new(),
-                vec![StateChannel::ObjectState],
+                vec![StatePort::object_state("dyn-b")],
             )),
         ];
 
@@ -1668,7 +1369,7 @@ mod tests {
         Ok(())
     }
 
-    // --- Blueprint command outputs vs contract writes ----------------------------
+    // --- Component-config command outputs vs contract writes ---------------------
 
     fn command_registry<'a>(
         spacecraft_id: &'a SimulatedObjectId,
@@ -1682,8 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn command_consistency_rejects_blueprint_commands_without_actuation_write() -> LeibnizResult<()>
-    {
+    fn command_consistency_rejects_config_commands_without_actuation_write() -> LeibnizResult<()> {
         let id = SimulatedObjectId::new("sat-consistency")?;
         let registry = command_registry(&id, vec!["fsw".to_string()]);
         let components = vec![ProbeComponent::boxed(probe_contract(
@@ -1691,15 +1391,15 @@ mod tests {
             SimulationPhase::Control,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::Diagnostics],
+            vec![StatePort::accel_diagnostics("fsw")],
         ))];
 
         let err = registry
             .enforce_command_output_consistency(&components)
-            .expect_err("blueprint command outputs without an Actuation contract write must fail");
+            .expect_err("config command outputs without an Actuation contract write must fail");
         let msg = err.to_string();
         assert!(
-            msg.contains("declares blueprint command outputs")
+            msg.contains("declares config command outputs")
                 && msg.contains("fsw")
                 && msg.contains("sat-consistency"),
             "unexpected error: {msg}"
@@ -1708,8 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn command_consistency_rejects_actuation_write_without_blueprint_commands() -> LeibnizResult<()>
-    {
+    fn command_consistency_rejects_actuation_write_without_config_commands() -> LeibnizResult<()> {
         let id = SimulatedObjectId::new("sat-consistency")?;
         let registry = command_registry(&id, Vec::new());
         let components = vec![ProbeComponent::boxed(probe_contract(
@@ -1717,12 +1416,12 @@ mod tests {
             SimulationPhase::Control,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::Actuation],
+            vec![StatePort::actuator_command("stealth-commander")],
         ))];
 
         let err = registry
             .enforce_command_output_consistency(&components)
-            .expect_err("an Actuation contract write without blueprint command outputs must fail");
+            .expect_err("an Actuation contract write without config command outputs must fail");
         let msg = err.to_string();
         assert!(
             msg.contains("declares no command outputs") && msg.contains("stealth-commander"),
@@ -1741,21 +1440,21 @@ mod tests {
                 SimulationPhase::Control,
                 control_tick(2),
                 Vec::new(),
-                vec![StateChannel::Actuation],
+                vec![StatePort::actuator_command("fsw")],
             )),
             // A non-command component with no Actuation write is consistent.
             ProbeComponent::boxed(probe_contract(
-                "tracer",
-                SimulationPhase::Trace,
+                "telemetry",
+                SimulationPhase::CommsTerminal,
                 control_tick(2),
                 Vec::new(),
-                vec![StateChannel::Diagnostics],
+                vec![StatePort::accel_diagnostics("telemetry")],
             )),
         ];
 
         registry
             .enforce_command_output_consistency(&components)
-            .expect("matching blueprint command outputs and contract writes must pass");
+            .expect("matching config command outputs and contract writes must pass");
         Ok(())
     }
 
@@ -1768,13 +1467,13 @@ mod tests {
             "source",
             vec![ProbeComponent::boxed(probe_contract(
                 "wrong-grid",
-                SimulationPhase::Trace,
+                SimulationPhase::Payload,
                 ComponentCadence::ControlTick {
                     dt_s: 0.5,
                     tick_count: 4,
                 },
                 Vec::new(),
-                vec![StateChannel::Diagnostics],
+                vec![StatePort::accel_diagnostics("wrong-grid")],
             ))],
         )?;
 
@@ -1799,10 +1498,10 @@ mod tests {
             "source",
             vec![ProbeComponent::boxed(probe_contract(
                 "sample-only",
-                SimulationPhase::Trace,
+                SimulationPhase::Payload,
                 ComponentCadence::OutputSample,
                 Vec::new(),
-                vec![StateChannel::Diagnostics],
+                vec![StatePort::accel_diagnostics("sample-only")],
             ))],
         )?;
 
@@ -1833,8 +1532,8 @@ mod tests {
                 "payload-reader",
                 SimulationPhase::Payload,
                 control_tick(2),
-                vec![StateChannel::Payload],
-                vec![StateChannel::Diagnostics],
+                vec![StateReadDependency::new(StatePort::event_arming("missing"))],
+                vec![StatePort::accel_diagnostics("payload-reader")],
             ))],
         )?;
 
@@ -1842,13 +1541,12 @@ mod tests {
             .expect_err("missing local producer should fail validation");
         let message = err.to_string();
         assert!(
-            message.contains(
-                "component 'payload-reader' on object 'source' reads local channel 'payload'"
-            ),
+            message
+                .contains("component 'payload-reader' on object 'source' reads local exact port"),
             "unexpected error: {message}"
         );
         assert!(
-            message.contains("no component declares a write"),
+            message.contains("no component declares that write"),
             "unexpected error: {message}"
         );
         Ok(())
@@ -1868,15 +1566,17 @@ mod tests {
                     "guidance-reader",
                     SimulationPhase::Guidance,
                     control_tick(2),
-                    vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Events],
+                    vec![StateReadDependency::new(StatePort::accel_diagnostics(
+                        "writer",
+                    ))],
+                    vec![StatePort::located_event("guidance-reader")],
                 )),
                 ProbeComponent::boxed(probe_contract(
                     "writer",
-                    SimulationPhase::Trace,
+                    SimulationPhase::CommsTerminal,
                     control_tick(2),
                     Vec::new(),
-                    vec![StateChannel::Diagnostics],
+                    vec![StatePort::accel_diagnostics("writer")],
                 )),
             ],
         )?;
@@ -1898,9 +1598,12 @@ mod tests {
             SimulationPhase::Guidance,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::Events, StateChannel::Diagnostics],
+            vec![
+                StatePort::located_event("guidance-reader"),
+                StatePort::accel_diagnostics("guidance-reader"),
+            ],
         )
-        .with_same_tick_reads(vec![StateChannel::Diagnostics]);
+        .with_same_tick_reads(vec![StatePort::accel_diagnostics("late-writer")]);
         let lane = probe_lane(
             0,
             "source",
@@ -1908,10 +1611,10 @@ mod tests {
                 ProbeComponent::boxed(reader),
                 ProbeComponent::boxed(probe_contract(
                     "late-writer",
-                    SimulationPhase::Trace,
+                    SimulationPhase::CommsTerminal,
                     control_tick(2),
                     Vec::new(),
-                    vec![StateChannel::Diagnostics],
+                    vec![StatePort::accel_diagnostics("late-writer")],
                 )),
             ],
         )?;
@@ -1921,12 +1624,12 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains(
-                "component 'guidance-reader' on object 'source' requires same-tick local channel 'diagnostics'"
+                "component 'guidance-reader' on object 'source' requires same-tick local exact port"
             ),
             "unexpected error: {message}"
         );
         assert!(
-            message.contains("producer phase Trace must run before reader phase Guidance"),
+            message.contains("producer phase CommsTerminal must run before reader phase Guidance"),
             "unexpected error: {message}"
         );
         Ok(())
@@ -1941,16 +1644,16 @@ mod tests {
             SimulationPhase::Guidance,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::Diagnostics],
+            vec![StatePort::accel_diagnostics("self-feedback")],
         )
-        .with_same_tick_reads(vec![StateChannel::Diagnostics]);
+        .with_same_tick_reads(vec![StatePort::accel_diagnostics("self-feedback")]);
         let lane = probe_lane(0, "source", vec![ProbeComponent::boxed(reader)])?;
 
         let err = validate_component_dependencies(&[lane])
             .expect_err("a same-tick read with no other producer must fail validation");
         let message = err.to_string();
         assert!(
-            message.contains("no other component declares a write"),
+            message.contains("no other component declares that write"),
             "unexpected error: {message}"
         );
         Ok(())
@@ -1964,8 +1667,10 @@ mod tests {
             "self-feedback",
             SimulationPhase::Guidance,
             control_tick(2),
-            vec![StateChannel::Diagnostics],
-            vec![StateChannel::Diagnostics],
+            vec![StateReadDependency::new(StatePort::accel_diagnostics(
+                "self-feedback",
+            ))],
+            vec![StatePort::accel_diagnostics("self-feedback")],
         );
         let lane = probe_lane(0, "source", vec![ProbeComponent::boxed(reader)])?;
 
@@ -1982,9 +1687,9 @@ mod tests {
             SimulationPhase::Guidance,
             control_tick(2),
             Vec::new(),
-            vec![StateChannel::Events],
+            vec![StatePort::located_event("guidance-reader")],
         )
-        .with_same_tick_reads(vec![StateChannel::Diagnostics]);
+        .with_same_tick_reads(vec![StatePort::accel_diagnostics("writer")]);
         let lane = probe_lane(
             0,
             "source",
@@ -1994,7 +1699,7 @@ mod tests {
                     SimulationPhase::Guidance,
                     control_tick(2),
                     Vec::new(),
-                    vec![StateChannel::Diagnostics],
+                    vec![StatePort::accel_diagnostics("writer")],
                 )),
                 ProbeComponent::boxed(reader),
             ],
@@ -2005,7 +1710,7 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains(
-                "component 'guidance-reader' on object 'source' requires same-tick local channel 'diagnostics'"
+                "component 'guidance-reader' on object 'source' requires same-tick local exact port"
             ),
             "unexpected error: {message}"
         );
@@ -2027,7 +1732,7 @@ mod tests {
                 SimulationPhase::Guidance,
                 control_tick(2),
                 Vec::new(),
-                vec![StateChannel::Diagnostics],
+                vec![StatePort::accel_diagnostics("writer")],
             ))],
         )?;
         let reader_lane = probe_lane(
@@ -2039,10 +1744,13 @@ mod tests {
                     SimulationPhase::Guidance,
                     control_tick(2),
                     Vec::new(),
-                    vec![StateChannel::Diagnostics],
+                    vec![StatePort::accel_diagnostics("reader")],
                 )
                 .with_cross_object_reads(vec![
-                    CrossObjectStateRead::new_same_tick("source", StateChannel::Diagnostics),
+                    CrossObjectStateRead::new_same_tick(
+                        "source",
+                        StatePort::accel_diagnostics("writer"),
+                    ),
                 ]),
             )],
         )?;
@@ -2051,9 +1759,8 @@ mod tests {
             .expect_err("same-phase same-tick cross-object dependency should fail validation");
         let message = err.to_string();
         assert!(
-            message.contains(
-                "component 'reader' on object 'observer' requires same-tick channel 'diagnostics' from object 'source'"
-            ),
+            message
+                .contains("component 'reader' on object 'observer' requires same-tick exact port"),
             "unexpected error: {message}"
         );
         assert!(

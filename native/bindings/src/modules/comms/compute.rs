@@ -21,27 +21,40 @@ use std::sync::Arc;
 use native_core::{
     analysis::{access::AccessConstraint, adcs::AttitudeSource},
     comms::{
-        ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactRequest,
-        ContactResult, ContactScheduler, ContactService, DopplerTrackableConstraint,
-        GreedyPriorityScheduler, LinkAnalysisService, LinkBudgetRequest, LinkDirection, Schedule,
-        ScheduleMetrics, StationCapacity,
+        ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactBatchShape,
+        ContactRequest, ContactResult, ContactScheduler, ContactService,
+        DopplerTrackableConstraint, GreedyPriorityScheduler, LinkAnalysisService,
+        LinkBudgetRequest, LinkDirection, Schedule, ScheduleMetrics, StationCapacity,
     },
-    environment::{bodies::global_body_registry, rf::RfPropagationConfig},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    environment::{bodies::BodyRegistryKey, rf::RfPropagationConfig},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        parallelism::ParallelismLimit,
+    },
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, wrap_pyfunction};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyList, PyListMethods, PyModule},
+    wrap_pyfunction,
+};
 
 /// Resolve the two-body `mu` for the analytic Doppler-rate acceleration,
 /// matching the JSON transport's `resolve_central_mu` precedence so the
 /// Python and CLI paths agree on an OMITTED value: an explicit
 /// `central_mu_km3_s2` wins (finite and >= 0.0; 0.0 = force-free); else the
-/// trajectory central body's registry `mu`; else 0.0 (force-free — the
-/// Doppler-rate column then carries only the station-rotation term).
+/// trajectory central body's registry `mu`. Force-free analysis requires an
+/// explicit `0.0`; an absent or unknown central body is an error.
 ///
 /// Defaulting the facade to `0.0` instead would make an omitted value an
 /// implicit force-free request, diverging from the CLI/config path (which
 /// resolves the central body's mu) for the same Earth-centered pass.
-fn resolve_central_mu(explicit: Option<f64>, central_body: Option<&str>) -> PyResult<f64> {
+fn resolve_central_mu(
+    explicit: Option<f64>,
+    central_body: Option<&str>,
+    ctx: &Context<'_>,
+) -> PyResult<f64> {
     if let Some(mu) = explicit {
         if !mu.is_finite() || mu < 0.0 {
             return Err(PyValueError::new_err(format!(
@@ -50,9 +63,22 @@ fn resolve_central_mu(explicit: Option<f64>, central_body: Option<&str>) -> PyRe
         }
         return Ok(mu);
     }
-    Ok(central_body
-        .and_then(|name| global_body_registry().get(name))
-        .map_or(0.0, |body| body.mu_km3_s2))
+    let central_body = central_body.ok_or_else(|| {
+        PyValueError::new_err(
+            "central_mu_km3_s2 must be provided explicitly when the trajectory has no central-body identity (use 0.0 only for a deliberate force-free analysis)",
+        )
+    })?;
+    let body = ctx.bodies().get(central_body).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "trajectory central body '{central_body}' is not registered; provide central_mu_km3_s2 explicitly",
+        ))
+    })?;
+    if !body.mu_km3_s2.is_finite() || body.mu_km3_s2 <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "trajectory central body '{central_body}' has no finite positive gravitational parameter; provide 0.0 explicitly for force-free analysis",
+        )));
+    }
+    Ok(body.mu_km3_s2)
 }
 
 use crate::{
@@ -87,7 +113,7 @@ fn doppler_constraint_for_terminal(
     terminal: &native_core::comms::GroundTerminalSpec,
     central_mu_km3_s2: f64,
 ) -> LeibnizResult<DopplerTrackableConstraint> {
-    let station_id = &terminal.station().id;
+    let station_id = terminal.station().id();
     let carrier = match direction {
         LinkDirection::Downlink => spacecraft_comms.transmitter(transmitter),
         LinkDirection::Uplink => terminal.transmitter(transmitter),
@@ -107,7 +133,36 @@ fn doppler_constraint_for_terminal(
     })?;
     Ok(DopplerTrackableConstraint::new(frequency_hz, limits)?
         .with_central_mu(central_mu_km3_s2)?
-        .with_station_body(terminal.station().body_name.clone()))
+        .with_station_body(terminal.station().body_name().clone()))
+}
+
+fn preflight_comms_schedule_shape(
+    spacecraft_count: usize,
+    terminal_count: usize,
+    max_threads: Option<usize>,
+) -> PyResult<(ContactBatchShape, Option<usize>)> {
+    let shape = ContactBatchShape::new(spacecraft_count, terminal_count).map_err(to_py_err)?;
+    let max_threads = ParallelismLimit::new(max_threads)
+        .map_err(to_py_err)?
+        .effective_for_work_items(shape.item_count());
+    Ok((shape, max_threads))
+}
+
+fn preflight_comms_contacts_shape(
+    terminal_count: usize,
+    time_span: (f64, f64),
+    sample_step_s: f64,
+    attitude_enabled: bool,
+) -> PyResult<ContactBatchShape> {
+    ContactBatchShape::new(1, terminal_count)
+        .and_then(|shape| {
+            shape.with_sample_work(
+                time_span,
+                sample_step_s,
+                if attitude_enabled { 2 } else { 1 },
+            )
+        })
+        .map_err(to_py_err)
 }
 
 /// Evaluate a static link budget over one pass (the C1/C3/C4 chain:
@@ -140,9 +195,16 @@ fn compute_comms_link_budget(
     time_span: Option<(f64, f64)>,
     sample_step_s: f64,
 ) -> PyResult<CommsLinkBudgetResult> {
+    let ctx = ctx.get();
     let central_mu_km3_s2 = resolve_central_mu(
         central_mu_km3_s2,
-        trajectory.inner.frame().origin.body_name(),
+        trajectory
+            .inner
+            .frame()
+            .origin
+            .body_key()
+            .map(BodyRegistryKey::as_str),
+        &ctx,
     )?;
     let trajectory = trajectory.inner.clone();
     let terminal = ground_terminal.spec.clone();
@@ -154,8 +216,6 @@ fn compute_comms_link_budget(
         Some(span) => span,
         None => absolute_time_span(&trajectory)?,
     };
-    let ctx = ctx.get();
-
     let series = py
         .detach(move || {
             let request = LinkBudgetRequest {
@@ -203,7 +263,7 @@ fn compute_comms_link_budget(
 fn compute_comms_contacts(
     py: Python<'_>,
     trajectory: &Trajectory,
-    ground_terminals: Vec<GroundTerminal>,
+    ground_terminals: &Bound<'_, PyList>,
     spacecraft_comms: &CommsSubsystem,
     link: &LinkSelection,
     ctx: &PyContext,
@@ -217,13 +277,37 @@ fn compute_comms_contacts(
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
 ) -> PyResult<Vec<CommsContactsResult>> {
+    let time_span = match time_span {
+        Some(span) => span,
+        None => absolute_time_span(&trajectory.inner)?,
+    };
+    preflight_comms_contacts_shape(
+        ground_terminals.len(),
+        time_span,
+        sample_step_s,
+        attitude.is_some(),
+    )?;
+
+    let terminals = ground_terminals
+        .iter()
+        .map(|item| {
+            item.extract::<PyRef<'_, GroundTerminal>>()
+                .map(|terminal| terminal.spec.clone())
+                .map_err(PyErr::from)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let ctx = ctx.get();
     let central_mu_km3_s2 = resolve_central_mu(
         central_mu_km3_s2,
-        trajectory.inner.frame().origin.body_name(),
+        trajectory
+            .inner
+            .frame()
+            .origin
+            .body_key()
+            .map(BodyRegistryKey::as_str),
+        &ctx,
     )?;
     let trajectory = trajectory.inner.clone();
-    let terminals: Vec<native_core::comms::GroundTerminalSpec> =
-        ground_terminals.into_iter().map(|t| t.spec).collect();
     let spacecraft_comms = spacecraft_comms.spec.clone();
     let link = link.clone();
     let rf_propagation = rf_propagation.map_or(RfPropagationConfig::FreeSpaceOnly, |r| r.inner);
@@ -233,18 +317,14 @@ fn compute_comms_contacts(
         let source: Arc<dyn AttitudeSource> = a.source;
         source
     });
-    let access_config = config.map(|c| c.inner).unwrap_or_default();
-    let time_span = match time_span {
-        Some(span) => span,
-        None => absolute_time_span(&trajectory)?,
-    };
-    let ctx = ctx.get();
-
+    let access_config = config
+        .map(|c| c.inner.as_config().clone())
+        .unwrap_or_default();
     let results = py
         .detach(move || -> LeibnizResult<Vec<(String, ContactResult)>> {
             let mut out = Vec::with_capacity(terminals.len());
             for terminal in terminals {
-                let station_id = terminal.station().id.clone();
+                let station_id = terminal.station().id().to_owned();
                 // C4 tracking-limits gate: ONE per-terminal constraint at
                 // that terminal's resolved transmitting carrier (the
                 // owned-then-refs lifetime dance, per terminal).
@@ -285,7 +365,7 @@ fn compute_comms_contacts(
                     access_config: access_config.clone(),
                     attitude: attitude.as_ref().map(Arc::clone),
                 };
-                let result = ContactService::compute(request, &extra_constraints, ctx)?;
+                let result = ContactService::compute(request, &extra_constraints, ctx.clone())?;
                 out.push((station_id, result));
             }
             Ok(out)
@@ -320,10 +400,10 @@ fn compute_comms_contacts(
     clippy::too_many_arguments,
     reason = "frozen python signature: one keyword-only argument per optional model block"
 )]
-fn compute_comms_schedule(
-    py: Python<'_>,
-    spacecraft: Vec<ScheduleSpacecraft>,
-    ground_terminals: Vec<GroundTerminal>,
+fn compute_comms_schedule<'py>(
+    py: Python<'py>,
+    spacecraft: &Bound<'py, PyList>,
+    ground_terminals: &Bound<'py, PyList>,
     link: &LinkSelection,
     ctx: &PyContext,
     closure_threshold_db: f64,
@@ -336,23 +416,18 @@ fn compute_comms_schedule(
     config: Option<PyAccessConfig>,
     max_threads: Option<usize>,
 ) -> PyResult<CommsScheduleResult> {
-    if spacecraft.is_empty() {
-        return Err(PyValueError::new_err(
-            "compute_comms_schedule requires at least one spacecraft",
-        ));
-    }
-    if ground_terminals.is_empty() {
-        return Err(PyValueError::new_err(
-            "compute_comms_schedule requires at least one ground terminal",
-        ));
-    }
+    let (batch_shape, max_threads) =
+        preflight_comms_schedule_shape(spacecraft.len(), ground_terminals.len(), max_threads)?;
     // Mirror the JSON `comms-schedule` per-spacecraft validation: the
     // scheduler keys occupancy and the per-spacecraft volume summary by
     // spacecraft id, so a blank or duplicate id silently blocks or merges
     // contacts, and a non-finite priority corrupts the greedy ordering.
     // (The JSON transport rejects the same cases before lowering.)
     let mut seen_ids = std::collections::HashSet::new();
-    for (i, sc) in spacecraft.iter().enumerate() {
+    let mut derived_span: Option<(f64, f64)> = None;
+    let mut central_body = None;
+    for (i, item) in spacecraft.iter().enumerate() {
+        let sc = item.extract::<PyRef<'_, ScheduleSpacecraft>>()?;
         if sc.id.trim().is_empty() {
             return Err(PyValueError::new_err(format!(
                 "spacecraft[{i}].id must be non-empty (scheduled contacts are attributed by \
@@ -372,27 +447,17 @@ fn compute_comms_schedule(
                 sc.priority
             )));
         }
+        if i == 0 {
+            central_body = sc.trajectory.frame().origin.body_key().cloned();
+        }
+        if time_span.is_none() {
+            let candidate = absolute_time_span(&sc.trajectory)?;
+            derived_span = Some(match derived_span {
+                None => candidate,
+                Some((start, end)) => (start.max(candidate.0), end.min(candidate.1)),
+            });
+        }
     }
-    // Resolve the shared two-body mu (matching the CLI comms-schedule
-    // precedence) from the first spacecraft's central body: a constellation
-    // shares one scheduling scenario, so a single central body governs the
-    // batch's Doppler-rate term.
-    let central_mu_km3_s2 = resolve_central_mu(
-        central_mu_km3_s2,
-        spacecraft
-            .first()
-            .and_then(|sc| sc.trajectory.frame().origin.body_name()),
-    )?;
-    let terminals: Vec<native_core::comms::GroundTerminalSpec> =
-        ground_terminals.into_iter().map(|t| t.spec).collect();
-    let link = link.clone();
-    let rf_propagation = rf_propagation.map_or(RfPropagationConfig::FreeSpaceOnly, |r| r.inner);
-    let modem = modem.map(|m| m.inner);
-    let scheduler = match trim_min_contact_s {
-        Some(floor) => GreedyPriorityScheduler::with_trimming(floor).map_err(to_py_err)?,
-        None => GreedyPriorityScheduler::new(),
-    };
-    let access_config = config.map(|c| c.inner).unwrap_or_default();
 
     // Time span: an explicit window wins; otherwise the INTERSECTION of
     // the per-spacecraft absolute trajectory spans (max of starts, min
@@ -400,16 +465,8 @@ fn compute_comms_schedule(
     let time_span = match time_span {
         Some(span) => span,
         None => {
-            let mut span: Option<(f64, f64)> = None;
-            for sc in &spacecraft {
-                let candidate = absolute_time_span(&sc.trajectory)?;
-                span = Some(match span {
-                    None => candidate,
-                    Some((start, end)) => (start.max(candidate.0), end.min(candidate.1)),
-                });
-            }
             // Non-empty `spacecraft` was checked above.
-            let Some((start, end)) = span else {
+            let Some((start, end)) = derived_span else {
                 return Err(PyValueError::new_err(
                     "compute_comms_schedule requires at least one spacecraft",
                 ));
@@ -423,14 +480,54 @@ fn compute_comms_schedule(
             (start, end)
         }
     };
-    let ctx = ctx.get();
+    let batch_shape = batch_shape
+        .with_sample_work(time_span, sample_step_s, 1)
+        .map_err(to_py_err)?;
 
+    // Only clone the deep transport objects after the complete Cartesian and
+    // sample-work shape has passed.
+    let spacecraft = spacecraft
+        .iter()
+        .map(|item| {
+            item.extract::<PyRef<'_, ScheduleSpacecraft>>()
+                .map(|spacecraft| (*spacecraft).clone())
+                .map_err(PyErr::from)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let terminals = ground_terminals
+        .iter()
+        .map(|item| {
+            item.extract::<PyRef<'_, GroundTerminal>>()
+                .map(|terminal| terminal.spec.clone())
+                .map_err(PyErr::from)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
+    // Resolve the shared two-body mu (matching the CLI comms-schedule
+    // precedence) from the first spacecraft's central body: a constellation
+    // shares one scheduling scenario, so a single central body governs the
+    // batch's Doppler-rate term.
+    let ctx = ctx.get();
+    let central_mu_km3_s2 = resolve_central_mu(
+        central_mu_km3_s2,
+        central_body.as_ref().map(BodyRegistryKey::as_str),
+        &ctx,
+    )?;
+    let link = link.clone();
+    let rf_propagation = rf_propagation.map_or(RfPropagationConfig::FreeSpaceOnly, |r| r.inner);
+    let modem = modem.map(|m| m.inner);
+    let scheduler = match trim_min_contact_s {
+        Some(floor) => GreedyPriorityScheduler::with_trimming(floor).map_err(to_py_err)?,
+        None => GreedyPriorityScheduler::new(),
+    };
+    let access_config = config
+        .map(|c| c.inner.as_config().clone())
+        .unwrap_or_default();
     let (schedule, metrics) = py
         .detach(move || -> LeibnizResult<(Schedule, ScheduleMetrics)> {
             // Batch items in the FROZEN row-major order: spacecraft OUTER
             // (input order), terminals INNER (input order).
-            let mut items: Vec<ContactBatchItem> =
-                Vec::with_capacity(spacecraft.len() * terminals.len());
+            let mut items: Vec<ContactBatchItem> = Vec::with_capacity(batch_shape.item_count());
             for sc in &spacecraft {
                 for terminal in &terminals {
                     items.push(ContactBatchItem {
@@ -491,8 +588,58 @@ fn compute_comms_schedule(
 
 /// Register the comms analysis entry points on the extension module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "MAX_CONTACT_BATCH_SIZE",
+        native_core::comms::MAX_CONTACT_BATCH_SIZE,
+    )?;
     m.add_function(wrap_pyfunction!(compute_comms_link_budget, m)?)?;
     m.add_function(wrap_pyfunction!(compute_comms_contacts, m)?)?;
     m.add_function(wrap_pyfunction!(compute_comms_schedule, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comms_schedule_binding_rejects_cartesian_batch_before_materialization() {
+        assert_eq!(
+            preflight_comms_schedule_shape(10, 100, Some(256))
+                .unwrap()
+                .0
+                .item_count(),
+            1_000
+        );
+        assert!(preflight_comms_schedule_shape(1, 1_001, None).is_err());
+        assert!(preflight_comms_schedule_shape(usize::MAX, 2, None).is_err());
+    }
+
+    #[test]
+    fn comms_contacts_binding_rejects_aggregate_sample_work_before_terminal_extraction() {
+        assert!(preflight_comms_contacts_shape(0, (0.0, 10.0), 1.0, false).is_err());
+        assert!(preflight_comms_contacts_shape(1_001, (0.0, 10.0), 1.0, false).is_err());
+        assert!(preflight_comms_contacts_shape(10, (0.0, 99_999.0), 1.0, false).is_ok());
+        assert!(preflight_comms_contacts_shape(10, (0.0, 99_999.0), 1.0, true).is_err());
+    }
+
+    #[test]
+    fn comms_schedule_preflights_borrowed_lists_before_deep_cloning() {
+        let source = include_str!("compute.rs");
+        let schedule = source
+            .split("fn compute_comms_schedule")
+            .nth(1)
+            .and_then(|body| body.split("pub fn register").next())
+            .expect("schedule binding source should be present");
+
+        assert!(schedule.contains("spacecraft: &Bound<'py, PyList>"));
+        assert!(schedule.contains("ground_terminals: &Bound<'py, PyList>"));
+        let shape = schedule
+            .find("preflight_comms_schedule_shape")
+            .expect("shape preflight should be present");
+        let deep_clone = schedule
+            .find("Only clone the deep transport objects")
+            .expect("deep-clone boundary should be documented");
+        assert!(shape < deep_clone);
+    }
 }

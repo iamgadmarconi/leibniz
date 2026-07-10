@@ -441,7 +441,10 @@ impl PlanningReport {
                     .map(PlanningElementTarget::from_core)
                     .collect()
             }),
-            capture_body: report.capture_body.clone(),
+            capture_body: report
+                .capture_body
+                .as_ref()
+                .map(|body| body.as_str().to_owned()),
         }
     }
 }

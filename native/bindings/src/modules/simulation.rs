@@ -1,6 +1,14 @@
 //! Unified simulation pyfunction backed by `native_core::simulation`.
 
-use native_core::simulation::{SimulationKernel, SimulationSpec};
+use native_core::{
+    dynamics::propagation::OutputSampling,
+    runtime::parallelism::ParallelismLimit,
+    simulation::{
+        MAX_SIMULATION_ALLOCATION_UNITS, MAX_SIMULATION_COMPONENTS, MAX_SIMULATION_LANES,
+        MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS, MAX_SIMULATION_TRANSPORT_COPY_BYTES,
+        MAX_SIMULATION_WORK, Simulation, SimulationSpec, SimulationWorkBudget,
+    },
+};
 use pyo3::{prelude::*, types::PyModule, wrap_pyfunction};
 
 use crate::{
@@ -13,6 +21,29 @@ use crate::{
     },
 };
 
+/// Validate a simulation's multiplicative work shape without constructing any
+/// native spacecraft, component, clock, or output buffer.
+#[pyfunction]
+pub(crate) fn validate_simulation_work(
+    lane_count: usize,
+    component_count: usize,
+    execution_tick_count: usize,
+    output_sample_count: usize,
+    state_scalars_per_sample: usize,
+) -> PyResult<()> {
+    SimulationWorkBudget
+        .validate(
+            lane_count,
+            component_count,
+            execution_tick_count,
+            output_sample_count,
+            state_scalars_per_sample,
+            0,
+            0,
+        )
+        .map_err(to_py_err)
+}
+
 #[pyfunction]
 #[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None))]
 pub(crate) fn run_simulation(
@@ -23,22 +54,48 @@ pub(crate) fn run_simulation(
     ctx: &PyContext,
     max_threads: Option<usize>,
 ) -> PyResult<SimulationRun> {
+    let lane_count = spacecraft.len();
+    let max_threads = ParallelismLimit::new(max_threads)
+        .map_err(to_py_err)?
+        .effective_for_work_items(lane_count);
+
     let scenario = scenario.to_core()?;
     let spacecraft = spacecraft
         .into_iter()
         .map(SimulationSpacecraft::into_core)
         .collect::<PyResult<Vec<_>>>()?;
     let options = options.to_core()?;
+    if options.output_sampling != OutputSampling::RequestedGrid {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "unified simulation supports only requested_grid output sampling",
+        ));
+    }
     let spec = SimulationSpec::new(scenario, spacecraft, options).map_err(to_py_err)?;
     let ctx = ctx.get();
 
     let run = py
-        .detach(move || SimulationKernel::run(spec, ctx, max_threads))
+        .detach(move || Simulation::run(spec, ctx, max_threads))
         .map_err(to_py_err)?;
     SimulationRun::from_core(run)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("MAX_SIMULATION_LANES", MAX_SIMULATION_LANES)?;
+    m.add("MAX_SIMULATION_COMPONENTS", MAX_SIMULATION_COMPONENTS)?;
+    m.add("MAX_SIMULATION_WORK", MAX_SIMULATION_WORK)?;
+    m.add(
+        "MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS",
+        MAX_SIMULATION_NUMERIC_OUTPUT_SCALARS,
+    )?;
+    m.add(
+        "MAX_SIMULATION_ALLOCATION_UNITS",
+        MAX_SIMULATION_ALLOCATION_UNITS,
+    )?;
+    m.add(
+        "MAX_SIMULATION_TRANSPORT_COPY_BYTES",
+        MAX_SIMULATION_TRANSPORT_COPY_BYTES,
+    )?;
+    m.add_function(wrap_pyfunction!(validate_simulation_work, m)?)?;
     m.add_function(wrap_pyfunction!(run_simulation, m)?)?;
     Ok(())
 }
@@ -63,7 +120,7 @@ mod tests {
             spacecraft::{PySpacecraftSpec, PySpacecraftState},
         },
         runtime::context::PyContext,
-        simulation::{SimulationComponentSpec, SimulationSpacecraft},
+        simulation::SimulationSpacecraft,
     };
 
     #[derive(Clone, Copy)]
@@ -159,13 +216,8 @@ mod tests {
                 "ephemeris_time",
             )
             .expect("state should build"),
-            components: vec![SimulationComponentSpec {
-                component_type: "trajectory".to_string(),
-                id: Some("trajectory".to_string()),
-                spec_json: None,
-                maneuver_plan: None,
-            }],
-            dynamics: None,
+            components: Vec::new(),
+            dynamics: r#"{"model":{"type":"scenario"}}"#.to_string(),
             dynamics_maneuver_plan: None,
         }
     }
@@ -173,7 +225,7 @@ mod tests {
     /// A spacecraft carrying a lane-dynamics JSON block instead of an explicit
     /// trajectory component; the kernel synthesizes the single dynamics
     /// component from the block.
-    fn spacecraft_with_dynamics(id: &str, dynamics_json: Option<&str>) -> SimulationSpacecraft {
+    fn spacecraft_with_dynamics(id: &str, dynamics_json: &str) -> SimulationSpacecraft {
         SimulationSpacecraft {
             id: id.to_string(),
             spacecraft: PySpacecraftSpec::from_parts(
@@ -197,7 +249,7 @@ mod tests {
             )
             .expect("state should build"),
             components: vec![],
-            dynamics: dynamics_json.map(str::to_string),
+            dynamics: dynamics_json.to_string(),
             dynamics_maneuver_plan: None,
         }
     }
@@ -224,6 +276,7 @@ mod tests {
             true,
             1.0e-12,
             1.0e-12,
+            "requested_grid",
         )
         .expect("options should build")
     }
@@ -236,6 +289,7 @@ mod tests {
             register(&module).expect("simulation module should register");
 
             assert!(module.getattr("run_simulation").is_ok());
+            assert!(module.getattr("validate_simulation_lane_outputs").is_err());
         });
     }
 
@@ -253,17 +307,20 @@ mod tests {
             )
             .expect("unified orbit-only simulation should run");
 
-            assert_eq!(run.spacecraft.len(), 1);
-            assert_eq!(run.time_grid_s, vec![0.0, 60.0]);
-            let sat = &run.spacecraft[0];
-            assert_eq!(sat.id, "sat-1");
+            let spacecraft = run.spacecraft();
+            assert_eq!(spacecraft.len(), 1);
+            assert!(spacecraft[0].shares_run_storage(&run));
+            assert_eq!(run.time_grid_s(), vec![0.0, 60.0]);
+            let sat = &spacecraft[0];
+            assert_eq!(sat.id(), "sat-1");
+            assert_eq!(sat.trajectory_point_count(), Some(2),);
+            let first_json = run
+                .materialize_canonical_json()
+                .expect("canonical JSON should materialize on demand");
             assert_eq!(
-                sat.trajectory
-                    .as_ref()
-                    .expect("trajectory component should produce a trajectory")
-                    .inner
-                    .n_points(),
-                2
+                first_json,
+                run.materialize_canonical_json()
+                    .expect("canonical JSON rendering should be deterministic"),
             );
         });
     }
@@ -283,8 +340,8 @@ mod tests {
             "run_simulation must accept max_threads as an Option<usize>",
         );
         assert!(
-            source.contains("SimulationKernel::run(spec, ctx, max_threads)"),
-            "run_simulation must forward max_threads to the core simulation kernel",
+            source.contains("Simulation::run(spec, ctx, max_threads)"),
+            "run_simulation must forward max_threads to the core simulation service",
         );
     }
 
@@ -293,11 +350,14 @@ mod tests {
         Python::initialize();
         Python::attach(|_py| {
             let dynamics_json = r#"{"model": {"type": "two_body", "mu_km3_s2": 398600.4418}}"#;
-            let object = spacecraft_with_dynamics("dyn-sat", Some(dynamics_json))
+            let object = spacecraft_with_dynamics("dyn-sat", dynamics_json)
                 .into_core()
                 .expect("two-body lane dynamics JSON should lower into a core spacecraft");
             assert!(
-                object.dynamics().is_some(),
+                matches!(
+                    object.dynamics().model,
+                    native_core::simulation::LaneDynamicsModel::TwoBody { .. }
+                ),
                 "lowered spacecraft should carry the attached lane dynamics spec",
             );
         });
@@ -307,7 +367,7 @@ mod tests {
     fn spacecraft_with_bad_dynamics_json_surfaces_value_error() {
         Python::initialize();
         Python::attach(|py| {
-            let err = spacecraft_with_dynamics("dyn-sat", Some("{not valid json"))
+            let err = spacecraft_with_dynamics("dyn-sat", "{not valid json")
                 .into_core()
                 .expect_err("malformed lane dynamics JSON must be rejected");
             assert!(

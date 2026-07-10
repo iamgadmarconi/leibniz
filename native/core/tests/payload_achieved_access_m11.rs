@@ -24,7 +24,7 @@ use native_core::{
         },
     },
     dynamics::attitude::ReferenceOrbit,
-    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
     math::numerics::quaternion::{Quat, quat_from_axis_angle, quat_from_dcm, quat_mul},
     mission::{
         fov::FovGeometry,
@@ -141,12 +141,14 @@ fn observer() -> ReferenceOrbitProvider {
             v0_km_s: v0,
         },
         0.0,
+        Frame::body_j2000("earth"),
     )
     .expect("reference orbit provider builds")
 }
 
 fn target() -> FixedTargetProvider {
-    FixedTargetProvider::new([P_KM, 0.0, 0.0, 0.0, 0.0, 0.0]).expect("target provider builds")
+    FixedTargetProvider::new([P_KM, 0.0, 0.0, 0.0, 0.0, 0.0], Frame::body_j2000("earth"))
+        .expect("target provider builds")
 }
 
 fn access_config() -> AccessConfig {
@@ -275,16 +277,16 @@ fn identical_channels_make_achieved_equal_geometric_and_match_the_oracle() {
     // tiers agree to root-finder noise (1e-9 s).
     for (g, a) in report.geometric.iter().zip(report.achieved.iter()) {
         assert!(
-            (g.start_epoch_et - a.start_epoch_et).abs() <= 1e-9,
+            (g.start_epoch_et() - a.start_epoch_et()).abs() <= 1e-9,
             "start mismatch: geometric {} vs achieved {}",
-            g.start_epoch_et,
-            a.start_epoch_et,
+            g.start_epoch_et(),
+            a.start_epoch_et(),
         );
         assert!(
-            (g.end_epoch_et - a.end_epoch_et).abs() <= 1e-9,
+            (g.end_epoch_et() - a.end_epoch_et()).abs() <= 1e-9,
             "end mismatch: geometric {} vs achieved {}",
-            g.end_epoch_et,
-            a.end_epoch_et,
+            g.end_epoch_et(),
+            a.end_epoch_et(),
         );
     }
 
@@ -292,14 +294,14 @@ fn identical_channels_make_achieved_equal_geometric_and_match_the_oracle() {
     let (start_oracle, end_oracle) = oracle_edges_s(GAMMA_RAD);
     let window = &report.geometric[0];
     assert!(
-        (window.start_epoch_et - start_oracle).abs() <= 1e-3,
+        (window.start_epoch_et() - start_oracle).abs() <= 1e-3,
         "geometric start {} vs oracle {start_oracle}",
-        window.start_epoch_et,
+        window.start_epoch_et(),
     );
     assert!(
-        (window.end_epoch_et - end_oracle).abs() <= 1e-3,
+        (window.end_epoch_et() - end_oracle).abs() <= 1e-3,
         "geometric end {} vs oracle {end_oracle}",
-        window.end_epoch_et,
+        window.end_epoch_et(),
     );
 
     // Nothing lost, perfect efficiency.
@@ -365,14 +367,14 @@ fn five_degree_off_pointing_shrinks_the_achieved_window_per_the_oracle() {
     let (g_start, g_end) = oracle_edges_s(GAMMA_RAD);
     let geometric = &report.geometric[0];
     assert!(
-        (geometric.start_epoch_et - g_start).abs() <= 1e-3,
+        (geometric.start_epoch_et() - g_start).abs() <= 1e-3,
         "geometric start {} vs oracle {g_start}",
-        geometric.start_epoch_et,
+        geometric.start_epoch_et(),
     );
     assert!(
-        (geometric.end_epoch_et - g_end).abs() <= 1e-3,
+        (geometric.end_epoch_et() - g_end).abs() <= 1e-3,
         "geometric end {} vs oracle {g_end}",
-        geometric.end_epoch_et,
+        geometric.end_epoch_et(),
     );
 
     // Achieved edges match the oracle with gamma replaced by
@@ -382,26 +384,26 @@ fn five_degree_off_pointing_shrinks_the_achieved_window_per_the_oracle() {
     let (a_start, a_end) = oracle_edges_s(delta);
     let achieved = &report.achieved[0];
     assert!(
-        (achieved.start_epoch_et - a_start).abs() <= 1e-3,
+        (achieved.start_epoch_et() - a_start).abs() <= 1e-3,
         "achieved start {} vs oracle {a_start}",
-        achieved.start_epoch_et,
+        achieved.start_epoch_et(),
     );
     assert!(
-        (achieved.end_epoch_et - a_end).abs() <= 1e-3,
+        (achieved.end_epoch_et() - a_end).abs() <= 1e-3,
         "achieved end {} vs oracle {a_end}",
-        achieved.end_epoch_et,
+        achieved.end_epoch_et(),
     );
 
     // Achieved total duration is strictly below geometric.
     let geometric_total: f64 = report
         .geometric
         .iter()
-        .map(|w| w.end_epoch_et - w.start_epoch_et)
+        .map(|w| w.end_epoch_et() - w.start_epoch_et())
         .sum();
     let achieved_total: f64 = report
         .achieved
         .iter()
-        .map(|w| w.end_epoch_et - w.start_epoch_et)
+        .map(|w| w.end_epoch_et() - w.start_epoch_et())
         .sum();
     assert!(
         achieved_total < geometric_total,
@@ -439,13 +441,13 @@ fn five_degree_off_pointing_shrinks_the_achieved_window_per_the_oracle() {
     let (b_start, b_end) = oracle_edges_s(delta_budget);
     let budget = &within_budget[0];
     assert!(
-        (budget.start_epoch_et - b_start).abs() <= 1e-3,
+        (budget.start_epoch_et() - b_start).abs() <= 1e-3,
         "within-budget start {} vs oracle {b_start}",
-        budget.start_epoch_et,
+        budget.start_epoch_et(),
     );
     assert!(
-        (budget.end_epoch_et - b_end).abs() <= 1e-3,
+        (budget.end_epoch_et() - b_end).abs() <= 1e-3,
         "within-budget end {} vs oracle {b_end}",
-        budget.end_epoch_et,
+        budget.end_epoch_et(),
     );
 }

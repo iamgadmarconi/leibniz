@@ -29,7 +29,7 @@ use std::f64::consts::TAU;
 use native_core::{
     analysis::{
         access::{
-            AccessConfig, AccessConstraint, AccessWindow, OcclusionConstraint, RangeConstraint,
+            AccessConfig, AccessConstraint, AccessPass, OcclusionConstraint, RangeConstraint,
             StateProvider, compute_access,
         },
         coverage::GroundStationSpec,
@@ -44,16 +44,16 @@ use native_core::{
         trajectory::{Trajectory, TrajectoryMetadata},
     },
     environment::{
-        bodies::{BodyRegistry, global_body_registry},
+        bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
         },
-        scenario::BodyId,
+        scenario::BodyRegistryKey,
     },
     runtime::{context::Context, errors::LeibnizResult},
 };
@@ -117,6 +117,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -163,6 +167,9 @@ impl StateProvider for FixedStateProvider {
     fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         Ok(self.state)
     }
+    fn frame(&self) -> Frame {
+        Frame::body_j2000("earth")
+    }
     fn time_bounds(&self) -> (f64, f64) {
         (f64::NEG_INFINITY, f64::INFINITY)
     }
@@ -197,6 +204,9 @@ impl StateProvider for CircularOrbitProvider {
             a * n * angle.cos(),
             0.0,
         ])
+    }
+    fn frame(&self) -> Frame {
+        Frame::body_j2000("earth")
     }
     fn time_bounds(&self) -> (f64, f64) {
         (f64::NEG_INFINITY, f64::INFINITY)
@@ -247,9 +257,12 @@ fn isotropic_budget() -> LinkBudget {
 /// `T = M0 - fspl_db(r_star, f)` — so `margin(r) >= T` iff
 /// `fspl_db(r, f) <= fspl_db(r_star, f)` iff `r <= r_star`.
 fn closure_threshold_for(budget: &LinkBudget, r_star_km: f64) -> f64 {
-    let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+    let sample = LinkSample::ideal_free_space(1000.0).expect("valid free-space sample");
+    let probe = budget
+        .evaluate(&sample)
+        .expect("valid isotropic budget evaluation");
     let m0 = probe.margin_db + probe.fspl_db;
-    m0 - fspl_db(r_star_km, budget.frequency_hz())
+    m0 - fspl_db(r_star_km, budget.frequency_hz()).expect("valid closure path loss")
 }
 
 /// Link-closure constraint whose closure range is exactly `r_star_km`.
@@ -305,28 +318,28 @@ fn tight_config() -> AccessConfig {
 }
 
 /// Sum of window durations, seconds.
-fn total_duration_s(windows: &[AccessWindow]) -> f64 {
-    windows.iter().map(|w| w.duration_s).sum()
+fn total_duration_s(windows: &[AccessPass]) -> f64 {
+    windows.iter().map(|w| w.duration_s()).sum()
 }
 
 /// Every `inner` window must lie inside SOME `outer` window (edges within
 /// `tol_s`).
-fn assert_contained(inner: &[AccessWindow], outer: &[AccessWindow], tol_s: f64, label: &str) {
+fn assert_contained(inner: &[AccessPass], outer: &[AccessPass], tol_s: f64, label: &str) {
     for window in inner {
         assert!(
             outer.iter().any(|o| {
-                window.start_epoch_et >= o.start_epoch_et - tol_s
-                    && window.end_epoch_et <= o.end_epoch_et + tol_s
+                window.start_epoch_et() >= o.start_epoch_et() - tol_s
+                    && window.end_epoch_et() <= o.end_epoch_et() + tol_s
             }),
             "{label}: window [{}, {}] is not contained in any outer window",
-            window.start_epoch_et,
-            window.end_epoch_et
+            window.start_epoch_et(),
+            window.end_epoch_et()
         );
     }
 }
 
 /// Window edges must match the closed forms pairwise within `tol_s`.
-fn assert_edges_match(windows: &[AccessWindow], expected: &[(f64, f64)], tol_s: f64, label: &str) {
+fn assert_edges_match(windows: &[AccessPass], expected: &[(f64, f64)], tol_s: f64, label: &str) {
     assert_eq!(
         windows.len(),
         expected.len(),
@@ -336,14 +349,14 @@ fn assert_edges_match(windows: &[AccessWindow], expected: &[(f64, f64)], tol_s: 
     );
     for (i, (window, (start, end))) in windows.iter().zip(expected.iter()).enumerate() {
         assert!(
-            (window.start_epoch_et - start).abs() <= tol_s,
+            (window.start_epoch_et() - start).abs() <= tol_s,
             "{label}: window {i} start {} vs expected {start}",
-            window.start_epoch_et
+            window.start_epoch_et()
         );
         assert!(
-            (window.end_epoch_et - end).abs() <= tol_s,
+            (window.end_epoch_et() - end).abs() <= tol_s,
             "{label}: window {i} end {} vs expected {end}",
-            window.end_epoch_et
+            window.end_epoch_et()
         );
     }
 }
@@ -415,7 +428,7 @@ fn composite_and_only_shrinks() {
     let span = analytic_span();
     let config = tight_config();
 
-    let windows_for = |constraints: &[&dyn AccessConstraint]| -> Vec<AccessWindow> {
+    let windows_for = |constraints: &[&dyn AccessConstraint]| -> Vec<AccessPass> {
         compute_access(&orbit, &fixed, constraints, span, 60.0, &config, &ctx)
             .expect("access computes")
     };
@@ -424,13 +437,13 @@ fn composite_and_only_shrinks() {
     // closure range) — AND equals range-only within 1e-6 s.
     {
         let link = link_constraint(2000.0);
-        let range = RangeConstraint::new(1500.0);
+        let range = RangeConstraint::new(1500.0).expect("test range constraint should be valid");
         let and_windows = windows_for(&[&link, &range]);
         let range_only = windows_for(&[&range]);
         assert!(!range_only.is_empty());
         let expected: Vec<(f64, f64)> = range_only
             .iter()
-            .map(|w| (w.start_epoch_et, w.end_epoch_et))
+            .map(|w| (w.start_epoch_et(), w.end_epoch_et()))
             .collect();
         assert_edges_match(&and_windows, &expected, 1e-6, "case A (range binds)");
     }
@@ -439,13 +452,13 @@ fn composite_and_only_shrinks() {
     // 3000 km range limit) — AND equals link-only within 1e-6 s.
     {
         let link = link_constraint(2000.0);
-        let range = RangeConstraint::new(3000.0);
+        let range = RangeConstraint::new(3000.0).expect("test range constraint should be valid");
         let and_windows = windows_for(&[&link, &range]);
         let link_only = windows_for(&[&link]);
         assert!(!link_only.is_empty());
         let expected: Vec<(f64, f64)> = link_only
             .iter()
-            .map(|w| (w.start_epoch_et, w.end_epoch_et))
+            .map(|w| (w.start_epoch_et(), w.end_epoch_et()))
             .collect();
         assert_edges_match(&and_windows, &expected, 1e-6, "case B (link binds)");
     }
@@ -453,7 +466,7 @@ fn composite_and_only_shrinks() {
     // Five-threshold sweep against a fixed 2000 km range constraint:
     // containment in BOTH single-constraint window sets, and the AND
     // total never exceeds the minimum single-constraint total.
-    let range = RangeConstraint::new(2000.0);
+    let range = RangeConstraint::new(2000.0).expect("test range constraint should be valid");
     let range_only = windows_for(&[&range]);
     assert!(!range_only.is_empty());
     for r_star_km in [1200.0, 1600.0, 2000.0, 2400.0, 2800.0] {
@@ -497,23 +510,23 @@ fn composite_and_only_shrinks() {
 #[test]
 fn occlusion_constraint_composes_with_link() {
     let spice = IdentitySpice;
-    let bodies = BodyRegistry::new();
+    let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
 
     // The closed forms below hardcode the registry Earth radius; anchor it.
-    let earth_radius_km = global_body_registry()
-        .get("earth")
-        .expect("registry has earth")
-        .radius_km;
+    let earth_radius_km = bodies.get("earth").expect("registry has earth").radius_km;
     assert_eq!(earth_radius_km, 6378.137);
 
     let target_radius_km = earth_radius_km + 200.0;
     let orbit = CircularOrbitProvider::new(MU_KM3_S2, A_KM);
     let fixed = FixedStateProvider::on_x_axis(target_radius_km);
     let link = link_constraint(5000.0);
-    let occlusion = OcclusionConstraint::new(&[BodyId::new("earth").expect("earth body id")])
-        .expect("occlusion constraint builds")
-        .with_source_frame(Frame::body_j2000("earth"));
+    let occlusion = OcclusionConstraint::new(
+        &[BodyRegistryKey::new("earth").expect("earth body id")],
+        Frame::body_j2000("earth"),
+        0.0,
+    )
+    .expect("occlusion constraint builds");
 
     let span = analytic_span();
     let config = tight_config();
@@ -587,7 +600,8 @@ fn gaussian(peak_gain_dbi: f64, half_power_beamwidth_rad: f64) -> GainPattern {
 /// Ground terminal at (0, 0) with a 30 deg elevation mask: 60 dBi Gaussian
 /// dish, 100 K temperature-path receiver, zero rx line loss.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(30.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 30.0, "earth", R_FIXED_KM)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -702,8 +716,10 @@ fn flyby_budget() -> LinkBudget {
 /// strictly binding inside the 30 deg elevation window (whose edge range
 /// is 2000 km), so BOTH constraints shape the contact windows.
 fn flyby_closure_threshold_db() -> f64 {
+    let sample = LinkSample::ideal_free_space(1500.0).expect("valid free-space sample");
     flyby_budget()
-        .evaluate(&LinkSample::ideal_free_space(1500.0))
+        .evaluate(&sample)
+        .expect("valid flyby budget evaluation")
         .margin_db
 }
 
@@ -763,18 +779,18 @@ fn contact_service_public_api_end_to_end() {
     let mut samples_inside = 0usize;
     for window in &result.windows {
         assert_eq!(
-            window.target_id.as_deref(),
+            window.target_id(),
             Some("gs"),
             "windows carry the station id"
         );
         assert!(
-            window.max_elevation_rad.is_some(),
+            window.max_elevation_rad().is_some(),
             "windows carry a populated max_elevation_rad"
         );
         for sample in result
             .series
             .iter()
-            .filter(|s| s.t_et_s >= window.start_epoch_et && s.t_et_s <= window.end_epoch_et)
+            .filter(|s| s.t_et_s >= window.start_epoch_et() && s.t_et_s <= window.end_epoch_et())
         {
             samples_inside += 1;
             assert!(
@@ -909,36 +925,36 @@ fn bit_identical_replay() {
     assert!(!first.windows.is_empty());
     for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start"
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end"
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch"
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range"
         );
         assert_eq!(
-            a.max_elevation_rad.map(f64::to_bits),
-            b.max_elevation_rad.map(f64::to_bits),
+            a.max_elevation_rad().map(f64::to_bits),
+            b.max_elevation_rad().map(f64::to_bits),
             "window {i} max elevation"
         );
-        assert_eq!(a.observer_id, b.observer_id, "window {i} observer id");
-        assert_eq!(a.target_id, b.target_id, "window {i} target id");
+        assert_eq!(a.observer_id(), b.observer_id(), "window {i} observer id");
+        assert_eq!(a.target_id(), b.target_id(), "window {i} target id");
     }
 }

@@ -18,7 +18,9 @@ pub use achieved_access::{
     compute_achieved_access, shrink_fov,
 };
 pub use agility::{AgilityConfig, AgilityReport, SlewRecord, assess_agility};
-pub use attitude_source::{AttitudeChannel, AttitudeSource, TelemetryAttitudeSource};
+pub use attitude_source::{
+    AttitudeChannel, AttitudeSource, MAX_ATTITUDE_SOURCE_SAMPLES, TelemetryAttitudeSource,
+};
 pub use budgets::{
     BudgetReport, DesatSummary, WheelBudgetConfig, WheelBudgetReport, WheelPowerParams,
     assess_budgets,

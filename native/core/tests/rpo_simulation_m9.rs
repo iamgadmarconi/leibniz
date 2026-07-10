@@ -13,11 +13,10 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
-            RpoComponentRunRequest, RpoComponentRunResponse, RpoExitRule, RpoPhaseSpec,
-            RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
-            ScriptedAttitudeMode, TranslationalGuidanceConfig, glideslope_duration,
-            glideslope_range_at,
+            GlideslopeImpulseCount, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
+            RpoChaserConfig, RpoComponentRunResponse, RpoExitRule, RpoPhaseSpec, RpoRunOutcome,
+            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
+            TranslationalGuidanceConfig, glideslope_duration, glideslope_range_at,
         },
     },
     math::numerics::quaternion::{QUAT_IDENTITY, quat_rotate},
@@ -25,11 +24,13 @@ use native_core::{
         attitude::{GyroSpec, MassProperties, ReactionWheelSpec},
         spacecraft::DockingPort,
     },
-    runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout, validation::Validatable},
+    runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout},
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::{RpoHarnessTruth, default_truth_integrator, run_rpo_component};
+use simulation_component_harness::{
+    RpoComponentRunRequest, RpoHarnessTruth, default_truth_integrator, run_rpo_component,
+};
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 7000.0;
@@ -62,10 +63,13 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn circular_target() -> RpoTargetConfig {
     RpoTargetConfig {
+        object_id: "target".to_string(),
         mu_km3_s2: MU_KM3_S2,
         r0_km: [R_TARGET_KM, 0.0, 0.0],
         v0_km_s: [0.0, (MU_KM3_S2 / R_TARGET_KM).sqrt(), 0.0],
-        attitude: RpoTargetAttitudeConfig::Scripted(ScriptedAttitudeMode::LvlhHold),
+        attitude_override: Some(RpoTargetAttitudeConfig::Scripted(
+            ScriptedAttitudeMode::LvlhHold,
+        )),
         port: None,
     }
 }
@@ -130,7 +134,7 @@ fn approach_phase() -> RpoPhaseSpec {
             target_lvlh_km: HOLD_POINT_LVLH_KM,
             rho_dot_0_km_s: RHO_DOT_0_KM_S,
             rho_dot_t_km_s: RHO_DOT_T_KM_S,
-            impulse_count: 8,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
         attitude: GuidanceModeConfig::TargetPointing {
             boresight_b: [1.0, 0.0, 0.0],
@@ -683,12 +687,14 @@ fn validation_gates() {
 
     // Spin target attitude with a non-unit spin axis rejected.
     let mut bad_spin = vbar_request(10);
-    bad_spin.target.attitude = RpoTargetAttitudeConfig::Scripted(ScriptedAttitudeMode::Spin {
-        q0_bi: QUAT_IDENTITY,
-        axis_b: [0.0, 0.0, 2.0],
-        rate_rad_s: 0.01,
-        t0_s: 0.0,
-    });
+    bad_spin.target.attitude_override = Some(RpoTargetAttitudeConfig::Scripted(
+        ScriptedAttitudeMode::Spin {
+            q0_bi: QUAT_IDENTITY,
+            axis_b: [0.0, 0.0, 2.0],
+            rate_rad_s: 0.01,
+            t0_s: 0.0,
+        },
+    ));
     assert!(matches!(
         bad_spin.validate(),
         Err(LeibnizError::Validation(_))
