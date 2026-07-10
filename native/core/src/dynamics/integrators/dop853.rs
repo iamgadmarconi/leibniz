@@ -718,7 +718,8 @@ pub fn integrate_dop853(
 
 #[cfg(test)]
 mod tests {
-    use super::{IP, dop853_eval_dense, dop853_eval_dense_pair};
+    use super::{IP, dop853_eval_dense, dop853_eval_dense_pair, integrate_dop853};
+    use crate::runtime::errors::LeibnizError;
 
     #[test]
     fn dense_pair_matches_separate_state_evaluation() {
@@ -750,5 +751,45 @@ mod tests {
             assert!((state_only[i] - state_pair[i]).abs() < 1.0e-12);
             assert!(deriv_pair[i].is_finite());
         }
+    }
+
+    #[test]
+    fn initial_step_probe_stays_inside_the_closed_integration_span() {
+        const START: f64 = 590.0;
+        const END: f64 = 600.0;
+        let mut latest_query = START;
+        let mut rhs = |epoch: f64, _state: &[f64], derivative: &mut [f64]| {
+            if !(START..=END).contains(&epoch) {
+                return Err(LeibnizError::runtime(format!(
+                    "RHS query {epoch} is outside prepared coverage [{START}, {END}]"
+                )));
+            }
+            latest_query = latest_query.max(epoch);
+            derivative.fill(1.0);
+            Ok(())
+        };
+
+        let result = integrate_dop853(
+            &mut rhs,
+            &[10_000.0],
+            &[START, END],
+            1.0e-10,
+            1.0e-10,
+            30.0,
+            1.0e-12,
+            100,
+            false,
+            None,
+            0,
+            false,
+            1.0e-9,
+            1.0e-12,
+        )
+        .expect("adaptive integration must not probe beyond its requested endpoint");
+
+        assert_eq!(
+            (result.times.as_slice(), latest_query),
+            (&[START, END][..], END),
+        );
     }
 }

@@ -50,10 +50,13 @@ pub fn ensure_forward_progress(t: f64, t_new: f64, message: &str) -> LeibnizResu
 /// Phase 2 takes an explicit Euler step to estimate the second derivative,
 /// then refines: `h1 = (0.01 / max(d1, d2))^(1/order)`.
 ///
-/// Returns `min(100·h0, h1)` clamped to `[min_step, max_step]`.
+/// The Euler probe is bounded by `t_bound`; it never evaluates the RHS beyond
+/// the closed integration interval. Returns `min(100·h0, h1)` clamped to
+/// `[min_step, max_step]`.
 pub fn compute_initial_step(
     rhs: &mut RhsCallback<'_>,
     t0: f64,
+    t_bound: f64,
     y: &[f64],
     dy: &[f64],
     order: u8,
@@ -62,6 +65,11 @@ pub fn compute_initial_step(
     min_step: f64,
     max_step: f64,
 ) -> LeibnizResult<f64> {
+    let available_span = t_bound - t0;
+    if available_span <= 0.0 {
+        return Ok(min_step);
+    }
+
     let dim = y.len();
     let n = dim as f64;
 
@@ -78,20 +86,26 @@ pub fn compute_initial_step(
     let d0 = (d0_sq / n).sqrt();
     let d1 = (d1_sq / n).sqrt();
 
-    let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+    let estimated_probe_step = if d0 < 1e-5 || d1 < 1e-5 {
         1e-6
     } else {
         0.01 * d0 / d1
-    }
-    .min(max_step);
+    };
+    let probe_step = estimated_probe_step.min(max_step).min(available_span);
+    let probe_epoch = (t0 + probe_step).min(t_bound);
+    let probe_step = probe_epoch - t0;
+    ensure_positive_finite_step(
+        probe_step,
+        "adaptive initial-step probe made no forward progress",
+    )?;
 
     // Phase 2: explicit Euler step to estimate second derivative
     let mut y1 = vec![0.0; dim];
     let mut f1 = vec![0.0; dim];
     for i in 0..dim {
-        y1[i] = y[i] + h0 * dy[i];
+        y1[i] = y[i] + probe_step * dy[i];
     }
-    rhs(t0 + h0, &y1, &mut f1)?;
+    rhs(probe_epoch, &y1, &mut f1)?;
 
     let mut d2_sq = 0.0;
     for i in 0..dim {
@@ -99,15 +113,15 @@ pub fn compute_initial_step(
         let diff = (f1[i] - dy[i]) / scale;
         d2_sq += diff * diff;
     }
-    let d2 = (d2_sq / n).sqrt() / h0;
+    let d2 = (d2_sq / n).sqrt() / probe_step;
 
     let h1 = if d1 <= 1e-15 && d2 <= 1e-15 {
-        (1e-6_f64).max(h0 * 1e-3)
+        (1e-6_f64).max(probe_step * 1e-3)
     } else {
         (0.01 / d1.max(d2)).powf(1.0 / f64::from(order))
     };
 
-    Ok((100.0 * h0).min(h1).clamp(min_step, max_step))
+    Ok((100.0 * probe_step).min(h1).clamp(min_step, max_step))
 }
 
 pub fn clamp_step(mut h: f64, max_step: f64, min_step: f64) -> f64 {

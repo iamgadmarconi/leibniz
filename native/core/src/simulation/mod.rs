@@ -1412,8 +1412,8 @@ mod tests {
                 AttitudeSubsystem, GyroSpec, MagnetorquerSpec, MassProperties, ReactionWheelSpec,
             },
             scenario::{
-                BodyRegistryKey, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec,
-                ScenarioSpec, SrpPerturbationDecl,
+                AtmosphereModelId, BodyRegistryKey, DragPerturbationDecl, DynamicsSpec,
+                GravityPerturbationDecl, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
             },
             spacecraft::{
                 FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft,
@@ -1659,6 +1659,22 @@ mod tests {
         .expect("J2 scenario should validate")
     }
 
+    fn earth_drag_scenario() -> Validated<ScenarioSpec> {
+        let earth = BodyRegistryKey::new("earth").expect("earth id should be valid");
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(earth.clone()),
+            vec![earth.clone()],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: earth,
+                atmosphere_model: AtmosphereModelId::Exponential,
+            })],
+        )
+        .expect("drag scenario should validate")
+    }
+
     fn earth_moon_nbody_scenario(perturbations: Vec<PerturbationSpec>) -> Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::NBody,
@@ -1804,6 +1820,28 @@ mod tests {
 
     fn spacecraft(id: &str) -> SimulatedSpacecraft {
         spacecraft_with_components(id, Vec::new())
+    }
+
+    fn high_area_drag_spacecraft(id: &str) -> SimulatedSpacecraft {
+        let radius_km = 6378.137 + 200.0;
+        let physical = PhysicalProperties::new(100.0, 100.0, 2.5, 1.2)
+            .expect("drag spacecraft physical properties should validate");
+        let spacecraft = Spacecraft::new(physical).expect("drag spacecraft should validate");
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [radius_km, 0.0, 0.0],
+            [0.0, (EARTH_MU_KM3_S2 / radius_km).sqrt(), 0.0],
+        )
+        .expect("drag spacecraft state should validate");
+        SimulatedSpacecraft::new(
+            SimulatedObjectId::new(id).expect("drag spacecraft id should validate"),
+            spacecraft,
+            state,
+            Vec::new(),
+            LaneDynamicsSpec::scenario(),
+        )
+        .expect("drag simulated spacecraft should validate")
     }
 
     fn adcs_mass_properties() -> MassProperties {
@@ -2327,7 +2365,44 @@ mod tests {
     }
 
     #[test]
-    fn analytic_zonal_simulation_needs_no_backend_capability_or_invocation() {
+    fn drag_simulation_with_short_output_segments_stays_within_provider_horizon() {
+        const END: f64 = 600.0;
+        const POINTS: usize = 80;
+        let time_grid = (0..POINTS)
+            .map(|index| END * index as f64 / (POINTS - 1) as f64)
+            .collect::<Vec<_>>();
+        let options = PropagationOptions::new(
+            time_grid.clone(),
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 8,
+                rtol: 1.0e-10,
+                atol: 1.0e-10,
+                max_step: 30.0,
+                min_step: 1.0e-12,
+                max_steps: 100_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("drag propagation options should validate");
+        let spec = SimulationSpec::new(
+            earth_drag_scenario(),
+            vec![high_area_drag_spacecraft("drag-sat")],
+            options,
+        )
+        .expect("drag simulation should validate");
+        let spice = CountingEphemerisSpice::default();
+        let bodies = BodyRegistry::default_solar_system();
+
+        let run = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect("integrator probes must remain inside prepared drag-provider coverage");
+
+        assert_eq!(run.time_grid_s(), time_grid.as_slice());
+    }
+
+    #[test]
+    fn zonal_simulation_requires_frame_transform_capability_before_execution() {
         let spec = SimulationSpec::new(earth_j2_scenario(), vec![spacecraft("sat-1")], options())
             .expect("simulation spec should validate");
         let calls = AtomicUsize::new(0);
@@ -2339,12 +2414,20 @@ mod tests {
         assert_eq!(prepared.spacecraft_count(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        Simulation::validate(spec.clone(), Context::new(&spice, &bodies))
-            .expect("analytic zonal validation must use the catalog pole fallback");
-        let run = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
-            .expect("analytic zonal execution must use the catalog pole fallback");
-
-        assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
+        let validation_error = Simulation::validate(spec.clone(), Context::new(&spice, &bodies))
+            .expect_err("zonal validation must require SPICE rotation authority");
+        assert!(
+            validation_error
+                .to_string()
+                .contains("frame-transform capability")
+        );
+        let execution_error = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect_err("zonal execution must fail before using an unavailable rotation provider");
+        assert!(
+            execution_error
+                .to_string()
+                .contains("frame-transform capability")
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

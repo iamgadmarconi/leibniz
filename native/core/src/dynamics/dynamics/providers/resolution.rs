@@ -1,9 +1,13 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    f64::consts::FRAC_PI_2,
     sync::Arc,
 };
 
-use super::world::{ProviderRequirements, ProviderWorldSpec};
+use super::{
+    spec::MAX_PROVIDER_SAMPLE_POINTS,
+    world::{ProviderRequirements, ProviderWorldSpec},
+};
 use crate::{
     dynamics::dynamics::{
         Cr3bpScaling, ModelSpec, NBodyEphemerisData, build_n_body_model_spec,
@@ -11,24 +15,21 @@ use crate::{
         cache::{CachePolicy, CacheScope},
         nbody_builder::nbody_sample_count,
         perturbations::{
-            DragConfig, PerturbationConfig, drag::omega_from_pole, ephemeris::EphemerisProvider,
+            DragConfig, PerturbationConfig, ephemeris::EphemerisProvider,
             rotation::RotationProvider,
         },
     },
     environment::{
         atmosphere::AtmosphereConfig,
         bodies::CelestialBody,
-        frames::{
-            ecliptic::rotate_inertial_vector,
-            frame::{FrameAxes, InertialAxes},
-        },
+        frames::frame::{FrameAxes, InertialAxes},
         gravity::{
             EnvVarGravityCoeffPathResolver, GravityCoeffPathResolver, SphericalHarmonicTruncation,
         },
         spice::SpiceCapability,
     },
     math::numerics::{
-        cmp::{eq_f64, eq_f64_array, eq_f64_slice},
+        cmp::{eq_f64, eq_f64_slice},
         math::norm3,
     },
     mission::{
@@ -46,6 +47,11 @@ use crate::{
 };
 
 pub(super) const SPICE_PROVIDER_SAMPLES: usize = 200;
+/// Maximum spacing after each coarse rotation interval has been split at its
+/// midpoint. The midpoint stencil catches an interior rate/orientation
+/// excursion that an endpoint-only grid can alias away.
+const ROTATION_MAX_SAMPLE_INTERVAL_S: f64 = 7_200.0;
+const ROTATION_MAX_PHASE_STEP_RAD: f64 = FRAC_PI_2;
 const N_BODY_MIN_SAMPLES: usize = 256;
 const N_BODY_MAX_SAMPLES: usize = 8192;
 const N_BODY_SAMPLES_PER_DAY: f64 = 1.0;
@@ -96,7 +102,6 @@ fn eq_atmosphere(lhs: &AtmosphereConfig, rhs: &AtmosphereConfig) -> bool {
 pub(crate) enum GravityModel {
     Zonal {
         j_coeffs: Vec<f64>,
-        pole_unit_inertial: [f64; 3],
     },
     SphericalHarmonics {
         coefficients_file: String,
@@ -110,13 +115,11 @@ impl PartialEq for GravityModel {
             (
                 Self::Zonal {
                     j_coeffs: lhs_j_coeffs,
-                    pole_unit_inertial: lhs_pole,
                 },
                 Self::Zonal {
                     j_coeffs: rhs_j_coeffs,
-                    pole_unit_inertial: rhs_pole,
                 },
-            ) => eq_f64_slice(lhs_j_coeffs, rhs_j_coeffs) && eq_f64_slice(lhs_pole, rhs_pole),
+            ) => eq_f64_slice(lhs_j_coeffs, rhs_j_coeffs),
             (
                 Self::SphericalHarmonics {
                     coefficients_file: lhs_coefficients_file,
@@ -157,17 +160,12 @@ impl GravityPerturbationSpec {
     pub(crate) fn body_id(&self) -> &BodyRegistryKey {
         &self.body
     }
-
-    pub(crate) fn requires_rotation(&self) -> bool {
-        matches!(&self.model, GravityModel::SphericalHarmonics { .. })
-    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct DragPerturbationSpec {
     body: BodyRegistryKey,
     body_radius_km: BodyRadiusKm,
-    omega: [f64; 3],
     atmosphere: AtmosphereConfig,
 }
 
@@ -175,7 +173,6 @@ impl PartialEq for DragPerturbationSpec {
     fn eq(&self, other: &Self) -> bool {
         self.body == other.body
             && eq_f64(self.body_radius_km.raw(), other.body_radius_km.raw())
-            && eq_f64_array(&self.omega, &other.omega)
             && eq_atmosphere(&self.atmosphere, &other.atmosphere)
     }
 }
@@ -240,15 +237,12 @@ impl ResolvedPerturbationSpec {
     fn to_config(&self, spacecraft: &Spacecraft) -> PerturbationConfig {
         match self {
             Self::Gravity(spec) => match &spec.model {
-                GravityModel::Zonal {
-                    j_coeffs,
-                    pole_unit_inertial,
-                } => PerturbationConfig::ZonalHarmonics {
+                GravityModel::Zonal { j_coeffs } => PerturbationConfig::ZonalHarmonics {
                     body: spec.body.clone(),
                     body_mu: spec.body_mu,
                     body_radius: spec.body_radius,
                     j_coeffs: j_coeffs.clone(),
-                    pole_unit_inertial: *pole_unit_inertial,
+                    pole_unit_inertial: None,
                 },
                 GravityModel::SphericalHarmonics {
                     coefficients_file,
@@ -267,7 +261,10 @@ impl ResolvedPerturbationSpec {
                     cd: spacecraft.physical().cd(),
                     area_m2: AreaM2::new(spacecraft.physical().area_m2()),
                     body_radius_km: spec.body_radius_km,
-                    omega: spec.omega,
+                    // Resolved scenarios always carry a rotation-kinematics
+                    // provider, which is the authoritative source. Zero is
+                    // only the provider-free direct-construction fallback.
+                    omega: [0.0; 3],
                 },
                 atmosphere: spec.atmosphere.clone(),
             },
@@ -919,6 +916,7 @@ impl ResolvedDynamicsData {
                 data.central_mu,
                 data.third_body_mus.clone(),
                 data.third_body_positions_flat.clone(),
+                data.third_body_velocities_flat.clone(),
                 data.sample_times_rel.clone(),
             ),
             Self::Hamiltonian { jac_h, clmo } => {
@@ -1000,12 +998,7 @@ pub(crate) fn resolve_environment_with_requirements(
     ctx: &Context<'_>,
     requirements: &EnvironmentResolutionRequirements,
 ) -> LeibnizResult<ResolvedEnvironment> {
-    let perturbation_requirements = PerturbationRequirements::from_scenario(
-        scenario,
-        requirements,
-        ctx.capabilities()
-            .contains(SpiceCapability::FrameTransforms),
-    );
+    let perturbation_requirements = PerturbationRequirements::from_scenario(scenario, requirements);
     validate_environment_body_sample_work_for_requirements(
         scenario,
         t_eval,
@@ -1020,12 +1013,6 @@ pub(crate) fn resolve_environment_with_requirements(
         || perturbation_requirements.needs_rotations())
     .then(|| scenario_inertial_axes(scenario))
     .transpose()?;
-    let perturbations = resolve_perturbations(
-        scenario.perturbations(),
-        scenario_axes,
-        ctx,
-        requirements.gravity_coeff_resolver(),
-    )?;
     let required_scenario_axes = || {
         scenario_axes.ok_or_else(|| {
             LeibnizError::runtime(
@@ -1033,6 +1020,11 @@ pub(crate) fn resolve_environment_with_requirements(
             )
         })
     };
+    let perturbations = resolve_perturbations(
+        scenario.perturbations(),
+        ctx,
+        requirements.gravity_coeff_resolver(),
+    )?;
 
     let body_providers = match (&dynamics, perturbation_requirements.needs_vectors()) {
         (ResolvedDynamicsData::NBody(data), true) => {
@@ -1124,7 +1116,7 @@ pub(crate) fn validate_environment_body_sample_work(
     t_eval: &[f64],
     requirements: &EnvironmentResolutionRequirements,
 ) -> LeibnizResult<usize> {
-    let requirements = PerturbationRequirements::from_scenario(scenario, requirements, true);
+    let requirements = PerturbationRequirements::from_scenario(scenario, requirements);
     validate_environment_body_sample_work_for_requirements(scenario, t_eval, &requirements)
 }
 
@@ -1155,15 +1147,16 @@ fn validate_environment_body_sample_work_for_requirements(
     } else {
         requirements.vector_bodies.len()
     };
+    let rotation_samples = if requirements.rotation_bodies.is_empty() {
+        0
+    } else {
+        rotation_sample_count(t0, tf)?
+    };
 
     ScenarioWorkBudget.validate_body_sample_work([
         (scenario.body_ids().len(), nbody_samples, 1),
         (spice_vector_bodies, SPICE_PROVIDER_SAMPLES, 1),
-        (
-            requirements.rotation_bodies.len(),
-            SPICE_PROVIDER_SAMPLES,
-            1,
-        ),
+        (requirements.rotation_bodies.len(), rotation_samples, 1),
     ])
 }
 
@@ -1334,19 +1327,17 @@ fn resolve_provider_world_bodies(
 
 fn resolve_perturbations(
     specs: &[PerturbationSpec],
-    scenario_axes: Option<InertialAxes>,
     ctx: &Context<'_>,
     gravity_coeff_resolver: Option<&Arc<dyn GravityCoeffPathResolver>>,
 ) -> LeibnizResult<Vec<ResolvedPerturbationSpec>> {
     specs
         .iter()
-        .map(|spec| resolve_perturbation(spec, scenario_axes, ctx, gravity_coeff_resolver))
+        .map(|spec| resolve_perturbation(spec, ctx, gravity_coeff_resolver))
         .collect()
 }
 
 fn resolve_perturbation(
     spec: &PerturbationSpec,
-    scenario_axes: Option<InertialAxes>,
     ctx: &Context<'_>,
     gravity_coeff_resolver: Option<&Arc<dyn GravityCoeffPathResolver>>,
 ) -> LeibnizResult<ResolvedPerturbationSpec> {
@@ -1354,20 +1345,11 @@ fn resolve_perturbation(
         PerturbationSpec::ZonalGravity(decl) => {
             let body = resolve_body(&decl.body, ctx)?;
             let j_coeffs = zonal_coefficients(&body, decl.degree)?;
-            let scenario_axes = scenario_axes.ok_or_else(|| {
-                LeibnizError::runtime(
-                    "internal environment resolution lost zonal-gravity scenario axes",
-                )
-            })?;
-            let pole_unit_inertial = zonal_pole_in_axes(&body, scenario_axes)?;
             Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
                 body: decl.body.clone(),
                 body_mu: GravitationalParameterKm3S2::new(body.mu_km3_s2)?,
                 body_radius: crate::runtime::units::BodyRadiusKm::new(body.radius_km),
-                model: GravityModel::Zonal {
-                    j_coeffs,
-                    pole_unit_inertial,
-                },
+                model: GravityModel::Zonal { j_coeffs },
             }))
         }
         PerturbationSpec::SphericalHarmonics(decl) => {
@@ -1390,16 +1372,9 @@ fn resolve_perturbation(
         PerturbationSpec::Drag(decl) => {
             let body = resolve_body(&decl.body, ctx)?;
             let body_radius_km = crate::runtime::units::BodyRadiusKm::new(body.radius_km);
-            let scenario_axes = scenario_axes.ok_or_else(|| {
-                LeibnizError::runtime(
-                    "internal environment resolution lost drag scenario inertial axes",
-                )
-            })?;
-            let omega = drag_angular_velocity_in_axes(&body, scenario_axes)?;
             Ok(ResolvedPerturbationSpec::Drag(DragPerturbationSpec {
                 body: decl.body.clone(),
                 body_radius_km,
-                omega,
                 atmosphere: resolve_drag_atmosphere_config(&body, decl.atmosphere_model)?,
             }))
         }
@@ -1416,45 +1391,6 @@ fn resolve_perturbation(
             }))
         }
     }
-}
-
-fn zonal_pole_in_axes(
-    body: &CelestialBody,
-    scenario_axes: InertialAxes,
-) -> LeibnizResult<[f64; 3]> {
-    let ra = body.physical.pole_ra_deg.to_radians();
-    let dec = body.physical.pole_dec_deg.to_radians();
-    if !ra.is_finite() || !dec.is_finite() {
-        return Err(LeibnizError::validation(format!(
-            "body '{}' requires finite catalog pole coordinates for analytic zonal gravity",
-            body.key
-        )));
-    }
-    let pole_j2000 = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
-    let pole = rotate_inertial_vector("J2000", scenario_axes.spice_name(), pole_j2000)?;
-    let norm = norm3(pole);
-    if !norm.is_finite() || norm <= 1.0e-12 {
-        return Err(LeibnizError::validation(format!(
-            "body '{}' catalog pole does not define a usable zonal axis",
-            body.key
-        )));
-    }
-    Ok(std::array::from_fn(|index| pole[index] / norm))
-}
-
-/// Resolve the catalog's IAU/WGCCRE J2000-equatorial pole into the axes used
-/// by propagated scenario states. The resulting vector is the only angular
-/// velocity representation passed to atmospheric flow, drag, and aero torque.
-fn drag_angular_velocity_in_axes(
-    body: &CelestialBody,
-    scenario_axes: InertialAxes,
-) -> LeibnizResult<[f64; 3]> {
-    let omega_j2000 = omega_from_pole(
-        body.physical.pole_ra_deg,
-        body.physical.pole_dec_deg,
-        body.physical.rotation_rate_rad_s,
-    );
-    rotate_inertial_vector("J2000", scenario_axes.spice_name(), omega_j2000)
 }
 
 fn resolve_drag_atmosphere_config(
@@ -1673,11 +1609,20 @@ fn resolve_rotation_handles(
     if required_body_ids.is_empty() || t_eval.is_empty() {
         return Ok(providers);
     }
-    let Some(epoch_et) = epoch_et else {
-        return Ok(providers);
-    };
+    if !ctx
+        .capabilities()
+        .contains(SpiceCapability::FrameTransforms)
+    {
+        return Err(LeibnizError::validation(
+            "resolved body rotation requires SPICE frame-transform capability",
+        ));
+    }
+    let epoch_et = epoch_et.ok_or_else(|| {
+        LeibnizError::validation("resolved body rotation requires scenario epoch_et")
+    })?;
 
-    let sample_times_rel = sample_times(t_eval[0], *t_eval.last().expect("t_eval is not empty"));
+    let sample_times_rel =
+        rotation_sample_times(t_eval[0], *t_eval.last().expect("t_eval is not empty"))?;
     let sample_times_abs: Vec<f64> = sample_times_rel.iter().map(|&t| epoch_et + t).collect();
     let times = Arc::<[f64]>::from(sample_times_rel);
 
@@ -1697,33 +1642,31 @@ fn resolve_rotation_handles(
                     body.body.key
                 ))
             })?;
-        // Rotations map the scenario's inertial frame to the body-fixed
-        // frame; consumers (zonal/spherical harmonics and drag) apply them
-        // directly to state vectors expressed in the scenario frame.
-        let matrices = ctx
+        // State transforms map the scenario's inertial frame to the
+        // body-fixed frame. Their rotation and rate blocks are one SPICE
+        // kinematic authority for gravity orientation, body-fixed atmosphere
+        // coordinates, and atmospheric co-rotation.
+        let transforms = ctx
             .spice()
-            .pxform_batch(scenario_axes.spice_name(), &fixed_frame, &sample_times_abs)
+            .sxform_batch(scenario_axes.spice_name(), &fixed_frame, &sample_times_abs)
             .map_err(|error| {
                 LeibnizError::validation(format!(
-                    "scenario-to-body-fixed transform from '{}' to '{}' for body '{}' \
+                    "scenario-to-body-fixed state transform from '{}' to '{}' for body '{}' \
                      is unavailable: {error}",
                     scenario_axes.spice_name(),
                     fixed_frame,
                     body.body.key
                 ))
             })?;
-        let mut flat = Vec::with_capacity(matrices.len() * 9);
-        for matrix in matrices {
-            for row in matrix {
-                flat.extend_from_slice(&row);
-            }
-        }
+        let (flat_rotations, flat_angular_velocities) =
+            rotation_kinematics_from_state_transforms(&transforms, &times, body_id)?;
 
         providers.insert(
             body_id.clone(),
             Arc::new(
-                RotationProvider::new_sampled_with_policy(
-                    Arc::<[f64]>::from(flat),
+                RotationProvider::new_sampled_kinematics_with_policy(
+                    Arc::<[f64]>::from(flat_rotations),
+                    Arc::<[f64]>::from(flat_angular_velocities),
                     times.clone(),
                     CachePolicy::exact_time(
                         rotation_cache_id(body_id, central_body_id),
@@ -1744,6 +1687,145 @@ fn resolve_rotation_handles(
     }
 
     Ok(providers)
+}
+
+fn rotation_kinematics_from_state_transforms(
+    transforms: &[[[f64; 6]; 6]],
+    times: &[f64],
+    body_id: &BodyRegistryKey,
+) -> LeibnizResult<(Vec<f64>, Vec<f64>)> {
+    if transforms.len() != times.len() {
+        return Err(LeibnizError::validation(format!(
+            "SPICE state-transform count {} for body '{}' does not match rotation sample count {}",
+            transforms.len(),
+            body_id.as_str(),
+            times.len(),
+        )));
+    }
+
+    let mut rotations = Vec::with_capacity(transforms.len() * 9);
+    let mut angular_velocities = Vec::with_capacity(transforms.len() * 3);
+    for (sample_index, transform) in transforms.iter().enumerate() {
+        if transform
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(LeibnizError::validation(format!(
+                "SPICE state transform for body '{}' contains a non-finite value at sample {sample_index}",
+                body_id.as_str(),
+            )));
+        }
+
+        let rotation: [[f64; 3]; 3] =
+            std::array::from_fn(|row| std::array::from_fn(|column| transform[row][column]));
+        let rotation_rate: [[f64; 3]; 3] =
+            std::array::from_fn(|row| std::array::from_fn(|column| transform[row + 3][column]));
+        for row in 0..3 {
+            for column in 0..3 {
+                if transform[row][column + 3].abs() > 1.0e-12
+                    || (transform[row + 3][column + 3] - rotation[row][column]).abs() > 1.0e-10
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "SPICE state transform for body '{}' has an incompatible rotation/rate block layout at sample {sample_index}",
+                        body_id.as_str(),
+                    )));
+                }
+            }
+        }
+
+        // For r_fixed = R r_inertial, a body-fixed point obeys
+        // v_inertial = omega_inertial x r_inertial with
+        // [omega x] = -R^T Rdot.
+        let omega_cross: [[f64; 3]; 3] = std::array::from_fn(|row| {
+            std::array::from_fn(|column| {
+                -(0..3)
+                    .map(|index| rotation[index][row] * rotation_rate[index][column])
+                    .sum::<f64>()
+            })
+        });
+        let skew_error = (0..3)
+            .flat_map(|row| {
+                (0..3)
+                    .map(move |column| (omega_cross[row][column] + omega_cross[column][row]).abs())
+            })
+            .fold(0.0_f64, f64::max);
+        let rate_scale = rotation_rate
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|value| value.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1.0e-12);
+        if skew_error > 1.0e-12 + 1.0e-8 * rate_scale {
+            return Err(LeibnizError::validation(format!(
+                "SPICE state transform for body '{}' does not encode a rigid rotation rate at sample {sample_index}",
+                body_id.as_str(),
+            )));
+        }
+        let omega = [
+            0.5 * (omega_cross[2][1] - omega_cross[1][2]),
+            0.5 * (omega_cross[0][2] - omega_cross[2][0]),
+            0.5 * (omega_cross[1][0] - omega_cross[0][1]),
+        ];
+        if !omega.iter().all(|value| value.is_finite()) {
+            return Err(LeibnizError::validation(format!(
+                "SPICE state transform for body '{}' produced non-finite angular velocity at sample {sample_index}",
+                body_id.as_str(),
+            )));
+        }
+
+        rotations.extend(rotation.into_iter().flatten());
+        angular_velocities.extend_from_slice(&omega);
+    }
+
+    for (interval_index, time_window) in times.windows(2).enumerate() {
+        let dt = time_window[1] - time_window[0];
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "rotation sample times must be finite and strictly increasing; interval {interval_index} has width {dt}",
+            )));
+        }
+        let lower_offset = interval_index * 3;
+        let upper_offset = lower_offset + 3;
+        let lower_rate = norm3([
+            angular_velocities[lower_offset],
+            angular_velocities[lower_offset + 1],
+            angular_velocities[lower_offset + 2],
+        ]);
+        let upper_rate = norm3([
+            angular_velocities[upper_offset],
+            angular_velocities[upper_offset + 1],
+            angular_velocities[upper_offset + 2],
+        ]);
+        let phase_bound = lower_rate.max(upper_rate) * dt;
+        if !phase_bound.is_finite() || phase_bound > ROTATION_MAX_PHASE_STEP_RAD {
+            return Err(LeibnizError::validation(format!(
+                "rotation sampling for body '{}' permits {phase_bound} rad over interval {interval_index}, exceeding the {ROTATION_MAX_PHASE_STEP_RAD} rad anti-alias bound",
+                body_id.as_str(),
+            )));
+        }
+
+        // The rate bound alone is insufficient: a smooth interior excursion
+        // can have zero angular velocity at both sampled extrema. Bound the
+        // actual SO(3) separation as well, using
+        // trace(R_upper * R_lower^T) = 1 + 2 cos(theta).
+        let lower_rotation_offset = interval_index * 9;
+        let upper_rotation_offset = lower_rotation_offset + 9;
+        let relative_trace = rotations[lower_rotation_offset..lower_rotation_offset + 9]
+            .iter()
+            .zip(&rotations[upper_rotation_offset..upper_rotation_offset + 9])
+            .map(|(lower, upper)| lower * upper)
+            .sum::<f64>();
+        let orientation_step = ((relative_trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos();
+        if !orientation_step.is_finite() || orientation_step > ROTATION_MAX_PHASE_STEP_RAD {
+            return Err(LeibnizError::validation(format!(
+                "rotation sampling for body '{}' spans {orientation_step} rad of orientation over interval {interval_index}, exceeding the {ROTATION_MAX_PHASE_STEP_RAD} rad anti-alias bound",
+                body_id.as_str(),
+            )));
+        }
+    }
+
+    Ok((rotations, angular_velocities))
 }
 
 fn vector_cache_id(
@@ -1771,17 +1853,72 @@ fn rotation_cache_id(
 }
 
 fn sample_times(t0: f64, tf: f64) -> Vec<f64> {
-    if SPICE_PROVIDER_SAMPLES <= 1 || t0 == tf {
+    sample_times_with_count(t0, tf, SPICE_PROVIDER_SAMPLES)
+}
+
+pub(super) fn rotation_sample_count(t0: f64, tf: f64) -> LeibnizResult<usize> {
+    if !t0.is_finite() || !tf.is_finite() {
+        return Err(LeibnizError::validation(
+            "rotation sampling interval endpoints must be finite",
+        ));
+    }
+    let span = (tf - t0).abs();
+    if !span.is_finite() {
+        return Err(LeibnizError::validation(
+            "rotation sampling interval width must be finite",
+        ));
+    }
+    if span == 0.0 {
+        return Ok(1);
+    }
+
+    // Build a coarse grid and always retain each interval midpoint. Besides
+    // making the anti-alias stencil explicit, this keeps the final spacing at
+    // or below ROTATION_MAX_SAMPLE_INTERVAL_S without doubling the previous
+    // long-span work: the coarse intervals are allowed twice that width.
+    let minimum_coarse_intervals = (SPICE_PROVIDER_SAMPLES - 1).div_ceil(2);
+    let coarse_interval_count = (span / (2.0 * ROTATION_MAX_SAMPLE_INTERVAL_S))
+        .ceil()
+        .max(minimum_coarse_intervals as f64);
+    if coarse_interval_count > usize::MAX as f64 {
+        return Err(LeibnizError::validation(
+            "rotation sampling interval count overflows usize",
+        ));
+    }
+    let interval_count = (coarse_interval_count as usize)
+        .checked_mul(2)
+        .ok_or_else(|| LeibnizError::validation("rotation sampling interval count overflows"))?;
+    let sample_count = interval_count
+        .checked_add(1)
+        .ok_or_else(|| LeibnizError::validation("rotation sampling point count overflows"))?;
+    if sample_count > MAX_PROVIDER_SAMPLE_POINTS {
+        return Err(LeibnizError::validation(format!(
+            "rotation sampling requires {sample_count} points, exceeding ceiling {MAX_PROVIDER_SAMPLE_POINTS}",
+        )));
+    }
+    Ok(sample_count)
+}
+
+fn rotation_sample_times(t0: f64, tf: f64) -> LeibnizResult<Vec<f64>> {
+    Ok(sample_times_with_count(
+        t0,
+        tf,
+        rotation_sample_count(t0, tf)?,
+    ))
+}
+
+fn sample_times_with_count(t0: f64, tf: f64, sample_count: usize) -> Vec<f64> {
+    if sample_count <= 1 || t0 == tf {
         return vec![t0];
     }
-    (0..SPICE_PROVIDER_SAMPLES)
+    (0..sample_count)
         .map(|i| {
             if i == 0 {
                 t0
-            } else if i + 1 == SPICE_PROVIDER_SAMPLES {
+            } else if i + 1 == sample_count {
                 tf
             } else {
-                t0 + (tf - t0) * (i as f64) / ((SPICE_PROVIDER_SAMPLES - 1) as f64)
+                t0 + (tf - t0) * (i as f64) / ((sample_count - 1) as f64)
             }
         })
         .collect()
@@ -1791,7 +1928,6 @@ impl PerturbationRequirements {
     fn from_scenario(
         scenario: &ScenarioSpec,
         extra_requirements: &EnvironmentResolutionRequirements,
-        resolve_zonal_rotations: bool,
     ) -> Self {
         let mut requirements = Self::default();
         let sun = BodyRegistryKey::new("sun").expect("static body ids should always be valid");
@@ -1829,9 +1965,7 @@ impl PerturbationRequirements {
                 }
                 PerturbationSpec::ZonalGravity(spec) => {
                     requirements.vector_bodies.insert(spec.body.clone());
-                    if resolve_zonal_rotations {
-                        requirements.rotation_bodies.insert(spec.body.clone());
-                    }
+                    requirements.rotation_bodies.insert(spec.body.clone());
                 }
                 PerturbationSpec::SphericalHarmonics(spec) => {
                     requirements.vector_bodies.insert(spec.body.clone());
@@ -1863,7 +1997,7 @@ mod tests {
         EnvironmentResolutionRequirements, GravityModel, PerturbationRequirements,
         ResolvedDynamicsData, ResolvedPerturbationSpec, resolve_environment,
         resolve_environment_with_requirements, resolve_nbody_body_handles, resolve_provider_world,
-        sample_times,
+        rotation_kinematics_from_state_transforms, rotation_sample_times, sample_times,
     };
     use crate::{
         dynamics::{
@@ -1902,6 +2036,117 @@ mod tests {
 
         assert_eq!(times.first().copied(), Some(start));
         assert_eq!(times.last().copied(), Some(end));
+    }
+
+    fn inertial_to_fixed_state_transform(angle: f64, omega: f64) -> [[f64; 6]; 6] {
+        let (sin_angle, cos_angle) = angle.sin_cos();
+        [
+            [cos_angle, sin_angle, 0.0, 0.0, 0.0, 0.0],
+            [-sin_angle, cos_angle, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [
+                -omega * sin_angle,
+                omega * cos_angle,
+                0.0,
+                cos_angle,
+                sin_angle,
+                0.0,
+            ],
+            [
+                -omega * cos_angle,
+                -omega * sin_angle,
+                0.0,
+                -sin_angle,
+                cos_angle,
+                0.0,
+            ],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    fn uniform_inertial_to_fixed_state_transform(et: f64, omega: f64) -> [[f64; 6]; 6] {
+        inertial_to_fixed_state_transform(omega * et, omega)
+    }
+
+    #[test]
+    fn rotation_grid_retains_every_coarse_interval_midpoint() {
+        let times = rotation_sample_times(0.0, 10.0 * super::ROTATION_MAX_SAMPLE_INTERVAL_S)
+            .expect("rotation grid should build");
+
+        assert_eq!(times.len() % 2, 1);
+        for coarse_interval in 0..(times.len() - 1) / 2 {
+            let lower = times[2 * coarse_interval];
+            let midpoint = times[2 * coarse_interval + 1];
+            let upper = times[2 * coarse_interval + 2];
+            assert!((midpoint - 0.5 * (lower + upper)).abs() < 1.0e-12);
+            assert!(midpoint - lower <= super::ROTATION_MAX_SAMPLE_INTERVAL_S);
+            assert!(upper - midpoint <= super::ROTATION_MAX_SAMPLE_INTERVAL_S);
+        }
+    }
+
+    #[test]
+    fn midpoint_orientation_spike_fails_anti_alias_validation() {
+        // A smooth angle bump can be stationary at both endpoints and at its
+        // peak. Endpoint rates alone are therefore all zero even though the
+        // frame turns by pi and back. Retaining the midpoint and bounding the
+        // sampled SO(3) separation must reject this aliased trajectory.
+        let transforms = vec![
+            inertial_to_fixed_state_transform(0.0, 0.0),
+            inertial_to_fixed_state_transform(std::f64::consts::PI, 0.0),
+            inertial_to_fixed_state_transform(0.0, 0.0),
+        ];
+        let body = BodyRegistryKey::from_static("synthetic_spike");
+        let error = rotation_kinematics_from_state_transforms(&transforms, &[0.0, 1.0, 2.0], &body)
+            .expect_err("a midpoint half-turn must not be shortest-arc interpolated away");
+
+        assert!(error.to_string().contains("orientation"));
+        assert!(error.to_string().contains("anti-alias"));
+    }
+
+    #[test]
+    fn long_span_rotation_grid_preserves_winding_and_spice_angular_velocity() {
+        const EARTH_OMEGA_RAD_S: f64 = 7.292_115_9e-5;
+        let end = 120.0 * 86_400.0;
+        let times = rotation_sample_times(0.0, end).expect("rotation grid should build");
+        assert!(
+            times.len() > super::SPICE_PROVIDER_SAMPLES,
+            "long-span rotation preparation must refine beyond the fixed legacy grid",
+        );
+        let transforms = times
+            .iter()
+            .map(|time| uniform_inertial_to_fixed_state_transform(*time, EARTH_OMEGA_RAD_S))
+            .collect::<Vec<_>>();
+        let earth = BodyRegistryKey::from_static("earth");
+        let (matrices, angular_velocities) =
+            rotation_kinematics_from_state_transforms(&transforms, &times, &earth)
+                .expect("uniform state transforms should yield valid kinematics");
+        let provider = RotationProvider::new_sampled_kinematics(
+            Arc::from(matrices),
+            Arc::from(angular_velocities),
+            Arc::from(times),
+        )
+        .expect("rotation provider should build");
+
+        let query_time = 100.25 * 86_400.0;
+        let actual = provider
+            .inertial_to_fixed(query_time, &[1.0, 0.0, 0.0])
+            .expect("long-span interior query should evaluate");
+        let (expected_sin, expected_cos) = (EARTH_OMEGA_RAD_S * query_time).sin_cos();
+        let expected = [expected_cos, -expected_sin, 0.0];
+        for component in 0..3 {
+            assert!(
+                (actual[component] - expected[component]).abs() < 1.0e-10,
+                "component {component} lost rotation winding: actual {}, expected {}",
+                actual[component],
+                expected[component],
+            );
+        }
+        let omega = provider
+            .angular_velocity_inertial(query_time)
+            .expect("SPICE-derived angular velocity should evaluate");
+        assert!(omega[0].abs() < 1.0e-15);
+        assert!(omega[1].abs() < 1.0e-15);
+        assert!((omega[2] - EARTH_OMEGA_RAD_S).abs() < 1.0e-15);
     }
 
     fn grav(value: f64) -> GravitationalParameterKm3S2 {
@@ -2356,16 +2601,17 @@ mod tests {
             reference_frame: crate::environment::frames::Frame::body_j2000("earth"),
             central_mu: 398600.4418,
             third_body_mus: vec![4902.800066],
-            third_body_positions_flat: Arc::from([0.0, 0.0, 0.0, 100.0, 0.0, 0.0]),
+            third_body_positions_flat: Arc::from([0.0, 0.0, 0.0, 100.0, 200.0, -50.0]),
+            third_body_velocities_flat: Arc::from([0.0, 0.0, 0.0, 20.0, 40.0, -10.0]),
             sample_times_rel: Arc::from([0.0, 10.0]),
             n_third_bodies: 1,
             all_positions_flat: vec![
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // central body
-                0.0, 0.0, 0.0, 100.0, 0.0, 0.0, // moon
+                0.0, 0.0, 0.0, 100.0, 200.0, -50.0, // moon
             ],
             all_velocities_flat: vec![
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // central body
-                1.0, 2.0, 3.0, 3.0, 4.0, 5.0, // moon
+                0.0, 0.0, 0.0, 20.0, 40.0, -10.0, // moon
             ],
             all_n_bodies: 2,
             body_ids: vec![earth.clone(), moon.clone()],
@@ -2384,9 +2630,9 @@ mod tests {
             .get(&moon)
             .expect("moon vector provider should exist");
 
-        assert_eq!(provider.try_position_at(5.0).unwrap(), [50.0, 0.0, 0.0]);
-        assert_eq!(provider.try_velocity_at(5.0).unwrap(), [2.0, 3.0, 4.0]);
-        assert_ne!(provider.try_velocity_at(5.0).unwrap(), [10.0, 0.0, 0.0]);
+        assert_eq!(provider.try_position_at(5.0).unwrap(), [25.0, 50.0, -12.5]);
+        assert_eq!(provider.try_velocity_at(5.0).unwrap(), [10.0, 20.0, -5.0]);
+        assert_ne!(provider.try_position_at(5.0).unwrap(), [50.0, 100.0, -25.0]);
     }
 
     #[test]
@@ -2473,6 +2719,31 @@ mod tests {
     }
 
     #[test]
+    fn non_rotation_long_span_does_not_consume_rotation_sampling_budget() {
+        let earth = BodyRegistryKey::from_static("earth");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(earth.clone()),
+            vec![earth],
+            Vec::new(),
+        )
+        .expect("plain two-body scenario should build");
+        let span =
+            4.0 * super::ROTATION_MAX_SAMPLE_INTERVAL_S * super::MAX_PROVIDER_SAMPLE_POINTS as f64;
+
+        let work = super::validate_environment_body_sample_work(
+            &scenario,
+            &[0.0, span],
+            &EnvironmentResolutionRequirements::default(),
+        )
+        .expect("a scenario without rotation demand must ignore the rotation grid ceiling");
+
+        assert_eq!(work, super::SPICE_PROVIDER_SAMPLES);
+    }
+
+    #[test]
     fn resolve_environment_keeps_cr3bp_scenario_bodies_as_resolved_metadata() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -2551,52 +2822,88 @@ mod tests {
     }
 
     #[test]
-    fn resolve_environment_expresses_drag_spin_in_scenario_inertial_axes() {
-        fn resolved_omega(frame: &str) -> [f64; 3] {
-            let spice = MockSpice;
-            let bodies = BodyRegistry::default_solar_system();
-            let ctx = Context::new(&spice, &bodies);
-            let scenario = ScenarioSpec::new(
-                DynamicsSpec::TwoBody,
-                frame,
-                Some(0.0),
-                Some(BodyRegistryKey::new("earth").expect("body id should build")),
-                vec![BodyRegistryKey::new("earth").expect("body id should build")],
-                vec![PerturbationSpec::Drag(DragPerturbationDecl {
-                    body: BodyRegistryKey::new("earth").expect("body id should build"),
-                    atmosphere_model: AtmosphereModelId::Exponential,
-                })],
-            )
-            .expect("scenario should build");
+    fn resolve_environment_uses_spice_state_transform_spin_for_drag() {
+        struct SpinSpice;
 
-            let environment = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
-                .expect("drag scenario should resolve");
-            match environment
-                .resolved_perturbation_specs()
-                .first()
-                .expect("resolved drag perturbation should exist")
-            {
-                ResolvedPerturbationSpec::Drag(spec) => spec.omega,
-                other => panic!("expected resolved drag perturbation, got {other:?}"),
+        impl SpiceBackend for SpinSpice {
+            fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+                crate::environment::spice::SpiceCapabilities::only(
+                    crate::environment::spice::SpiceCapability::EphemerisStates,
+                )
+                .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+            }
+
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+
+            fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+                Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+            }
+
+            fn pxform(
+                &self,
+                _from_frame: &str,
+                _to_frame: &str,
+                _et: f64,
+            ) -> LeibnizResult<[[f64; 3]; 3]> {
+                Err(LeibnizError::runtime(
+                    "rotation-only transform must not supply drag spin",
+                ))
+            }
+
+            fn sxform(
+                &self,
+                _from_frame: &str,
+                _to_frame: &str,
+                et: f64,
+            ) -> LeibnizResult<[[f64; 6]; 6]> {
+                Ok(uniform_inertial_to_fixed_state_transform(
+                    et,
+                    7.292_115_9e-5,
+                ))
+            }
+
+            fn spkezr(
+                &self,
+                target: &str,
+                et: f64,
+                frame: &str,
+                abcorr: &str,
+                observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                MockSpice.spkezr(target, et, frame, abcorr, observer)
             }
         }
 
-        let omega_j2000 = resolved_omega("J2000");
-        let omega_eclipj2000 = resolved_omega("ECLIPJ2000");
-        let expected_eclipj2000 = crate::environment::frames::ecliptic::rotate_inertial_vector(
+        let spice = SpinSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let earth = BodyRegistryKey::from_static("earth");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
             "J2000",
-            "ECLIPJ2000",
-            omega_j2000,
+            Some(0.0),
+            Some(earth.clone()),
+            vec![earth.clone()],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: earth.clone(),
+                atmosphere_model: AtmosphereModelId::Exponential,
+            })],
         )
-        .expect("J2000 to ECLIPJ2000 free-vector rotation should exist");
+        .expect("scenario should build");
+        let environment = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("drag scenario should resolve from state transforms");
+        let provider = environment
+            .rotation_provider(&earth)
+            .expect("drag must prepare rotation kinematics");
+        let omega = provider
+            .angular_velocity_inertial(300.0)
+            .expect("prepared SPICE angular velocity should evaluate");
 
-        for (actual, expected) in omega_eclipj2000.into_iter().zip(expected_eclipj2000) {
-            assert!((actual - expected).abs() <= 1.0e-18);
-        }
-        assert!(
-            omega_eclipj2000[1].abs() > 1.0e-6 * omega_eclipj2000[2].abs(),
-            "Earth spin must be materially tilted in ECLIPJ2000 axes: {omega_eclipj2000:?}",
-        );
+        assert!(omega[0].abs() < 1.0e-15);
+        assert!(omega[1].abs() < 1.0e-15);
+        assert!((omega[2] - 7.292_115_9e-5).abs() < 1.0e-15);
     }
 
     #[test]
@@ -2794,11 +3101,16 @@ mod tests {
                 central_mu,
                 mus,
                 positions,
+                velocities,
                 sample_times,
             } => {
                 assert!((central_mu - nbody.central_mu).abs() < 1.0e-12);
                 assert_eq!(mus, nbody.third_body_mus);
                 assert_eq!(positions.as_ref(), nbody.third_body_positions_flat.as_ref());
+                assert_eq!(
+                    velocities.as_ref(),
+                    nbody.third_body_velocities_flat.as_ref()
+                );
                 assert_eq!(sample_times.as_ref(), nbody.sample_times_rel.as_ref());
             }
             _ => panic!("expected n-body model spec"),
@@ -2841,18 +3153,84 @@ mod tests {
                 assert!((spec.body_mu.raw() - 398600.435507).abs() < 1.0e-9);
                 assert!((spec.body_radius.raw() - 6378.137).abs() < 1.0e-9);
                 match &spec.model {
-                    GravityModel::Zonal {
-                        j_coeffs,
-                        pole_unit_inertial,
-                    } => {
-                        assert_eq!(j_coeffs.len(), 3);
-                        assert!((pole_unit_inertial[2] - 1.0).abs() < 1.0e-3);
-                    }
+                    GravityModel::Zonal { j_coeffs } => assert_eq!(j_coeffs.len(), 3),
                     other => panic!("expected zonal model, got {other:?}"),
                 }
             }
             other => panic!("expected resolved gravity perturbation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn zonal_resolution_fails_closed_without_frame_transform_capability() {
+        struct EphemerisOnlySpice;
+
+        impl SpiceBackend for EphemerisOnlySpice {
+            fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+                crate::environment::spice::SpiceCapabilities::only(
+                    crate::environment::spice::SpiceCapability::EphemerisStates,
+                )
+            }
+
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+
+            fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+                Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+            }
+
+            fn pxform(
+                &self,
+                _from_frame: &str,
+                _to_frame: &str,
+                _et: f64,
+            ) -> LeibnizResult<[[f64; 3]; 3]> {
+                unreachable!("capability gate must reject this call")
+            }
+
+            fn sxform(
+                &self,
+                _from_frame: &str,
+                _to_frame: &str,
+                _et: f64,
+            ) -> LeibnizResult<[[f64; 6]; 6]> {
+                unreachable!("capability gate must reject this call")
+            }
+
+            fn spkezr(
+                &self,
+                target: &str,
+                et: f64,
+                frame: &str,
+                abcorr: &str,
+                observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                MockSpice.spkezr(target, et, frame, abcorr, observer)
+            }
+        }
+
+        let spice = EphemerisOnlySpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let earth = BodyRegistryKey::from_static("earth");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(earth.clone()),
+            vec![earth.clone()],
+            vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
+                body: earth,
+                degree: 2,
+            })],
+        )
+        .expect("zonal scenario should build");
+
+        let error = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect_err("zonal gravity must not fall back to catalog pole metadata");
+
+        assert!(error.to_string().contains("frame-transform capability"));
     }
 
     #[test]
@@ -2872,9 +3250,9 @@ mod tests {
         )
         .expect("Ceres scenario should build");
 
-        let environment = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+        let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
             .expect("optional Ceres SOI metadata must not block environment resolution");
 
-        assert_eq!(environment.soi_radius_km(&ceres), None);
+        assert_eq!(env.soi_radius_km(&ceres), None);
     }
 }

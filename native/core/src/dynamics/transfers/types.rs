@@ -12,7 +12,7 @@ use super::{
     flyby::types::FlybyResult,
     lambert::{LambertPorkchopSolution, LambertSolution},
     manifold::ManifoldConnectionsSpec,
-    mga::{MgaMissionMode, MgaTrajectoryModel},
+    mga::{MgaMissionMode, MgaOptimizationTermination, MgaTrajectoryModel},
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
@@ -529,6 +529,18 @@ pub struct MgaNamedSequenceTransferResult {
     pub best_dv: Option<f64>,
     pub f_evals: usize,
     pub family_assignments_considered: usize,
+    /// Whether at least one physically feasible solution is published.
+    pub has_feasible_solution: bool,
+    /// Aggregate solver termination, independent of physical feasibility.
+    pub termination: MgaOptimizationTermination,
+    /// Aggregate outer MBH stop across family assignments, present only for
+    /// the MBH/SQP algorithm.
+    pub mbh_outer_termination: Option<MgaOptimizationTermination>,
+    /// Aggregate termination of the inner solve that produced each retained
+    /// MBH incumbent, present only for the MBH/SQP algorithm.
+    pub mbh_incumbent_termination: Option<MgaOptimizationTermination>,
+    /// True only when every solver stage represented by `termination`
+    /// formally converged.
     pub converged: bool,
 }
 
@@ -560,10 +572,40 @@ impl MgaNamedSequenceTransferResult {
                 "named MGA best delta-v must equal the first ranked feasible solution and be absent when no solution exists",
             ));
         }
-        if self.converged != expected_best_dv.is_some() {
+        if self.has_feasible_solution != expected_best_dv.is_some() {
             return Err(LeibnizError::runtime(
-                "named MGA convergence must agree with the presence of a feasible public solution",
+                "named MGA feasibility must agree with the presence of a feasible public solution",
             ));
+        }
+        if self.converged != self.termination.is_converged() {
+            return Err(LeibnizError::runtime(
+                "named MGA convergence must agree with the aggregate solver termination",
+            ));
+        }
+        match (
+            self.algorithm_used.as_str(),
+            self.mbh_outer_termination,
+            self.mbh_incumbent_termination,
+        ) {
+            ("mbh_sqp", Some(outer), Some(incumbent)) => {
+                let expected = MgaOptimizationTermination::aggregate_statuses(&[outer, incumbent])?;
+                if self.termination != expected {
+                    return Err(LeibnizError::runtime(
+                        "named MGA aggregate termination must preserve both MBH outer and incumbent termination",
+                    ));
+                }
+            }
+            ("mbh_sqp", _, _) => {
+                return Err(LeibnizError::runtime(
+                    "named MBH/SQP result requires outer and incumbent termination",
+                ));
+            }
+            (_, None, None) => {}
+            _ => {
+                return Err(LeibnizError::runtime(
+                    "named non-MBH result must not publish MBH termination fields",
+                ));
+            }
         }
         Ok(())
     }
@@ -749,7 +791,9 @@ impl TransferResult {
         algorithm_used: String,
         f_evals: usize,
         family_assignments_considered: usize,
-        converged: bool,
+        termination: MgaOptimizationTermination,
+        mbh_outer_termination: Option<MgaOptimizationTermination>,
+        mbh_incumbent_termination: Option<MgaOptimizationTermination>,
     ) -> LeibnizResult<Self> {
         let best_dv = solutions.first().map(|solution| solution.total_dv);
         let payload = MgaNamedSequenceTransferResult {
@@ -763,7 +807,11 @@ impl TransferResult {
             best_dv,
             f_evals,
             family_assignments_considered,
-            converged,
+            has_feasible_solution: best_dv.is_some(),
+            termination,
+            mbh_outer_termination,
+            mbh_incumbent_termination,
+            converged: termination.is_converged(),
         };
         payload.validate()?;
         Ok(Self::new(
@@ -856,6 +904,10 @@ mod tests {
             best_dv: None,
             f_evals: 12,
             family_assignments_considered: 1,
+            has_feasible_solution: false,
+            termination: MgaOptimizationTermination::MaxIterations,
+            mbh_outer_termination: None,
+            mbh_incumbent_termination: None,
             converged: false,
         }
     }
@@ -871,8 +923,30 @@ mod tests {
         fabricated_best.best_dv = Some(f64::INFINITY);
         assert!(fabricated_best.validate().is_err());
 
+        let mut fabricated_feasibility = summary.clone();
+        fabricated_feasibility.has_feasible_solution = true;
+        assert!(fabricated_feasibility.validate().is_err());
+
         let mut fabricated_convergence = summary;
         fabricated_convergence.converged = true;
         assert!(fabricated_convergence.validate().is_err());
+    }
+
+    #[test]
+    fn named_mbh_summary_preserves_outer_and_incumbent_termination() {
+        let mut summary = empty_named_mga_summary();
+        summary.algorithm_used = "mbh_sqp".to_owned();
+        summary.termination = MgaOptimizationTermination::Mixed;
+        summary.mbh_outer_termination = Some(MgaOptimizationTermination::Stagnated);
+        summary.mbh_incumbent_termination = Some(MgaOptimizationTermination::NumericalFailure);
+        summary
+            .validate()
+            .expect("conflicting MBH reasons must remain explicit and aggregate to mixed");
+
+        summary.termination = MgaOptimizationTermination::Stagnated;
+        assert!(
+            summary.validate().is_err(),
+            "outer termination must not conceal the incumbent's numerical failure"
+        );
     }
 }

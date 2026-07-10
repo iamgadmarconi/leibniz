@@ -169,13 +169,19 @@
           "state": "implemented",
           "path": "native/core/tests/unified_engine_refactor.rs",
           "test": "nonzero_finite_burn_ceases_force_torque_and_mass_flow_for_every_terminal_outcome"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/adcs/simulation/telemetry.rs",
+          "test": "terminal_sample_records_fresh_reference_and_ceased_command_channels"
         }
       ],
-      "acceptance_oracle": "For capture, abort, safety stop, exhaustion, and completion after a nonzero finite-burn command, the scheduler stages Ceased before the next integration; every later force, torque, throttle, and mass-flow sample is exactly zero, the component is not ticked again, and sequential/parallel traces are bit-identical.",
+      "acceptance_oracle": "For capture, abort, safety stop, exhaustion, and completion after a nonzero finite-burn command, the scheduler stages Ceased before the next integration; every later force, torque, throttle, and mass-flow sample and same-boundary component command telemetry is exactly zero, the component is not ticked again, and sequential/parallel traces are bit-identical.",
       "current_evidence": [
         "The scheduler-owned Complete/Ceased implementation is exercised after a physically active finite burn for Captured, refined safety termination, delta-v exhaustion, SequenceComplete, and timeout abort.",
         "Each path proves exactly one Ceased write on actuator and translational ports, no retick, zero later actuation/mass-flow, bit-identical later mass, and sequential/parallel identity.",
-        "Unified engine 23/23, scheduler lifecycle 1/1, RPO M9 11/11, and RPO M10 14/14 passed."
+        "Unified engine 23/23, scheduler lifecycle 1/1, RPO M9 11/11, and RPO M10 14/14 passed.",
+        "Post-PR terminal telemetry unit and unified-engine cross-surface regressions prove command, achieved, wheel, and optional MTQ rows agree with authoritative Ceased."
       ],
       "validation_matrix_status": "documented"
     },
@@ -431,7 +437,12 @@
         {
           "state": "implemented",
           "path": "native/core/src/dynamics/dynamics/providers/resolution.rs",
-          "test": "resolve_environment_expresses_drag_spin_in_scenario_inertial_axes"
+          "test": "resolve_environment_uses_spice_state_transform_spin_for_drag"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/drag.rs",
+          "test": "resolved_rotation_provider_is_the_atmospheric_spin_authority"
         },
         {
           "state": "implemented",
@@ -439,11 +450,11 @@
           "test": "nbody_resolution_preserves_authoritative_sample_velocities"
         }
       ],
-      "acceptance_oracle": "For every environment source, including N-body, computed flow uses authoritative aligned position and velocity samples; N-body resolution must preserve states_at velocities exactly rather than reconstructing them from position slopes.",
+      "acceptance_oracle": "For every environment source, including N-body, computed flow uses authoritative aligned body position/velocity plus orientation/angular velocity from one SPICE state-transform authority; N-body resolution preserves states_at velocities exactly rather than reconstructing them from position slopes.",
       "current_evidence": [
         "AtmosphericRelativeFlowEvaluator is the single relative-flow, body-state, rotation, and density-sampling home used by drag and aerodynamic torque.",
         "EphemerisProvider preserves authoritative body velocity samples; the moving-body oracle proves (v_sc-v_body)-omega cross (r_sc-r_body), and the co-moving fixture produces exact zero flow and force.",
-        "Catalog pole-derived spin is declared J2000-equatorial and transformed once into scenario axes; J2000/ECLIPJ2000 flow and drag covariance regressions pass.",
+        "Resolved flow derives inertial spin from the same SPICE state transforms that provide body-fixed orientation; catalog spin cannot override resolved kinematics.",
         "The force/torque parity regression uses body velocity [1, 2, -1] km/s and passes within 1e-12 relative per component.",
         "NBodyEphemerisData retains authoritative velocity rows aligned with all_positions_flat; the resolver constructs shared offset-aware state providers rather than position-only slope providers.",
         "nbody_resolution_preserves_authoritative_sample_velocities proves the interpolated authoritative [2,3,4] km/s result differs from the [10,0,0] position slope; builder, provider, resolver, and ISL/relay focused gates pass."
@@ -1536,11 +1547,26 @@
           "state": "implemented",
           "path": "native/core/src/mission/objectives/problems/transfer/lambert.rs",
           "test": "lambert_plan_replay_includes_arrival_match_and_exactly_reproduces_final_state"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/lambert.rs",
+          "test": "ballistic_flyby_has_one_departure_burn_and_no_arrival_patch_impulse"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "nbody_ballistic_insertion_replays_capture_from_exact_transfer_handoff"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
+          "test": "nbody_capture_at_periapsis_uses_actual_velocity_and_emits_full_correction / nbody_capture_propagates_actual_inbound_state_without_hidden_velocity_control"
         }
       ],
-      "acceptance_oracle": "Replaying every emitted Lambert command, including arrival matching, exactly reproduces StepResult.final_state and a requested rendezvous ends at the target velocity.",
+      "acceptance_oracle": "Rendezvous Lambert owns its arrival match; a hyperbolic flyby reaches resolved periapsis through one departure impulse and unforced coast with no arrival patch; insertion capture consumes the exact replayed handoff and emits every physical velocity change. Canonical replay reproduces every published final state and delta-v.",
       "current_evidence": [
-        "Exact independent Lambert replay passed; endpoint impulses now append post-burn truth, with propagation service 4/4 and primer 11/11 green."
+        "Exact independent rendezvous replay, departure-only ballistic flyby, no-hidden-control N-body capture, and end-to-end one-transfer-plus-one-capture insertion regressions passed."
       ],
       "validation_matrix_status": "documented"
     },
@@ -1553,11 +1579,31 @@
           "state": "implemented",
           "path": "native/core/src/mission/objectives/problems/transfer/mod.rs",
           "test": "encounter_target_governs_flyby_periapsis_capture_body_epoch_and_handoff_state"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/types.rs",
+          "test": "hyperbolic_handoff_uses_the_inbound_periapsis_velocity_branch"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/problems/transfer/lambert.rs",
+          "test": "physical_revolution_bound_is_not_silently_capped_at_ten / infeasible_corner_does_not_suppress_a_feasible_cell_root / empty_bounded_search_does_not_claim_physical_infeasibility / numerical_family_failure_aborts_even_after_another_family_succeeds / ballistic_work_receipt_bounds_candidates_and_downstream_charges / ballistic_flyby_has_one_departure_burn_and_no_arrival_patch_impulse"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/planner.rs",
+          "test": "ballistic_downstream_preflight_rejects_large_candidate_set_before_evaluation / ballistic_ranking_skips_cheaper_constraint_failure"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/mission/objectives/types.rs",
+          "test": "off_grid_encounter_body_state_matches_nbody_force_center"
         }
       ],
-      "acceptance_oracle": "One encounter target owns body, epoch, periapsis/B-plane, asymptote, and handoff state; flyby, insertion, and capture all consume it and cannot target the body centre or bypass hyperbolic encounter semantics.",
+      "acceptance_oracle": "One encounter target owns body, epoch, prepared force/replay body state, periapsis/B-plane, inbound asymptote, and ballistic handoff; bounded deterministic sphere/family discovery identifies its proof limits in transfer metadata and never equates an empty search with physical infeasibility; every returned candidate is replayed and constraint-checked before total-cost ranking, with no hardcoded beta, split origin, hidden impulse, truncation, or body-centre patch.",
       "current_evidence": [
-        "The encounter-target regression passed; bodyful Capture is enforced across core/config/PyO3/Python and legacy target/bypass scans are clean."
+        "Ballistic 13/13, transfer-objective 43/43, planner 28/28, recipe-authority 2/2, and off-grid provider/force-center parity 1/1 passed; bodyful Capture remains enforced across adapters."
       ],
       "validation_matrix_status": "documented"
     },
@@ -1578,13 +1624,18 @@
         },
         {
           "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/kepler/mod.rs",
+          "test": "high_eccentricity_root_is_bounded_by_cartesian_state_error"
+        },
+        {
+          "state": "implemented",
           "path": "native/core/src/environment/bodies/ephemeris_source.rs",
           "test": "keplerian_source_rejects_non_finite_epoch_and_query_time / keplerian_source_propagates_anomaly_and_output_failures"
         }
       ],
-      "acceptance_oracle": "Keplerian elements are valid-by-construction for their conic regime; anomaly/root conversion is fallible with a checked residual, and no input anomaly, zero, or finite-looking state substitutes for failure in ephemeris, registry, binding, or planning paths.",
+      "acceptance_oracle": "Keplerian elements are valid-by-construction for their conic regime; anomaly/root conversion is fallible and requires both a scale-aware residual and machine-precision enclosing bracket, and no input anomaly, zero, or finite-looking state substitutes for failure.",
       "current_evidence": [
-        "Full core passed 2553/2553; Kepler 17/17, element ephemeris 8/8, transfer objectives 31/31, attitude reference 6/6, native-Python invariant 1/1, CLI registration regressions, checks, formatting, and fallback scans passed."
+        "The high-eccentricity large-orbit Cartesian-error oracle and existing elliptic/hyperbolic failure regressions pass; all production propagate_kep callers remain fallible."
       ],
       "validation_matrix_status": "documented"
     },
@@ -1684,12 +1735,37 @@
           "state": "implemented",
           "path": "native/core/src/dynamics/dynamics/perturbations/rotation.rs",
           "test": "sampled_rotation_rejects_out_of_coverage_queries"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/rotation.rs",
+          "test": "sampled_kinematics_interpolates_orientation_and_angular_velocity_together"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/providers/resolution.rs",
+          "test": "long_span_rotation_grid_preserves_winding_and_spice_angular_velocity"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/perturbations/rotation.rs",
+          "test": "orientation_only_samples_fail_closed_for_angular_velocity"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/providers/resolution.rs",
+          "test": "rotation_grid_retains_every_coarse_interval_midpoint / midpoint_orientation_spike_fails_anti_alias_validation / non_rotation_long_span_does_not_consume_rotation_sampling_budget"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/dynamics/providers/resolution.rs",
+          "test": "provider_free_long_span_does_not_consume_rotation_sampling_budget / zonal_resolution_fails_closed_without_frame_transform_capability"
         }
       ],
-      "acceptance_oracle": "Validated sampled rotations interpolate on SO(3) inside their closed time interval and return typed failures for invalid or out-of-coverage queries; component-wise matrix interpolation, endpoint clamping, and fixed-axis Gram-Schmidt recovery are absent.",
+      "acceptance_oracle": "Validated sampled rotation kinematics bind SPICE SO(3) orientation and inertial angular velocity on one closed interval; long spans retain coarse midpoints and refine until both adjacent rate phase and actual rotation are bounded before shortest-arc interpolation; orientation-only, missing-capability, invalid, and out-of-coverage queries fail without catalog fallback, component-wise interpolation, clamping, or axis repair.",
       "current_evidence": [
-        "Quaternion-backed samples use shortest-arc slerp and successful-only caching; errors propagate through gravity, drag, aero torque, coverage, and terminator callers.",
-        "Reported gates: rotation 8/8, gravity 5/5, drag 14/14, aero torque 10/10, coverage 105/105, zonal integration 6/6, docs 5/5, formatting and static scans."
+        "Quaternion-backed samples use midpoint-retaining, phase-and-SO(3)-bounded shortest-arc slerp, aligned angular-velocity interpolation, and successful-only caching; errors propagate through gravity, drag, aero torque, coverage, and terminator callers.",
+        "Rotation 10/10, provider resolution 30/30, provider validation 18/18, drag 18/18, gravity 6/6, and zonal integration 6/6 passed."
       ],
       "validation_matrix_status": "documented"
     },
@@ -1966,12 +2042,22 @@
         {
           "state": "implemented",
           "path": "native/core/src/dynamics/transfers/mga/optimize_tests.rs",
-          "test": "h072_optimizer_failure_cannot_be_upgraded_by_physical_feasibility"
+          "test": "jde_max_iterations_retains_best_known_candidates_without_claiming_convergence / direct_sqp_retains_a_valid_nonconverged_incumbent"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/math/optimization/mbh.rs",
+          "test": "better_nonconverged_later_hop_replaces_incumbent_without_claiming_convergence / mbh_retains_finite_max_iteration_incumbent_without_promoting_convergence"
+        },
+        {
+          "state": "implemented",
+          "path": "native/core/src/dynamics/transfers/mga/optimize_tests.rs",
+          "test": "jde_refinement_toggle_preserves_identical_decision_feasibility / refinement_prefers_lower_constraint_violation_before_delta_v / mbh_mga_preserves_outer_and_incumbent_termination_without_collapsing_conflict"
         }
       ],
-      "acceptance_oracle": "MGA orchestration propagates DE, SQP, and MBH failure before candidate reconstruction, validates every successful decision and public result, and keeps solver convergence distinct from physical trajectory feasibility.",
+      "acceptance_oracle": "MGA orchestration rejects malformed DE, SQP, and MBH payloads but preserves structurally valid best-known candidates on nonconverged termination; one publication tolerance governs identical raw and refined decisions; feasibility-first ordering selects incumbents, and public feasibility remains independent from aggregate, outer, and retained-incumbent solver termination.",
       "current_evidence": [
-        "H072 issue regressions passed 4/4; complete MGA passed 28/28 and the exact transfer-service dispatch regression passed 1/1."
+        "Focused MGA optimizer 19/19, MBH 9/9, core nested summary 1/1, service nested termination 1/1, native-Python transfer 19/19, and Python transfer 15/15 regressions passed; warnings-denied native-core and native-Python checks passed."
       ],
       "validation_matrix_status": "documented"
     },
@@ -2332,9 +2418,9 @@
       "id": "LNZ-H093",
       "package": "P16",
       "status": "completed",
-      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/maneuvers/event_conditions.rs", "test": "orbital_event_frame_binds_body_state_and_gm_for_entire_search"}],
-      "acceptance_oracle": "A prepared orbital-event frame binds one body identity, state provider, frame, and gravitational parameter for an entire event search; relative state and GM cannot switch independently.",
-      "current_evidence": ["PreparedOrbitalEventFrame resolves one body identity, provider-backed origin, and matching gravitational parameter together and freezes them for the complete event search","orbital_event_frame_binds_body_state_and_gm_for_entire_search passed; the full event-condition module passed 12/12"],
+      "regressions": [{"state": "implemented", "path": "native/core/src/dynamics/maneuvers/event_conditions.rs", "test": "orbital_event_frame_binds_body_state_and_gm_for_entire_search / earth_moon_lunar_periapsis_uses_explicit_moon_frame"}],
+      "acceptance_oracle": "A prepared orbital-event frame binds the declared central-body default or one explicit named body to its state provider, frame, and gravitational parameter for an entire event search; relative state and GM cannot switch independently or follow implicit SOI dominance.",
+      "current_evidence": ["PreparedOrbitalEventFrame freezes one central or explicit body identity, provider-backed origin, and matching gravitational parameter for the complete event search","The Earth-Moon regression proves explicit lunar periapsis differs from the bare Earth-central default; core/config/PyO3/Python frame-selection tests passed"],
       "validation_matrix_status": "documented"
     },
     {

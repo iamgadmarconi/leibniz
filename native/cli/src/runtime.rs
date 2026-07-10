@@ -186,6 +186,9 @@ impl Runtime {
                 })
                 .collect::<Result<Vec<_>, CliError>>()?;
 
+            // The load receipt is proof about this exact capability-gated
+            // context. Keep the same context facade through coverage
+            // validation, then release its registry borrow before mutation.
             let loaded_kernels = context
                 .load_kernel_paths(&setup.kernels)
                 .map_err(|error| CliError::config(error.to_string()))?;

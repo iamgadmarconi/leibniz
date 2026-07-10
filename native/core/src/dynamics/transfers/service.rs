@@ -639,7 +639,9 @@ impl PreparedTransfer {
                     optimization.algorithm_used.clone(),
                     optimization.f_evals,
                     optimization.family_assignments_considered,
-                    optimization.converged,
+                    optimization.termination,
+                    optimization.mbh_outer_termination,
+                    optimization.mbh_incumbent_termination,
                 )
             }
             PreparedTransferStrategy::MgaSolutionPropagation(prepared) => {
@@ -2076,7 +2078,7 @@ mod tests {
     }
 
     #[test]
-    fn nonconverged_named_mga_core_result_has_absent_best_dv() {
+    fn iteration_exhausted_named_mga_preserves_feasible_best_known_solutions() {
         let ctx = test_context();
         let request = TransferRequest::from_spec_with_context(
             named_mga_transfer_spec(crate::dynamics::transfers::mga::MgaAlgorithmOptions {
@@ -2118,11 +2120,75 @@ mod tests {
         payload
             .validate()
             .expect("public summary should be coherent");
-        assert!(payload.solutions.is_empty());
-        assert_eq!(payload.best_dv, None);
+        let first = payload
+            .solutions
+            .first()
+            .expect("iteration exhaustion must not discard feasible DE incumbents");
+        assert_eq!(payload.best_dv, Some(first.total_dv));
+        assert!(payload.has_feasible_solution);
+        assert_eq!(
+            payload.termination,
+            crate::dynamics::transfers::mga::MgaOptimizationTermination::MaxIterations
+        );
+        assert_eq!(payload.mbh_outer_termination, None);
+        assert_eq!(payload.mbh_incumbent_termination, None);
         assert!(!payload.converged);
         assert!(payload.mu.is_finite());
         assert!(payload.f_evals > 0);
+    }
+
+    #[test]
+    fn named_mbh_result_preserves_outer_and_incumbent_termination() {
+        use crate::dynamics::transfers::mga::MgaOptimizationTermination;
+
+        let ctx = test_context();
+        let request = TransferRequest::from_spec_with_context(
+            named_mga_transfer_spec(crate::dynamics::transfers::mga::MgaAlgorithmOptions {
+                kind: crate::dynamics::transfers::mga::MgaAlgorithmKind::MbhSqp,
+                family_search: crate::dynamics::transfers::mga::MgaFamilySearchOptions {
+                    max_revolutions: 0,
+                    allow_short_way: true,
+                    allow_long_way: false,
+                    allow_right_branch: true,
+                    allow_left_branch: false,
+                    max_family_combinations: 1,
+                },
+                sqp_options: crate::math::optimization::SqpOptions {
+                    max_iterations: 1,
+                    step_tolerance: f64::MAX,
+                    ..Default::default()
+                },
+                mbh_options: crate::math::optimization::mbh::MbhOptions {
+                    stop: 1,
+                    max_hops: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ctx.clone(),
+        )
+        .expect("bounded MBH request should validate");
+
+        let prepared = TransferService::prepare_with_context(request, ctx)
+            .expect("bounded MBH request should prepare");
+        let result = TransferService::run(prepared).expect("bounded MBH request should run");
+        let TransferOutcome::MgaNamedSequence(payload) = result.outcome() else {
+            panic!("expected named MGA result");
+        };
+
+        payload
+            .validate()
+            .expect("nested MBH termination should remain coherent");
+        assert_eq!(payload.termination, MgaOptimizationTermination::Mixed);
+        assert_eq!(
+            payload.mbh_outer_termination,
+            Some(MgaOptimizationTermination::MaxIterations)
+        );
+        assert_eq!(
+            payload.mbh_incumbent_termination,
+            Some(MgaOptimizationTermination::StepTooSmall)
+        );
+        assert!(!payload.converged);
     }
 
     #[test]

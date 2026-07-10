@@ -222,7 +222,6 @@ mod tests {
 
         assert_eq!(seqs.len(), 33);
     }
-
     #[test]
     fn preflight_accounts_for_departure_and_arrival_pruning() {
         let seqs = enumerate_sequences(&EnumerationConfig {

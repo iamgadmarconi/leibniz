@@ -91,9 +91,14 @@ pub struct OptimizationResult {
     pub termination: TerminationReason,
 }
 
-/// Validate an optimizer result before a meta-algorithm or domain orchestrator
-/// treats its decision vector as an executable candidate.
-pub(crate) fn validate_converged_result(
+/// Validate an optimizer result payload before a meta-algorithm or domain
+/// orchestrator treats its decision vector as a best-known candidate.
+///
+/// Termination and convergence are deliberately not part of this structural
+/// contract. A bounded solver may exhaust its iteration budget while still
+/// returning a finite, in-bounds incumbent that callers can report without
+/// claiming convergence.
+pub(crate) fn validate_result_payload(
     result: &OptimizationResult,
     dimension: usize,
     equality_constraints: usize,
@@ -101,12 +106,6 @@ pub(crate) fn validate_converged_result(
     bounds: &[Bounds],
     label: &str,
 ) -> LeibnizResult<()> {
-    if result.termination != TerminationReason::Converged {
-        return Err(LeibnizError::runtime(format!(
-            "{label} did not converge: {:?}",
-            result.termination
-        )));
-    }
     if result.x.len() != dimension {
         return Err(LeibnizError::dimension_mismatch(
             format!("{label} decision vector"),

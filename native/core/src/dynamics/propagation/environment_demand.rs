@@ -6,7 +6,7 @@ use crate::{
         dynamics::providers::ProviderRequirements,
         maneuvers::types::{
             BurnTrigger, EventBodyRef, EventCondition, FiniteBurnDuration, FrameOriginRef,
-            FrameReference, ManeuverCommand, ManeuverPlan,
+            FrameReference, ManeuverCommand, ManeuverPlan, OrbitalEventFrameRef,
         },
     },
     mission::scenario::{BodyRegistryKey, ScenarioSpec},
@@ -141,6 +141,23 @@ fn contribute_event_condition(
                 require_central_body(central_body, "orbital event preparation")?,
             );
             Ok(())
+        }
+        EventCondition::InOrbitalFrame { condition, frame } => {
+            if !condition.is_unframed_orbital() {
+                return Err(LeibnizError::validation(
+                    "an explicit orbital event frame must wrap exactly one unframed apsis, node, plane-crossing, true-anomaly, or radius condition",
+                ));
+            }
+            match frame {
+                OrbitalEventFrameRef::CentralBody => {
+                    add_vector(
+                        requirements,
+                        require_central_body(central_body, "orbital event preparation")?,
+                    );
+                    Ok(())
+                }
+                OrbitalEventFrameRef::Body(body) => add_event_body(body, requirements),
+            }
         }
     }
 }

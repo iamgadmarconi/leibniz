@@ -99,7 +99,7 @@ fn validate_tisserand_work(body_count: usize, n_vinf: usize, n_points: usize) ->
             ("Tisserand points per contour", n_points, 1),
         ],
     )?;
-    budget.checked_solver_evaluations(
+    budget.checked_solver_work(
         "Tisserand Newton solve",
         &[
             ("contour grid cells", cells),

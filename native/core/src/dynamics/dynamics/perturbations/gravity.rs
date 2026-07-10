@@ -85,9 +85,14 @@ pub(crate) fn build_zonal(
     let local_providers = if providers.rotation.is_some() {
         providers.clone()
     } else {
+        let pole_unit_inertial = config.pole_unit_inertial.ok_or_else(|| {
+            LeibnizError::validation(
+                "zonal gravity requires a prepared rotation provider or an explicit provider-free pole",
+            )
+        })?;
         PerturbationProviders {
             rotation: Some(Arc::new(RotationProvider::from_pole_vector(
-                config.pole_unit_inertial,
+                pole_unit_inertial,
             )?)),
             ..providers.clone()
         }

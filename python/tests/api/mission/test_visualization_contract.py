@@ -132,7 +132,7 @@ def test_render_inputs_constructible_from_simulation_run_alone():
     assert np.abs(norms - 1.0).max() <= 1e-9
 
     # (c) commands: present, one row per control tick. The terminal
-    # telemetry row repeats the last held command and is dropped here.
+    # telemetry row is the right-continuous Ceased state and is dropped here.
     adcs = inputs["adcs"]
     assert adcs is not None
     tick_count = adcs.times_s.shape[0] - 1

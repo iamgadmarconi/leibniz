@@ -96,6 +96,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mission::objectives::PlanningReport>()?;
     m.add_class::<mission::objectives::PlanningStepResult>()?;
     m.add_class::<mission::objectives::PlanningTransferMetadata>()?;
+    m.add_class::<mission::objectives::PlanningCaptureTargetProvenance>()?;
     m.add_class::<mission::objectives::PlanningBPlaneInfo>()?;
     m.add_class::<mission::objectives::PlanningDiagnostics>()?;
     m.add_class::<mission::objectives::PlanningElementTarget>()?;

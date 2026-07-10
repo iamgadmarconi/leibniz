@@ -74,7 +74,8 @@
         "native/core/src/simulation/kernel/{component,lane,scheduler,state}.rs: explicit Continue/Complete/LaneTerminated and Active/Ceased command state with scheduler-owned lifecycle",
         "native/core/tests/unified_engine_refactor.rs: one physical post-active-burn oracle covers Captured, refined safety termination, delta-v exhaustion, SequenceComplete, and timeout abort",
         "each path proves exactly one Ceased write on both command ports, no retick, exact zero throttle/force/torque/mass-flow, bit-identical later mass, and sequential/parallel identity",
-        "reported gates: unified engine 23/23, scheduler lifecycle 1/1, RPO M9 11/11, RPO M10 14/14, rustfmt, and diff-check"
+        "reported gates: unified engine 23/23, scheduler lifecycle 1/1, RPO M9 11/11, RPO M10 14/14, rustfmt, and diff-check",
+        "post-PR correctness follow-up: terminal ADCS/RPO torque, achieved torque, wheel torque, and optional MTQ telemetry are right-continuous with authoritative Ceased; terminal unit and unified-engine cross-surface regressions passed"
       ]
     },
     {
@@ -170,11 +171,12 @@
       "status": "completed",
       "evidence": [
         "native/core/src/dynamics/dynamics/perturbations/atmospheric_flow.rs and ephemeris.rs: one AtmosphericRelativeFlowEvaluator samples authoritative body position/velocity, rotation, density, and implements (v_sc-v_body)-omega cross (r_sc-r_body); drag and aero torque share its cannonball force",
-        "native/core/src/environment/frames/ecliptic.rs and dynamics/dynamics/providers/resolution.rs: catalog J2000 pole-derived angular velocity is transformed once into exact scenario axes before entering DragPerturbationSpec",
+        "post-PR correctness follow-up: SPICE state transforms now supply body orientation and inertial angular velocity together; resolved drag and aero flow consume that provider authority and no catalog-spin override remains",
         "native/core/tests/atmosphere_relative_flow.rs plus aero::drag_force_and_aero_torque_consume_identical_relative_flow: moving-body, co-moving exact-zero, and force/torque parity oracles passed",
         "reported gates: ecliptic 5/5, relative flow 3/3, drag 13/13, aero 9/9, resolution/covariance/ECLIP regressions, native-core all-target check, and diff/static scans passed; no Clippy run",
         "repeated-wave repair: NBodyEphemerisData now retains authoritative aligned velocities, and offset-aware EphemerisProvider construction preserves them for every N-body environment handle instead of rebuilding v_body from position slopes",
-        "nbody_resolution_preserves_authoritative_sample_velocities distinguishes the authoritative [2,3,4] km/s interpolation from the incorrect [10,0,0] position slope; builder 8/8, ephemeris-provider group, focused resolver regression, and comms ISL/relay 7/7 passed"
+        "nbody_resolution_preserves_authoritative_sample_velocities distinguishes the authoritative [2,3,4] km/s interpolation from the incorrect [10,0,0] position slope; builder 8/8, ephemeris-provider group, focused resolver regression, and comms ISL/relay 7/7 passed",
+        "resolved_rotation_provider_is_the_atmospheric_spin_authority proves an exactly co-rotating state uses provider spin even when the provider-free fallback disagrees"
       ]
     },
     {
@@ -647,8 +649,9 @@
       "package": "T02",
       "status": "completed",
       "evidence": [
-        "Lambert candidates include arrival matching and every impulsive burn appends a derivative-bearing post-impulse trajectory sample, so endpoint truth and StepResult are the state the executable plan produces",
-        "lambert_plan_replay_includes_arrival_match_and_exactly_reproduces_final_state passed together with propagation service 4/4 and primer 11/11"
+        "body-center rendezvous Lambert candidates retain their physical arrival-matching impulse and every impulsive burn appends a derivative-bearing post-impulse trajectory sample",
+        "post-PR correctness follow-up separates hyperbolic encounter planning: flyby reaches target periapsis with one departure burn and no arrival patch, while insertion delegates the physical periapsis burn to capture without hidden approach controls",
+        "rendezvous replay, departure-only flyby, direct and inbound N-body capture, and end-to-end N-body insertion/replay regressions passed"
       ]
     },
     {
@@ -657,8 +660,9 @@
       "package": "T02",
       "status": "completed",
       "evidence": [
-        "one invariant-bearing EncounterTarget binds body identity, exact epoch/body state, handoff, periapsis, B-plane, and asymptote; flyby, insertion, and Capture consume the same selected target",
-        "encounter_target_governs_flyby_periapsis_capture_body_epoch_and_handoff_state passed; core/config/PyO3/Python require bodyful Capture and legacy bypass scans are clean"
+        "one invariant-bearing EncounterTarget binds body identity, exact epoch, prepared force/replay body state, ballistic handoff, periapsis, B-plane, and inbound asymptote; flyby, insertion, and Capture consume the same resolved target",
+        "bounded full-sphere family discovery derives a complete physical revolution bound, searches feasible cell interiors, uses one B = S x h convention, discloses that global optimality remains unproven, and fails before work when the aggregate search/replay/capture receipt exceeds policy",
+        "prepared providers and N-body force centers share one cubic-Hermite state authority off-grid and through recentering; candidate constraints and total transfer-plus-capture delta-v are applied before ranking"
       ]
     },
     {
@@ -667,8 +671,8 @@
       "package": "D09",
       "status": "completed",
       "evidence": [
-        "MeanOrbitalElements and KeplerianElementsSource now have private validated fields, explicit conic sign/parabolic rules, residual-checked elliptic/hyperbolic anomaly solves, and finite-output enforcement",
-        "all production propagate_kep callers are fallible; full core passed 2553/2553, Kepler 17/17, element ephemeris 8/8, transfer objectives 31/31, attitude reference 6/6, and adapter checks passed"
+        "MeanOrbitalElements and KeplerianElementsSource have private validated fields, explicit conic sign/parabolic rules, safeguarded elliptic/hyperbolic solves, and finite-output enforcement",
+        "post-PR correctness follow-up accepts an anomaly only when both its scale-aware residual and machine-precision enclosing bracket converge; high_eccentricity_root_is_bounded_by_cartesian_state_error passed"
       ]
     },
     {
@@ -707,8 +711,9 @@
       "package": "D11",
       "status": "completed",
       "evidence": [
-        "sampled rotations are validated and quaternion-backed, use shortest-arc slerp inside their closed interval, return typed failures outside it, and cache only successful evaluations through gravity, drag, aero torque, coverage, and terminator callers",
-        "reported gates: rotation 8/8, gravity 5/5, drag 14/14, aero torque 10/10, coverage 105/105, zonal integration 6/6, docs 5/5, formatting and static scans"
+        "sampled rotation kinematics are validated and quaternion-backed, bind SPICE orientation plus inertial angular velocity, return typed failures outside their interval, and cache only successful evaluations; orientation-only sources fail angular-velocity demand closed",
+        "long spans retain every coarse midpoint, refine to at most 7200-second spacing, and bound both angular-velocity phase and actual SO(3) separation; provider-free spans allocate no rotation grid",
+        "resolved zonal gravity and drag require the same SPICE state-transform authority with no catalog-pole/spin fallback; focused rotation/provider/drag/gravity/zonal gates passed"
       ]
     },
     {
@@ -848,8 +853,8 @@
       "package": "O02",
       "status": "completed",
       "evidence": [
-        "MGA decodes exact finite decisions, validates solver and family options, evaluates only algorithm-successful outputs, preserves declared mission constraints, and requires optimizer success plus physical feasibility for convergence",
-        "H072 regressions passed 4/4, MGA 28/28, and the exact transfer-service dispatch regression passed 1/1"
+        "MGA decodes exact finite decisions, validates solver and family options, preserves valid best-known candidates independently from termination, and never upgrades physical feasibility to convergence",
+        "DE, direct SQP, and MBH retain structurally valid incumbents on budget exhaustion; one publication tolerance governs raw and refined feasibility; a better finite nonconverged MBH hop may replace the incumbent while preserving both outer and incumbent termination; focused core MGA/MBH/service/binding regressions passed"
       ]
     },
     {
@@ -1536,8 +1541,8 @@
       "package": "O03",
       "status": "completed",
       "evidence": [
-        "core and PyO3 named-MGA best_dv are optional; the fallible core constructor derives the optimum from ranked feasible solutions and enforces finite/order/bit-equal optimum plus converged iff solutions are nonempty",
-        "the exact iteration-exhaustion service-to-core-to-binding strict-JSON regression passes with None/null and no infinity sentinel; transfer service 12/12, core types 1/1, binding 16/16, Python 10/10, three crate checks, docs 5/5, formatting, diff, and scans passed; independent review found no blocking gap; no Clippy"
+        "core, PyO3, and Python named-MGA results expose ranked feasible solutions and optional best_dv independently from aggregate solver termination and convergence",
+        "iteration exhaustion preserves finite feasible incumbents with has_feasible_solution=true, termination=max_iterations, and converged=false; MBH outer and retained-incumbent terminations round-trip separately; public seed defaults remain 42 and focused core/PyO3/Python regressions passed; no Clippy"
       ]
     },
     {
@@ -1893,8 +1898,8 @@
       "package": "P16",
       "status": "completed",
       "evidence": [
-        "PreparedOrbitalEventFrame resolves one body identity, provider-backed origin, and matching gravitational parameter together and freezes them for the complete event search",
-        "orbital_event_frame_binds_body_state_and_gm_for_entire_search passed; the full event-condition module passed 12/12"
+        "PreparedOrbitalEventFrame resolves the declared central-body default or one explicit named body with provider-backed origin and matching gravitational parameter, frozen for the complete event search",
+        "earth_moon_lunar_periapsis_uses_explicit_moon_frame proves lunar and Earth periapsis geometry remain distinct; core/config/PyO3/Python frame-selection regressions passed"
       ]
     },
     {

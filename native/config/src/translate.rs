@@ -19,6 +19,7 @@ use native_core::{
                 BurnFrame, BurnTrigger, CrossingDirection, EventBodyRef, EventCondition,
                 EventTrigger, FiniteBurnDuration, FiniteBurnSpec, FrameOriginRef, FrameReference,
                 ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan, ManeuverPlanWorkBudget,
+                OrbitalEventFrameRef,
             },
         },
         propagation::{
@@ -60,6 +61,7 @@ use crate::{
             BurnFrameDto, BurnTriggerDto, CrossingDirectionDto, EventBodyRefDto, EventConditionDto,
             FiniteBurnDto, FiniteBurnDurationDto, FiniteBurnGuidanceDto, FrameOriginRefDto,
             FrameReferenceDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
+            OrbitalEventFrameRefDto,
         },
         options::{
             DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
@@ -632,6 +634,18 @@ fn event_body_ref_into_core(dto: EventBodyRefDto, path: &str) -> Result<EventBod
     })
 }
 
+fn orbital_event_frame_into_core(
+    dto: OrbitalEventFrameRefDto,
+    path: &str,
+) -> Result<OrbitalEventFrameRef, CliError> {
+    Ok(match dto {
+        OrbitalEventFrameRefDto::CentralBody => OrbitalEventFrameRef::CentralBody,
+        OrbitalEventFrameRefDto::Body { body } => {
+            OrbitalEventFrameRef::Body(event_body_ref_into_core(body, &format!("{path}/body"))?)
+        }
+    })
+}
+
 /// Lower the event-condition vocabulary shared by maneuver commands and
 /// planning objectives through one body-identity normalization authority.
 pub(crate) fn event_condition_into_core(
@@ -681,6 +695,14 @@ pub(crate) fn event_condition_into_core(
             )?,
             sun: event_body_ref_into_core(sun, &format!("{path}/sun"))?,
         },
+        EventConditionDto::InOrbitalFrame { condition, frame } => {
+            event_condition_into_core(*condition, &format!("{path}/condition"))?
+                .in_orbital_frame(orbital_event_frame_into_core(
+                    frame,
+                    &format!("{path}/frame"),
+                )?)
+                .map_err(|error| CliError::from(error).at(path))?
+        }
     })
 }
 
@@ -1522,6 +1544,48 @@ mod tests {
         assert_eq!(trigger.window, Some([10.0, 20.0]));
         assert_eq!(trigger.offset, 3.0);
         assert_eq!(burn.frame.basis, BurnFrame::Vnb);
+    }
+
+    #[test]
+    fn orbital_event_lowering_preserves_explicit_noncentral_body_frame() {
+        let plan = lower_maneuver_plan(serde_json::json!({
+            "commands": [{
+                "type": "impulsive",
+                "trigger": {
+                    "type": "event",
+                    "condition": {
+                        "type": "in_orbital_frame",
+                        "condition": { "type": "periapsis" },
+                        "frame": {
+                            "type": "body",
+                            "body": { "type": "name", "name": " Moon " }
+                        }
+                    },
+                    "occurrence": 1
+                },
+                "delta_v_kms": [0.0, 0.01, 0.0],
+                "frame": {
+                    "basis": "inertial",
+                    "origin": { "type": "integration_origin" }
+                }
+            }]
+        }))
+        .expect("explicit lunar periapsis should lower");
+
+        let ManeuverCommand::Impulsive(burn) = &plan.commands()[0] else {
+            panic!("expected impulsive command");
+        };
+        let BurnTrigger::Event(trigger) = &burn.trigger else {
+            panic!("expected event trigger");
+        };
+        let EventCondition::InOrbitalFrame { condition, frame } = &trigger.condition else {
+            panic!("expected explicit orbital event frame");
+        };
+        assert_eq!(condition.as_ref(), &EventCondition::Periapsis);
+        assert_eq!(
+            frame,
+            &OrbitalEventFrameRef::Body(EventBodyRef::Name("moon".into()))
+        );
     }
 
     #[test]

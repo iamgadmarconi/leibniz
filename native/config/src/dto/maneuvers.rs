@@ -175,6 +175,17 @@ pub enum EventBodyRefDto {
     Name { name: String },
 }
 
+/// Mirror of [`native_core::dynamics::maneuvers::types::OrbitalEventFrameRef`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OrbitalEventFrameRefDto {
+    /// Use the scenario's declared central body (the default for bare events).
+    CentralBody,
+    /// Use one explicit body reference.
+    Body { body: EventBodyRefDto },
+}
+
 /// Mirror of [`native_core::dynamics::maneuvers::types::CrossingDirection`].
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -225,6 +236,11 @@ pub enum EventConditionDto {
     EclipseExit {
         occulting_body: EventBodyRefDto,
         sun: EventBodyRefDto,
+    },
+    /// Evaluate one orbital condition around one explicit immutable body frame.
+    InOrbitalFrame {
+        condition: Box<EventConditionDto>,
+        frame: OrbitalEventFrameRefDto,
     },
 }
 

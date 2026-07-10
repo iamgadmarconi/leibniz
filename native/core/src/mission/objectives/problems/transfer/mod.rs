@@ -18,7 +18,10 @@ pub(crate) use burns::{
 pub(crate) use capture::{
     solve_capture_and_circularize, solve_hyperbolic_capture, solve_multi_burn_insertion,
 };
-pub(crate) use lambert::solve_lambert_arc;
+pub(crate) use lambert::{
+    BallisticWorkReceipt, resolve_ballistic_handoff, solve_ballistic_periapsis_candidates,
+    solve_lambert_arc,
+};
 
 use super::targeting::bplane_from_state;
 // ---------------------------------------------------------------------------
@@ -254,11 +257,12 @@ mod tests {
             objectives::{
                 problems::targeting::bplane_from_state,
                 types::{
-                    BPlaneInfo, ElementTarget, EncounterGeometry, EncounterTarget, OrbitalElement,
-                    PreparedPlanningContext, SelectedEncounter, TransferMetadata,
+                    BPlaneInfo, BallisticEncounterIntent, ElementTarget, EncounterTarget,
+                    OrbitalElement, PreparedPlanningContext, SelectedBallisticEncounter,
+                    SelectedEncounter, TransferMetadata,
                 },
             },
-            recipes::types::{RecipeStep, StepKind},
+            recipes::types::{BallisticEncounterCompletion, RecipeStep, StepKind},
         },
         runtime::units::GravitationalParameterKm3S2,
     };
@@ -327,6 +331,7 @@ mod tests {
                 central_mu: mu,
                 mus: Vec::new(),
                 positions: Arc::<[f64]>::from(Vec::new()),
+                velocities: Arc::<[f64]>::from(Vec::new()),
                 sample_times: Arc::<[f64]>::from(vec![0.0, 86_400.0]),
             },
             0.0,
@@ -342,6 +347,7 @@ mod tests {
                 central_mu: mu,
                 third_body_mus: Vec::new(),
                 third_body_positions_flat: Arc::<[f64]>::from(Vec::new()),
+                third_body_velocities_flat: Arc::<[f64]>::from(Vec::new()),
                 sample_times_rel: sample_times.clone(),
                 n_third_bodies: 0,
                 all_positions_flat: vec![0.0; 6],
@@ -378,6 +384,7 @@ mod tests {
                 central_mu: mu,
                 mus: Vec::new(),
                 positions: Arc::<[f64]>::from(Vec::new()),
+                velocities: Arc::<[f64]>::from(Vec::new()),
                 sample_times,
             },
             0.0,
@@ -821,6 +828,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nbody_capture_at_periapsis_uses_actual_velocity_and_emits_full_correction() {
+        let v_inf = 3.0_f64;
+        let r_p = 3_600.0_f64;
+        let v_incoming = (v_inf.powi(2) + 2.0 * MU_MARS / r_p).sqrt();
+        let target_sma = 10_000.0_f64;
+        let v_captured = (MU_MARS * (2.0 / r_p - 1.0 / target_sma)).sqrt();
+        let expected_delta_v = v_captured - v_incoming;
+        let ctx = nbody_runtime_ctx(join_state([r_p, 0.0, 0.0], [0.0, v_incoming, 0.0]), MU_MARS);
+        let targets = [ElementTarget::new(OrbitalElement::SemiMajorAxis, target_sma).unwrap()];
+
+        let result = solve_hyperbolic_capture(&ctx, &targets)
+            .expect("an exact n-body periapsis handoff should burn directly");
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
+
+        assert_eq!(burns.len(), 1);
+        assert_eq!(burns[0].epoch(), Some(0.0));
+        assert!((burns[0].delta_v[0] - expected_delta_v).abs() <= 1.0e-12);
+        assert_eq!(burns[0].delta_v[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(burns[0].delta_v[2].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(result.final_epoch.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(result.final_state[0].to_bits(), r_p.to_bits());
+        assert!((result.final_state[4] - v_captured).abs() <= 1.0e-12);
+        assert!((result.delta_v - expected_delta_v.abs()).abs() <= 1.0e-12);
+    }
+
+    #[test]
+    fn nbody_capture_propagates_actual_inbound_state_without_hidden_velocity_control() {
+        let v_inf = 3.0_f64;
+        let r_p = 3_600.0_f64;
+        let v_periapsis = (v_inf.powi(2) + 2.0 * MU_MARS / r_p).sqrt();
+        let approach_duration = 1_000.0;
+        let (r_approach, v_approach) = propagate_kep(
+            [r_p, 0.0, 0.0],
+            [0.0, v_periapsis, 0.0],
+            -approach_duration,
+            MU_MARS,
+        )
+        .unwrap();
+        let target_sma = 10_000.0_f64;
+        let v_captured = (MU_MARS * (2.0 / r_p - 1.0 / target_sma)).sqrt();
+        let expected_delta_v = v_captured - v_periapsis;
+        let ctx = nbody_runtime_ctx(join_state(r_approach, v_approach), MU_MARS);
+        let targets = [ElementTarget::new(OrbitalElement::SemiMajorAxis, target_sma).unwrap()];
+
+        let result = solve_hyperbolic_capture(&ctx, &targets)
+            .expect("the actual inbound n-body state should propagate to physical periapsis");
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
+
+        assert_eq!(burns.len(), 1);
+        assert!((burns[0].epoch().unwrap() - approach_duration).abs() <= 1.0e-4);
+        assert!((burns[0].delta_v[0] - expected_delta_v).abs() <= 1.0e-8);
+        assert!((result.final_state[0] - r_p).abs() <= 1.0e-4);
+        assert!((result.final_state[4] - v_captured).abs() <= 1.0e-8);
+    }
+
     // -----------------------------------------------------------------------
     // solve_lambert_arc
     // -----------------------------------------------------------------------
@@ -897,87 +960,61 @@ mod tests {
     }
 
     #[test]
-    fn encounter_target_governs_flyby_periapsis_capture_body_epoch_and_handoff_state() {
+    fn ballistic_intent_defers_bplane_choice_and_binds_insertion_to_one_encounter() {
         let body = crate::environment::bodies::BodyRegistryKey::from_static("earth");
         let body_state = [1.0e8, -2.0e7, 1.0e6, 4.0, 27.0, -0.5];
         let inbound_v_inf = [-4.0, 2.0, 0.5];
         let epoch = 42_000.0;
-        let target = EncounterTarget::hyperbolic_periapsis(
+        let intent = BallisticEncounterIntent::new(
             body.clone(),
             epoch,
             body_state,
             inbound_v_inf,
             7_000.0,
-            0.35,
             398_600.441_8,
             6_378.136_3,
         )
-        .expect("physical periapsis and asymptote should define one encounter");
-        let higher_periapsis = EncounterTarget::hyperbolic_periapsis(
-            body.clone(),
-            epoch,
-            body_state,
-            inbound_v_inf,
-            9_000.0,
-            0.35,
-            398_600.441_8,
-            6_378.136_3,
-        )
-        .expect("a second physical periapsis should define another encounter");
+        .expect("physical periapsis and asymptote should define an encounter intent");
+        let selected = SelectedBallisticEncounter::new(epoch - 1_000.0, intent)
+            .expect("ballistic encounter should bind to an earlier departure");
+        let insertion_step = RecipeStep::ballistic_insertion(
+            selected,
+            vec![ElementTarget {
+                element: OrbitalElement::SemiMajorAxis,
+                value: 10_000.0,
+            }],
+        );
 
-        let selected = SelectedEncounter::new(epoch - 1_000.0, target.clone())
-            .expect("flyby encounter should bind to an earlier departure");
-        let lambert_step = RecipeStep::lambert(selected);
-        let capture_step = RecipeStep {
-            kind: StepKind::Capture {
-                encounter: target.clone(),
-                target_elements: vec![ElementTarget {
-                    element: OrbitalElement::SemiMajorAxis,
-                    value: 10_000.0,
-                }],
-            },
-        };
-
-        let StepKind::LambertArc {
-            selected_encounter, ..
-        } = &lambert_step.kind
+        let StepKind::BallisticEncounter {
+            selected_encounter,
+            completion: BallisticEncounterCompletion::OrbitInsertion { target_elements },
+        } = &insertion_step.kind
         else {
-            panic!("flyby target was not retained by the Lambert step");
+            panic!("insertion should retain one unresolved ballistic encounter");
         };
-        let StepKind::Capture {
-            encounter: capture_encounter,
-            ..
-        } = &capture_step.kind
-        else {
-            panic!("capture did not retain the encounter target");
-        };
-        assert_eq!(selected_encounter.target(), capture_encounter);
-
-        assert_eq!(target.body(), &body);
-        assert_eq!(target.epoch().to_bits(), epoch.to_bits());
-        target
-            .require_handoff(epoch, &target.handoff_state())
-            .expect("the capture handoff must be governed by the encounter target");
-        let EncounterGeometry::Hyperbolic {
-            periapsis_km,
-            b_plane,
-            inbound_v_inf: actual_v_inf,
-        } = target.geometry()
-        else {
-            panic!("flyby encounter lost its hyperbolic geometry");
-        };
-        assert_eq!(periapsis_km.to_bits(), 7_000.0_f64.to_bits());
-        assert_eq!(*actual_v_inf, inbound_v_inf);
-        assert_ne!(target.handoff_state(), body_state);
-        assert_ne!(target.handoff_state(), higher_periapsis.handoff_state());
-        let EncounterGeometry::Hyperbolic {
-            b_plane: higher_b_plane,
-            ..
-        } = higher_periapsis.geometry()
-        else {
-            panic!("higher flyby target lost its hyperbolic geometry");
-        };
-        assert_ne!(b_plane.b_mag.to_bits(), higher_b_plane.b_mag.to_bits());
+        assert_eq!(selected_encounter.intent().body(), &body);
+        assert_eq!(
+            selected_encounter.intent().epoch().to_bits(),
+            epoch.to_bits()
+        );
+        assert_eq!(selected_encounter.intent().body_state(), body_state);
+        assert_eq!(
+            selected_encounter.intent().periapsis_km().to_bits(),
+            7_000.0_f64.to_bits()
+        );
+        assert_eq!(target_elements.len(), 1);
+        let first_orientation = selected_encounter
+            .intent()
+            .periapsis_position(-0.35, std::f64::consts::FRAC_PI_2)
+            .expect("one candidate orientation should be physical");
+        let second_orientation = selected_encounter
+            .intent()
+            .periapsis_position(0.35, std::f64::consts::FRAC_PI_2)
+            .expect("another candidate orientation should be physical");
+        assert_ne!(
+            first_orientation, second_orientation,
+            "the executable step must search the full periapsis sphere"
+        );
     }
 
     // -----------------------------------------------------------------------

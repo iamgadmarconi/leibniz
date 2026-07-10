@@ -6,8 +6,15 @@ use crate::runtime::errors::{LeibnizError, LeibnizResult};
 pub const MAX_TRANSFER_AXIS_SAMPLES: usize = 250_000;
 /// Maximum cells materialized by one transfer operation.
 pub const MAX_TRANSFER_GRID_CELLS: usize = 1_000_000;
-/// Maximum bounded numerical evaluations requested by one transfer operation.
-pub const MAX_TRANSFER_SOLVER_EVALUATIONS: usize = 50_000_000;
+/// Maximum layer-weighted solver work requested by one transfer operation.
+///
+/// A work unit is one invocation of the bounded primitive named by a call
+/// site's factors (for example a Lambert solve, objective evaluation, root
+/// probe, or retained integration step). It is intentionally not an estimate
+/// of RHS calls or wall-clock cost: nested propagators enforce their own
+/// `max_steps` limits, while transfer-level preflight bounds multiplicative
+/// operation shape before any work or allocation begins.
+pub const MAX_TRANSFER_SOLVER_WORK_UNITS: usize = 50_000_000;
 /// Maximum recursive flyby or Lambert-family assignment depth.
 pub const MAX_TRANSFER_RECURSION_DEPTH: usize = 16;
 /// Maximum sequences or family assignments materialized by one operation.
@@ -20,7 +27,7 @@ pub const MAX_TRANSFER_REVOLUTIONS: usize = 64;
 pub struct TransferWorkBudget {
     max_axis_samples: usize,
     max_grid_cells: usize,
-    max_solver_evaluations: usize,
+    max_solver_work_units: usize,
     max_recursion_depth: usize,
     max_results: usize,
     max_revolutions: usize,
@@ -35,8 +42,8 @@ impl TransferWorkBudget {
         self.max_grid_cells
     }
 
-    pub const fn max_solver_evaluations(self) -> usize {
-        self.max_solver_evaluations
+    pub const fn max_solver_work_units(self) -> usize {
+        self.max_solver_work_units
     }
 
     pub const fn max_recursion_depth(self) -> usize {
@@ -97,28 +104,32 @@ impl TransferWorkBudget {
         Ok(cells)
     }
 
-    /// Multiply numerical-work factors with checked arithmetic and enforce the
-    /// solver-evaluation ceiling.
-    pub fn checked_solver_evaluations(
+    /// Multiply named logical-work factors with checked arithmetic and enforce
+    /// the transfer-level solver-work ceiling.
+    ///
+    /// Callers must name the bounded primitive represented by each factor.
+    /// These weighted units protect operation shape; they do not claim to
+    /// count nested RHS evaluations.
+    pub fn checked_solver_work(
         self,
         label: &str,
         factors: &[(&str, usize)],
     ) -> LeibnizResult<usize> {
-        let mut evaluations = 1usize;
+        let mut work_units = 1usize;
         for &(factor_label, factor) in factors {
-            evaluations = evaluations.checked_mul(factor).ok_or_else(|| {
+            work_units = work_units.checked_mul(factor).ok_or_else(|| {
                 LeibnizError::validation(format!(
-                    "{label} evaluation-count arithmetic overflow while multiplying {factor_label}={factor}"
+                    "{label} work-unit arithmetic overflow while multiplying {factor_label}={factor}"
                 ))
             })?;
         }
-        if evaluations > self.max_solver_evaluations {
+        if work_units > self.max_solver_work_units {
             return Err(LeibnizError::validation(format!(
-                "{label} evaluation count {evaluations} exceeds the supported limit of {}",
-                self.max_solver_evaluations
+                "{label} work-unit count {work_units} exceeds the supported limit of {}",
+                self.max_solver_work_units
             )));
         }
-        Ok(evaluations)
+        Ok(work_units)
     }
 
     /// Compute the exact retained sequence count before recursive enumeration.
@@ -219,7 +230,7 @@ impl TransferWorkBudget {
         if assignment_count == 0 {
             return Ok(0);
         }
-        self.checked_solver_evaluations(
+        self.checked_solver_work(
             "MGA family assignment",
             &[
                 ("assignment count", assignment_count),
@@ -292,7 +303,7 @@ impl Default for TransferWorkBudget {
         Self {
             max_axis_samples: MAX_TRANSFER_AXIS_SAMPLES,
             max_grid_cells: MAX_TRANSFER_GRID_CELLS,
-            max_solver_evaluations: MAX_TRANSFER_SOLVER_EVALUATIONS,
+            max_solver_work_units: MAX_TRANSFER_SOLVER_WORK_UNITS,
             max_recursion_depth: MAX_TRANSFER_RECURSION_DEPTH,
             max_results: MAX_TRANSFER_RESULTS,
             max_revolutions: MAX_TRANSFER_REVOLUTIONS,
@@ -339,9 +350,9 @@ mod tests {
         );
         assert_eq!(
             budget
-                .checked_solver_evaluations("solver", &[("rows", 1_000_000), ("iterations", 50)],)
-                .expect("the exact evaluation cap must remain supported"),
-            budget.max_solver_evaluations()
+                .checked_solver_work("solver", &[("rows", 1_000_000), ("iterations", 50)],)
+                .expect("the exact work-unit cap must remain supported"),
+            budget.max_solver_work_units()
         );
         assert!(
             budget
@@ -365,7 +376,7 @@ mod tests {
         );
         assert!(
             budget
-                .checked_solver_evaluations("solver", &[("rows", usize::MAX), ("columns", 2)],)
+                .checked_solver_work("solver", &[("rows", usize::MAX), ("columns", 2)],)
                 .is_err()
         );
         assert!(

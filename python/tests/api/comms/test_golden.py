@@ -113,7 +113,7 @@ def _kernel_list() -> list[str]:
 
 @pytest.fixture(scope="module")
 def ctx():
-    return Context()
+    return Context.spice()
 
 
 @pytest.fixture(scope="module")
@@ -360,9 +360,8 @@ def test_golden_reproduces_committed_baseline(ctx, golden_case):
     """MILESTONE KEY TEST (golden replay): a fresh run reproduces the
     committed baseline within the documented tolerances — or rewrites it
     under LEIBNIZ_REGEN_GOLDEN=1."""
-    payload = _payload(ctx, golden_case)
-
     if os.environ.get("LEIBNIZ_REGEN_GOLDEN") == "1":
+        payload = _payload(ctx, golden_case)
         GOLDEN_PATH.write_text(json.dumps(payload, indent=2) + "\n")
         return
 
@@ -371,6 +370,17 @@ def test_golden_reproduces_committed_baseline(ctx, golden_case):
         "LEIBNIZ_REGEN_GOLDEN=1"
     )
     stored = json.loads(GOLDEN_PATH.read_text())
+    expected_kernels = stored["case"]["kernels"]
+    actual_kernels = _kernel_list()
+    if actual_kernels != expected_kernels:
+        missing = [name for name in expected_kernels if name not in actual_kernels]
+        unexpected = [name for name in actual_kernels if name not in expected_kernels]
+        pytest.skip(
+            "frozen comms golden requires its exact SPICE kernel manifest; "
+            f"missing={missing}, unexpected={unexpected}"
+        )
+
+    payload = _payload(ctx, golden_case)
 
     # The echoed inputs must match exactly: a drift here means the case
     # itself changed (regenerate deliberately, never loosen).

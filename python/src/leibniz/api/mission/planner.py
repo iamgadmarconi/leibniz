@@ -50,7 +50,11 @@ def _unwrap_command(
 
 
 class EventTrigger:
-    """Public event-trigger wrapper around the native DTO."""
+    """Public event-trigger wrapper around the native DTO.
+
+    Orbital conditions use the scenario central body by default. Pass ``body``
+    to bind the complete event search to another scenario body.
+    """
 
     def __init__(self) -> None:
         raise TypeError("Use EventTrigger helper constructors")
@@ -69,12 +73,14 @@ class EventTrigger:
     def periapsis(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.periapsis(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -85,12 +91,14 @@ class EventTrigger:
     def apoapsis(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.apoapsis(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -101,12 +109,14 @@ class EventTrigger:
     def ascending_node(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.ascending_node(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -117,12 +127,14 @@ class EventTrigger:
     def descending_node(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.descending_node(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -134,6 +146,7 @@ class EventTrigger:
         cls,
         normal: list[float] | tuple[float, float, float],
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
@@ -142,6 +155,7 @@ class EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.plane_crossing(
                 normal,
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -153,6 +167,7 @@ class EventTrigger:
         cls,
         angle_deg: float,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
@@ -160,6 +175,7 @@ class EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.true_anomaly(
                 angle_deg,
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -172,6 +188,7 @@ class EventTrigger:
         radius_km: float,
         *,
         direction: str = "either",
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
@@ -180,6 +197,7 @@ class EventTrigger:
             _native.PyEventTrigger.radius(
                 radius_km,
                 direction=direction,
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,

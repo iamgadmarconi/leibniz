@@ -34,6 +34,21 @@ against that immutable run world before FSW runtimes or seed-time integration.
 Extra provider identities requested alongside an N-body scenario are augmented
 as query handles only; they do not become third-body force members.
 
+Every resolved N-body force member carries aligned authoritative position and
+velocity samples through `NBodyEphemerisData`, `ModelSpec::NBody`, canonical
+replay, and recentering. `EphemerisProvider` and `NBody` evaluate those rows
+with the same cubic-Hermite state interpolation: provider geometry and the
+third-body force center therefore have one off-grid position authority, and
+the reported velocity is the derivative of that same position curve. A
+position-only provider retains its explicitly lower-fidelity linear contract;
+it cannot enter the resolved N-body model.
+
+Executable N-body force evaluation uses the same closed sample interval as its
+body-state providers. Both stored endpoints are valid; a force RHS or
+diagnostic query before or after coverage fails before producing any partial
+derivative, and a one-state third-body table is executable only at that exact
+epoch. Force evaluation never clamps to an endpoint.
+
 Provider-work preflight runs on that same unioned plan. It includes torque and
 actuator requirements and charges each shared body provider once per run; no
 parallel per-lane requirement derivation may undercount a facet or reject a
@@ -609,13 +624,16 @@ real-ephemeris path.
 ## Sampled Rotation Authority (D11)
 
 `RotationProvider` is the single prepared orientation authority shared by
-environment analysis and force/torque evaluation. A sampled provider validates
-finite, strictly increasing epochs and one proper SO(3) matrix per epoch during
-construction, converts the matrices to a sign-continuous unit-quaternion
-chain, and evaluates only inside the closed prepared interval with
-shortest-arc `quat_slerp`. The returned inertial-to-fixed matrix and its
-transpose are derived from the same interpolated quaternion, preserving exact
-inverse consistency.
+environment analysis and force/torque evaluation. Resolved zonal gravity and
+atmospheric co-rotation deterministically require a SPICE state transform for
+the perturbed body; the same transform supplies both scenario-to-body-fixed
+orientation and angular velocity, with no catalog-pole or catalog-spin
+fallback. A sampled provider validates finite, strictly increasing epochs and
+one proper SO(3) matrix per epoch during construction, converts the matrices to
+a sign-continuous unit-quaternion chain, and evaluates only inside the closed
+prepared interval with shortest-arc `quat_slerp`. The returned
+inertial-to-fixed matrix and its transpose are derived from the same
+interpolated quaternion, preserving exact inverse consistency.
 
 Constant providers also validate a proper SO(3) matrix and are valid at every
 finite epoch. Every transform is fallible: non-finite vectors or times,
@@ -625,6 +643,14 @@ memo. Gravity, atmospheric relative flow, drag, aerodynamic torque, coverage,
 and terminator callers propagate those errors instead of clamping an endpoint
 or substituting an identity axis.
 
+SPICE-backed sample grids retain every midpoint of a coarser grid, limit
+adjacent spacing to 7,200 seconds, and reject either an endpoint-rate phase or
+an actual SO(3) orientation step above pi/2. This catches interior winding that
+endpoint angular rates alone cannot observe. Legacy orientation-only sampled
+providers remain usable for transforms, but angular-velocity queries fail
+closed rather than manufacturing zero spin. Provider-free scenarios do not
+consume rotation-sampling work, regardless of propagation span.
+
 ### Source Files
 
 - `native/core/src/dynamics/dynamics/perturbations/rotation.rs` — validated
@@ -633,6 +659,10 @@ or substituting an identity axis.
   shared fallible atmosphere-body flow consumed by drag and aerodynamic torque
 - `native/core/src/dynamics/dynamics/perturbations/gravity.rs` — fallible
   inertial/body-fixed zonal-gravity transforms
+- `native/core/src/dynamics/dynamics/providers/resolution.rs` — bounded SPICE
+  state-transform sampling, angular-velocity extraction, and anti-alias gates
+- `native/core/src/dynamics/dynamics/providers/validation.rs` — deterministic
+  rotation-capability requirements for resolved force models
 - `native/core/src/dynamics/dynamics/cache.rs` — exact-time fallible cache that
   stores successful samples only
 
@@ -647,6 +677,15 @@ or substituting an identity axis.
 - Interpolation occurs in quaternion rotation space with shortest-arc slerp;
   executable paths contain no component-wise matrix interpolation,
   Gram-Schmidt repair, or fixed-axis recovery.
+- Resolved zonal gravity and atmospheric co-rotation require SPICE
+  frame-transform capability and a finite resolution epoch; catalog metadata
+  never changes the resolved force model.
+- Orientation-only sampled providers reject angular-velocity requests, while
+  constant providers explicitly supply their physically zero angular velocity.
+- SPICE grids retain coarse-interval midpoints and enforce both angular-rate
+  and actual SO(3) step limits before interpolation.
+- Scenarios with no rotation requirement do not allocate or validate a
+  rotation grid, even for spans longer than the rotation work ceiling.
 - Force, torque, and analysis callers preserve the provider failure and do not
   emit partial acceleration or torque output.
 
@@ -837,7 +876,8 @@ projection `Arc`.
 
 - Epoch must be present when perturbation requirements need one (`validate_resolution_epoch`)
 - `validate_complete_for_scenario` checks every body_order entry, scenario body, requirement body, and perturbation body has resolved metadata and providers
-- Drag/EGM2008 perturbations require both ephemeris and rotation providers for their body
+- Zonal gravity, drag, and EGM2008 perturbations require both ephemeris and
+  rotation providers for their body; resolved orientation is always SPICE-backed
 - SRP perturbations require a resolved sun provider and occulting-body provider
 - `EnvironmentResolutionRequirements.with_rotation_body` also inserts into `vector_bodies`
 - Element-backed registration accepts only validated elliptic or hyperbolic

@@ -1,10 +1,11 @@
 //! Time-dependent inertial <-> body-fixed rotation authority.
 //!
 //! This provider acts as a cached leaf in the orientation tree. SPICE supplies
-//! proper inertial-to-fixed direction-cosine matrices during preparation; the
-//! provider validates them once, stores a continuous chain of unit
-//! quaternions, and evaluates requested epochs with shortest-arc spherical
-//! interpolation on SO(3).
+//! proper inertial-to-fixed state transforms during preparation; the provider
+//! validates their orientation and angular-velocity kinematics together,
+//! stores a continuous chain of unit quaternions, and evaluates requested
+//! epochs with shortest-arc spherical interpolation on SO(3) plus aligned
+//! angular-velocity interpolation.
 //!
 //! Sampled queries are defined only on their closed prepared interval. They
 //! never clamp to an endpoint, interpolate matrix components, or repair
@@ -34,11 +35,16 @@ struct RotationBracket {
 
 struct SampledRotations {
     quaternions: Arc<[Quat]>,
+    angular_velocities_inertial_rad_s: Option<Arc<[f64]>>,
     times: Arc<[f64]>,
 }
 
 impl SampledRotations {
-    fn new(matrices: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
+    fn new(
+        matrices: Arc<[f64]>,
+        angular_velocities_inertial_rad_s: Option<Arc<[f64]>>,
+        times: Arc<[f64]>,
+    ) -> LeibnizResult<Self> {
         if times.is_empty() {
             return Err(LeibnizError::validation(
                 "rotation provider requires at least one sample",
@@ -66,6 +72,21 @@ impl SampledRotations {
             LeibnizError::validation("rotation provider sample dimensions overflow usize")
         })?;
         validate_sampled_series_len("rotation matrices", matrices.len(), expected_matrix_values)?;
+        let expected_angular_velocity_values = times.len().checked_mul(3).ok_or_else(|| {
+            LeibnizError::validation("rotation provider angular-velocity dimensions overflow usize")
+        })?;
+        if let Some(angular_velocities) = &angular_velocities_inertial_rad_s {
+            validate_sampled_series_len(
+                "rotation angular velocities",
+                angular_velocities.len(),
+                expected_angular_velocity_values,
+            )?;
+            if angular_velocities.iter().any(|value| !value.is_finite()) {
+                return Err(LeibnizError::validation(
+                    "rotation provider angular velocities must contain only finite values",
+                ));
+            }
+        }
 
         let mut quaternions: Vec<Quat> = Vec::with_capacity(times.len());
         for (sample_index, sample) in matrices.chunks_exact(9).enumerate() {
@@ -102,6 +123,7 @@ impl SampledRotations {
 
         Ok(Self {
             quaternions: Arc::from(quaternions),
+            angular_velocities_inertial_rad_s,
             times,
         })
     }
@@ -160,7 +182,40 @@ impl SampledRotations {
                 bracket.fraction,
             )?
         };
-        Ok(RotationSnapshot::from_quaternion(quaternion))
+        let angular_velocity = match &self.angular_velocities_inertial_rad_s {
+            None => None,
+            Some(_) if bracket.lo == bracket.hi => Some(self.angular_velocity(bracket.lo)?),
+            Some(_) => {
+                let lower = self.angular_velocity(bracket.lo)?;
+                let upper = self.angular_velocity(bracket.hi)?;
+                let interpolated = std::array::from_fn(|component| {
+                    lower[component] + bracket.fraction * (upper[component] - lower[component])
+                });
+                if !is_finite_vec3(interpolated) {
+                    return Err(LeibnizError::runtime(
+                        "rotation interpolation produced non-finite angular velocity",
+                    ));
+                }
+                Some(interpolated)
+            }
+        };
+        Ok(RotationSnapshot::from_quaternion_and_angular_velocity(
+            quaternion,
+            angular_velocity,
+        ))
+    }
+
+    fn angular_velocity(&self, sample_index: usize) -> LeibnizResult<[f64; 3]> {
+        let values = self
+            .angular_velocities_inertial_rad_s
+            .as_ref()
+            .ok_or_else(|| {
+                LeibnizError::validation(
+                    "sampled orientation provider does not supply angular-velocity kinematics",
+                )
+            })?;
+        let offset = sample_index * 3;
+        Ok([values[offset], values[offset + 1], values[offset + 2]])
     }
 }
 
@@ -178,15 +233,38 @@ enum RotationProviderKind {
 pub(crate) struct RotationSnapshot {
     inertial_to_fixed: [[f64; 3]; 3],
     fixed_to_inertial: [[f64; 3]; 3],
+    angular_velocity_inertial_rad_s: Option<[f64; 3]>,
 }
 
 impl RotationSnapshot {
     fn from_quaternion(quaternion: Quat) -> Self {
+        Self::from_quaternion_and_angular_velocity(quaternion, Some([0.0; 3]))
+    }
+
+    fn from_quaternion_and_angular_velocity(
+        quaternion: Quat,
+        angular_velocity_inertial_rad_s: Option<[f64; 3]>,
+    ) -> Self {
         let inertial_to_fixed = quat_to_dcm(quaternion);
         Self {
             inertial_to_fixed,
             fixed_to_inertial: transpose3(inertial_to_fixed),
+            angular_velocity_inertial_rad_s,
         }
+    }
+
+    fn require_angular_velocity(self) -> LeibnizResult<[f64; 3]> {
+        let angular_velocity = self.angular_velocity_inertial_rad_s.ok_or_else(|| {
+            LeibnizError::validation(
+                "sampled orientation provider does not supply angular-velocity kinematics",
+            )
+        })?;
+        if !is_finite_vec3(angular_velocity) {
+            return Err(LeibnizError::runtime(
+                "rotation query produced non-finite angular velocity",
+            ));
+        }
+        Ok(angular_velocity)
     }
 }
 
@@ -252,7 +330,41 @@ impl RotationProvider {
         cache_policy: CachePolicy,
     ) -> LeibnizResult<Self> {
         Ok(Self {
-            kind: RotationProviderKind::Sampled(SampledRotations::new(matrices, times)?),
+            kind: RotationProviderKind::Sampled(SampledRotations::new(matrices, None, times)?),
+            cache: TimeSampleCache::new(cache_policy),
+        })
+    }
+
+    /// Construct a sampled orientation and angular-velocity authority.
+    ///
+    /// Both series must originate from the same frame state transform. This
+    /// keeps body-fixed geometry and inertial atmospheric co-rotation on one
+    /// time-dependent kinematic source.
+    pub fn new_sampled_kinematics(
+        matrices: Arc<[f64]>,
+        angular_velocities_inertial_rad_s: Arc<[f64]>,
+        times: Arc<[f64]>,
+    ) -> LeibnizResult<Self> {
+        Self::new_sampled_kinematics_with_policy(
+            matrices,
+            angular_velocities_inertial_rad_s,
+            times,
+            CachePolicy::exact_time("cache.providers.rotation", CacheScope::Propagation),
+        )
+    }
+
+    pub fn new_sampled_kinematics_with_policy(
+        matrices: Arc<[f64]>,
+        angular_velocities_inertial_rad_s: Arc<[f64]>,
+        times: Arc<[f64]>,
+        cache_policy: CachePolicy,
+    ) -> LeibnizResult<Self> {
+        Ok(Self {
+            kind: RotationProviderKind::Sampled(SampledRotations::new(
+                matrices,
+                Some(angular_velocities_inertial_rad_s),
+                times,
+            )?),
             cache: TimeSampleCache::new(cache_policy),
         })
     }
@@ -304,6 +416,12 @@ impl RotationProvider {
         self.transform(time, vector, |snapshot| snapshot.fixed_to_inertial)
     }
 
+    /// Body-frame angular velocity relative to inertial, expressed in the
+    /// same inertial axes accepted by the vector transforms.
+    pub fn angular_velocity_inertial(&self, time: f64) -> LeibnizResult<[f64; 3]> {
+        self.sampled_rotation(time)?.require_angular_velocity()
+    }
+
     fn rotation_in_step(
         &self,
         time: f64,
@@ -352,6 +470,20 @@ impl RotationProvider {
         step: &mut PerturbationStepContext,
     ) -> LeibnizResult<[f64; 3]> {
         self.transform_in_step(time, vector, step, |snapshot| snapshot.fixed_to_inertial)
+    }
+
+    pub fn angular_velocity_inertial_in_step(
+        &self,
+        time: f64,
+        step: &mut PerturbationStepContext,
+    ) -> LeibnizResult<[f64; 3]> {
+        if !time.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "rotation query time must be finite, got {time}"
+            )));
+        }
+        self.rotation_in_step(time, step)?
+            .require_angular_velocity()
     }
 
     pub fn cache_stats(&self) -> CacheStats {
@@ -438,6 +570,55 @@ mod tests {
             .sum::<f64>()
             .sqrt();
         assert!(jump < 1.0e-6, "SO(3) interpolation must be continuous");
+    }
+
+    #[test]
+    fn sampled_kinematics_interpolates_orientation_and_angular_velocity_together() {
+        let matrices = rotation_z(0.0)
+            .into_iter()
+            .chain(rotation_z(std::f64::consts::FRAC_PI_2))
+            .collect::<Vec<_>>();
+        let provider = RotationProvider::new_sampled_kinematics(
+            Arc::from(matrices),
+            Arc::from(vec![0.0, 0.0, 1.0, 0.0, 0.0, 3.0]),
+            Arc::from(vec![0.0, 1.0]),
+        )
+        .expect("sampled rotation kinematics should build");
+
+        let omega = provider
+            .angular_velocity_inertial(0.5)
+            .expect("interior angular velocity should evaluate");
+        assert_eq!(omega, [0.0, 0.0, 2.0]);
+
+        let rotated = provider
+            .inertial_to_fixed(0.5, &[1.0, 0.0, 0.0])
+            .expect("interior orientation should evaluate");
+        assert!((rotated[0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1.0e-12);
+        assert!((rotated[1] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn orientation_only_samples_fail_closed_for_angular_velocity() {
+        let provider = two_sample_provider(std::f64::consts::FRAC_PI_2);
+
+        let direct_error = provider
+            .angular_velocity_inertial(0.5)
+            .expect_err("orientation-only samples must not invent zero spin");
+        assert!(
+            direct_error
+                .to_string()
+                .contains("does not supply angular-velocity")
+        );
+
+        let mut step = PerturbationStepContext::default();
+        let step_error = provider
+            .angular_velocity_inertial_in_step(0.5, &mut step)
+            .expect_err("step-local queries must enforce the same kinematics contract");
+        assert!(
+            step_error
+                .to_string()
+                .contains("does not supply angular-velocity")
+        );
     }
 
     #[test]

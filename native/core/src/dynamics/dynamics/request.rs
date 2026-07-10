@@ -274,9 +274,10 @@ pub(crate) fn build_n_body_model_spec(
     central_mu: f64,
     mus: Vec<f64>,
     positions: Arc<[f64]>,
+    velocities: Arc<[f64]>,
     sample_times: Arc<[f64]>,
 ) -> LeibnizResult<ModelSpec> {
-    n_body::build_spec(central_mu, mus, positions, sample_times)
+    n_body::build_spec(central_mu, mus, positions, velocities, sample_times)
 }
 
 pub(crate) fn build_hamiltonian_model_spec(

@@ -151,6 +151,10 @@ class TestTransferContext:
             central_body="sun",
             mu_central=132_712_440_041.94,
             best_dv=None,
+            has_feasible_solution=False,
+            termination="max_iterations",
+            mbh_outer_termination=None,
+            mbh_incumbent_termination=None,
             converged=False,
         )
 
@@ -173,11 +177,15 @@ class TestTransferContext:
         assert result.central_body == "sun"
         assert result.mu_central == 132_712_440_041.94
         assert result.best_dv is None
+        assert result.has_feasible_solution is False
+        assert result.termination == "max_iterations"
+        assert result.mbh_outer_termination is None
+        assert result.mbh_incumbent_termination is None
         assert result.converged is False
         assert captured["kwargs"]["ctx"] is ctx.native
         assert captured["kwargs"].get("central_body") is None
         assert captured["kwargs"]["optimizer"].mbh_max_hops == 1000
-        assert captured["kwargs"]["optimizer"].seed == 0
+        assert captured["kwargs"]["optimizer"].seed == 42
 
     def test_lambert_from_trajectories_routes_through_native_transfer_boundary(
         self, monkeypatch
@@ -500,7 +508,7 @@ class TestTransferContext:
         config = MgaOptimizeConfig()
         kwargs = config.to_native_kwargs(sequence_len=2)
 
-        assert config.seed == 0
+        assert config.seed == 42
         assert config.mbh_max_hops == 1000
-        assert kwargs["seed"] == 0
+        assert kwargs["seed"] == 42
         assert kwargs["mbh_max_hops"] == 1000

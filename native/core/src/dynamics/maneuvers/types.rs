@@ -68,13 +68,64 @@ impl EventBodyRef {
     }
 }
 
+/// Symbolic origin for an apsis, node, plane, anomaly, or radius event.
+///
+/// Bare orbital [`EventCondition`] variants retain the documented
+/// [`CentralBody`](Self::CentralBody) default. Use [`Body`](Self::Body) when
+/// the event is defined around another prepared body in the same scenario,
+/// such as lunar periapsis in an Earth-centered Earth-Moon propagation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OrbitalEventFrameRef {
+    /// Resolve the scenario's declared central body.
+    #[default]
+    CentralBody,
+    /// Resolve one explicit body from the scenario body registry/order.
+    Body(EventBodyRef),
+}
+
+impl OrbitalEventFrameRef {
+    pub fn body(body: impl IntoBodyRegistryKey) -> Self {
+        Self::Body(EventBodyRef::name(body))
+    }
+
+    fn body_ref(&self) -> Option<&EventBodyRef> {
+        match self {
+            Self::CentralBody => None,
+            Self::Body(body) => Some(body),
+        }
+    }
+
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyRegistryKey>) -> LeibnizResult<()> {
+        if let Some(body_id) = self
+            .body_ref()
+            .map(EventBodyRef::referenced_body_id)
+            .transpose()?
+            .flatten()
+        {
+            out.push(body_id);
+        }
+        Ok(())
+    }
+
+    fn resolve_index(&self, body_order: &[BodyRegistryKey]) -> LeibnizResult<Self> {
+        Ok(match self {
+            Self::CentralBody => Self::CentralBody,
+            Self::Body(body) => Self::Body(body.resolve_index(body_order)?),
+        })
+    }
+}
+
 /// Orbital event conditions that can trigger a burn.
+///
+/// Bare apsis, node, plane-crossing, true-anomaly, and radius conditions are
+/// evaluated around the scenario's declared central body. Wrap one with
+/// [`EventCondition::in_orbital_frame`] to select another body explicitly.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventCondition {
     // --- Tier 1: Apsidal and nodal events ---
-    /// Periapsis passage (radial velocity crosses zero, negative → positive).
+    /// Central-body periapsis passage (radial velocity crosses zero, negative → positive).
     Periapsis,
-    /// Apoapsis passage (radial velocity crosses zero, positive → negative).
+    /// Central-body apoapsis passage (radial velocity crosses zero, positive → negative).
     Apoapsis,
     /// Ascending node crossing (z crosses zero, negative → positive).
     AscendingNode,
@@ -85,9 +136,9 @@ pub enum EventCondition {
     PlaneCrossing { normal: [f64; 3] },
 
     // --- Tier 2: Threshold crossings ---
-    /// True anomaly crossing. Angle in radians.
+    /// True-anomaly crossing. Angle in degrees.
     TrueAnomaly { angle_deg: f64 },
-    /// Radius/altitude crossing (km from origin or frame_origin).
+    /// Radius crossing in km from the selected orbital-event body.
     Radius {
         radius_km: f64,
         direction: CrossingDirection,
@@ -110,9 +161,55 @@ pub enum EventCondition {
         occulting_body: EventBodyRef,
         sun: EventBodyRef,
     },
+    /// Evaluate one orbital condition in an explicit immutable body frame.
+    ///
+    /// Only the apsis, node, plane-crossing, true-anomaly, and radius variants
+    /// may be wrapped. Bare variants mean [`OrbitalEventFrameRef::CentralBody`].
+    InOrbitalFrame {
+        condition: Box<EventCondition>,
+        frame: OrbitalEventFrameRef,
+    },
 }
 
 impl EventCondition {
+    /// Bind an orbital event to one explicit frame for its complete search.
+    ///
+    /// Passing [`OrbitalEventFrameRef::CentralBody`] canonicalizes to the bare
+    /// event variant. Multi-body events already carry their own body references
+    /// and therefore cannot be wrapped.
+    pub fn in_orbital_frame(self, frame: OrbitalEventFrameRef) -> LeibnizResult<Self> {
+        if !self.is_unframed_orbital() {
+            return Err(LeibnizError::validation(
+                "an explicit orbital event frame may wrap only an apsis, node, plane-crossing, true-anomaly, or radius condition",
+            ));
+        }
+        Ok(match frame {
+            OrbitalEventFrameRef::CentralBody => self,
+            frame => Self::InOrbitalFrame {
+                condition: Box::new(self),
+                frame,
+            },
+        })
+    }
+
+    /// Bind an orbital event to a named non-central body.
+    pub fn about_body(self, body: impl IntoBodyRegistryKey) -> LeibnizResult<Self> {
+        self.in_orbital_frame(OrbitalEventFrameRef::body(body))
+    }
+
+    pub(crate) fn is_unframed_orbital(&self) -> bool {
+        matches!(
+            self,
+            Self::Periapsis
+                | Self::Apoapsis
+                | Self::AscendingNode
+                | Self::DescendingNode
+                | Self::PlaneCrossing { .. }
+                | Self::TrueAnomaly { .. }
+                | Self::Radius { .. }
+        )
+    }
+
     /// Return the target body reference for conditions that reference a specific body.
     pub fn target_body_ref(&self) -> Option<&EventBodyRef> {
         match self {
@@ -121,6 +218,10 @@ impl EventCondition {
             Self::SoiExit { body } => Some(body),
             Self::EclipseEntry { occulting_body, .. } => Some(occulting_body),
             Self::EclipseExit { occulting_body, .. } => Some(occulting_body),
+            Self::InOrbitalFrame {
+                frame: OrbitalEventFrameRef::Body(body),
+                ..
+            } => Some(body),
             _ => None,
         }
     }
@@ -151,6 +252,10 @@ impl EventCondition {
                 if let Some(body_id) = sun.referenced_body_id()? {
                     out.push(body_id);
                 }
+            }
+            Self::InOrbitalFrame { condition, frame } => {
+                frame.collect_referenced_body_ids(out)?;
+                condition.collect_referenced_body_ids(out)?;
             }
             Self::Periapsis
             | Self::Apoapsis
@@ -187,6 +292,10 @@ impl EventCondition {
             } => Self::EclipseExit {
                 occulting_body: occulting_body.resolve_index(body_order)?,
                 sun: sun.resolve_index(body_order)?,
+            },
+            Self::InOrbitalFrame { condition, frame } => Self::InOrbitalFrame {
+                condition: Box::new(condition.resolve_body_indices(body_order)?),
+                frame: frame.resolve_index(body_order)?,
             },
             other => other.clone(),
         })
@@ -414,7 +523,9 @@ pub struct ManeuverPlan {
 }
 
 pub const MAX_MANEUVER_COMMANDS: usize = 10_000;
-pub const MAX_MANEUVER_EXECUTION_WORK: usize = 100_000_000;
+/// Includes the public 1,000-point simulation grid (999 scheduler intervals),
+/// two command boundaries, and the default 100,000-step integrator budget.
+pub const MAX_MANEUVER_EXECUTION_WORK: usize = 100_100_000;
 /// Maximum dense-output rows retained by one incremental finite-burn chunk.
 ///
 /// The propagation runtime clamps its per-chunk output grid to this ceiling;
@@ -1060,6 +1171,17 @@ fn validate_event_condition(index: usize, condition: &EventCondition) -> Leibniz
         } => {
             validate_event_body_ref(index, "occulting body", occulting_body)?;
             validate_event_body_ref(index, "sun", sun)?;
+        }
+        EventCondition::InOrbitalFrame { condition, frame } => {
+            if !condition.is_unframed_orbital() {
+                return Err(LeibnizError::validation(format!(
+                    "maneuver command {index} explicit orbital frame must wrap exactly one unframed apsis, node, plane-crossing, true-anomaly, or radius condition"
+                )));
+            }
+            if let OrbitalEventFrameRef::Body(body) = frame {
+                validate_event_body_ref(index, "orbital event body", body)?;
+            }
+            validate_event_condition(index, condition)?;
         }
     }
     Ok(())

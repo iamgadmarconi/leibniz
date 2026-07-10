@@ -104,7 +104,10 @@ impl AtmosphericRelativeFlow {
 /// Shared service used by both translational drag and aerodynamic torque.
 pub struct AtmosphericRelativeFlowEvaluator {
     body_radius_km: f64,
-    omega_rad_s: [f64; 3],
+    /// Provider-free fallback for direct, locally constructed models. A
+    /// resolved rotation provider supersedes this value for both orientation
+    /// and angular velocity so production scenarios have one authority.
+    fallback_omega_rad_s: [f64; 3],
     body_provider: Option<Arc<EphemerisProvider>>,
     rotation_provider: Option<Arc<RotationProvider>>,
     atmosphere: Box<dyn AtmosphereModel>,
@@ -130,7 +133,7 @@ impl AtmosphericRelativeFlowEvaluator {
         }
         Ok(Self {
             body_radius_km,
-            omega_rad_s,
+            fallback_omega_rad_s: omega_rad_s,
             body_provider,
             rotation_provider,
             atmosphere,
@@ -185,9 +188,13 @@ impl AtmosphericRelativeFlowEvaluator {
 
         let relative_position_i_km = sub3(spacecraft_position_i_km, body_position_i_km);
         let relative_velocity_i_km_s = sub3(spacecraft_velocity_i_km_s, body_velocity_i_km_s);
+        let omega_rad_s = match self.rotation_provider.as_ref() {
+            Some(provider) => provider.angular_velocity_inertial_in_step(t, step)?,
+            None => self.fallback_omega_rad_s,
+        };
         let flow_velocity_i_km_s = sub3(
             relative_velocity_i_km_s,
-            cross3(self.omega_rad_s, relative_position_i_km),
+            cross3(omega_rad_s, relative_position_i_km),
         );
         let radius_km = norm3(relative_position_i_km);
         if !radius_km.is_finite() || radius_km < 1.0 {

@@ -1875,6 +1875,10 @@ pub struct MgaOptimizeResult {
     pub(crate) best_dv: Option<f64>,
     pub(crate) f_evals: usize,
     pub(crate) family_assignments_considered: usize,
+    pub(crate) has_feasible_solution: bool,
+    pub(crate) termination: String,
+    pub(crate) mbh_outer_termination: Option<String>,
+    pub(crate) mbh_incumbent_termination: Option<String>,
     pub(crate) converged: bool,
 }
 
@@ -1921,6 +1925,22 @@ impl MgaOptimizeResult {
         self.family_assignments_considered
     }
     #[getter]
+    fn has_feasible_solution(&self) -> bool {
+        self.has_feasible_solution
+    }
+    #[getter]
+    fn termination(&self) -> &str {
+        &self.termination
+    }
+    #[getter]
+    fn mbh_outer_termination(&self) -> Option<&str> {
+        self.mbh_outer_termination.as_deref()
+    }
+    #[getter]
+    fn mbh_incumbent_termination(&self) -> Option<&str> {
+        self.mbh_incumbent_termination.as_deref()
+    }
+    #[getter]
     fn converged(&self) -> bool {
         self.converged
     }
@@ -1944,6 +1964,13 @@ impl MgaOptimizeResult {
             "family_assignments_considered",
             self.family_assignments_considered,
         )?;
+        d.set_item("has_feasible_solution", self.has_feasible_solution)?;
+        d.set_item("termination", &self.termination)?;
+        d.set_item("mbh_outer_termination", self.mbh_outer_termination())?;
+        d.set_item(
+            "mbh_incumbent_termination",
+            self.mbh_incumbent_termination(),
+        )?;
         d.set_item("converged", self.converged)?;
         Ok(d)
     }
@@ -1954,10 +1981,13 @@ impl MgaOptimizeResult {
             .map(|value| format!("{value:.4}"))
             .unwrap_or_else(|| "None".to_owned());
         format!(
-            "MgaOptimizeResult(central_body={:?}, n={}, best_dv={}, converged={})",
+            "MgaOptimizeResult(central_body={:?}, n={}, best_dv={}, termination={}, mbh_outer={:?}, mbh_incumbent={:?}, converged={})",
             self.central_body,
             self.solutions.len(),
             best_dv,
+            self.termination,
+            self.mbh_outer_termination,
+            self.mbh_incumbent_termination,
             self.converged,
         )
     }
@@ -2311,7 +2341,10 @@ impl Default for MgaOptimizerOptions {
             mbh_stop: core.mbh_options.stop,
             mbh_perturb: core.mbh_options.perturb,
             mbh_max_hops: core.mbh_options.max_hops,
-            seed: core.de_options.seed,
+            // Preserve the established Python API stream. The core uses zero
+            // as a sentinel for its own deterministic default, which is a
+            // different stream from the public MGA default of 42.
+            seed: 42,
         }
     }
 }
@@ -2337,7 +2370,7 @@ impl MgaOptimizerOptions {
         mbh_stop = 5,
         mbh_max_hops = 1000,
         mbh_perturb = 0.01,
-        seed = 0,
+        seed = 42,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -2403,9 +2436,9 @@ mod mga_config_tests {
         let core = MgaAlgorithmOptions::default();
         let lowered = transport.to_algorithm_options().unwrap();
 
-        assert_eq!(transport.seed, core.de_options.seed);
+        assert_eq!(transport.seed, 42);
         assert_eq!(transport.mbh_max_hops, core.mbh_options.max_hops);
-        assert_eq!(lowered.de_options.seed, 0);
+        assert_eq!(lowered.de_options.seed, 42);
         assert_eq!(lowered.mbh_options.max_hops, transport.mbh_max_hops);
 
         let custom = MgaOptimizerOptions {

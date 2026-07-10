@@ -469,6 +469,7 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
         let h0 = compute_initial_step(
             rhs,
             t0,
+            tf,
             &y,
             kernel.f_curr(),
             K::INITIAL_STEP_ORDER,
@@ -526,6 +527,7 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
     let h0 = compute_initial_step(
         rhs,
         t0,
+        tf,
         &y,
         kernel.f_curr(),
         K::INITIAL_STEP_ORDER,

@@ -54,7 +54,7 @@ MIN_ELEVATION_DEG = 5.0
 
 @pytest.fixture(scope="module")
 def ctx():
-    return Context()
+    return Context.spice()
 
 
 @pytest.fixture(scope="module")

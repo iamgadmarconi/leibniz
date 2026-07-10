@@ -388,6 +388,10 @@ success only after root or interval tolerance convergence.
   ephemeris origin, and gravitational parameter at preparation. That frame is
   immutable for the complete coarse search and root refinement; entry into a
   different SOI cannot switch geometry or GM mid-search.
+- Bare orbital events and `OrbitalEventFrameRef::CentralBody` require the
+  environment's explicitly declared central-body identity. A sole registered
+  body is never inferred as central; `Body(name)` remains the explicit way to
+  bind any prepared body.
 - Apsis, node, anomaly, radius, plane, closest-approach, and SOI evaluation
   rejects undefined relative radius, angular momentum, GM, or coincident
   geometry. Undefined geometry is an error and can never be a zero-valued root.

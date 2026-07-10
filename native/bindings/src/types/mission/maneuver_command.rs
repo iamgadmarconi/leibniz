@@ -89,7 +89,7 @@ impl PyManeuverCommand {
                     "stop_trigger only supports the canonical event condition; occurrence, offset, and window must stay at defaults",
                 ));
             }
-            FiniteBurnDuration::UntilEvent(stop_trigger.to_core_condition())
+            FiniteBurnDuration::UntilEvent(stop_trigger.to_core_condition()?)
         } else {
             FiniteBurnDuration::UntilDepletion
         };
@@ -256,7 +256,10 @@ mod tests {
             None,
             0.25,
             None,
-            Some(PyEventTrigger::periapsis(Some(2), None, None)),
+            Some(
+                PyEventTrigger::periapsis(None, Some(2), None, None)
+                    .expect("periapsis trigger should build"),
+            ),
             false,
             None,
             None,

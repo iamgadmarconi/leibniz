@@ -1080,6 +1080,9 @@ mod tests {
 
         let config = AccessConfig {
             brent_tol_s: 1e-9,
+            // Sub-sample window recovery now proves its minimum at the
+            // boundary-refinement tolerance. A 120-second bracket needs more
+            // than the default 50 golden-section iterations to reach 1 ns.
             tca_max_iter: 64,
             ..AccessConfig::default()
         };

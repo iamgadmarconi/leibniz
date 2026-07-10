@@ -45,8 +45,9 @@ impl BodyEphemerisTable {
             1,
         )?;
         // Catalog targets can legitimately have unknown gravity represented by
-        // zero. Roles that use gravity validate a positive value when the
-        // complete MGA problem is assembled.
+        // zero. Departure, flyby, insertion, and time-to-AU paths validate
+        // positive gravity when they actually use it; rendezvous and asteroid
+        // terminal costs depend only on arrival v-infinity.
         require_nonnegative_finite(mu, "body ephemeris mu")?;
         require_positive_finite(radius_km, "body ephemeris radius_km")?;
         require_nonnegative_finite(

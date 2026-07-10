@@ -437,7 +437,7 @@ mod tests {
             body_mu: grav(398600.4418),
             body_radius: BodyRadiusKm::new(6378.137),
             j_coeffs: vec![1.08262668e-3],
-            pole_unit_inertial: [0.0, 0.0, 1.0],
+            pole_unit_inertial: Some([0.0, 0.0, 1.0]),
         }
     }
 
@@ -475,6 +475,14 @@ mod tests {
             central_mu: 398600.4418,
             mus: vec![4902.800066],
             positions: Arc::<[f64]>::from(vec![384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0]),
+            velocities: Arc::<[f64]>::from(vec![
+                1.0 / 6.0,
+                1.0 / 6.0,
+                0.0,
+                1.0 / 6.0,
+                1.0 / 6.0,
+                0.0,
+            ]),
             sample_times: Arc::<[f64]>::from(vec![0.0, 60.0]),
         }
     }
@@ -488,12 +496,33 @@ mod tests {
                 third_body_positions_flat: [384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0]
                     .into_iter()
                     .collect(),
+                third_body_velocities_flat: Arc::<[f64]>::from(vec![
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                ]),
                 sample_times_rel: [0.0, 60.0].into_iter().collect(),
                 n_third_bodies: 1,
                 all_positions_flat: vec![
                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0,
                 ],
-                all_velocities_flat: vec![0.0; 12],
+                all_velocities_flat: vec![
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                ],
                 all_n_bodies: 2,
                 body_ids: vec!["earth".into(), "moon".into()],
                 body_radii: vec![6378.1363, 1737.4],

@@ -17,7 +17,7 @@ The rule is enforced by
 ## How To Run
 
 ```bash
-python -m pytest python\tests\validation -q
+python -m pytest python/tests/validation -q
 cargo test -p native-core --test validation
 ```
 
@@ -50,17 +50,17 @@ the domain-specific metric listed in the case table.
 
 ## Current Validation Status
 
-As of 2026-07-03, the validation acceptance targets are expected to pass:
+As of 2026-07-10, the validation acceptance targets have these exact results:
 
 | Target | Expected Result |
 | --- | --- |
-| `python -m pytest python\tests\validation -q` | `34 passed`. |
+| `python -m pytest python/tests/validation -q` | `34 passed, 1 skipped`. |
 | `cargo test -p native-core --test validation` | `11 passed`. |
 
-Known non-validation issue observed during recent work: the broader
-`cargo test -p native-core --lib` target has an unrelated barycenter-frame unit
-test failure involving a missing positive gravitational parameter for Earth.
-That failure is not part of the validation acceptance target above.
+The one Python skip is `orekit_egm2008_8x8_leo_short_arc`: its external
+EGM2008 coefficient prerequisite is not provisioned at
+`data/gravity/EGM2008_Spherical_Harmonics/EGM2008_to2190_TideFree`. The skip is
+reported explicitly and is not counted as a scientific success.
 
 Recent validation errors caught and fixed:
 
@@ -184,6 +184,7 @@ simulation run contract.
 | Test Function | Acceptance Criteria |
 | --- | --- |
 | `nonzero_finite_burn_ceases_force_torque_and_mass_flow_for_every_terminal_outcome` | After a physically nonzero finite burn, Captured, refined safety termination, delta-v exhaustion, SequenceComplete, and timeout abort each stage exactly one `Ceased` write on both command ports before later integration; throttle, force, torque, and mass flow are exactly zero, later mass is bit-identical, the component is not reticked, and sequential/parallel histories match. |
+| `terminal_sample_records_fresh_reference_and_ceased_command_channels` | At the terminal boundary, component torque, achieved torque, wheel torque, and optional MTQ telemetry are right-continuous with authoritative `Ceased`; fresh truth/reference remain sampled at that epoch. |
 | `terminal_lane_ends_at_exact_event_without_post_event_samples` | The terminated lane's final sample and `valid_until_s` equal the located event state and epoch; no frozen post-event sample is materialized. |
 | `continuing_lane_retains_full_run_grid_when_peer_terminates` | A peer lane continues through the requested run horizon after another lane terminates, without extending the terminated lane's validity. |
 
@@ -254,10 +255,13 @@ tests run without SPICE or external atmosphere data.
 | --- | --- |
 | `relative_flow_subtracts_atmosphere_body_velocity` | At `t = 5 s`, the evaluator consumes the authoritative interpolated body position and velocity and returns `(v_sc-v_body)-omega cross (r_sc-r_body)` within `1e-12 km/s` per component; returned body and relative states match the fixture exactly. |
 | `co_moving_atmosphere_body_yields_exactly_zero_flow_and_drag` | A spacecraft co-moving with the translating and rotating atmosphere has bit-exact zero relative flow and bit-exact zero cannonball drag force, without treating zero as a provider failure. |
-| `resolve_environment_expresses_drag_spin_in_scenario_inertial_axes` | Catalog pole-derived angular velocity is explicitly J2000-equatorial and is transformed exactly once into the propagated scenario axes before `DragPerturbationSpec` construction. |
+| `resolve_environment_uses_spice_state_transform_spin_for_drag` | The scenario-to-body-fixed SPICE state transform supplies angular velocity expressed in the propagated scenario axes before `DragPerturbationSpec` construction; catalog pole/spin metadata is not a resolved-runtime fallback. |
 | `atmospheric_relative_flow_is_transform_equivalent_between_j2000_and_eclipj2000` / `drag_acceleration_is_transform_equivalent_between_j2000_and_eclipj2000` | One physical atmosphere/spacecraft state represented in J2000 and ECLIPJ2000 produces relative-flow and drag vectors related by the canonical inertial rotation within `1e-12` per component. |
 | `drag_force_and_aero_torque_consume_identical_relative_flow` | Drag and aerodynamic torque share one flow evaluator and cannonball-force implementation. With nonzero atmosphere-body translational velocity, torque equals the drag force reconstructed in newtons crossed with the CP offset within `1e-12` relative per component. |
-| `nbody_resolution_preserves_authoritative_sample_velocities` | N-body environment resolution carries each authoritative `states_at` velocity sample into the body-state provider; the interpolated `[2, 3, 4] km/s` oracle differs from and rejects the `[10, 0, 0] km/s` position slope. |
+| `initial_step_probe_stays_inside_the_closed_integration_span` / `drag_simulation_with_short_output_segments_stays_within_provider_horizon` | Adaptive initial-step estimation bounds its Euler RHS probe by the current segment endpoint. A 600-second exponential-drag run with short output segments never queries body-state providers beyond their exact closed `[0, 600]` authority and retains the requested output grid unchanged. |
+| `nbody_resolution_preserves_authoritative_sample_velocities` | N-body environment resolution carries each authoritative `states_at` velocity sample into the body-state provider; an exact quadratic oracle produces the Hermite position `[25, 50, -12.5] km` and its derivative `[10, 20, -5] km/s` at the off-grid midpoint, rather than the old linear position `[50, 100, -25] km`. |
+| `off_grid_encounter_body_state_matches_nbody_force_center` | At an off-grid encounter epoch inside a one-day curved body-state interval, `PreparedPlanningContext::find_body(...).state_at(...)` and the N-body third-body force-center state are bit-equal before and after target-body re-centering. The independent former linear-position reconstruction shifts the origin by more than `1000 km` and changes a constructed `2000 km` periapsis radius by more than `1000 km`. |
+| `one_sample_third_body_state_is_exact_and_finite` / `rhs_accepts_exact_coverage_endpoints_and_rejects_outside_atomically` / `zero_third_body_model_rejects_ignored_state_payloads` | A legitimate one-state third-body table returns its sole position/velocity exactly and is executable only at that exact epoch without a zero-width Hermite segment. A multi-state RHS and diagnostics accept both closed-interval endpoints, reject finite/non-finite out-of-range epochs, and leave the caller's derivative buffer unchanged on failure. A zero-third-body spec rejects either nonempty position or velocity payload instead of silently ignoring it. |
 | `atmosphere_failure_is_error_when_fallback_is_forbidden` | A failing primary model under `AtmosphereFallbackPolicy::Forbidden` returns typed `AtmosphereError::FallbackForbidden`; no zero-density sentinel is produced. |
 | `allowed_atmosphere_fallback_reports_density_source_provenance` | An explicitly allowed exponential fallback returns a positive `DensitySample` whose provenance identifies both the requested primary, actual fallback source, and primary failure reason. |
 | `legitimate_near_vacuum_sample_is_distinct_from_failure` | Successful primary samples at both exactly `0.0` and `1e-300 kg/m^3` remain successful and retain primary provenance even when fallback is configured. |
@@ -269,7 +273,7 @@ Canonical targeted commands:
 
 ```powershell
 cargo test -p native-core --test atmosphere_relative_flow --test atmosphere_failure_policy
-cargo test -p native-core --lib resolve_environment_expresses_drag_spin_in_scenario_inertial_axes
+cargo test -p native-core --lib resolve_environment_uses_spice_state_transform_spin_for_drag
 cargo test -p native-core --lib drag_acceleration_is_transform_equivalent_between_j2000_and_eclipj2000
 cargo test -p native-core --lib drag_force_and_aero_torque_consume_identical_relative_flow
 cargo test -p native-core --lib propagates_atmosphere_failure
@@ -285,10 +289,9 @@ passed. `cargo check -p native-core --all-targets`, formatting, diff, and the
 single-consumer static scan passed. No Clippy target was run.
 
 Repeated closure audit status for LNZ-H009: **closed**. `NBodyEphemerisData`
-now retains aligned authoritative velocity rows, and N-body vector handles use
-offset-aware state-sample providers. The builder group passed `8/8`; the
-ephemeris-provider group, focused resolver regression, and ISL/relay `7/7`
-passed.
+retains aligned authoritative velocity rows, N-body vector handles use
+offset-aware state-sample providers, and executable `ModelSpec::NBody` values
+carry those same velocity rows into the shared Hermite force-center curve.
 
 ## Exact Propagation Frame Cases (LNZ-H007)
 
@@ -841,8 +844,8 @@ is unaffected. External attitude baselines arrive in M12.
 | Test Function | Acceptance Criteria |
 | --- | --- |
 | `rest_to_rest_settles_within_analytic_pd_settle_time` | MILESTONE KEY TEST: 10° rest-to-rest inertial hold (three body-axis wheels, critically damped PD with `omega_n = 0.1 rad/s`, 300 ticks × 1 s): the initial pointing error equals the 10° offset within `1e-9` rad; the pointing error is below 0.01° (`1.7453292519943295e-4` rad) at EVERY sample from 120 s onward — the analytic critical-damping envelope `theta(t) = theta_0 (1 + omega_n t) exp(-omega_n t)` reaches the 1e-3 ratio at `omega_n t ~ 9.2334`, i.e. 92.3 s, and the 1.3× discretization margin puts the asserted boundary at 120 s; no wheel command exceeds the 0.2 N·m limit (the scenario never clamps). |
-| `closed_loop_momentum_bookkeeping_is_consistent` | MILESTONE KEY TEST (same run): (a) per wheel, the momentum change over the run equals the sum of the ZOH-held wheel torque commands times dt within `1e-9` N·m·s (exact ZOH bookkeeping — the M3 invariant carried into the closed loop; the terminal sample repeats the still-active hold and is excluded from the sum); (b) with zero environmental torque the total inertial angular momentum `H_I = C_BI(q)(J_eff ω + Σ s_i h_i)` starts at exactly zero and its magnitude stays at most `1e-9` N·m·s at EVERY sample (internal wheel torques conserve total angular momentum). |
-| `lvlh_hold_tracks_rotating_reference` | LVLH hold over one 7000 km circular orbit (1170 ticks × 5 s = 5850 s, just over the 5828.5 s period), started exactly on the rotating reference: the tracking error versus the telemetry `q_ref` is below 0.01° at every live tick sample; the terminal sample's apparent error equals the repeated-reference lag `n·dt` within the same 0.01° bound (pins the recorder's FROZEN terminal-repeat contract instead of exempting it silently). |
+| `closed_loop_momentum_bookkeeping_is_consistent` | MILESTONE KEY TEST (same run): (a) per wheel, the momentum change over the run equals the sum of the live-tick ZOH-held wheel torque commands times dt within `1e-9` N·m·s (exact ZOH bookkeeping — the M3 invariant carried into the closed loop; the authoritative terminal `Ceased` sample is zero and excluded from the live-tick impulse sum); (b) with zero environmental torque the total inertial angular momentum `H_I = C_BI(q)(J_eff ω + Σ s_i h_i)` starts at exactly zero and its magnitude stays at most `1e-9` N·m·s at EVERY sample (internal wheel torques conserve total angular momentum). |
+| `lvlh_hold_tracks_rotating_reference` | LVLH hold over one 7000 km circular orbit (1170 ticks × 5 s = 5850 s, just over the 5828.5 s period), started exactly on the rotating reference: the tracking error versus the freshly evaluated telemetry `q_ref` is below 0.01° at every live tick and at the authoritative terminal `Ceased` sample; terminal command telemetry is zero rather than a repeated active hold. |
 | `two_identical_runs_are_bit_identical` | MILESTONE KEY TEST: two requests built independently from the same fixture produce bit-identical telemetry via `f64::to_bits` (tolerance 0) on every channel — `times_s`, `q_true_bi`, `q_ref_bi`, `omega_true_b_rad_s`, `omega_ref_b_rad_s`, `torque_cmd_b_nm`, `torque_achieved_b_nm`, `wheel_momentum_nms`, `wheel_torque_nm` — and on `final_attitude_flat` (K6: the attitude-only `[q, omega, h_wheels, delta_gimbals]` terminal convenience block, the renamed former `final_state_flat` whose translational prefix was deleted; M4 draws nothing from the seeded sensor substream, and the seed plumbing must not perturb anything either). |
 | `mode_timeline_switch_emits_one_transition` | A two-entry timeline (inertial hold from 0 s, LVLH hold from 150 s) over 300 ticks emits EXACTLY one `ModeTransitionRecord`: `time_s == 150.0`, `from_mode == "inertial_hold"`, `to_mode == "lvlh_hold"` (exact equality). |
 | `lvlh_generic_state_matches_rsw_oracle` | Representative unit case (`adcs/guidance/modes.rs`): for a generic (non-axis-aligned) orbit state the LVLH reference `C_BI` reconstructed from `q_ri` matches the transpose of the independent `rsw_basis_from_rv` oracle entrywise within `1e-12` (quaternion unit within `1e-12`); the reference rate matches the hand-computed `(r × v)/(r · r)` mapped into reference axes within `1e-15` per component. |
@@ -1658,7 +1661,7 @@ case manifests.
 | `test_comms_analyzer_no_longer_exposes_data_flow_simulation` | Retirement test (python facade, `test_simulation.py`): `CommsAnalyzer` no longer exposes `simulate`, and `_native` no longer exposes `simulate_comms` or the historical retired `CommsSimulationResult`; data-flow simulation remains internal/native-core coverage, not a Python user surface. |
 | `test_contention_priority_and_no_overlap` | MILESTONE KEY TEST (python facade, `test_schedule.py`, contention + no-overlap): two spacecraft with overlapping DSS-14 passes over ONE single-antenna station — the higher-priority spacecraft is scheduled, the loser rejected (stable reason) or trimmed, the conflict counted; the per-(station, antenna) busy intervals NEVER overlap and `busy = [start − setup_s, end + teardown_s]` within `1e-9` s. |
 | `test_deterministic_replay` | Python facade (`test_schedule.py`, exact): two `schedule()` calls return identical scheduled/rejected/utilization lists with BIT-IDENTICAL floats (the frozen determinism invariant). |
-| `test_golden_reproduces_committed_baseline` | MILESTONE KEY TEST (python facade, `test_golden.py`, golden replay): a fresh run of the frozen case (the EXACT example-13 configuration over et 0–5400 s at 30 s) reproduces `validation/baselines/comms_c10_python_golden.json` — window epochs within `1e-3` s, margin within `1e-6` dB, Doppler within `1e-6` Hz, elevation within `1e-9` rad, summary counts exact, margin extrema within `1e-6` dB; the echoed case inputs must match EXACTLY; `LEIBNIZ_REGEN_GOLDEN=1` rewrites the baseline. |
+| `test_golden_reproduces_committed_baseline` | MILESTONE KEY TEST (python facade, `test_golden.py`, golden replay): a fresh run of the frozen case (the EXACT example-13 configuration over et 0–5400 s at 30 s) reproduces `validation/baselines/comms_c10_python_golden.json` — window epochs within `1e-3` s, margin within `1e-6` dB, Doppler within `1e-6` Hz, elevation within `1e-9` rad, summary counts exact, margin extrema within `1e-6` dB; the echoed case inputs and SPICE kernel manifest must match EXACTLY; `LEIBNIZ_REGEN_GOLDEN=1` rewrites the baseline. The frozen manifest is `naif0012.tls`, `gm_de440.tpc`, `pck00011.tpc`, `de440s.bsp`, `earth_2025_250826_2125_predict.bpc`, and `earth_latest_high_prec.bpc`. The current checked-in kernel set lacks `gm_de440.tpc` and both Earth BPC files, so this test reports an explicit prerequisite skip rather than a scientific success. |
 | `test_back_to_back_runs_are_bitwise_identical` | Python facade (`test_golden.py`, determinism): two in-process runs of the golden case agree BITWISE on every channel and window epoch (numpy `array_equal` — no stochastic model exists in the pipeline). |
 | `config_op_reproduces_python_golden_on_shared_fixture` | MILESTONE KEY TEST (cross-surface parity fallback, `native/config/tests/comms_python_parity_c10.rs`, `cargo test -p leibniz-config --test comms_python_parity_c10`): the CONFIG-OP transport (`run_comms_link_budget`) rebuilds the `comms-link-budget` envelope from the `case` block echoed in the COMMITTED python golden `comms_c10_python_golden.json` (the exact example-13 fixture) and, against the REAL native SPICE backend with the SAME kernel set the python conftest loads (libcspice auto-discovered from the repo `.venv` or `LEIBNIZ_CSPICE`), reproduces the bindings-path numbers — series channels at the stored stride within the artifact's own tolerances (times `1e-9` s, margin `1e-6` dB, Doppler `1e-6` Hz, elevation `1e-9` rad), summary counts EXACT, margin extrema within `1e-6` dB. This is the SHARED-FIXTURE assertion between the two transport lowerings: a divergence in rf_propagation defaults, `epoch_et` time-span anchoring, or the central-mu Doppler-rate term fails it; skips with a printed note only when libcspice/kernels are absent (the same precondition as the python suite itself). |
 | `test_parity_python_vs_cli` | Python facade (`test_golden.py`, `external`-marked): the equivalent `comms-link-budget` envelope through `leibniz comms link-budget` reproduces `margin_db` and `fspl_db` per matching `t_et_s` sample within `1e-6` dB; runs only with `LEIBNIZ_CLI` + `LEIBNIZ_CSPICE` set — skipped otherwise with parity recorded as DEFERRED (tooling-policy compliant). EXECUTED and PASSED in the C10 fix pass (2026-07-03: cargo-built `leibniz` + `.venv` spiceypy libcspice + repo kernels). The in-process fallback `config_op_reproduces_python_golden_on_shared_fixture` (below) covers the same cross-surface oracle without the CLI binary. |
@@ -2303,7 +2306,7 @@ trajectory/event-manifest ids were added, removed, or renamed.
 **K8 comms-golden gate (C10/N-suite), 2026-07-08.** The plan makes the C10
 comms goldens an explicit K8 gate. Outcome: the native comms suites
 (C0–C10, N1–N4, `cargo test -p native-core --test comms_*`) and the config
-crate goldens pass unchanged. The python-side C10 golden
+crate goldens passed unchanged at that gate. The python-side C10 golden
 (`python/tests/api/comms/test_golden.py::test_golden_reproduces_committed_baseline`)
 was RED when first rerun at K8: the first access-window start drifted
 `0.5728 s` against the `1e-3 s` replay tolerance, with all series channels
@@ -2330,6 +2333,13 @@ Guards added:
 carried rows against the two-body dynamics identity) and
 `test_golden_case_trajectory_carries_derivatives` (python, co-located with
 the golden).
+
+The later audit-remediation snapshot intentionally recalibrated 37 numeric
+leaves in `validation/baselines/comms_c10_golden.json`. Restoring the
+`origin/main` values makes `config_ops_golden_matches_committed_baseline` fail
+its existing Doppler tolerance (`1.8335413187742233e-9 > 1e-9`). This config-op
+baseline disclosure is distinct from the Python C10 golden above, which was not
+regenerated and now requires its exact six-kernel manifest before replay.
 
 ### Native Cases
 
@@ -2930,6 +2940,28 @@ velocity; composite capture objectives preserve that metadata exactly.
 | `capture_callers_propagate_arrival_geometry_failure_without_plan` | Direct capture, capture-and-circularize, and multi-burn insertion return the same B-plane geometry error and no maneuver plan. |
 | `composite_capture_preserves_authoritative_arrival_metadata` | Composite capture results preserve the direct capture's authoritative arrival metadata by exact equality. |
 
+### Ballistic encounter replay and search correctness
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `bplane_beta_and_outgoing_asymptote_share_one_handedness` | Generic powered and unpowered flybys use the same standard `B = S x h` handedness as B-plane recovery; the outgoing asymptote turns toward `-B`. |
+| `between_slice_minimizer_finds_an_off_grid_tangent_root` | A tangent root located between coarse azimuth meridians and near a cell corner is recovered by bounded two-dimensional refinement. |
+| `infeasible_corner_does_not_suppress_a_feasible_cell_root` | Every surface cell uses a bounded 3x3 seed stencil; one infeasible corner cannot suppress a feasible interior tangent root, while the mutation-control surface without a root returns none. |
+| `physical_revolution_bound_is_not_silently_capped_at_ten` | Automatic Lambert search derives a conservative complete-family bound from endpoint radii, time of flight, and gravity; it searches beyond the former ten-revolution cap and fails explicitly when completeness would exceed the 64-revolution policy. |
+| `aggregate_ballistic_work_enforces_one_operation_ceiling` / `ballistic_work_receipt_bounds_candidates_and_downstream_charges` / `ballistic_downstream_preflight_rejects_large_candidate_set_before_evaluation` | Lambert surface search, between-slice refinement, nested N-body shooting, every candidate replay/capture, and winner finalization share one checked 50-million-work-unit receipt. The units are named, bounded transfer-layer primitives rather than a claim about nested RHS evaluations; every propagator separately enforces `max_steps`. Candidate/result overflow or downstream work exhaustion fails before the candidate loop without truncation or partial evaluation. |
+| `empty_bounded_search_does_not_claim_physical_infeasibility` / `ballistic_flyby_has_one_departure_burn_and_no_arrival_patch_impulse` / `from_core_preserves_the_native_canonical_plan_and_report` | Ballistic results visibly and machine-readably identify bounded deterministic discovery, explicitly set global-optimality and physical-infeasibility proof flags false, and never describe an empty bounded search as proof that the encounter is unreachable. |
+| `numerical_family_failure_aborts_even_after_another_family_succeeds` | Family-specific geometric infeasibility may be skipped, but any numerical/runtime family failure aborts a claimed cross-family minimum even when another family succeeded because optimality remains unproven. |
+| `ballistic_encounter_rejects_two_body_plans_before_search` / `ballistic_encounter_rejects_target_absent_from_nbody_force_model` | Ballistic planning fails before search unless the prepared N-body force model contains executable gravity for the encounter body. |
+| `off_grid_encounter_body_state_matches_nbody_force_center` | At an off-grid curved-body epoch, the prepared provider, N-body force center, and recentered environment return bit-identical Hermite states before and after recentering; the mutation control proves the old daily linear position interpolation shifts the encounter origin by more than 1,000 km. |
+| `body_transfer_recipes_select_epochs_exactly_then_bind_prepared_body_authority` / `inbound_reference_is_rebased_without_changing_lambert_arrival_velocity` | Exact transfer ephemerides select the scan cell/epoch, then rendezvous, flyby, and insertion bind their executable target and reference asymptote to the same prepared body-state curve used by N-body forces and replay. |
+| `ballistic_insertion_ranks_transfer_plus_capture_cost` | Orbit-insertion candidates are ranked by transfer plus capture delta-v, not departure delta-v alone. |
+| `ballistic_ranking_skips_cheaper_constraint_failure` | Every replayed candidate is checked against objective constraints before ranking; a cheaper validation failure is skipped while a more expensive feasible candidate remains eligible, and runtime failures remain fatal. |
+| `capture_targets_are_checked_against_replayed_body_relative_state` / `final_capture_replay_rejects_body_relative_target_drift` / `primer_replacement_rejects_capture_checkpoint_before_follow_up_objective` / `primer_replacement_rejects_ballistic_handoff_without_typed_intermediate_checkpoint` / `primer_replacement_preserves_only_revalidated_terminal_capture_provenance` | Direct and ballistic capture targets are evaluated after canonical replay in the target body's prepared state and gravity authority. Typed capture provenance survives into finalization, where a mutation that moves the replayed state off the requested orbit is rejected. Primer replacement fails closed for every authoritative ballistic handoff until refinement can preserve and revalidate a typed intermediate encounter checkpoint; intermediate or multiple capture checkpoints also cannot be erased. A permitted collapsed replacement retains only its terminal capture request, which final replay validates, and clears pre-refinement departure, arrival, B-plane, handoff, and bounded-search metadata rather than projecting stale geometry or provenance. |
+| `nbody_capture_at_periapsis_uses_actual_velocity_and_emits_full_correction` | An exact N-body periapsis handoff is not retargeted by a hidden B-plane velocity control; the sole emitted burn equals the full difference between the actual incoming speed and requested captured-orbit speed. |
+| `nbody_capture_propagates_actual_inbound_state_without_hidden_velocity_control` | A direct pre-periapsis N-body capture propagates the actual incoming state to its physical radial turning point; no differential-corrector velocity is substituted before the emitted capture burn. |
+| `nbody_ballistic_insertion_replays_capture_from_exact_transfer_handoff` | A non-vacuous N-body transfer and insertion execute together; the capture burn is derived from the replayed transfer handoff, both commands replay, and the final target-body-relative orbit satisfies the requested insertion target. |
+| `finalization_rejects_ballistic_handoff_reprojection_drift` | Final result projection may not overwrite or change the canonical ballistic handoff used to build capture. |
+
 Canonical targeted commands:
 
 ```powershell
@@ -2941,11 +2973,12 @@ cargo check -p leibniz-config
 cargo test -p native-core --lib
 ```
 
-Recorded P02 result: transfer-objective tests passed `31/31`, all mission
-objectives passed `72/72`, mission recipes passed `7/7`, and the complete
-native-core library passed `2511/2511`. Native-core and leibniz-config
-production checks passed. Targeted Rust formatting, whole-tree diff checks, and
-production-only fallback scans passed. Clippy was not run.
+Post-PR correctness follow-up result: ballistic regressions passed `13/13`,
+transfer-objective tests `43/43`, planner tests `28/28`, recipe-authority tests
+`2/2`, event-condition tests `15/15`, and the end-to-end N-body insertion
+fixture `1/1`. Warnings-denied native-core library and all-test-target checks,
+targeted Rust formatting, and whole-tree diff checks passed. Clippy was not
+run.
 
 ## Objective Domain and Time Authority (LNZ-H042, LNZ-H043, LNZ-M040)
 
@@ -3185,8 +3218,10 @@ Clippy remains excluded by the audit constraint.
 Mean elements are an invariant-bearing core value. Elliptic and hyperbolic
 semimajor-axis/eccentricity regimes cannot be confused, the parabolic
 singularity is not representable, and every anomaly solve is accepted by
-residual rather than by iteration delta alone. Hyperbolic conversion uses the
-standard eccentric anomaly `H`, avoiding Gudermannian saturation near
+both a scale-aware residual and a machine-precision enclosing bracket rather
+than by residual or iteration delta alone. This keeps near-parabolic
+periapsis solves bounded in Cartesian state error. Hyperbolic conversion uses
+the standard eccentric anomaly `H`, avoiding Gudermannian saturation near
 `pi/2`. Core, body-registry, CLI, and Python callers propagate the same typed
 failures and require finite six-component output.
 
@@ -3194,6 +3229,7 @@ failures and require finite six-component output.
 | --- | --- |
 | `mean_elements_reject_non_finite_and_inconsistent_conics` / `mean_elements_reject_parabolic_singularity` | Construction rejects non-finite values, negative eccentricity, inconsistent elliptic/hyperbolic semimajor-axis signs, and `e == 1`. |
 | `anomaly_nonconvergence_is_an_error_not_a_substituted_root` | An exhausted solver budget is an error and cannot return the input mean anomaly or zero. |
+| `high_eccentricity_root_is_bounded_by_cartesian_state_error` | A high-eccentricity, large-semi-major-axis periapsis solve closes a machine-precision anomaly bracket and remains below `1e-6 km` Cartesian position error. |
 | `extreme_hyperbolic_mean_anomaly_meets_scaled_residual` | A finite extreme hyperbolic mean anomaly is solved only when the reconstructed Kepler-equation residual satisfies the declared scaled tolerance. |
 | `hyperbolic_eccentric_anomaly_round_trip_and_propagation_are_finite` | Standard hyperbolic anomaly `H` round-trips through Cartesian state and conserves specific orbital energy during propagation. |
 | `cartesian_parabolic_state_is_rejected_before_anomaly_conversion` / `non_finite_propagated_state_is_rejected` | Cartesian parabolic states and numeric-overflow output fail before a successful state can escape. |
@@ -3218,7 +3254,7 @@ cargo check -p leibniz-cli --tests
 cargo test -p native-core --lib
 ```
 
-Recorded D09 result: Kepler tests passed `17/17`, element-ephemeris tests
+Recorded D09 result: Kepler tests passed `20/20`, element-ephemeris tests
 passed `8/8`, affected transfer-objective tests passed `31/31`, attitude
 reference-orbit tests passed `6/6`, and native Python plus valid/invalid CLI
 registration regressions passed. Native-core, native-Python, and CLI checks
@@ -3380,19 +3416,35 @@ terminator binding.
 
 Clippy remains excluded by the audit constraint.
 
-## Continuous Sampled Rotation Authority (D11 / LNZ-H059)
+## Continuous Sampled Rotation Kinematics Authority (D11 / LNZ-H059)
 
-Prepared rotations are valid-by-construction SO(3) sample series. They store
-one sign-continuous unit-quaternion chain, interpolate by shortest-arc slerp
-inside the closed sampled interval, and derive both transform directions from
-the same interpolated orientation. Invalid matrices, non-finite queries, and
-out-of-coverage epochs are errors through every affected caller; no matrix
-component interpolation, endpoint clamping, Gram-Schmidt repair, or fixed-axis
-substitution remains in the executable provider path.
+Prepared rotations are valid-by-construction SO(3) kinematic sample series.
+SPICE state transforms supply orientation and inertial angular velocity
+together; atmospheric geometry and co-rotation consume that one authority.
+The provider stores one sign-continuous unit-quaternion chain, interpolates by
+shortest-arc slerp inside the closed sampled interval, and derives both
+transform directions from the same interpolated orientation. Long spans retain
+every coarse-interval midpoint, limit final spacing to 7,200 seconds, and check
+both adjacent angular-velocity phase and actual SO(3) separation before
+interpolation, so observable quaternion winding cannot alias silently. Invalid
+matrices, rates, queries, and out-of-coverage epochs are errors through every
+affected caller; no catalog-spin override, matrix-component interpolation,
+endpoint clamping, Gram-Schmidt repair, or fixed-axis substitution remains in
+the resolved executable path.
 
 | Test Function | Acceptance Criteria |
 | --- | --- |
 | `sampled_rotation_uses_continuous_so3_interpolation_without_axis_substitution` | The midpoint between identity and a 180-degree z rotation maps +x continuously to +y, and the inverse transform recovers the input within `1e-12`. |
+| `sampled_kinematics_interpolates_orientation_and_angular_velocity_together` | Orientation and inertial angular velocity remain aligned on one sampled provider and interpolate at the same epoch. |
+| `long_span_rotation_grid_preserves_winding_and_spice_angular_velocity` | A 120-day Earth rotation refines beyond 200 points, preserves the expected interior orientation after more than 100 turns, and recovers SPICE state-transform spin. |
+| `resolved_rotation_provider_is_the_atmospheric_spin_authority` | Resolved drag uses provider angular velocity even when the provider-free fallback disagrees; an exactly co-rotating state yields exact zero flow. |
+| `orientation_only_samples_fail_closed_for_angular_velocity` | A legacy orientation-only sampled provider continues to transform vectors but returns a typed error instead of inventing zero angular velocity. |
+| `orientation_only_provider_does_not_fall_back_to_catalog_spin` | Atmospheric flow propagates the missing provider-kinematics error and never substitutes the catalog pole or spin. |
+| `rotation_grid_retains_every_coarse_interval_midpoint` | The bounded SPICE grid retains each coarse-interval midpoint, making an interior orientation excursion observable to validation. |
+| `midpoint_orientation_spike_fails_anti_alias_validation` | A zero-rate endpoint sequence with an identity-to-pi-to-identity interior spike is rejected by the actual SO(3) step bound. |
+| `non_rotation_long_span_does_not_consume_rotation_sampling_budget` / `provider_free_long_span_does_not_consume_rotation_sampling_budget` | Provider-free spans, including spans beyond the rotation sampling ceiling, resolve without allocating or validating a rotation grid. |
+| `zonal_resolution_fails_closed_without_frame_transform_capability` | Resolved zonal gravity requires SPICE frame-transform capability and returns a typed error when it is absent. |
+| `catalog_pole_metadata_does_not_override_resolved_zonal_rotation` | Catalog pole metadata cannot override the SPICE orientation used by resolved zonal gravity. |
 | `sampled_rotation_rejects_out_of_coverage_queries` | Both closed-interval endpoints succeed; epochs below/above coverage and non-finite epochs return typed errors instead of endpoint samples. |
 | `sampled_rotation_rejects_incompatible_matrix` / `sampled_rotation_rejects_non_finite_matrix` / `constant_rotation_requires_proper_so3_matrix` | Scaling, reflection, non-finite, and otherwise non-SO(3) matrices fail at construction without repair or axis substitution. |
 | `sampled_rotation_requires_finite_strictly_increasing_aligned_times` | Empty, non-finite, duplicate, decreasing, overflow-width, and matrix-cardinality-mismatched sample grids fail construction. |
@@ -3407,6 +3459,15 @@ Canonical targeted commands:
 
 ```powershell
 cargo test -p native-core dynamics::dynamics::perturbations::rotation::tests --lib
+cargo test -p native-core long_span_rotation_grid_preserves_winding_and_spice_angular_velocity --lib
+cargo test -p native-core resolved_rotation_provider_is_the_atmospheric_spin_authority --lib
+cargo test -p native-core orientation_only_samples_fail_closed_for_angular_velocity --lib
+cargo test -p native-core orientation_only_provider_does_not_fall_back_to_catalog_spin --lib
+cargo test -p native-core midpoint_orientation_spike_fails_anti_alias_validation --lib
+cargo test -p native-core non_rotation_long_span_does_not_consume_rotation_sampling_budget --lib
+cargo test -p native-core provider_free_long_span_does_not_consume_rotation_sampling_budget --lib
+cargo test -p native-core zonal_resolution_fails_closed_without_frame_transform_capability --lib
+cargo test -p native-core --test zonal_pole_inclination
 cargo test -p native-core zonal_gravity_propagates_rotation_coverage_failure_without_output --lib
 cargo test -p native-core drag_propagates_rotation_coverage_failure_without_output --lib
 cargo test -p native-core aero_torque_propagates_rotation_coverage_failure --lib
@@ -3414,13 +3475,12 @@ cargo test -p native-core fallible_cache_does_not_store_failed_samples --lib
 cargo check -p native-core --tests
 ```
 
-Recorded D11 result: sampled-rotation tests passed `8/8`; the gravity, drag,
-aerodynamic-torque, and fallible-cache regressions each passed `1/1`.
-The full gravity, drag, aerodynamic-torque, relative-flow, provider-resolution,
-coverage, and zonal-frame compatibility selections passed `5/5`, `14/14`,
-`10/10`, `3/3`, `19/19`, `105/105`, and `6/6`. Native-core test-target
-compilation, documentation guards `5/5`, targeted formatting, diff checks, and
-static legacy-path scans passed.
+Recorded D11 result: sampled-rotation, gravity, drag, provider-resolution,
+provider-validation, and zonal-frame compatibility selections passed `10/10`,
+`6/6`, `18/18`, `30/30`, `18/18`, and `6/6`. The previously recorded
+aerodynamic-torque, relative-flow, coverage, and fallible-cache gates also
+passed. Native-core library and test-target compilation, targeted formatting,
+and diff checks passed.
 
 Clippy remains excluded by the audit constraint.
 
@@ -3618,15 +3678,21 @@ Body-transfer planning retains one exact selected departure and one
 invariant-bearing encounter target through recipe expansion, Lambert solving,
 canonical replay, and capture. Hyperbolic geometry binds body identity,
 periapsis, B-plane, arrival asymptote, authoritative body state, and handoff;
-flyby and insertion never substitute a body-center target. Each candidate step
-is replayed before its state is consumed downstream, and a final endpoint burn
-publishes the post-burn state.
+flyby and insertion solve one unforced periapsis handoff from the actual
+Lambert endpoint rather than patching that endpoint with an arrival impulse.
+Flyby owns no arrival burn; capture owns every physical insertion and
+target-refinement burn required by the requested orbit. Rendezvous Lambert
+remains a separate body-center operation with an arrival match. Each candidate
+step is replayed before its state is consumed downstream, and every accepted
+capture target is revalidated against the replayed body-relative state.
 
 | Test Function | Acceptance Criteria |
 | --- | --- |
 | `selected_departure_arrival_epochs_and_target_state_survive_planning_exactly` | Selected scan departure/arrival epochs and the authoritative target state survive recipe planning exactly; time of flight is not recomputed. |
 | `encounter_target_governs_flyby_periapsis_capture_body_epoch_and_handoff_state` | One target governs periapsis, B-plane, body identity, encounter epoch, and handoff; changing requested periapsis changes physical encounter geometry. |
 | `lambert_plan_replay_includes_arrival_match_and_exactly_reproduces_final_state` | Lambert output includes the arrival-matching impulse, and independent canonical propagation reproduces the accepted final state and target velocity. |
+| `ballistic_flyby_has_one_departure_burn_and_no_arrival_patch_impulse` | A resolved hyperbolic flyby reaches the selected periapsis through one departure burn and ballistic coast; no arrival patch impulse is present. |
+| `nbody_ballistic_insertion_replays_capture_from_exact_transfer_handoff` / `multi_burn_insertion_three_burns` | The single-SMA N-body insertion fixture replays one departure and one capture command from the exact transfer handoff; a separate eccentric-orbit fixture proves capture may own three physical insertion burns. Reported delta-v always derives from the executable plan. |
 
 Canonical targeted commands:
 
@@ -3758,6 +3824,8 @@ target time, bracket endpoint, empty state, zero origin, or non-finite value.
 | `event_function_rejects_short_or_nonfinite_state_without_panic` | Event conditions reject short or non-finite state before indexing. |
 | `prepared_body_state_source_preserves_authoritative_velocity_samples` | Event-frame body velocity is taken from the authoritative provider state rather than re-derived by finite differences. |
 | `orbital_event_frame_binds_body_state_and_gm_for_entire_search` / `undefined_orbital_event_geometry_is_error_and_never_a_root` | The deleted dynamic dominant-body resolver is replaced by one immutable prepared body/provider/frame/GM aggregate for the entire search; missing or degenerate relative geometry returns a typed error and can never become a fabricated zero origin or event root. |
+| `earth_moon_lunar_periapsis_uses_explicit_moon_frame` | Bare orbital events retain the declared central-body default, while an explicit Moon frame binds lunar position, velocity, and GM for the complete root search and produces geometry distinct from Earth periapsis. |
+| `orbital_event_central_frame_requires_explicit_central_body_declaration` | Bare and `CentralBody` orbital frames reject an environment with one registered body but no declared central body; an explicit `Body(name)` frame still resolves that same prepared body. |
 | `finite_burn_never_advances_past_requested_propagation_end` | Fixed, absent-event, and late-depletion finite burns stop at the request deadline; absent completion is incomplete rather than a fabricated horizon completion. |
 | `margin_bisection_rejects_nonfinite_bracket_values` | RPO margin refinement rejects non-finite endpoint values before iteration. |
 | `margin_bisection_budget_exhaustion_is_error_not_midpoint_success` | Exhausting the RPO refinement budget before value or interval convergence is an error, not an approximate midpoint hit. |
@@ -3794,21 +3862,29 @@ Clippy remains excluded by the audit constraint.
 
 DE rejects malformed configuration, bounds, population sizing, arithmetic, and
 non-finite objective values instead of normalizing caller input. MBH validates
-every inner solve before changing its incumbent or counters. MGA decodes exact
-finite in-bound decisions, evaluates only algorithm-successful outputs, and
-requires optimizer success plus physical feasibility for convergence.
+every inner solve before changing its incumbent or counters; every structurally
+valid candidate competes under the same feasibility-first ordering regardless
+of termination, while the retained incumbent's exact inner termination remains
+distinct from the outer basin-search stop. MGA decodes exact finite in-bound
+decisions and reports valid best-known candidates independently from aggregate
+solver termination. Physical feasibility never claims convergence, iteration
+exhaustion never erases feasible evidence, and conflicting nested reasons remain
+Mixed instead of being relabeled.
 
 | Test Function | Acceptance Criteria |
 | --- | --- |
 | `h070_rejects_invalid_options_without_silently_rewriting_them` | Invalid DE variants, donor-incompatible explicit populations, zero generations, non-finite probabilities, and reversed adaptation ranges fail; explicit automatic population sizing remains unchanged at the call boundary. |
 | `h070_rejects_invalid_bounds_and_nonfinite_objective_values` | Empty, non-finite, reversed, or overflowing bounds and non-finite initial or trial fitness fail before population ordering or result construction. |
 | `population_vectors_returned` | A successful DE result has one exact-dimension candidate per finite sorted fitness and an identical best entry. |
-| `h071_rejects_invalid_input_and_initial_inner_results` | MBH rejects malformed options/input and an initial inner result with unsuccessful termination, wrong dimension/cardinality, or non-finite decisions, objective, or constraints. |
-| `h071_rejects_a_failed_later_hop_before_it_can_replace_the_incumbent` | A numerically failed later hop cannot replace the incumbent even when its reported objective looks better. |
-| `h071_mbh_does_not_promote_step_too_small_to_inner_success` | A realistic SQP `StepTooSmall` termination is propagated as MBH failure rather than treated as convergence. |
+| `h071_rejects_invalid_input_and_initial_inner_results` | MBH rejects malformed options/input and initial inner results with wrong dimension/cardinality or non-finite decisions, objective, or constraints regardless of termination. |
+| `better_nonconverged_later_hop_replaces_incumbent_without_claiming_convergence` | A structurally valid, feasibility-first better later hop replaces the incumbent even when its inner solve exhausts its iteration budget; its exact nonconverged termination remains attached to the incumbent. |
+| `mbh_retains_finite_step_too_small_incumbent_without_promoting_convergence` / `mbh_retains_finite_max_iteration_incumbent_without_promoting_convergence` | A finite initial incumbent remains reportable through budget exhaustion while its inner termination remains explicitly nonconverged and distinct from the outer MBH stop. |
 | `h072_flat_decisions_require_exact_dimension_and_finite_values` | MGA variable decoding rejects short, extra, non-finite, and flyby-count-overflow inputs. |
-| `h072_mga_rejects_invalid_decisions_and_optimizer_results` | MGA rejects missing, extra, non-finite, and out-of-bound decisions and refuses a malformed or iteration-exhausted optimizer result. |
-| `h072_optimizer_failure_cannot_be_upgraded_by_physical_feasibility` | Physical feasibility alone cannot establish convergence, declared MGA constraints remain authoritative, and an exhausted DE run contributes no trajectory candidate even when its best-so-far population is finite. |
+| `h072_mga_rejects_invalid_decisions_and_optimizer_results` | MGA rejects missing, extra, non-finite, and out-of-bound decisions and malformed optimizer payloads regardless of termination. |
+| `jde_max_iterations_retains_best_known_candidates_without_claiming_convergence` / `direct_sqp_retains_a_valid_nonconverged_incumbent` | DE and SQP retain structurally valid best-known candidates on nonconverged termination without claiming convergence. |
+| `jde_refinement_toggle_preserves_identical_decision_feasibility` | JDE applies one publication constraint tolerance to the DE incumbent and optional SQP result, so a step-too-small refinement that returns the identical decision cannot change its feasibility merely because refinement was enabled. |
+| `refinement_prefers_lower_constraint_violation_before_delta_v` | When both the raw and refined candidates remain infeasible, refinement keeps feasibility-first ordering and prefers lower aggregate constraint violation before objective delta-v. |
+| `mbh_mga_preserves_outer_and_incumbent_termination_without_collapsing_conflict` / `named_mbh_result_preserves_outer_and_incumbent_termination` | MGA aggregates conflicting MBH outer and retained-incumbent reasons as Mixed while preserving both exact component statuses through the core transfer result. |
 | `h070_h072_algorithm_options_are_validated_without_clamping` | MGA rejects invalid family, DE, and SQP options; a zero family-assignment limit is not silently raised. |
 | `dispatches_mga_solution_propagation_through_transfer_service` | The transfer-owned propagation fixture obtains its solution only from an explicitly optimizer-converged MGA result before dispatching that solution through the service. |
 
@@ -3836,16 +3912,19 @@ Clippy remains excluded by the audit constraint.
 
 The named-sequence MGA result publishes one coherent optimization summary.
 `best_dv` is derived from the first ranked feasible solution and is `None` when
-no feasible solution exists. `converged`, solution presence, and optimum
-presence agree, and no public core or Python field uses infinity as an absence
-sentinel.
+no feasible solution exists. `has_feasible_solution` agrees with solution and
+optimum presence; `termination` and `converged` independently describe solver
+status. MBH results also expose the outer basin-search and retained-incumbent
+inner termination separately. No public core or Python field uses infinity as
+an absence sentinel.
 
 | Test Function | Acceptance Criteria |
 | --- | --- |
-| `nonconverged_named_mga_core_result_has_absent_best_dv` | A real iteration-exhausted named-MGA service run publishes no solutions, `best_dv = None`, and `converged = false`, while retaining finite physical metadata. |
-| `named_mga_summary_rejects_best_or_convergence_without_feasible_solution` | The core result invariant accepts a coherent empty summary and rejects a fabricated infinite optimum or fabricated convergence. |
+| `iteration_exhausted_named_mga_preserves_feasible_best_known_solutions` | A real iteration-exhausted named-MGA service run retains feasible solutions and finite `best_dv`, publishes `has_feasible_solution = true`, and keeps `termination = max_iterations` with `converged = false`. |
+| `named_mga_summary_rejects_best_or_convergence_without_feasible_solution` | The core result invariant accepts coherent empty and best-known summaries and rejects fabricated infinity, feasibility, or convergence/termination disagreement. |
 | `dispatches_mga_solution_propagation_through_transfer_service` | A feasible named-MGA result validates, ranks its solutions, and derives a finite `best_dv` equal to the first solution's total delta-v. |
-| `nonconverged_named_mga_has_absent_best_dv_and_no_nonfinite_public_fields` | The native Python result exposes `None`, serializes it as JSON `null` with strict non-finite rejection enabled, and prints `best_dv=None` without `inf` or `nan`. |
+| `iteration_exhausted_named_mga_preserves_feasible_public_incumbents` | The native Python result retains feasible iteration-exhausted candidates, serializes finite `best_dv` with strict non-finite rejection enabled, and keeps convergence false. |
+| `nested_mbh_termination_round_trips_through_python_result` | The native Python result and dictionary expose aggregate Mixed plus exact MBH outer and retained-incumbent termination strings without collapsing either component. |
 | `solve_mga_transfer_runs_without_python_body_state_fallback` | The native binding preserves the core result's coherent feasible or nonconverged state without synthesizing an optimum. |
 
 Canonical targeted commands:
@@ -4645,7 +4724,7 @@ canonical native metadata survive the adapter boundary.
 
 | Test Function | Acceptance Criteria |
 | --- | --- |
-| `transfer_work_budget_rejects_every_unbounded_surface_before_work` / `rejects_limit_plus_one_and_overflow_before_work` | Exact limits remain accepted; limit+1, checked-product overflow, excessive solver evaluations, recursion depth, family assignments, result counts, and revolution counts fail before transfer work begins. |
+| `transfer_work_budget_rejects_every_unbounded_surface_before_work` / `rejects_limit_plus_one_and_overflow_before_work` | Exact limits remain accepted; limit+1, checked-product overflow, excessive layer-weighted solver work, recursion depth, family assignments, result counts, and revolution counts fail before transfer work begins. The work-unit contract deliberately does not claim to count nested RHS evaluations; each nested propagator separately enforces its own `max_steps`. |
 | `departure_grid_rejects_limit_plus_one_before_propagation` / `rejects_limit_plus_one_before_contour_solver` / `rejects_limit_plus_one_before_sequence_recursion` / `rejects_limit_plus_one_before_family_recursion` / `rejects_limit_plus_one_before_segment_allocation_or_solver_work` | Direct porkchop, Tisserand, sequence, family, and propagation helpers route through the same budget and reject before provider calls, recursion, allocation, or solver evaluation. |
 | `lambert_success_requires_finite_invariant_solution` | A finite extreme request that would produce non-finite derived values returns a typed Lambert error; no solver path can construct or publish a successful solution with non-finite velocities/distances or invalid extremal-distance ordering. |
 | `test_lambert_context_mutation_never_reuses_stale_cache` | Two calls around a same-identity native-context physics revision both invoke native execution and observe revisions `[0, 1]`; stale pre-mutation Lambert physics cannot be returned from Python. |

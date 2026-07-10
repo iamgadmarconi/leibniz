@@ -30,7 +30,80 @@ fn test_body(body_id: &str, mu: f64, radius_km: f64) -> BodyEphemerisTable {
     .expect("synthetic ephemeris table must validate")
 }
 
-fn plain_mga_problem() -> MgaProblemDefinition {
+fn fixed_one_leg_mga_problem() -> MgaProblemDefinition {
+    const WINDOW_END_S: f64 = 40_000_000.0;
+    const TOF_S: f64 = 20_000_000.0;
+    let earth_position = [149_597_870.7, 0.0, 0.0];
+    let earth_velocity = [0.0, 29.78, 0.0];
+    let mars_position = [0.0, 227_939_200.0, 0.0];
+    let mars_velocity = [-24.13, 0.0, 0.0];
+    let body = |body_id: &str, mu: f64, radius_km: f64, position: [f64; 3], velocity: [f64; 3]| {
+        BodyEphemerisTable::new(
+            BodyRegistryKey::new(body_id).expect("test body key must be valid"),
+            mu,
+            radius_km,
+            1_000_000.0,
+            vec![0.0, WINDOW_END_S],
+            [position, position].concat(),
+            [velocity, velocity].concat(),
+        )
+        .expect("fixed transfer ephemeris should validate")
+    };
+    let ephemeris = vec![
+        body(
+            "earth",
+            398_600.435507,
+            6_378.1363,
+            earth_position,
+            earth_velocity,
+        ),
+        body(
+            "mars",
+            42_828.375214,
+            3_396.19,
+            mars_position,
+            mars_velocity,
+        ),
+    ];
+    let sequence = SequenceSpec {
+        body_indices: vec![0, 1],
+    };
+    let variable_bounds = MgaVariableBounds::for_sequence(
+        MgaTrajectoryModel::Mga,
+        &sequence,
+        &ephemeris,
+        [0.0, 0.0],
+        [0.0, 8.0],
+        [0.0, 1.0],
+        [0.0, 1.0],
+        [TOF_S, TOF_S],
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("fixed one-leg bounds should validate");
+    let provider: SharedStateProvider = std::sync::Arc::new(TableStateProvider::new(ephemeris));
+    MgaProblemDefinition::new(
+        (
+            sequence,
+            MgaOptimizeOptions {
+                trajectory_model: MgaTrajectoryModel::Mga,
+                ..Default::default()
+            },
+        )
+            .into(),
+        variable_bounds,
+        MgaConstraintDefinition::default(),
+        provider,
+    )
+    .expect("fixed one-leg MGA problem should validate")
+}
+
+fn mga_problem_with_timing_bounds(
+    t0_bounds: [f64; 2],
+    tof_bounds: [f64; 2],
+) -> MgaProblemDefinition {
     let ephemeris = vec![
         test_body("earth", 398_600.435507, 6_378.1363),
         test_body("venus", 324_858.592, 6_051.8),
@@ -43,11 +116,11 @@ fn plain_mga_problem() -> MgaProblemDefinition {
         MgaTrajectoryModel::Mga,
         &sequence,
         &ephemeris,
-        [0.0, 10.0],
+        t0_bounds,
         [0.0, 8.0],
         [0.0, 1.0],
         [0.0, 1.0],
-        [10.0, 400.0],
+        tof_bounds,
         None,
         None,
         None,
@@ -69,6 +142,10 @@ fn plain_mga_problem() -> MgaProblemDefinition {
         provider,
     )
     .unwrap()
+}
+
+fn plain_mga_problem() -> MgaProblemDefinition {
+    mga_problem_with_timing_bounds([0.0, 10.0], [10.0, 400.0])
 }
 
 #[test]
@@ -123,6 +200,63 @@ fn plain_mga_problem_uses_timing_only_layout() {
 }
 
 #[test]
+fn aggregate_termination_is_independent_of_candidate_feasibility() {
+    for (reasons, expected, converged) in [
+        (
+            vec![TerminationReason::Converged, TerminationReason::Converged],
+            MgaOptimizationTermination::Converged,
+            true,
+        ),
+        (
+            vec![
+                TerminationReason::MaxIterations,
+                TerminationReason::MaxIterations,
+            ],
+            MgaOptimizationTermination::MaxIterations,
+            false,
+        ),
+        (
+            vec![TerminationReason::StepTooSmall],
+            MgaOptimizationTermination::StepTooSmall,
+            false,
+        ),
+        (
+            vec![TerminationReason::NumericalFailure],
+            MgaOptimizationTermination::NumericalFailure,
+            false,
+        ),
+        (
+            vec![TerminationReason::Stagnated],
+            MgaOptimizationTermination::Stagnated,
+            false,
+        ),
+        (
+            vec![
+                TerminationReason::Converged,
+                TerminationReason::MaxIterations,
+            ],
+            MgaOptimizationTermination::Mixed,
+            false,
+        ),
+    ] {
+        let termination = MgaOptimizationTermination::aggregate(&reasons)
+            .expect("a nonempty termination set must aggregate");
+        assert_eq!(termination, expected);
+        assert_eq!(termination.is_converged(), converged);
+    }
+
+    assert!(MgaOptimizationTermination::aggregate(&[]).is_err());
+    assert_eq!(
+        MgaOptimizationTermination::aggregate_statuses(&[
+            MgaOptimizationTermination::Stagnated,
+            MgaOptimizationTermination::NumericalFailure,
+        ])
+        .expect("nested termination statuses should aggregate"),
+        MgaOptimizationTermination::Mixed
+    );
+}
+
+#[test]
 fn h072_mga_rejects_invalid_decisions_and_optimizer_results() {
     let problem = plain_mga_problem();
     let x = problem.initial_guess();
@@ -155,32 +289,25 @@ fn h072_mga_rejects_invalid_decisions_and_optimizer_results() {
         f_evals: 1,
         termination: TerminationReason::MaxIterations,
     };
-    assert!(validate_optimizer_candidate(&problem, &failed, 1.0e-6, "H072 test").is_err());
+    validate_optimizer_candidate(&problem, &failed, "H072 test").expect(
+        "a finite in-bounds incumbent remains structurally valid after iteration exhaustion",
+    );
 
     let malformed = OptimizationResult {
         termination: TerminationReason::Converged,
         x: vec![f64::NAN; problem.n_variables()],
         ..failed
     };
-    assert!(validate_optimizer_candidate(&problem, &malformed, 1.0e-6, "H072 test").is_err());
+    assert!(validate_optimizer_candidate(&problem, &malformed, "H072 test").is_err());
 }
 
 #[test]
-fn h072_optimizer_failure_cannot_be_upgraded_by_physical_feasibility() {
+fn jde_max_iterations_retains_best_known_candidates_without_claiming_convergence() {
     let problem = plain_mga_problem();
     let mut physically_feasible = problem
         .evaluate_flat(&problem.initial_guess())
         .expect("the test decision has exact finite in-bound shape");
     physically_feasible.feasible = true;
-    assert!(!candidate_establishes_convergence(
-        false,
-        &physically_feasible
-    ));
-    assert!(candidate_establishes_convergence(
-        true,
-        &physically_feasible
-    ));
-
     let mut constrained_problem = problem.clone();
     constrained_problem.constraints.total_tof_bounds = Some([0.0, 1.0]);
     assert!(
@@ -203,9 +330,236 @@ fn h072_optimizer_failure_cannot_be_upgraded_by_physical_feasibility() {
     };
     let outcome = optimize_family_with_jde_sqp(&problem, &options)
         .expect("a finite DE run that reaches its limit should remain reportable");
-    assert!(outcome.results.is_empty());
-    assert!(!outcome.has_converged_feasible);
+    assert!(!outcome.results.is_empty());
+    assert_eq!(outcome.terminations, vec![TerminationReason::MaxIterations]);
     assert!(outcome.f_evals > 0);
+}
+
+#[test]
+fn jde_refinement_toggle_preserves_identical_decision_feasibility() {
+    const PUBLICATION_TOLERANCE: f64 = 1.0e-6;
+    const POSITIVE_RESIDUAL: f64 = 5.0e-7;
+
+    // Fixed bounds make every DE population member and the step-too-small SQP
+    // result the exact same decision. Its upper-TOF residual is positive but
+    // inside the publication tolerance, so the former hard-coded 0.0 path is
+    // a non-vacuous mutation control.
+    let mut problem = fixed_one_leg_mga_problem();
+    let fixed_tof = problem.initial_guess()[1];
+    problem.constraints.total_tof_bounds = Some([0.0, fixed_tof - POSITIVE_RESIDUAL]);
+    assert!(
+        problem
+            .evaluate_flat(&problem.initial_guess())
+            .expect("fixed one-leg decision should evaluate")
+            .is_feasible(),
+        "the parity fixture must be physically feasible before publication constraints",
+    );
+    let base_options = MgaAlgorithmOptions {
+        de_options: DeOptions {
+            generations: 1,
+            population_size: 6,
+            xtol: 0.0,
+            ftol: 0.0,
+            seed: 17,
+            ..Default::default()
+        },
+        sqp_options: SqpOptions {
+            max_iterations: 1,
+            step_tolerance: f64::MAX,
+            constraint_tolerance: PUBLICATION_TOLERANCE,
+            ..Default::default()
+        },
+        sqp_refinement_count: 2,
+        ..Default::default()
+    };
+
+    let without_refinement = optimize_family_with_jde_sqp(
+        &problem,
+        &MgaAlgorithmOptions {
+            enable_sqp_refinement: false,
+            ..base_options.clone()
+        },
+    )
+    .expect("unrefined JDE candidates should remain reportable");
+    let with_refinement = optimize_family_with_jde_sqp(
+        &problem,
+        &MgaAlgorithmOptions {
+            enable_sqp_refinement: true,
+            ..base_options
+        },
+    )
+    .expect("step-too-small SQP candidates should remain reportable");
+
+    assert_eq!(
+        without_refinement.results.len(),
+        with_refinement.results.len()
+    );
+    let layout = problem.variable_layout();
+    for (unrefined, refined) in without_refinement
+        .results
+        .iter()
+        .zip(&with_refinement.results)
+    {
+        assert_eq!(
+            unrefined
+                .decision
+                .to_flat(layout)
+                .expect("unrefined decision should flatten"),
+            refined
+                .decision
+                .to_flat(layout)
+                .expect("refined decision should flatten"),
+            "step-too-small SQP must retain the exact DE decision",
+        );
+        assert_eq!(
+            unrefined.is_feasible(),
+            refined.is_feasible(),
+            "an identical decision must use one publication tolerance regardless of refinement",
+        );
+        assert!(
+            unrefined.is_feasible(),
+            "the shared publication tolerance should admit the bounded positive residual",
+        );
+    }
+
+    let decision = without_refinement.results[0]
+        .decision
+        .to_flat(layout)
+        .expect("published decision should flatten");
+    let raw = problem
+        .evaluate_flat(&decision)
+        .expect("published decision should re-evaluate");
+    assert!(
+        !candidate_satisfies_constraints(&problem, &raw, 0.0)
+            .expect("the old exact-zero publication policy should evaluate"),
+        "mutation control: the former 0.0 incumbent tolerance must reject this decision",
+    );
+    assert!(
+        candidate_satisfies_constraints(&problem, &raw, PUBLICATION_TOLERANCE)
+            .expect("the run publication tolerance should evaluate"),
+        "the run publication tolerance must accept the same decision",
+    );
+}
+
+#[test]
+fn refinement_prefers_lower_constraint_violation_before_delta_v() {
+    let problem = plain_mga_problem();
+    let base = problem
+        .evaluate_flat(&problem.initial_guess())
+        .expect("the fixture decision should evaluate");
+    let mut closer_to_feasible = base.clone();
+    closer_to_feasible.feasible = false;
+    closer_to_feasible.total_dv = 10.0;
+    let mut lower_delta_v = base;
+    lower_delta_v.feasible = false;
+    lower_delta_v.total_dv = 1.0;
+
+    let preferred = prefer_candidate(
+        EvaluatedCandidate {
+            result: closer_to_feasible,
+            constraint_violation: 0.1,
+        },
+        EvaluatedCandidate {
+            result: lower_delta_v,
+            constraint_violation: 1.0,
+        },
+    );
+
+    assert_eq!(preferred.total_delta_v(), 10.0);
+}
+
+#[test]
+fn direct_sqp_retains_a_valid_nonconverged_incumbent() {
+    let problem = plain_mga_problem();
+    let options = MgaAlgorithmOptions {
+        kind: MgaAlgorithmKind::Sqp,
+        sqp_options: SqpOptions {
+            max_iterations: 1,
+            step_tolerance: f64::MAX,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let outcome = optimize_family_with_sqp(&problem, &options, None)
+        .expect("a finite direct-SQP incumbent must survive nonconvergence");
+    assert_eq!(outcome.results.len(), 1);
+    assert_eq!(outcome.terminations, vec![TerminationReason::StepTooSmall]);
+}
+
+#[test]
+fn mbh_mga_preserves_outer_and_incumbent_termination_without_collapsing_conflict() {
+    let problem = plain_mga_problem();
+    let options = MgaAlgorithmOptions {
+        kind: MgaAlgorithmKind::MbhSqp,
+        family_search: MgaFamilySearchOptions {
+            max_revolutions: 0,
+            allow_short_way: true,
+            allow_long_way: false,
+            allow_right_branch: true,
+            allow_left_branch: false,
+            max_family_combinations: 1,
+        },
+        sqp_options: SqpOptions {
+            max_iterations: 1,
+            step_tolerance: f64::MAX,
+            ..Default::default()
+        },
+        mbh_options: MbhOptions {
+            stop: 1,
+            max_hops: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let outcome = optimize_problem_with_provider(&problem, &options)
+        .expect("finite MBH and inner-SQP outcomes should remain reportable");
+
+    assert_eq!(outcome.termination, MgaOptimizationTermination::Mixed);
+    assert_eq!(
+        outcome.mbh_outer_termination,
+        Some(MgaOptimizationTermination::MaxIterations)
+    );
+    assert_eq!(
+        outcome.mbh_incumbent_termination,
+        Some(MgaOptimizationTermination::StepTooSmall)
+    );
+    assert!(!outcome.converged);
+}
+
+#[test]
+fn jde_refinement_nonconvergence_preserves_the_de_incumbent() {
+    let problem = plain_mga_problem();
+    let options = MgaAlgorithmOptions {
+        de_options: DeOptions {
+            generations: 1,
+            population_size: 6,
+            xtol: 0.0,
+            ftol: 0.0,
+            seed: 17,
+            ..Default::default()
+        },
+        enable_sqp_refinement: true,
+        sqp_refinement_count: 1,
+        sqp_options: SqpOptions {
+            max_iterations: 1,
+            step_tolerance: f64::MAX,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let outcome = optimize_family_with_jde_sqp(&problem, &options)
+        .expect("a finite failed refinement must not erase the DE incumbent");
+    assert_eq!(outcome.results.len(), 1);
+    assert_eq!(
+        outcome.terminations,
+        vec![
+            TerminationReason::MaxIterations,
+            TerminationReason::StepTooSmall,
+        ]
+    );
 }
 
 #[test]
@@ -261,7 +615,7 @@ fn constrained_jde_reports_impossible_constraint_candidates_as_infeasible() {
         .expect("constrained MGA JDE must use its explicit feasibility-ranked view");
     assert!(!outcome.results.is_empty());
     assert!(outcome.results.iter().all(|result| !result.is_feasible()));
-    assert!(!outcome.has_converged_feasible);
+    assert_eq!(outcome.terminations, vec![TerminationReason::Converged]);
 }
 
 #[test]
@@ -279,6 +633,14 @@ fn h070_h072_algorithm_options_are_validated_without_clamping() {
             de_options: DeOptions {
                 variant: 10,
                 population_size: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        MgaAlgorithmOptions {
+            enable_sqp_refinement: false,
+            sqp_options: SqpOptions {
+                constraint_tolerance: f64::NAN,
                 ..Default::default()
             },
             ..Default::default()
@@ -315,7 +677,7 @@ fn mga_operation_plan_has_exact_bounded_default_work_and_results() {
         (
             plan.family_assignment_count(),
             plan.max_result_count(),
-            plan.solver_evaluation_limit(),
+            plan.solver_work_limit(),
         ),
         (1, 5, 22_550),
     );

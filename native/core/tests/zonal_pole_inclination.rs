@@ -115,6 +115,27 @@ fn j2000_to_body_fixed(et: f64) -> [[f64; 3]; 3] {
     ]
 }
 
+fn j2000_to_body_fixed_rate(et: f64) -> [[f64; 3]; 3] {
+    let angular_rate = 1.0e-3;
+    let (sin_angle, cos_angle) = (0.3 + angular_rate * et).sin_cos();
+    [
+        [-angular_rate * sin_angle, angular_rate * cos_angle, 0.0],
+        [-angular_rate * cos_angle, -angular_rate * sin_angle, 0.0],
+        [0.0, 0.0, 0.0],
+    ]
+}
+
+fn state_transform(rotation: [[f64; 3]; 3], rate: [[f64; 3]; 3]) -> [[f64; 6]; 6] {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| match (row < 3, column < 3) {
+            (true, true) => rotation[row][column],
+            (true, false) => 0.0,
+            (false, true) => rate[row - 3][column],
+            (false, false) => rotation[row - 3][column - 3],
+        })
+    })
+}
+
 impl SpiceBackend for TestSpice {
     fn capabilities(&self) -> SpiceCapabilities {
         SpiceCapabilities::only(SpiceCapability::FrameTransforms)
@@ -158,15 +179,42 @@ impl SpiceBackend for TestSpice {
         }
     }
 
-    fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-        Ok([
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-        ])
+    fn sxform(&self, from: &str, to: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+        if to != "IAU_EARTH" {
+            return Err(LeibnizError::runtime(format!(
+                "test backend only provides transforms to IAU_EARTH, got '{to}'"
+            )));
+        }
+        match self.behavior {
+            RotationBehavior::Identity => Ok(state_transform(
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [[0.0; 3]; 3],
+            )),
+            RotationBehavior::Physical => {
+                let rotation = j2000_to_body_fixed(et);
+                let rate = j2000_to_body_fixed_rate(et);
+                match from {
+                    "J2000" | "ICRF" => Ok(state_transform(rotation, rate)),
+                    "ECLIPJ2000" => {
+                        let eclip_to_j2000 = eclipj2000_to_j2000_matrix();
+                        Ok(state_transform(
+                            multiply_matrices(rotation, eclip_to_j2000),
+                            multiply_matrices(rate, eclip_to_j2000),
+                        ))
+                    }
+                    other => Err(LeibnizError::runtime(format!(
+                        "test backend has no transform from '{other}'"
+                    ))),
+                }
+            }
+            RotationBehavior::Unavailable => Err(LeibnizError::runtime(
+                "scenario-to-body-fixed transform intentionally unavailable",
+            )),
+            RotationBehavior::Incompatible => Ok(state_transform(
+                [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [[0.0; 3]; 3],
+            )),
+        }
     }
 
     fn spkezr(

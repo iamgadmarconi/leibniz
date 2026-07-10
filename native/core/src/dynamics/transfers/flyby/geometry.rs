@@ -362,11 +362,13 @@ pub fn unpowered_flyby(
     let cos_b = beta.cos();
     let sin_b = beta.sin();
 
-    // v_inf_out_hat = cos(delta)*S + sin(delta)*(cos(beta)*T + sin(beta)*R)
+    // B = cos(beta)*T + sin(beta)*R and h = B x S. The outgoing
+    // asymptote therefore turns toward -B:
+    // v_inf_out_hat = cos(delta)*S - sin(delta)*B.
     let v_inf_out = [
-        v_mag * (cos_d * s[0] + sin_d * (cos_b * t[0] + sin_b * r[0])),
-        v_mag * (cos_d * s[1] + sin_d * (cos_b * t[1] + sin_b * r[1])),
-        v_mag * (cos_d * s[2] + sin_d * (cos_b * t[2] + sin_b * r[2])),
+        v_mag * (cos_d * s[0] - sin_d * (cos_b * t[0] + sin_b * r[0])),
+        v_mag * (cos_d * s[1] - sin_d * (cos_b * t[1] + sin_b * r[1])),
+        v_mag * (cos_d * s[2] - sin_d * (cos_b * t[2] + sin_b * r[2])),
     ];
 
     require_finite_vector("outgoing v-infinity vector", v_inf_out)?;
@@ -470,9 +472,9 @@ pub fn powered_flyby(
     let sin_b = beta.sin();
 
     let v_inf_out = [
-        v_inf_out_mag * (cos_d * s[0] + sin_d * (cos_b * t[0] + sin_b * r[0])),
-        v_inf_out_mag * (cos_d * s[1] + sin_d * (cos_b * t[1] + sin_b * r[1])),
-        v_inf_out_mag * (cos_d * s[2] + sin_d * (cos_b * t[2] + sin_b * r[2])),
+        v_inf_out_mag * (cos_d * s[0] - sin_d * (cos_b * t[0] + sin_b * r[0])),
+        v_inf_out_mag * (cos_d * s[1] - sin_d * (cos_b * t[1] + sin_b * r[1])),
+        v_inf_out_mag * (cos_d * s[2] - sin_d * (cos_b * t[2] + sin_b * r[2])),
     ];
 
     require_finite_vector("powered-flyby outgoing v-infinity vector", v_inf_out)?;
@@ -658,6 +660,26 @@ mod tests {
             (angle - result.turning_angle).abs() < 1.0e-10,
             "angle between vectors ({angle}) doesn't match turning angle ({})",
             result.turning_angle
+        );
+    }
+
+    #[test]
+    fn bplane_beta_and_outgoing_asymptote_share_one_handedness() {
+        let v_inf_in = [5.0, 0.0, 0.0];
+        let beta = 0.4;
+        let result = unpowered_flyby(v_inf_in, 7_000.0, beta, MU_EARTH).unwrap();
+        let (s, t, r) = bplane_frame(v_inf_in).unwrap();
+        let b_hat = [
+            beta.cos() * t[0] + beta.sin() * r[0],
+            beta.cos() * t[1] + beta.sin() * r[1],
+            beta.cos() * t[2] + beta.sin() * r[2],
+        ];
+        let expected_h = normalize3(cross3(b_hat, s)).unwrap();
+        let actual_h = normalize3(cross3(s, result.v_inf_out)).unwrap();
+
+        assert!(
+            dot3(expected_h, actual_h) > 1.0 - 1.0e-12,
+            "B = S x h requires the outgoing asymptote to turn toward -B"
         );
     }
 

@@ -50,6 +50,9 @@ pub struct NBodyEphemerisData {
     /// Stored as `Arc<[f64]>` so consumers (e.g. `ResolvedDynamicsData::to_model_spec`)
     /// can hand out cheap clones without reallocating and copying the whole array.
     pub third_body_positions_flat: Arc<[f64]>,
+    /// Flat array of authoritative third-body velocities aligned exactly with
+    /// `third_body_positions_flat`.
+    pub third_body_velocities_flat: Arc<[f64]>,
     /// Sample times relative to the epoch (seconds).
     ///
     /// Stored as `Arc<[f64]>` so consumers can clone the handle cheaply.
@@ -169,9 +172,11 @@ impl NBodyEphemerisData {
             .ok_or_else(|| {
                 LeibnizError::validation("n-body third-body ephemeris cardinality overflow")
             })?;
-        if self.third_body_positions_flat.len() != expected_third {
+        if self.third_body_positions_flat.len() != expected_third
+            || self.third_body_velocities_flat.len() != expected_third
+        {
             return Err(LeibnizError::validation(
-                "n-body ephemeris third-body positions are inconsistent with their declared shape",
+                "n-body ephemeris third-body states are inconsistent with their declared shape",
             ));
         }
         if self.sample_times_rel.is_empty()
@@ -190,6 +195,7 @@ impl NBodyEphemerisData {
             .iter()
             .chain(&self.all_velocities_flat)
             .chain(self.third_body_positions_flat.iter())
+            .chain(self.third_body_velocities_flat.iter())
             .any(|value| !value.is_finite())
         {
             return Err(LeibnizError::validation(
@@ -218,9 +224,11 @@ impl NBodyEphemerisData {
             let third_end = third_offset + n_samples * 3;
             if self.all_positions_flat[all_start..all_end]
                 != self.third_body_positions_flat[third_offset..third_end]
+                || self.all_velocities_flat[all_start..all_end]
+                    != self.third_body_velocities_flat[third_offset..third_end]
             {
                 return Err(LeibnizError::validation(
-                    "n-body ephemeris third-body positions disagree with all-body states",
+                    "n-body ephemeris third-body states disagree with all-body states",
                 ));
             }
             third_offset = third_end;
@@ -336,6 +344,8 @@ impl NBodyEphemerisData {
                     LeibnizError::validation("centered n-body ephemeris cardinality overflow")
                 })?,
         );
+        let mut third_body_velocities_flat =
+            Vec::with_capacity(third_body_positions_flat.capacity());
         for body_index in 0..self.all_n_bodies {
             if body_index == center_index {
                 continue;
@@ -344,6 +354,7 @@ impl NBodyEphemerisData {
             let start = body_index * n_samples * 3;
             let end = start + n_samples * 3;
             third_body_positions_flat.extend_from_slice(&all_positions_flat[start..end]);
+            third_body_velocities_flat.extend_from_slice(&all_velocities_flat[start..end]);
         }
 
         let axes = self.inertial_axes()?;
@@ -355,6 +366,7 @@ impl NBodyEphemerisData {
             central_mu: mus[center_index],
             third_body_mus,
             third_body_positions_flat: Arc::from(third_body_positions_flat),
+            third_body_velocities_flat: Arc::from(third_body_velocities_flat),
             sample_times_rel: self.sample_times_rel.clone(),
             n_third_bodies: self.all_n_bodies.saturating_sub(1),
             all_positions_flat,
@@ -514,6 +526,8 @@ pub fn build_nbody_ephemeris_from_registry(
     let mut third_body_mus: Vec<f64> = Vec::with_capacity(body_specs.len() - 1);
     let mut third_body_positions_flat: Vec<f64> =
         Vec::with_capacity((body_specs.len() - 1) * n_samples * 3);
+    let mut third_body_velocities_flat: Vec<f64> =
+        Vec::with_capacity((body_specs.len() - 1) * n_samples * 3);
 
     for (i, spec) in body_specs.iter().enumerate() {
         if i == central_idx {
@@ -523,6 +537,7 @@ pub fn build_nbody_ephemeris_from_registry(
         let start = i * n_samples * 3;
         let end = start + n_samples * 3;
         third_body_positions_flat.extend_from_slice(&all_positions_flat[start..end]);
+        third_body_velocities_flat.extend_from_slice(&all_velocities_flat[start..end]);
     }
 
     let sun_body_index = body_specs.iter().position(|b| b.name.as_str() == "sun");
@@ -537,6 +552,7 @@ pub fn build_nbody_ephemeris_from_registry(
         central_mu: body_specs[central_idx].mu,
         third_body_mus,
         third_body_positions_flat: Arc::from(third_body_positions_flat),
+        third_body_velocities_flat: Arc::from(third_body_velocities_flat),
         sample_times_rel: Arc::from(sample_times_rel),
         n_third_bodies: body_specs.len() - 1,
         all_positions_flat,
@@ -769,6 +785,11 @@ mod tests {
             [-9.8, -19.6, -29.4].as_slice()
         );
         assert_eq!(ephemeris.third_body_positions_flat.len(), 2 * 3);
+        assert_eq!(ephemeris.third_body_velocities_flat.len(), 2 * 3);
+        assert_eq!(
+            &ephemeris.third_body_velocities_flat[..3],
+            [-9.8, -19.6, -29.4].as_slice()
+        );
         assert_eq!(ephemeris.sample_times_rel.as_ref(), [0.0].as_slice());
         assert_eq!(ephemeris.central_mu, bodies.get("earth").unwrap().mu_km3_s2);
         assert_eq!(
@@ -805,6 +826,7 @@ mod tests {
             central_mu: 1_000.0,
             third_body_mus: vec![10.0],
             third_body_positions_flat: Arc::from(vec![100.0, 0.0, 0.0, 110.0, 0.0, 0.0]),
+            third_body_velocities_flat: Arc::from(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             sample_times_rel: Arc::from(vec![0.0, 10.0]),
             n_third_bodies: 1,
             all_positions_flat: vec![
@@ -839,6 +861,10 @@ mod tests {
         assert_eq!(
             centered.third_body_positions_flat.as_ref(),
             [-100.0, 0.0, 0.0, -110.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            centered.third_body_velocities_flat.as_ref(),
+            [-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]
         );
         assert_eq!(
             &centered.all_positions_flat[0..6],

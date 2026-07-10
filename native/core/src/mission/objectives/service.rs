@@ -8,7 +8,7 @@ use super::{
 };
 use crate::mission::recipes::{
     RecipeRegistry,
-    types::{RecipeInfo, StepKind},
+    types::{BallisticEncounterCompletion, RecipeInfo, StepKind},
 };
 /// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::{
@@ -626,12 +626,13 @@ impl ObjectivePlanner {
         let mut result = merge_steps(step_results, &recipe_name)?;
 
         // Extract capture body name from recipe steps for VNB frame resolution
-        result.report.capture_body = steps.iter().find_map(|s| {
-            if let StepKind::Capture { encounter, .. } = &s.kind {
-                Some(encounter.body().clone())
-            } else {
-                None
-            }
+        result.report.capture_body = steps.iter().find_map(|s| match &s.kind {
+            StepKind::Capture { encounter, .. } => Some(encounter.body().clone()),
+            StepKind::BallisticEncounter {
+                selected_encounter,
+                completion: BallisticEncounterCompletion::OrbitInsertion { .. },
+            } => Some(selected_encounter.intent().body().clone()),
+            _ => None,
         });
 
         // Attach element targets for primer-in-the-loop re-optimization

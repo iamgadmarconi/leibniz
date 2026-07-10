@@ -810,7 +810,7 @@ fn require_complete_replay(
     Ok(())
 }
 
-fn validate_replayed_targets(
+pub(crate) fn validate_replayed_targets(
     state: &[f64; 6],
     targets: &[ElementTarget],
     mu: f64,

@@ -98,7 +98,7 @@ fn validate_transfer_porkchop_grid(departure_count: usize, arrival_count: usize)
         )
         .map_err(to_py_err)?;
     budget
-        .checked_solver_evaluations("Lambert porkchop solve", &[("grid cells", cells)])
+        .checked_solver_work("Lambert porkchop solve", &[("Lambert solves", cells)])
         .map_err(to_py_err)?;
     Ok(())
 }
@@ -954,6 +954,14 @@ fn solve_mga_transfer_with_algorithm(
         best_dv: payload.best_dv,
         f_evals: payload.f_evals,
         family_assignments_considered: payload.family_assignments_considered,
+        has_feasible_solution: payload.has_feasible_solution,
+        termination: payload.termination.as_str().to_owned(),
+        mbh_outer_termination: payload
+            .mbh_outer_termination
+            .map(|termination| termination.as_str().to_owned()),
+        mbh_incumbent_termination: payload
+            .mbh_incumbent_termination
+            .map(|termination| termination.as_str().to_owned()),
         converged: payload.converged,
     })
 }
@@ -1477,6 +1485,25 @@ mod tests {
         solve_mga_transfer_with_algorithm(py, sequence, bounds, mission, algorithm, ctx)
     }
 
+    fn solve_quick_nested_mbh_termination(
+        py: Python<'_>,
+        ctx: &PyContext,
+    ) -> PyResult<MgaOptimizeResult> {
+        let (sequence, bounds, mission) = quick_mga_inputs();
+        let mut algorithm = MgaOptimizerOptions {
+            algorithm: "mbh_sqp".into(),
+            allow_left_branch: false,
+            max_family_combinations: 1,
+            sqp_max_iterations: 1,
+            mbh_stop: 1,
+            mbh_max_hops: 1,
+            ..Default::default()
+        }
+        .to_algorithm_options()?;
+        algorithm.sqp_options.step_tolerance = f64::MAX;
+        solve_mga_transfer_with_algorithm(py, sequence, bounds, mission, algorithm, ctx)
+    }
+
     fn inertial_py_trajectory(
         epoch_et: f64,
         times: [f64; 2],
@@ -1795,11 +1822,14 @@ mod tests {
                 assert_eq!(first_leg.arrival_body, "mars");
                 assert_eq!(result.best_dv, Some(first.total_dv));
                 assert!(result.best_dv.is_some_and(f64::is_finite));
-                assert!(result.converged);
+                assert!(result.has_feasible_solution);
             } else {
                 assert_eq!(result.best_dv, None);
-                assert!(!result.converged);
+                assert!(!result.has_feasible_solution);
             }
+            assert_eq!(result.converged, result.termination == "converged");
+            assert_eq!(result.mbh_outer_termination, None);
+            assert_eq!(result.mbh_incumbent_termination, None);
             assert!(
                 result
                     .mu_central
@@ -1809,25 +1839,58 @@ mod tests {
     }
 
     #[test]
-    fn nonconverged_named_mga_has_absent_best_dv_and_no_nonfinite_public_fields() {
+    fn iteration_exhausted_named_mga_preserves_feasible_public_incumbents() {
         Python::initialize();
         Python::attach(|py| {
             let result = solve_quick_nonconverged_mga(py, &test_context())
                 .expect("iteration-exhausted named MGA should remain a public result");
-            assert!(result.solutions.is_empty());
-            assert_eq!(result.best_dv, None);
+            let first = result
+                .solutions
+                .first()
+                .expect("iteration exhaustion must preserve a feasible DE incumbent");
+            let first_total_dv = first.total_dv;
+            assert_eq!(result.best_dv, Some(first_total_dv));
+            assert!(result.has_feasible_solution);
+            assert_eq!(result.termination, "max_iterations");
+            assert_eq!(result.mbh_outer_termination, None);
+            assert_eq!(result.mbh_incumbent_termination, None);
             assert!(!result.converged);
             assert!(result.mu_central.is_some_and(f64::is_finite));
 
             let result = Py::new(py, result).expect("nonconverged named MGA result should bind");
             let bound = result.bind(py);
 
-            assert!(bound.getattr("best_dv").unwrap().is_none());
+            assert_eq!(
+                bound.getattr("best_dv").unwrap().extract::<f64>().unwrap(),
+                first_total_dv
+            );
             let public = bound
                 .call_method0("to_dict")
                 .expect("named MGA result should expose a public dict");
-            assert!(public.get_item("best_dv").unwrap().is_none());
-            assert!(public.get_item("solutions").unwrap().len().unwrap() == 0);
+            assert_eq!(
+                public
+                    .get_item("best_dv")
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                first_total_dv
+            );
+            assert!(public.get_item("solutions").unwrap().len().unwrap() > 0);
+            assert!(
+                public
+                    .get_item("has_feasible_solution")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert_eq!(
+                public
+                    .get_item("termination")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "max_iterations"
+            );
             assert!(
                 !public
                     .get_item("converged")
@@ -1846,14 +1909,56 @@ mod tests {
                 .expect("public named MGA dict must be strict-JSON serializable")
                 .extract::<String>()
                 .unwrap();
-            assert!(encoded.contains("\"best_dv\": null"));
+            assert!(encoded.contains("\"termination\": \"max_iterations\""));
             assert!(!encoded.contains("Infinity"));
             assert!(!encoded.contains("NaN"));
 
             let representation = bound.repr().unwrap().to_str().unwrap().to_owned();
-            assert!(representation.contains("best_dv=None"));
+            assert!(!representation.contains("best_dv=None"));
+            assert!(representation.contains("termination=max_iterations"));
             assert!(!representation.contains("inf"));
             assert!(!representation.contains("nan"));
+        });
+    }
+
+    #[test]
+    fn nested_mbh_termination_round_trips_through_python_result() {
+        Python::initialize();
+        Python::attach(|py| {
+            let result = solve_quick_nested_mbh_termination(py, &test_context())
+                .expect("bounded MBH result should bind");
+            assert_eq!(result.termination, "mixed");
+            assert_eq!(
+                result.mbh_outer_termination.as_deref(),
+                Some("max_iterations")
+            );
+            assert_eq!(
+                result.mbh_incumbent_termination.as_deref(),
+                Some("step_too_small")
+            );
+            assert!(!result.converged);
+
+            let result = Py::new(py, result).expect("MBH result should allocate");
+            let public = result
+                .bind(py)
+                .call_method0("to_dict")
+                .expect("MBH result should expose a dictionary");
+            assert_eq!(
+                public
+                    .get_item("mbh_outer_termination")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "max_iterations"
+            );
+            assert_eq!(
+                public
+                    .get_item("mbh_incumbent_termination")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "step_too_small"
+            );
         });
     }
 

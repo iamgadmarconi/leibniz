@@ -334,8 +334,7 @@ impl LambertPorkchopBodyLookupRequest {
                 ("arrival epoch count", self.arrival_epochs.len(), 1),
             ],
         )?;
-        budget
-            .checked_solver_evaluations("Lambert porkchop solve", &[("grid cells", grid_cells)])?;
+        budget.checked_solver_work("Lambert porkchop solve", &[("Lambert solves", grid_cells)])?;
         budget.validate_revolutions(self.revolutions)?;
         require_strictly_increasing(&self.departure_epochs, "departure_epochs")?;
         require_strictly_increasing(&self.arrival_epochs, "arrival_epochs")?;
@@ -627,7 +626,7 @@ impl TransferRequest {
                             ("arrival epoch count", arrival_epochs.len(), 1),
                         ],
                     )?;
-                    budget.checked_solver_evaluations(
+                    budget.checked_solver_work(
                         "Lambert porkchop solve",
                         &[("grid cells", grid_cells)],
                     )?;
@@ -945,8 +944,8 @@ mod tests {
     use crate::{
         dynamics::transfers::{
             MAX_TRANSFER_AXIS_SAMPLES, MAX_TRANSFER_RECURSION_DEPTH, MAX_TRANSFER_RESULTS,
-            MAX_TRANSFER_REVOLUTIONS, MAX_TRANSFER_SOLVER_EVALUATIONS, MultiRevBranch,
-            TransferPath, TransferSpec, TransferWorkBudget,
+            MAX_TRANSFER_REVOLUTIONS, MAX_TRANSFER_SOLVER_WORK_UNITS, MultiRevBranch, TransferPath,
+            TransferSpec, TransferWorkBudget,
         },
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
         mission::scenario::BodyRegistryKey,
@@ -983,18 +982,15 @@ mod tests {
         );
         assert!(
             budget
-                .checked_solver_evaluations(
+                .checked_solver_work(
                     "transfer solver",
-                    &[("evaluations", MAX_TRANSFER_SOLVER_EVALUATIONS + 1)],
+                    &[("solver work", MAX_TRANSFER_SOLVER_WORK_UNITS + 1)],
                 )
                 .is_err()
         );
         assert!(
             budget
-                .checked_solver_evaluations(
-                    "transfer solver",
-                    &[("left", usize::MAX), ("right", 2)],
-                )
+                .checked_solver_work("transfer solver", &[("left", usize::MAX), ("right", 2)],)
                 .is_err()
         );
         assert!(

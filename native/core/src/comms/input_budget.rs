@@ -27,7 +27,11 @@ pub const MAX_RELAY_TRANSPONDERS: usize = MAX_RELAY_LEGS - 1;
 /// Maximum per-leg sample rows retained across one relay execution.
 pub const MAX_RELAY_SAMPLE_ROWS: usize = 1_000_000;
 /// Maximum occluder identities cloned across all crosslink relay legs.
-pub const MAX_RELAY_OCCLUDER_CLONES: usize = 65_536;
+///
+/// This is derived from the canonical analysis occluder ceiling so the relay
+/// layer cannot advertise a second, unreachable independent authority.
+pub const MAX_RELAY_OCCLUDER_CLONES: usize =
+    MAX_RELAY_LEGS * crate::analysis::budget::MAX_OCCLUSION_BODIES;
 
 /// Canonical allocation-free budget for communications input shapes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -140,6 +144,11 @@ impl CommsInputBudget {
         sample_count: usize,
     ) -> LeibnizResult<()> {
         self.validate_relay_path_shape(leg_count, leg_count.saturating_sub(1))?;
+        if crosslink_leg_count > leg_count {
+            return Err(LeibnizError::validation(format!(
+                "relay crosslink leg count {crosslink_leg_count} cannot exceed total leg count {leg_count}"
+            )));
+        }
         crate::analysis::budget::validate_occluder_count(occluder_count)?;
 
         let retained_rows = checked_product("relay retained sample rows", leg_count, sample_count)?;
@@ -293,9 +302,26 @@ mod tests {
         budget
             .validate_relay_execution(2, 1, MAX_RELAY_OCCLUDER_CLONES, 1)
             .expect_err("the stricter canonical occluder count must win before cloning");
+        budget
+            .validate_relay_execution(
+                MAX_RELAY_LEGS,
+                MAX_RELAY_LEGS,
+                crate::analysis::budget::MAX_OCCLUSION_BODIES,
+                1,
+            )
+            .expect("the exact canonical nested-clone ceiling should pass");
         let error = budget
-            .validate_relay_execution(64, 64, 1_025, 1)
-            .expect_err("nested occluder clone limit + 1 must fail");
-        assert!(error.to_string().contains("occluder clone count"));
+            .validate_relay_execution(MAX_RELAY_LEGS, MAX_RELAY_LEGS + 1, 1, 1)
+            .expect_err("crosslink legs cannot exceed total relay legs");
+        assert!(error.to_string().contains("crosslink leg count"));
+        let error = budget
+            .validate_relay_execution(
+                MAX_RELAY_LEGS,
+                MAX_RELAY_LEGS,
+                crate::analysis::budget::MAX_OCCLUSION_BODIES + 1,
+                1,
+            )
+            .expect_err("the canonical occluder limit + 1 must fail before cloning");
+        assert!(error.to_string().contains("occluder count"));
     }
 }

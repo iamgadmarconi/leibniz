@@ -2,7 +2,7 @@ use native_core::{
     dynamics::maneuvers::types::{
         BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection, EventBodyRef,
         EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, FrameOriginRef,
-        FrameReference, ImpulsiveBurnSpec,
+        FrameReference, ImpulsiveBurnSpec, OrbitalEventFrameRef,
     },
     environment::bodies::BodyRegistryKey,
 };
@@ -130,6 +130,7 @@ pub(crate) enum EventConditionKind {
 #[derive(Debug, Clone)]
 pub struct PyEventTrigger {
     pub(crate) kind: EventConditionKind,
+    pub(crate) orbital_frame: OrbitalEventFrameRef,
     pub(crate) occurrence: u32,
     pub(crate) offset: f64,
     pub(crate) window: Option<[f64; 2]>,
@@ -145,14 +146,32 @@ impl PyEventTrigger {
     ) -> Self {
         Self {
             kind,
+            orbital_frame: OrbitalEventFrameRef::CentralBody,
             occurrence: occurrence.unwrap_or(1),
             offset: offset.unwrap_or(0.0),
             window,
         }
     }
 
-    pub(crate) fn to_core_condition(&self) -> CoreEventCondition {
-        match &self.kind {
+    fn new_orbital(
+        kind: EventConditionKind,
+        body: Option<&str>,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> PyResult<Self> {
+        let mut trigger = Self::new_simple(kind, occurrence, offset, window);
+        if let Some(body) = body {
+            trigger.orbital_frame = OrbitalEventFrameRef::body(
+                BodyRegistryKey::new(body)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            );
+        }
+        Ok(trigger)
+    }
+
+    pub(crate) fn to_core_condition(&self) -> PyResult<CoreEventCondition> {
+        let condition = match &self.kind {
             EventConditionKind::Periapsis => CoreEventCondition::Periapsis,
             EventConditionKind::Apoapsis => CoreEventCondition::Apoapsis,
             EventConditionKind::AscendingNode => CoreEventCondition::AscendingNode,
@@ -195,13 +214,29 @@ impl PyEventTrigger {
                 occulting_body: EventBodyRef::name(occulting_body_name.clone()),
                 sun: EventBodyRef::name(sun_name.clone()),
             },
+        };
+        match &self.kind {
+            EventConditionKind::Periapsis
+            | EventConditionKind::Apoapsis
+            | EventConditionKind::AscendingNode
+            | EventConditionKind::DescendingNode
+            | EventConditionKind::PlaneCrossing { .. }
+            | EventConditionKind::TrueAnomaly { .. }
+            | EventConditionKind::Radius { .. } => condition
+                .in_orbital_frame(self.orbital_frame.clone())
+                .map_err(|error| PyValueError::new_err(error.to_string())),
+            EventConditionKind::ClosestApproach { .. }
+            | EventConditionKind::SoiEntry { .. }
+            | EventConditionKind::SoiExit { .. }
+            | EventConditionKind::EclipseEntry { .. }
+            | EventConditionKind::EclipseExit { .. } => Ok(condition),
         }
     }
 
     /// Convert to the core event trigger while preserving symbolic body references.
     pub(crate) fn to_core_trigger(&self) -> PyResult<CoreEventTrigger> {
         Ok(CoreEventTrigger {
-            condition: self.to_core_condition(),
+            condition: self.to_core_condition()?,
             occurrence: self.occurrence,
             window: self.window,
             offset: self.offset,
@@ -212,34 +247,50 @@ impl PyEventTrigger {
 #[pymethods]
 impl PyEventTrigger {
     #[staticmethod]
-    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (*, body=None, occurrence=None, offset=None, window=None))]
     pub(crate) fn periapsis(
+        body: Option<&str>,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(EventConditionKind::Periapsis, occurrence, offset, window)
+    ) -> PyResult<Self> {
+        Self::new_orbital(
+            EventConditionKind::Periapsis,
+            body,
+            occurrence,
+            offset,
+            window,
+        )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (*, body=None, occurrence=None, offset=None, window=None))]
     pub(crate) fn apoapsis(
+        body: Option<&str>,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(EventConditionKind::Apoapsis, occurrence, offset, window)
+    ) -> PyResult<Self> {
+        Self::new_orbital(
+            EventConditionKind::Apoapsis,
+            body,
+            occurrence,
+            offset,
+            window,
+        )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (*, body=None, occurrence=None, offset=None, window=None))]
     pub(crate) fn ascending_node(
+        body: Option<&str>,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Self::new_orbital(
             EventConditionKind::AscendingNode,
+            body,
             occurrence,
             offset,
             window,
@@ -247,14 +298,16 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (*, body=None, occurrence=None, offset=None, window=None))]
     pub(crate) fn descending_node(
+        body: Option<&str>,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
+    ) -> PyResult<Self> {
+        Self::new_orbital(
             EventConditionKind::DescendingNode,
+            body,
             occurrence,
             offset,
             window,
@@ -262,9 +315,10 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (normal, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (normal, *, body=None, occurrence=None, offset=None, window=None))]
     pub(crate) fn plane_crossing(
         normal: [f64; 3],
+        body: Option<&str>,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
@@ -278,24 +332,9 @@ impl PyEventTrigger {
                 "plane-crossing normal must be finite and non-zero",
             ));
         }
-        Ok(Self::new_simple(
+        Self::new_orbital(
             EventConditionKind::PlaneCrossing { normal },
-            occurrence,
-            offset,
-            window,
-        ))
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (angle_deg, *, occurrence=None, offset=None, window=None))]
-    pub(crate) fn true_anomaly(
-        angle_deg: f64,
-        occurrence: Option<u32>,
-        offset: Option<f64>,
-        window: Option<[f64; 2]>,
-    ) -> Self {
-        Self::new_simple(
-            EventConditionKind::TrueAnomaly { angle_deg },
+            body,
             occurrence,
             offset,
             window,
@@ -303,10 +342,29 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (radius_km, *, direction="either", occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (angle_deg, *, body=None, occurrence=None, offset=None, window=None))]
+    pub(crate) fn true_anomaly(
+        angle_deg: f64,
+        body: Option<&str>,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> PyResult<Self> {
+        Self::new_orbital(
+            EventConditionKind::TrueAnomaly { angle_deg },
+            body,
+            occurrence,
+            offset,
+            window,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (radius_km, *, direction="either", body=None, occurrence=None, offset=None, window=None))]
     pub(crate) fn radius(
         radius_km: f64,
         direction: &str,
+        body: Option<&str>,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
@@ -324,15 +382,16 @@ impl PyEventTrigger {
                 )));
             }
         };
-        Ok(Self::new_simple(
+        Self::new_orbital(
             EventConditionKind::Radius {
                 radius_km,
                 direction: dir,
             },
+            body,
             occurrence,
             offset,
             window,
-        ))
+        )
     }
 
     #[staticmethod]
@@ -473,14 +532,17 @@ impl PyEventTrigger {
                 format!("EclipseExit({occulting_body_name}, sun={sun_name})")
             }
         };
-        if self.occurrence > 1 {
-            format!(
-                "PyEventTrigger({kind_name}, occurrence={})",
-                self.occurrence
-            )
-        } else {
-            format!("PyEventTrigger({kind_name})")
+        let mut details = kind_name;
+        if let OrbitalEventFrameRef::Body(body) = &self.orbital_frame {
+            match body {
+                EventBodyRef::Index(index) => details.push_str(&format!(", body_index={index}")),
+                EventBodyRef::Name(name) => details.push_str(&format!(", body={name}")),
+            }
         }
+        if self.occurrence > 1 {
+            details.push_str(&format!(", occurrence={}", self.occurrence));
+        }
+        format!("PyEventTrigger({details})")
     }
 }
 
@@ -608,7 +670,7 @@ impl PyImpulsiveBurn {
 #[cfg(test)]
 mod tests {
     use native_core::dynamics::maneuvers::types::{
-        BurnTrigger, EventBodyRef, EventCondition as CoreEventCondition,
+        BurnTrigger, EventBodyRef, EventCondition as CoreEventCondition, OrbitalEventFrameRef,
     };
 
     use super::*;
@@ -701,7 +763,7 @@ mod tests {
 
     #[test]
     fn radius_trigger_rejects_unknown_direction_strings() {
-        let err = PyEventTrigger::radius(7000.0, "sideways", None, None, None)
+        let err = PyEventTrigger::radius(7000.0, "sideways", None, None, None, None)
             .expect_err("unknown radius directions should fail");
 
         assert!(err.to_string().contains("direction"));
@@ -709,14 +771,37 @@ mod tests {
 
     #[test]
     fn plane_crossing_trigger_validates_and_preserves_normal() {
-        assert!(PyEventTrigger::plane_crossing([0.0; 3], None, None, None).is_err());
-        let trigger = PyEventTrigger::plane_crossing([0.0, 2.0, 0.0], None, None, None)
+        assert!(PyEventTrigger::plane_crossing([0.0; 3], None, None, None, None).is_err());
+        let trigger = PyEventTrigger::plane_crossing([0.0, 2.0, 0.0], None, None, None, None)
             .expect("finite non-zero plane normal should build");
-        match trigger.to_core_condition() {
+        match trigger
+            .to_core_condition()
+            .expect("plane crossing should lower")
+        {
             CoreEventCondition::PlaneCrossing { normal } => {
                 assert_eq!(normal, [0.0, 2.0, 0.0]);
             }
             other => panic!("expected plane-crossing event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn orbital_trigger_preserves_explicit_noncentral_body_frame() {
+        let trigger = PyEventTrigger::periapsis(Some("moon"), None, None, None)
+            .expect("named lunar periapsis should build");
+        let condition = trigger
+            .to_core_condition()
+            .expect("named lunar periapsis should lower");
+
+        match condition {
+            CoreEventCondition::InOrbitalFrame { condition, frame } => {
+                assert_eq!(*condition, CoreEventCondition::Periapsis);
+                assert_eq!(
+                    frame,
+                    OrbitalEventFrameRef::Body(EventBodyRef::Name("moon".into()))
+                );
+            }
+            other => panic!("expected explicit orbital event frame, got {other:?}"),
         }
     }
 

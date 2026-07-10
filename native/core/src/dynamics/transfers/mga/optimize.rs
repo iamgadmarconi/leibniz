@@ -15,7 +15,7 @@ use crate::{
     math::optimization::{
         Bounds, OptimizationProblem, OptimizationResult, SqpOptions, SqpSolver, TerminationReason,
         budget::OptimizationWorkBudget, mbh::MbhOptions, solve_problem_de, solve_problem_mbh,
-        solve_problem_sqp, types::validate_converged_result,
+        solve_problem_sqp, types::validate_result_payload,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -42,6 +42,74 @@ impl MgaAlgorithmKind {
             "mbh_sqp" | "mbh" => Some(Self::MbhSqp),
             "sqp" | "local" => Some(Self::Sqp),
             _ => None,
+        }
+    }
+}
+
+/// Aggregate termination of every solver run needed by an MGA family search.
+///
+/// This status is intentionally independent of whether any physically feasible
+/// candidate was found. `Mixed` means different family assignments or
+/// refinement stages ended for different reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MgaOptimizationTermination {
+    Converged,
+    MaxIterations,
+    StepTooSmall,
+    NumericalFailure,
+    Stagnated,
+    Mixed,
+}
+
+impl MgaOptimizationTermination {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Converged => "converged",
+            Self::MaxIterations => "max_iterations",
+            Self::StepTooSmall => "step_too_small",
+            Self::NumericalFailure => "numerical_failure",
+            Self::Stagnated => "stagnated",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub const fn is_converged(self) -> bool {
+        matches!(self, Self::Converged)
+    }
+
+    fn from_reason(reason: TerminationReason) -> Self {
+        match reason {
+            TerminationReason::Converged => Self::Converged,
+            TerminationReason::MaxIterations => Self::MaxIterations,
+            TerminationReason::StepTooSmall => Self::StepTooSmall,
+            TerminationReason::NumericalFailure => Self::NumericalFailure,
+            TerminationReason::Stagnated => Self::Stagnated,
+        }
+    }
+
+    fn aggregate(reasons: &[TerminationReason]) -> LeibnizResult<Self> {
+        let Some(first) = reasons.first().copied() else {
+            return Err(LeibnizError::runtime(
+                "MGA optimizer produced no solver termination status",
+            ));
+        };
+        if reasons.iter().all(|reason| *reason == first) {
+            Ok(Self::from_reason(first))
+        } else {
+            Ok(Self::Mixed)
+        }
+    }
+
+    pub(crate) fn aggregate_statuses(statuses: &[Self]) -> LeibnizResult<Self> {
+        let Some(first) = statuses.first().copied() else {
+            return Err(LeibnizError::runtime(
+                "MGA optimizer produced no aggregate termination status",
+            ));
+        };
+        if statuses.iter().all(|status| *status == first) {
+            Ok(first)
+        } else {
+            Ok(Self::Mixed)
         }
     }
 }
@@ -90,6 +158,18 @@ impl Default for MgaAlgorithmOptions {
 impl MgaAlgorithmOptions {
     pub fn validate(&self, problem: &MgaProblemDefinition) -> LeibnizResult<()> {
         MgaOperationPlan::for_problem(problem, self).map(|_| ())
+    }
+
+    /// Constraint tolerance used to decide which evaluated trajectories may
+    /// be published as feasible. This is a property of the complete algorithm
+    /// run and does not depend on whether an optional solver stage executes.
+    fn publication_constraint_tolerance(&self) -> f64 {
+        match self.kind {
+            MgaAlgorithmKind::JdeSqp | MgaAlgorithmKind::Sqp => {
+                self.sqp_options.constraint_tolerance
+            }
+            MgaAlgorithmKind::MbhSqp => self.mbh_options.constraint_tolerance,
+        }
     }
 }
 
@@ -142,7 +222,7 @@ impl MgaOperationShape {
 pub(crate) struct MgaOperationPlan {
     family_assignment_count: usize,
     max_result_count: usize,
-    solver_evaluation_limit: usize,
+    solver_work_limit: usize,
 }
 
 impl MgaOperationPlan {
@@ -150,6 +230,12 @@ impl MgaOperationPlan {
         shape: MgaOperationShape,
         options: &MgaAlgorithmOptions,
     ) -> LeibnizResult<Self> {
+        let publication_tolerance = options.publication_constraint_tolerance();
+        if !publication_tolerance.is_finite() || publication_tolerance < 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "MGA publication constraint tolerance must be finite and nonnegative, got {publication_tolerance}"
+            )));
+        }
         if options.family_search.max_family_combinations == 0 {
             return Err(LeibnizError::validation(
                 "MGA max_family_combinations must be positive",
@@ -182,7 +268,7 @@ impl MgaOperationPlan {
             options.family_search.max_family_combinations,
         )?;
 
-        let (max_result_count, solver_evaluation_limit) = match options.kind {
+        let (max_result_count, solver_work_limit) = match options.kind {
             MgaAlgorithmKind::JdeSqp => {
                 if options.sqp_refinement_count == 0 {
                     return Err(LeibnizError::validation(
@@ -202,7 +288,7 @@ impl MgaOperationPlan {
                     population_size,
                     options.de_options.generations,
                 )?;
-                let de_evaluations = budget.checked_solver_evaluations(
+                let de_work_units = budget.checked_solver_work(
                     "MGA differential-evolution solve",
                     &[
                         ("family assignment count", family_assignment_count),
@@ -212,13 +298,13 @@ impl MgaOperationPlan {
                 let results_per_assignment = options.sqp_refinement_count.min(population_size);
                 let max_result_count =
                     checked_result_count(budget, family_assignment_count, results_per_assignment)?;
-                let refinement_evaluations = if options.enable_sqp_refinement {
+                let refinement_work_units = if options.enable_sqp_refinement {
                     let sqp_work = options.sqp_options.work_for_problem(
                         shape.n_variables,
                         0,
                         shape.n_inequality_constraints,
                     )?;
-                    budget.checked_solver_evaluations(
+                    budget.checked_solver_work(
                         "MGA SQP refinement work",
                         &[
                             ("family assignment count", family_assignment_count),
@@ -229,10 +315,10 @@ impl MgaOperationPlan {
                 } else {
                     0
                 };
-                let total = checked_evaluation_sum(
+                let total = checked_work_sum(
                     budget,
                     "MGA JDE/SQP aggregate solve",
-                    &[de_evaluations, refinement_evaluations, max_result_count],
+                    &[de_work_units, refinement_work_units, max_result_count],
                 )?;
                 (max_result_count, total)
             }
@@ -246,7 +332,7 @@ impl MgaOperationPlan {
                     0,
                     shape.n_inequality_constraints,
                 )?;
-                let inner_evaluations = budget.checked_solver_evaluations(
+                let inner_work_units = budget.checked_solver_work(
                     "MGA MBH/SQP solve",
                     &[
                         ("family assignment count", family_assignment_count),
@@ -254,10 +340,10 @@ impl MgaOperationPlan {
                     ],
                 )?;
                 let max_result_count = checked_result_count(budget, family_assignment_count, 1)?;
-                let total = checked_evaluation_sum(
+                let total = checked_work_sum(
                     budget,
                     "MGA MBH/SQP aggregate solve",
-                    &[inner_evaluations, max_result_count],
+                    &[inner_work_units, max_result_count],
                 )?;
                 (max_result_count, total)
             }
@@ -267,7 +353,7 @@ impl MgaOperationPlan {
                     0,
                     shape.n_inequality_constraints,
                 )?;
-                let inner_evaluations = budget.checked_solver_evaluations(
+                let inner_work_units = budget.checked_solver_work(
                     "MGA SQP solve",
                     &[
                         ("family assignment count", family_assignment_count),
@@ -275,10 +361,10 @@ impl MgaOperationPlan {
                     ],
                 )?;
                 let max_result_count = checked_result_count(budget, family_assignment_count, 1)?;
-                let total = checked_evaluation_sum(
+                let total = checked_work_sum(
                     budget,
                     "MGA SQP aggregate solve",
-                    &[inner_evaluations, max_result_count],
+                    &[inner_work_units, max_result_count],
                 )?;
                 (max_result_count, total)
             }
@@ -287,7 +373,7 @@ impl MgaOperationPlan {
         Ok(Self {
             family_assignment_count,
             max_result_count,
-            solver_evaluation_limit,
+            solver_work_limit,
         })
     }
 
@@ -312,8 +398,8 @@ impl MgaOperationPlan {
         self.max_result_count
     }
 
-    const fn solver_evaluation_limit(self) -> usize {
-        self.solver_evaluation_limit
+    const fn solver_work_limit(self) -> usize {
+        self.solver_work_limit
     }
 }
 
@@ -329,16 +415,16 @@ fn checked_result_count(
     Ok(result_count)
 }
 
-fn checked_evaluation_sum(
+fn checked_work_sum(
     budget: TransferWorkBudget,
     label: &str,
     terms: &[usize],
 ) -> LeibnizResult<usize> {
     let total = terms.iter().try_fold(0usize, |sum, term| {
         sum.checked_add(*term)
-            .ok_or_else(|| LeibnizError::validation("MGA evaluation-count arithmetic overflow"))
+            .ok_or_else(|| LeibnizError::validation("MGA work-unit arithmetic overflow"))
     })?;
-    budget.checked_solver_evaluations(label, &[("aggregate evaluations", total)])
+    budget.checked_solver_work(label, &[("aggregate solver work", total)])
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +432,14 @@ pub struct MgaOptimizationResult {
     pub results: Vec<MgaResult>,
     pub f_evals: usize,
     pub family_assignments_considered: usize,
+    pub has_feasible_solution: bool,
+    pub termination: MgaOptimizationTermination,
+    /// Aggregate outer MBH stop across family assignments, or `None` for a
+    /// non-MBH algorithm.
+    pub mbh_outer_termination: Option<MgaOptimizationTermination>,
+    /// Aggregate termination of the inner solve that produced each retained
+    /// MBH incumbent, or `None` for a non-MBH algorithm.
+    pub mbh_incumbent_termination: Option<MgaOptimizationTermination>,
     pub converged: bool,
     pub algorithm_used: String,
 }
@@ -353,7 +447,9 @@ pub struct MgaOptimizationResult {
 struct FamilyOptimization {
     results: Vec<MgaResult>,
     f_evals: usize,
-    has_converged_feasible: bool,
+    terminations: Vec<TerminationReason>,
+    mbh_outer_termination: Option<TerminationReason>,
+    mbh_incumbent_termination: Option<TerminationReason>,
 }
 
 /// Unconstrained DE view over MGA's explicitly feasibility-ranked objective.
@@ -425,52 +521,64 @@ impl OptimizationProblem for MgaDeObjectiveView<'_> {
 fn validate_optimizer_candidate(
     problem: &MgaProblemDefinition,
     result: &OptimizationResult,
-    constraint_tolerance: f64,
     label: &str,
 ) -> LeibnizResult<()> {
-    validate_converged_result(
+    validate_result_payload(
         result,
         problem.n_variables(),
         0,
         problem.constraints.n_inequality_constraints(),
         &problem.flat_bounds(),
         label,
-    )?;
-    if result
-        .constraints
-        .iter()
-        .any(|constraint| *constraint > constraint_tolerance)
-    {
-        return Err(LeibnizError::runtime(format!(
-            "{label} returned a constraint violation above tolerance {constraint_tolerance:e}"
-        )));
-    }
-    Ok(())
+    )
+}
+
+struct EvaluatedCandidate {
+    result: MgaResult,
+    constraint_violation: f64,
 }
 
 fn evaluate_candidate(
     problem: &MgaProblemDefinition,
     x: &[f64],
     constraint_tolerance: f64,
-) -> LeibnizResult<MgaResult> {
+) -> LeibnizResult<EvaluatedCandidate> {
     let mut result = problem.evaluate_flat(x)?;
+    let physically_feasible = result.is_feasible();
     validate_feasible_result(problem, &result)?;
-    result.feasible = candidate_satisfies_constraints(problem, &result, constraint_tolerance)?;
-    Ok(result)
+    let constraint_violation = if physically_feasible {
+        candidate_constraint_violation(problem, &result, constraint_tolerance)?
+    } else {
+        f64::INFINITY
+    };
+    result.feasible = physically_feasible && constraint_violation == 0.0;
+    Ok(EvaluatedCandidate {
+        result,
+        constraint_violation,
+    })
 }
 
+#[cfg(test)]
 fn candidate_satisfies_constraints(
     problem: &MgaProblemDefinition,
     result: &MgaResult,
     tolerance: f64,
 ) -> LeibnizResult<bool> {
+    if !result.is_feasible() {
+        return Ok(false);
+    }
+    Ok(candidate_constraint_violation(problem, result, tolerance)? == 0.0)
+}
+
+fn candidate_constraint_violation(
+    problem: &MgaProblemDefinition,
+    result: &MgaResult,
+    tolerance: f64,
+) -> LeibnizResult<f64> {
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(LeibnizError::validation(format!(
             "MGA constraint tolerance must be finite and nonnegative, got {tolerance}"
         )));
-    }
-    if !result.is_feasible() {
-        return Ok(false);
     }
     let constraints = problem.constraints.values(result);
     let expected = problem.constraints.n_inequality_constraints();
@@ -486,13 +594,32 @@ fn candidate_satisfies_constraints(
             "MGA evaluated constraint vector contains non-finite values",
         ));
     }
-    Ok(constraints
+    constraints
         .iter()
-        .all(|constraint| *constraint <= tolerance))
+        .filter(|constraint| **constraint > tolerance)
+        .try_fold(0.0, |violation, constraint| {
+            let next = violation + constraint;
+            next.is_finite().then_some(next).ok_or_else(|| {
+                LeibnizError::runtime("MGA aggregate constraint violation overflowed")
+            })
+        })
 }
 
-fn candidate_establishes_convergence(optimizer_succeeded: bool, result: &MgaResult) -> bool {
-    optimizer_succeeded && result.is_feasible()
+fn prefer_candidate(candidate: EvaluatedCandidate, incumbent: EvaluatedCandidate) -> MgaResult {
+    match (
+        candidate.result.is_feasible(),
+        incumbent.result.is_feasible(),
+    ) {
+        (true, false) => candidate.result,
+        (false, true) => incumbent.result,
+        (false, false) if candidate.constraint_violation < incumbent.constraint_violation => {
+            candidate.result
+        }
+        (true, true) if candidate.result.total_delta_v() < incumbent.result.total_delta_v() => {
+            candidate.result
+        }
+        _ => incumbent.result,
+    }
 }
 
 fn validate_feasible_result(
@@ -647,6 +774,11 @@ fn optimize_family_with_jde_sqp(
     problem: &MgaProblemDefinition,
     options: &MgaAlgorithmOptions,
 ) -> LeibnizResult<FamilyOptimization> {
+    // Candidate publication is an MGA result policy, not a side effect of
+    // whether optional SQP refinement ran. Use one tolerance for the original
+    // DE incumbent and any refined decision so an unchanged decision cannot
+    // change feasibility when refinement is toggled.
+    let publication_constraint_tolerance = options.publication_constraint_tolerance();
     let mut total_f_evals = 0usize;
     let de_problem = MgaDeObjectiveView { problem };
     let de_result = solve_problem_de(&de_problem, &options.de_options)?;
@@ -654,20 +786,13 @@ fn optimize_family_with_jde_sqp(
         .checked_add(de_result.f_evals)
         .ok_or_else(|| LeibnizError::runtime("MGA optimizer evaluation count overflowed"))?;
 
-    if de_result.termination != TerminationReason::Converged {
-        return Ok(FamilyOptimization {
-            results: Vec::new(),
-            f_evals: total_f_evals,
-            has_converged_feasible: false,
-        });
-    }
-
     let k = options.sqp_refinement_count.min(de_result.population.len());
     let candidates = &de_result.population[..k];
     let mut results = Vec::with_capacity(candidates.len());
-    let mut has_converged_feasible = false;
+    let mut terminations = vec![de_result.termination];
 
     for candidate in candidates {
+        let incumbent = evaluate_candidate(problem, candidate, publication_constraint_tolerance)?;
         if options.enable_sqp_refinement {
             let opt_result = solve_problem_sqp(problem, &options.sqp_options, Some(candidate))?;
             total_f_evals = total_f_evals
@@ -675,34 +800,22 @@ fn optimize_family_with_jde_sqp(
                 .ok_or_else(|| {
                     LeibnizError::runtime("MGA optimizer evaluation count overflowed")
                 })?;
-            if validate_optimizer_candidate(
-                problem,
-                &opt_result,
-                options.sqp_options.constraint_tolerance,
-                "MGA SQP refinement",
-            )
-            .is_err()
-            {
-                continue;
-            }
-            let evaluated = evaluate_candidate(
-                problem,
-                &opt_result.x,
-                options.sqp_options.constraint_tolerance,
-            )?;
-            has_converged_feasible |= candidate_establishes_convergence(true, &evaluated);
-            results.push(evaluated);
+            terminations.push(opt_result.termination);
+            validate_optimizer_candidate(problem, &opt_result, "MGA SQP refinement")?;
+            let refined =
+                evaluate_candidate(problem, &opt_result.x, publication_constraint_tolerance)?;
+            results.push(prefer_candidate(refined, incumbent));
         } else {
-            let evaluated = evaluate_candidate(problem, candidate, 0.0)?;
-            has_converged_feasible |= candidate_establishes_convergence(true, &evaluated);
-            results.push(evaluated);
+            results.push(incumbent.result);
         }
     }
 
     Ok(FamilyOptimization {
         results,
         f_evals: total_f_evals,
-        has_converged_feasible,
+        terminations,
+        mbh_outer_termination: None,
+        mbh_incumbent_termination: None,
     })
 }
 
@@ -714,13 +827,6 @@ fn optimize_family_with_mbh_sqp(
         options: options.sqp_options.clone(),
     };
     let mbh_result = solve_problem_mbh(problem, &sqp, &options.mbh_options, None)?;
-    if mbh_result.termination != TerminationReason::Stagnated {
-        return Ok(FamilyOptimization {
-            results: Vec::new(),
-            f_evals: mbh_result.f_evals,
-            has_converged_feasible: false,
-        });
-    }
     if mbh_result.x.len() != problem.n_variables()
         || !mbh_result.f.is_finite()
         || !mbh_result.constraint_violation.is_finite()
@@ -734,13 +840,14 @@ fn optimize_family_with_mbh_sqp(
     let evaluated = evaluate_candidate(
         problem,
         &mbh_result.x,
-        options.mbh_options.constraint_tolerance,
+        options.publication_constraint_tolerance(),
     )?;
-    let has_converged_feasible = candidate_establishes_convergence(true, &evaluated);
     Ok(FamilyOptimization {
-        results: vec![evaluated],
+        results: vec![evaluated.result],
         f_evals: mbh_result.f_evals,
-        has_converged_feasible,
+        terminations: vec![mbh_result.termination, mbh_result.incumbent_termination],
+        mbh_outer_termination: Some(mbh_result.termination),
+        mbh_incumbent_termination: Some(mbh_result.incumbent_termination),
     })
 }
 
@@ -751,30 +858,18 @@ fn optimize_family_with_sqp(
 ) -> LeibnizResult<FamilyOptimization> {
     let opt_result = solve_problem_sqp(problem, &options.sqp_options, x0)?;
     let f_evals = opt_result.f_evals;
-    if validate_optimizer_candidate(
-        problem,
-        &opt_result,
-        options.sqp_options.constraint_tolerance,
-        "MGA SQP solve",
-    )
-    .is_err()
-    {
-        return Ok(FamilyOptimization {
-            results: Vec::new(),
-            f_evals,
-            has_converged_feasible: false,
-        });
-    }
+    validate_optimizer_candidate(problem, &opt_result, "MGA SQP solve")?;
     let evaluated = evaluate_candidate(
         problem,
         &opt_result.x,
-        options.sqp_options.constraint_tolerance,
+        options.publication_constraint_tolerance(),
     )?;
-    let has_converged_feasible = candidate_establishes_convergence(true, &evaluated);
     Ok(FamilyOptimization {
-        results: vec![evaluated],
+        results: vec![evaluated.result],
         f_evals,
-        has_converged_feasible,
+        terminations: vec![opt_result.termination],
+        mbh_outer_termination: None,
+        mbh_incumbent_termination: None,
     })
 }
 
@@ -805,7 +900,9 @@ pub fn optimize_problem_with_provider(
 
     let mut results = Vec::new();
     let mut total_f_evals = 0usize;
-    let mut has_converged_feasible = false;
+    let mut solver_terminations = Vec::new();
+    let mut mbh_outer_terminations = Vec::new();
+    let mut mbh_incumbent_terminations = Vec::new();
 
     for family_assignment in &family_assignments {
         let mut family_problem = problem.clone();
@@ -819,7 +916,9 @@ pub fn optimize_problem_with_provider(
         total_f_evals = total_f_evals.checked_add(family.f_evals).ok_or_else(|| {
             LeibnizError::runtime("MGA optimizer total evaluation count overflowed")
         })?;
-        has_converged_feasible |= family.has_converged_feasible;
+        solver_terminations.append(&mut family.terminations);
+        mbh_outer_terminations.extend(family.mbh_outer_termination);
+        mbh_incumbent_terminations.extend(family.mbh_incumbent_termination);
         results.append(&mut family.results);
         if results.len() > plan.max_result_count() {
             return Err(LeibnizError::runtime(format!(
@@ -830,10 +929,10 @@ pub fn optimize_problem_with_provider(
         }
     }
 
-    if total_f_evals > plan.solver_evaluation_limit() {
+    if total_f_evals > plan.solver_work_limit() {
         return Err(LeibnizError::runtime(format!(
-            "MGA optimizer reported {total_f_evals} evaluations after preflight planned at most {}",
-            plan.solver_evaluation_limit()
+            "MGA optimizer reported {total_f_evals} objective-evaluation work units after preflight planned at most {}",
+            plan.solver_work_limit()
         )));
     }
 
@@ -843,8 +942,20 @@ pub fn optimize_problem_with_provider(
         _ => a.total_delta_v().total_cmp(&b.total_delta_v()),
     });
 
+    let termination = MgaOptimizationTermination::aggregate(&solver_terminations)?;
+    let mbh_outer_termination = (!mbh_outer_terminations.is_empty())
+        .then(|| MgaOptimizationTermination::aggregate(&mbh_outer_terminations))
+        .transpose()?;
+    let mbh_incumbent_termination = (!mbh_incumbent_terminations.is_empty())
+        .then(|| MgaOptimizationTermination::aggregate(&mbh_incumbent_terminations))
+        .transpose()?;
+    let has_feasible_solution = results.iter().any(MgaResult::is_feasible);
     Ok(MgaOptimizationResult {
-        converged: has_converged_feasible,
+        converged: termination.is_converged(),
+        termination,
+        mbh_outer_termination,
+        mbh_incumbent_termination,
+        has_feasible_solution,
         results,
         f_evals: total_f_evals,
         family_assignments_considered: family_assignments.len(),

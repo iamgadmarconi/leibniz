@@ -66,13 +66,26 @@ fn evaluator_in_axes(
     body: Arc<EphemerisProvider>,
     inertial_to_fixed: [[f64; 3]; 3],
 ) -> AtmosphericRelativeFlowEvaluator {
+    let matrices = [inertial_to_fixed, inertial_to_fixed]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect::<Vec<_>>();
+    let angular_velocities = [omega_rad_s, omega_rad_s]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
     AtmosphericRelativeFlowEvaluator::new(
         6378.0,
         omega_rad_s,
         Some(body),
         Some(Arc::new(
-            RotationProvider::new_constant(inertial_to_fixed)
-                .expect("test rotation should be proper SO(3)"),
+            RotationProvider::new_sampled_kinematics(
+                Arc::from(matrices),
+                Arc::from(angular_velocities),
+                Arc::from([0.0, 10.0]),
+            )
+            .expect("test rotation should provide coherent orientation and angular velocity"),
         )),
         Box::new(FixedAtmosphere),
     )

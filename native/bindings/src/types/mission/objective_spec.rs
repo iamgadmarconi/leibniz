@@ -470,7 +470,7 @@ impl PyManeuverObjective {
     fn wait_for_event(trigger: PyEventTrigger, occurrence: u32) -> PyResult<Self> {
         objective(ManeuverObjective::WaitFor {
             condition: WaitCondition::Event {
-                event: trigger.to_core_condition(),
+                event: trigger.to_core_condition()?,
                 occurrence,
             },
         })
@@ -637,7 +637,7 @@ fn build_burn_timing(
             let event = event.ok_or_else(|| {
                 PyValueError::new_err("burn_timing='at_event' requires burn_timing_event")
             })?;
-            Ok(BurnTimingHint::AtEvent(event.to_core_condition()))
+            Ok(BurnTimingHint::AtEvent(event.to_core_condition()?))
         }
         "near_epoch" => {
             let epoch = near_epoch.ok_or_else(|| {

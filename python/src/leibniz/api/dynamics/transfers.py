@@ -34,6 +34,13 @@ class MgaOptimizeConfig:
         )
         opt_result = transfer.optimize_mga(sequence, ctx=ctx, config=config)
         solutions = opt_result.solutions
+
+    ``solutions`` contains physically feasible best-known candidates even when
+    the bounded optimizer stops before convergence. Inspect
+    ``has_feasible_solution``, ``termination``, and ``converged`` separately.
+    MBH results additionally expose ``mbh_outer_termination`` and
+    ``mbh_incumbent_termination`` so the basin-search stop cannot conceal the
+    inner solve that produced the retained candidate.
     """
 
     # -- Bounds ---------------------------------------------------------------
@@ -68,7 +75,7 @@ class MgaOptimizeConfig:
     mbh_stop: int = 5
     mbh_max_hops: int = 1000
     mbh_perturb: float = 0.01
-    seed: int = 0
+    seed: int = 42
 
     # -- Conversion -----------------------------------------------------------
 

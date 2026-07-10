@@ -1536,6 +1536,7 @@ mod tests {
     #[test]
     fn soi_catalog_body_without_orbital_size_is_absent() {
         let reg = test_registry();
+
         assert_eq!(
             reg.soi_km("ceres")
                 .expect("missing optional SOI metadata should not be an error"),
@@ -1546,6 +1547,7 @@ mod tests {
     #[test]
     fn soi_catalog_body_without_gravitational_parameter_is_absent() {
         let reg = test_registry();
+
         assert_eq!(
             reg.soi_km("halley")
                 .expect("missing optional SOI metadata should not be an error"),
@@ -1570,7 +1572,13 @@ mod tests {
                 RegistrationPolicy::RejectExisting,
             )
             .expect("massless Keplerian body should register");
-        assert_eq!(registry.soi_km(key).unwrap(), Some(0.0));
+
+        assert_eq!(
+            registry
+                .soi_km(key)
+                .expect("explicit massless SOI should resolve"),
+            Some(0.0),
+        );
     }
 
     #[test]
@@ -1592,7 +1600,13 @@ mod tests {
                 RegistrationPolicy::RejectExisting,
             )
             .expect("massless TLE body should register");
-        assert_eq!(registry.soi_km(key).unwrap(), Some(0.0));
+
+        assert_eq!(
+            registry
+                .soi_km(key)
+                .expect("explicit massless SOI should resolve"),
+            Some(0.0),
+        );
     }
 
     #[test]

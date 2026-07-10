@@ -464,6 +464,12 @@ class TestPlannerSolve:
         with pytest.raises(ValueError, match="normal"):
             EventTrigger.plane_crossing((0.0, 0.0, 0.0))
 
+    def test_orbital_event_can_bind_explicit_noncentral_body(self):
+        event = EventTrigger.periapsis(body="moon")
+
+        assert isinstance(event.native, _native.PyEventTrigger)
+        assert "body=moon" in repr(event)
+
     def test_public_maneuver_types_reject_raw_native_dtos(self):
         planner = Planner()
         event = EventTrigger.periapsis()

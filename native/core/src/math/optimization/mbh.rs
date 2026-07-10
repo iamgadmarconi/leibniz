@@ -12,7 +12,7 @@ use super::{
     budget::{OptimizationWork, OptimizationWorkBudget},
     solver::NlpSolver,
     sqp::NlpProblem,
-    types::{OptimizationResult, TerminationReason, validate_converged_result},
+    types::{OptimizationResult, TerminationReason, validate_result_payload},
 };
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
@@ -175,8 +175,11 @@ pub struct MbhResult {
     pub iterations: usize,
     /// Total objective function evaluations across all hops.
     pub f_evals: usize,
-    /// Termination reason.
+    /// Outer basin-search termination reason.
     pub termination: TerminationReason,
+    /// Termination of the inner solve that produced the retained incumbent.
+    /// This is independent of the outer MBH termination reason.
+    pub incumbent_termination: TerminationReason,
 }
 
 /// Compute total constraint violation from an inner solver result.
@@ -247,7 +250,7 @@ pub fn solve_mbh(
 
     // Run the first local solve from x0
     let first = inner.solve_local(problem, x0)?;
-    validate_converged_result(
+    validate_result_payload(
         &first,
         n,
         problem.m_eq,
@@ -263,6 +266,7 @@ pub fn solve_mbh(
     let mut best_x = first.x.clone();
     let mut best_f = first.f;
     let mut best_cv = constraint_violation(&first, problem.m_eq, c_tol)?;
+    let mut incumbent_termination = first.termination;
     let mut total_iterations = first.iterations;
     let mut total_f_evals = first.f_evals;
     let mut hops = 1usize;
@@ -287,7 +291,7 @@ pub fn solve_mbh(
         }
 
         let result = inner.solve_local(problem, &perturbed)?;
-        validate_converged_result(
+        validate_result_payload(
             &result,
             n,
             problem.m_eq,
@@ -313,6 +317,7 @@ pub fn solve_mbh(
             best_f = result.f;
             best_cv = candidate_cv;
             best_x = result.x;
+            incumbent_termination = result.termination;
             consecutive_failures = 0;
         } else {
             consecutive_failures = consecutive_failures.checked_add(1).ok_or_else(|| {
@@ -334,6 +339,7 @@ pub fn solve_mbh(
         iterations: total_iterations,
         f_evals: total_f_evals,
         termination,
+        incumbent_termination,
     })
 }
 
@@ -533,14 +539,14 @@ mod tests {
     }
 
     #[test]
-    fn h071_mbh_does_not_promote_step_too_small_to_inner_success() {
+    fn mbh_retains_finite_step_too_small_incumbent_without_promoting_convergence() {
         let solver = ScriptedSolver::new([scripted_result(
             vec![0.0],
             0.0,
             vec![-0.5],
             TerminationReason::StepTooSmall,
         )]);
-        let error = solve_mbh(
+        let result = solve_mbh(
             &solver,
             &mut constrained_problem(),
             &[0.0],
@@ -550,8 +556,42 @@ mod tests {
                 ..MbhOptions::default()
             },
         )
-        .expect_err("StepTooSmall is not proof that the inner solve converged");
-        assert!(error.to_string().contains("StepTooSmall"));
+        .expect("a finite nonconverged incumbent should remain reportable");
+        assert_eq!(result.x, vec![0.0]);
+        assert_eq!(
+            result.incumbent_termination,
+            TerminationReason::StepTooSmall
+        );
+        assert_eq!(result.termination, TerminationReason::MaxIterations);
+    }
+
+    #[test]
+    fn mbh_retains_finite_max_iteration_incumbent_without_promoting_convergence() {
+        let solver = ScriptedSolver::new([scripted_result(
+            vec![0.25],
+            0.0625,
+            vec![-0.25],
+            TerminationReason::MaxIterations,
+        )]);
+        let result = solve_mbh(
+            &solver,
+            &mut constrained_problem(),
+            &[0.25],
+            &MbhOptions {
+                stop: 1,
+                max_hops: 1,
+                ..MbhOptions::default()
+            },
+        )
+        .expect("a finite iteration-exhausted incumbent should remain reportable");
+
+        assert_eq!(result.x, vec![0.25]);
+        assert_eq!(result.f, 0.0625);
+        assert_eq!(
+            result.incumbent_termination,
+            TerminationReason::MaxIterations
+        );
+        assert_eq!(result.termination, TerminationReason::MaxIterations);
     }
 
     #[test]
@@ -561,7 +601,6 @@ mod tests {
             ..Default::default()
         };
         for first in [
-            scripted_result(vec![0.0], 0.0, vec![0.0], TerminationReason::MaxIterations),
             scripted_result(vec![], 0.0, vec![0.0], TerminationReason::Converged),
             scripted_result(vec![0.0], f64::NAN, vec![0.0], TerminationReason::Converged),
             scripted_result(vec![0.0], 0.0, vec![], TerminationReason::Converged),
@@ -570,7 +609,7 @@ mod tests {
             let solver = ScriptedSolver::new([first]);
             assert!(
                 solve_mbh(&solver, &mut constrained_problem(), &[0.0], &options).is_err(),
-                "MBH must reject a malformed or unsuccessful initial inner result"
+                "MBH must reject a malformed initial inner result"
             );
         }
 
@@ -603,28 +642,31 @@ mod tests {
     }
 
     #[test]
-    fn h071_rejects_a_failed_later_hop_before_it_can_replace_the_incumbent() {
+    fn better_nonconverged_later_hop_replaces_incumbent_without_claiming_convergence() {
         let incumbent =
             scripted_result(vec![0.25], 10.0, vec![-0.25], TerminationReason::Converged);
-        let superficially_better_failure = scripted_result(
-            vec![0.0],
-            -100.0,
-            vec![-0.5],
-            TerminationReason::NumericalFailure,
-        );
-        let solver = ScriptedSolver::new([incumbent, superficially_better_failure]);
-        let error = solve_mbh(
+        let better_nonconverged =
+            scripted_result(vec![0.0], 1.0, vec![-0.5], TerminationReason::MaxIterations);
+        let solver = ScriptedSolver::new([incumbent, better_nonconverged]);
+        let result = solve_mbh(
             &solver,
             &mut constrained_problem(),
             &[0.25],
             &MbhOptions {
                 stop: 1,
+                max_hops: 2,
                 seed: 7,
                 ..Default::default()
             },
         )
-        .expect_err("a failed later hop must fail MBH atomically");
-        assert!(error.to_string().contains("did not converge"));
+        .expect("a finite better nonconverged hop should remain reportable");
+        assert_eq!(result.x, vec![0.0]);
+        assert_eq!(result.f, 1.0);
+        assert_eq!(
+            result.incumbent_termination,
+            TerminationReason::MaxIterations
+        );
+        assert_eq!(result.termination, TerminationReason::MaxIterations);
     }
 
     #[test]
@@ -660,6 +702,7 @@ mod tests {
         assert_eq!(solver.calls.get(), 4);
         assert_eq!(result.f, -3.0);
         assert_eq!(result.termination, TerminationReason::MaxIterations);
+        assert_eq!(result.incumbent_termination, TerminationReason::Converged);
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub(crate) enum ModelSpec {
         central_mu: f64,
         mus: Vec<f64>,
         positions: Arc<[f64]>,
+        velocities: Arc<[f64]>,
         sample_times: Arc<[f64]>,
     },
     Hamiltonian {
@@ -291,6 +292,7 @@ mod tests {
             central_mu: 398600.4418,
             mus: vec![4902.8],
             positions: Arc::<[f64]>::from(vec![384400.0, 0.0, 0.0, 385000.0, 1000.0, 0.0]),
+            velocities: Arc::<[f64]>::from(vec![600.0, 1000.0, 0.0, 600.0, 1000.0, 0.0]),
             sample_times: Arc::<[f64]>::from(vec![0.0, 1.0]),
         })
         .expect("n-body spec should build");

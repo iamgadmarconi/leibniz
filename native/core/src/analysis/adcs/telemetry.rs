@@ -98,7 +98,8 @@ pub struct DesatEventRecord {
 /// Sample channels are parallel to `times_s`. Optional channels use the
 /// convention: empty `Vec` == channel absent (applies to `omega_ref_b_rad_s`,
 /// `torque_cmd_b_nm`, `torque_achieved_b_nm`, `wheel_momentum_nms`,
-/// `wheel_torque_nm`).
+/// `wheel_torque_nm`). Command channels are right-continuous: the terminal row
+/// is zero when the component's authoritative command port is `Ceased`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AdcsTelemetryView {
     /// Sample times in seconds, strictly increasing.

@@ -1,22 +1,23 @@
 use std::sync::Arc;
 
 use super::PerturbationStepContext;
-/// Pre-sampled body states with linear interpolation.
+/// Pre-sampled body states with state-consistent interpolation.
 ///
 /// Stores flat position samples and, when supplied by the authoritative
-/// provider, matching velocity samples. Position-only sources derive velocity
-/// from a segment only when at least two samples exist. Configured physical
+/// provider, matching velocity samples. Authoritative states use cubic Hermite
+/// interpolation so the returned velocity is the derivative of the returned
+/// position. Position-only sources derive velocity from a segment only when at
+/// least two samples exist. Configured physical
 /// components use the fallible `try_*` accessors, which enforce the closed
 /// sampled interval and never synthesize single-sample zero velocity. Lookup
-/// is O(log n) via binary search plus linear interpolation, identical to the
-/// scheme used in `n_body.rs`.
+/// is O(log n) via binary search plus interpolation shared with `n_body.rs`.
 use crate::dynamics::dynamics::cache::TimeSampleCache;
 use crate::{
     dynamics::dynamics::{
         cache::{CachePolicy, CacheSnapshot, CacheStats},
         sampled::{
-            interpolate_array, interpolation_segment, validate_sampled_series_len,
-            validate_strictly_increasing_times,
+            interpolate_array, interpolate_hermite_array, interpolation_segment,
+            validate_sampled_series_len, validate_strictly_increasing_times,
         },
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -47,13 +48,34 @@ impl EphemerisProvider {
 
     #[inline]
     fn interpolate_position(&self, t: f64) -> [f64; 3] {
-        interpolate_array::<3>(self.values_slice(), interpolation_segment(&self.times, t))
+        let segment = interpolation_segment(&self.times, t);
+        if let Some(velocities) = self.velocities_slice()
+            && self.n_samples > 1
+        {
+            return interpolate_hermite_array::<3>(
+                self.values_slice(),
+                velocities,
+                &self.times,
+                segment,
+            )
+            .0;
+        }
+        interpolate_array::<3>(self.values_slice(), segment)
     }
 
     #[inline]
     fn interpolate_velocity(&self, t: f64) -> [f64; 3] {
         if let Some(velocities) = self.velocities_slice() {
-            return interpolate_array::<3>(velocities, interpolation_segment(&self.times, t));
+            if self.n_samples == 1 {
+                return [velocities[0], velocities[1], velocities[2]];
+            }
+            return interpolate_hermite_array::<3>(
+                self.values_slice(),
+                velocities,
+                &self.times,
+                interpolation_segment(&self.times, t),
+            )
+            .1;
         }
         if self.n_samples <= 1 {
             return [0.0; 3];
@@ -415,15 +437,20 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_velocity_samples_are_interpolated_instead_of_differentiating_positions() {
+    fn authoritative_state_samples_define_one_hermite_state_curve() {
         let provider = EphemerisProvider::new_with_state_samples(
-            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0]),
-            Arc::<[f64]>::from(vec![1.0, 2.0, 3.0, 3.0, 4.0, 5.0]),
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 100.0, 200.0, -50.0]),
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 20.0, 40.0, -10.0]),
             Arc::<[f64]>::from(vec![0.0, 10.0]),
         )
         .expect("state provider should build");
 
-        assert_eq!(provider.try_velocity_at(5.0).unwrap(), [2.0, 3.0, 4.0]);
+        assert_eq!(provider.try_position_at(5.0).unwrap(), [25.0, 50.0, -12.5]);
+        assert_eq!(provider.try_velocity_at(5.0).unwrap(), [10.0, 20.0, -5.0]);
+        assert_eq!(
+            provider.try_state_at(5.0).unwrap(),
+            [25.0, 50.0, -12.5, 10.0, 20.0, -5.0]
+        );
     }
 
     #[test]

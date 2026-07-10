@@ -2,6 +2,7 @@ use super::{
     resolution::{
         EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
         ResolvedPerturbationSpec, ResolvedProviderWorld, SPICE_PROVIDER_SAMPLES,
+        rotation_sample_count,
     },
     world::ProviderWorldSpec,
 };
@@ -32,17 +33,20 @@ pub(crate) fn validate_provider_world_work(spec: &ProviderWorldSpec) -> LeibnizR
         ));
     }
 
+    let rotation_samples = if requirements.rotation_bodies().is_empty() {
+        0
+    } else {
+        let first_time = spec.sample_grid().first().copied().unwrap_or(0.0);
+        let last_time = spec.sample_grid().last().copied().unwrap_or(first_time);
+        rotation_sample_count(first_time, last_time)?
+    };
     ScenarioWorkBudget.validate_body_sample_work([
         (
             requirements.vector_bodies().len(),
             SPICE_PROVIDER_SAMPLES,
             1,
         ),
-        (
-            requirements.rotation_bodies().len(),
-            SPICE_PROVIDER_SAMPLES,
-            1,
-        ),
+        (requirements.rotation_bodies().len(), rotation_samples, 1),
     ])
 }
 
@@ -216,7 +220,8 @@ where
                     body.as_str()
                 )));
             }
-            PerturbationConfig::Drag { body, .. }
+            PerturbationConfig::ZonalHarmonics { body, .. }
+            | PerturbationConfig::Drag { body, .. }
             | PerturbationConfig::SphericalHarmonics { body, .. }
                 if env.rotation_provider(body).is_none() =>
             {
@@ -249,7 +254,7 @@ pub(crate) fn validate_perturbations(
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {
                 validate_addressable_body(env, spec.body_id(), "gravity perturbation body")?;
-                if spec.requires_rotation() && env.rotation_provider(spec.body_id()).is_none() {
+                if env.rotation_provider(spec.body_id()).is_none() {
                     return Err(LeibnizError::validation(format!(
                         "gravity perturbation body '{}' is missing a resolved \
                          scenario-to-body-fixed rotation provider",
@@ -283,9 +288,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        dynamics::dynamics::perturbations::{
-            config::PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
-            srp::EclipseModel,
+        dynamics::dynamics::{
+            perturbations::{
+                config::PerturbationConfig, ephemeris::EphemerisProvider,
+                rotation::RotationProvider, srp::EclipseModel,
+            },
+            providers::ProviderRequirements,
         },
         environment::bodies::{BodyRegistry, CelestialBody},
         mission::scenario::BodyRegistryKey,
@@ -356,7 +364,7 @@ mod tests {
             body_mu: grav(398600.4418),
             body_radius: BodyRadiusKm::new(6378.137),
             j_coeffs: vec![1.08262668e-3],
-            pole_unit_inertial: [0.0, 0.0, 1.0],
+            pole_unit_inertial: Some([0.0, 0.0, 1.0]),
         }
     }
 
@@ -511,14 +519,36 @@ mod tests {
     }
 
     #[test]
-    fn validate_requested_zonal_gravity_accepts_catalog_pole_without_rotation_provider() {
+    fn provider_free_long_span_does_not_consume_rotation_sampling_budget() {
+        let span = 1.0e12;
+        let spec = ProviderWorldSpec::from_scenario(
+            &two_body_scenario(),
+            Arc::from([0.0, span]),
+            ProviderRequirements::default(),
+        )
+        .expect("provider-free world should accept a sparse long-span grid");
+
+        let work = validate_provider_world_work(&spec)
+            .expect("empty requirements must not derive a rotation grid");
+
+        assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn validate_requested_zonal_gravity_rejects_missing_rotation_provider() {
         let env = MockProviderEnv {
             earth: Arc::new(zero_provider()),
             sun: None,
         };
 
-        validate_requested_perturbations(&env, &[zonal_config()])
-            .expect("analytic zonal gravity should not require SPICE frame transforms");
+        let error = validate_requested_perturbations(&env, &[zonal_config()])
+            .expect_err("resolved zonal gravity requires the body-fixed rotation authority");
+
+        assert!(
+            error
+                .to_string()
+                .contains("scenario-to-body-fixed rotation provider")
+        );
     }
 
     #[test]
@@ -529,6 +559,7 @@ mod tests {
             central_mu: 0.0,
             third_body_mus: vec![],
             third_body_positions_flat: [].into_iter().collect(),
+            third_body_velocities_flat: [].into_iter().collect(),
             sample_times_rel: [0.0, 60.0].into_iter().collect(),
             n_third_bodies: 0,
             all_positions_flat: vec![],
@@ -551,6 +582,7 @@ mod tests {
             central_mu: 398600.4418,
             third_body_mus: vec![4902.800066],
             third_body_positions_flat: vec![0.0; 6].into_iter().collect(),
+            third_body_velocities_flat: vec![0.0; 6].into_iter().collect(),
             sample_times_rel: [0.0, 60.0].into_iter().collect(),
             n_third_bodies: 1,
             all_positions_flat: vec![0.0; 12],

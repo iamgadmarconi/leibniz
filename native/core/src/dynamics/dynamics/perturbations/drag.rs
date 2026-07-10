@@ -34,9 +34,9 @@ pub struct DragConfig {
 ///
 /// Returns `rate * [cos(dec)*cos(ra), cos(dec)*sin(ra), sin(dec)]`
 /// where `ra` and `dec` are converted from degrees to radians internally. The
-/// returned components use the axes in which `ra` and `dec` were declared;
-/// catalog poles are J2000-equatorial and are reframed during environment
-/// resolution before atmospheric flow consumes them.
+/// returned components use the axes in which `ra` and `dec` were declared, so
+/// direct callers must reframe them to match their propagated state. Resolved
+/// scenarios obtain spin from the body-fixed SPICE state transform instead.
 pub fn omega_from_pole(pole_ra_deg: f64, pole_dec_deg: f64, rate: f64) -> [f64; 3] {
     let ra = pole_ra_deg.to_radians();
     let dec = pole_dec_deg.to_radians();
@@ -350,6 +350,95 @@ mod tests {
             .expect("drag should evaluate");
 
         assert!(accel[1] < 0.0);
+    }
+
+    #[test]
+    fn resolved_rotation_provider_is_the_atmospheric_spin_authority() {
+        let omega = 7.292_115_9e-5;
+        let rotation = Arc::new(
+            RotationProvider::new_sampled_kinematics(
+                Arc::from(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                Arc::from(vec![0.0, 0.0, omega]),
+                Arc::from(vec![0.0]),
+            )
+            .expect("rotation kinematics should build"),
+        );
+        let providers = PerturbationProviders {
+            rotation: Some(rotation),
+            ..PerturbationProviders::default()
+        };
+        let drag = DragWithAtmosphereModel::new(
+            DragConfig {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6_378.0),
+                // Deliberately disagree with the provider: production
+                // resolved kinematics must be authoritative.
+                omega: [0.0; 3],
+            },
+            &providers,
+            Box::new(FixedAtmosphere(1.0e-12)),
+        )
+        .expect("drag model should build");
+        let radius_km = 6_878.0;
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [radius_km, 0.0, 0.0],
+                velocity: [0.0, omega * radius_km, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let mut acceleration = [0.0; 3];
+
+        drag.acceleration_for_state(0.0, &state.encode(), &mut acceleration)
+            .expect("co-rotating atmosphere sample should evaluate");
+
+        assert_eq!(acceleration, [0.0; 3]);
+    }
+
+    #[test]
+    fn orientation_only_provider_does_not_fall_back_to_catalog_spin() {
+        let rotation = Arc::new(
+            RotationProvider::new_sampled(
+                Arc::from(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                Arc::from(vec![0.0]),
+            )
+            .expect("orientation-only provider should build"),
+        );
+        let providers = PerturbationProviders {
+            rotation: Some(rotation),
+            ..PerturbationProviders::default()
+        };
+        let drag = DragWithAtmosphereModel::new(
+            DragConfig {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6_378.0),
+                omega: [0.0, 0.0, 7.292_115_9e-5],
+            },
+            &providers,
+            Box::new(FixedAtmosphere(1.0e-12)),
+        )
+        .expect("drag model should build");
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6_878.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let mut acceleration = [0.0; 3];
+
+        let error = drag
+            .acceleration_for_state(0.0, &state.encode(), &mut acceleration)
+            .expect_err("resolved orientation without spin kinematics must fail closed");
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not supply angular-velocity")
+        );
+        assert_eq!(acceleration, [0.0; 3]);
     }
 
     #[test]

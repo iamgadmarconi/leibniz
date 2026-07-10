@@ -1,4 +1,4 @@
-//! Linear interpolation over uniformly-strided sampled series.
+//! Interpolation over uniformly-strided sampled series.
 //!
 //! An [`InterpolationSegment`] is produced by [`interpolation_segment`] against
 //! a specific `times` slice and encodes the two sample indices (`lo`, `hi`) that
@@ -8,7 +8,7 @@
 //! # Contract
 //!
 //! The `interpolate_*` helpers assume the caller pairs a `segment` with a
-//! `values`/`stride` (and, for the series variants, `samples_per_series` and
+//! `values`/`stride` (and, for Hermite series, `samples_per_series` and
 //! `series_index`) describing the **same** series the segment was computed
 //! against. Concretely, `values.len()` must be at least
 //! `(segment.hi + 1) * stride` for [`interpolate_stride`]/[`interpolate_array`],
@@ -267,32 +267,6 @@ pub(crate) fn interpolate_stride(
     }
 }
 
-/// Linearly interpolate a single strided record from series `series_index`
-/// into `out`.
-///
-/// # Panics
-///
-/// Panics if `values.len() < series_index * samples_per_series * stride
-/// + (segment.hi + 1) * stride`, i.e. if `segment`, `samples_per_series`, or
-/// `series_index` do not match the layout of `values`. See the module-level
-/// contract.
-pub(crate) fn interpolate_series_stride(
-    values: &[f64],
-    samples_per_series: usize,
-    stride: usize,
-    series_index: usize,
-    segment: InterpolationSegment,
-    out: &mut [f64],
-) {
-    debug_assert_eq!(stride, out.len());
-    let base = series_index * samples_per_series * stride;
-    let b0 = base + segment.lo * stride;
-    let b1 = base + segment.hi * stride;
-    for axis in 0..stride {
-        out[axis] = values[b0 + axis] + segment.frac * (values[b1 + axis] - values[b0 + axis]);
-    }
-}
-
 /// Linearly interpolate a single `STRIDE`-wide record and return it.
 ///
 /// # Panics
@@ -308,29 +282,71 @@ pub(crate) fn interpolate_array<const STRIDE: usize>(
     out
 }
 
-/// Linearly interpolate a single `STRIDE`-wide record from series
-/// `series_index` and return it.
+/// Cubic-Hermite interpolate one sampled state from position and velocity
+/// records that share the same sample grid.
+///
+/// The returned velocity is the derivative of the interpolated position, so
+/// downstream geometry and force evaluation observe one continuous state
+/// curve instead of independently interpolated position and velocity tables.
 ///
 /// # Panics
 ///
-/// Panics if `values.len() < series_index * samples_per_series * STRIDE
-/// + (segment.hi + 1) * STRIDE`. See the module-level contract.
-pub(crate) fn interpolate_series_array<const STRIDE: usize>(
-    values: &[f64],
+/// Panics if either state buffer is too short for `segment`, or if `times`
+/// does not contain both indices encoded by `segment`.
+pub(crate) fn interpolate_hermite_array<const STRIDE: usize>(
+    positions: &[f64],
+    velocities: &[f64],
+    times: &[f64],
+    segment: InterpolationSegment,
+) -> ([f64; STRIDE], [f64; STRIDE]) {
+    interpolate_hermite_series_array(positions, velocities, times, times.len(), 0, segment)
+}
+
+/// Cubic-Hermite interpolate one sampled state from a uniformly-strided
+/// position/velocity series.
+///
+/// # Panics
+///
+/// Panics if either state buffer is too short for `series_index`,
+/// `samples_per_series`, and `segment`, or if `times` does not contain both
+/// indices encoded by `segment`.
+pub(crate) fn interpolate_hermite_series_array<const STRIDE: usize>(
+    positions: &[f64],
+    velocities: &[f64],
+    times: &[f64],
     samples_per_series: usize,
     series_index: usize,
     segment: InterpolationSegment,
-) -> [f64; STRIDE] {
-    let mut out = [0.0; STRIDE];
-    interpolate_series_stride(
-        values,
-        samples_per_series,
-        STRIDE,
-        series_index,
-        segment,
-        &mut out,
-    );
-    out
+) -> ([f64; STRIDE], [f64; STRIDE]) {
+    let base = series_index * samples_per_series * STRIDE;
+    let lo = base + segment.lo * STRIDE;
+    let hi = base + segment.hi * STRIDE;
+    let dt = times[segment.hi] - times[segment.lo];
+    debug_assert!(dt > 0.0, "Hermite interpolation requires increasing times");
+
+    let u = segment.frac;
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    let dh00 = 6.0 * u2 - 6.0 * u;
+    let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
+    let dh01 = -6.0 * u2 + 6.0 * u;
+    let dh11 = 3.0 * u2 - 2.0 * u;
+
+    let mut position = [0.0; STRIDE];
+    let mut velocity = [0.0; STRIDE];
+    for axis in 0..STRIDE {
+        let p0 = positions[lo + axis];
+        let p1 = positions[hi + axis];
+        let v0 = velocities[lo + axis];
+        let v1 = velocities[hi + axis];
+        position[axis] = h00 * p0 + h10 * dt * v0 + h01 * p1 + h11 * dt * v1;
+        velocity[axis] = (dh00 * p0 + dh01 * p1) / dt + dh10 * v0 + dh11 * v1;
+    }
+    (position, velocity)
 }
 
 /// Linearly interpolate a scalar series at `segment`.

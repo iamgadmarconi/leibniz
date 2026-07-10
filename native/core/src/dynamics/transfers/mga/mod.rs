@@ -26,7 +26,8 @@ pub use ephemeris::BodyEphemerisTable;
 pub use family::{LambertFamily, MgaFamilySearchOptions};
 pub(crate) use mapping::to_transfer_solutions;
 pub use optimize::{
-    MgaAlgorithmKind, MgaAlgorithmOptions, MgaOptimizationResult, optimize_problem_with_provider,
+    MgaAlgorithmKind, MgaAlgorithmOptions, MgaOptimizationResult, MgaOptimizationTermination,
+    optimize_problem_with_provider,
 };
 pub(crate) use optimize::{MgaOperationPlan, MgaOperationShape};
 pub use problem::{MgaProblemDefinition, MgaTimeToAusConfig};

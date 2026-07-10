@@ -10,7 +10,7 @@ use crate::{
     environment::bodies::BodyRegistryKey,
     mission::objectives::types::{
         ElementTarget, EncounterTarget, ManeuverObjective, PreparedPlanningContext,
-        SelectedEncounter,
+        SelectedBallisticEncounter, SelectedEncounter,
     },
 };
 
@@ -127,6 +127,27 @@ impl RecipeStep {
         }
     }
 
+    pub(crate) fn ballistic_flyby(selected_encounter: SelectedBallisticEncounter) -> Self {
+        Self {
+            kind: StepKind::BallisticEncounter {
+                selected_encounter,
+                completion: BallisticEncounterCompletion::Flyby,
+            },
+        }
+    }
+
+    pub(crate) fn ballistic_insertion(
+        selected_encounter: SelectedBallisticEncounter,
+        target_elements: Vec<ElementTarget>,
+    ) -> Self {
+        Self {
+            kind: StepKind::BallisticEncounter {
+                selected_encounter,
+                completion: BallisticEncounterCompletion::OrbitInsertion { target_elements },
+            },
+        }
+    }
+
     pub(crate) fn sequence(objectives: Vec<ManeuverObjective>) -> Self {
         Self {
             kind: StepKind::Sequence { objectives },
@@ -154,6 +175,14 @@ pub(crate) enum StepKind {
         max_revolutions: usize,
         /// Prograde transfer direction.
         prograde: bool,
+    },
+
+    /// Resolve and execute an unpowered hyperbolic encounter. The Lambert
+    /// boundary solve owns the B-plane orientation; only an explicit orbit
+    /// insertion completion may add an arrival maneuver.
+    BallisticEncounter {
+        selected_encounter: SelectedBallisticEncounter,
+        completion: BallisticEncounterCompletion,
     },
 
     /// Analytical Hohmann transfer executed by the mission objective solver.
@@ -195,6 +224,15 @@ pub(crate) enum StepKind {
     /// Nested objective sequence. The planner recursively resolves each
     /// sub-objective and threads state between them.
     Sequence { objectives: Vec<ManeuverObjective> },
+}
+
+/// Requested action after reaching one resolved ballistic periapsis.
+#[derive(Debug, Clone)]
+pub(crate) enum BallisticEncounterCompletion {
+    /// End at the unpowered periapsis handoff without an arrival command.
+    Flyby,
+    /// Let the capture solver own the physical periapsis insertion burn(s).
+    OrbitInsertion { target_elements: Vec<ElementTarget> },
 }
 
 /// What to wait for in a coast step.

@@ -2289,6 +2289,36 @@ fn assert_finite_burn_terminal_case(
         "{} must not record an RPO tick after completion",
         terminal_case.name(),
     );
+    let terminal_adcs_index = sequential_rpo.adcs.times_s.len() - 1;
+    assert_eq!(
+        sequential_rpo.adcs.torque_cmd_b_nm[terminal_adcs_index],
+        [0.0; 3],
+        "{} terminal component telemetry must agree with authoritative Ceased command state",
+        terminal_case.name(),
+    );
+    assert_eq!(
+        sequential_rpo.adcs.torque_achieved_b_nm[terminal_adcs_index],
+        [0.0; 3],
+        "{} terminal achieved torque must be zero after command cessation",
+        terminal_case.name(),
+    );
+    let terminal_wheel_start = terminal_adcs_index * sequential_rpo.adcs.wheel_count;
+    assert!(
+        sequential_rpo.adcs.wheel_torque_nm
+            [terminal_wheel_start..terminal_wheel_start + sequential_rpo.adcs.wheel_count]
+            .iter()
+            .all(|torque| torque.to_bits() == 0.0_f64.to_bits()),
+        "{} terminal wheel telemetry must be ceased",
+        terminal_case.name(),
+    );
+    if let Some(terminal_dipole) = sequential_rpo.adcs.mtq_dipole_cmd_b_a_m2.last() {
+        assert_eq!(
+            *terminal_dipole,
+            [0.0; 3],
+            "{} terminal MTQ telemetry must be ceased",
+            terminal_case.name(),
+        );
+    }
     Ok(())
 }
 

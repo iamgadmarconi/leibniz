@@ -3,24 +3,18 @@
 use std::f64::consts::PI;
 
 use super::{
-    super::targeting::{
-        BPlaneTargetingOperator, bplane_convergence, bplane_from_state, shooting_line_search,
-    },
     arrival_metadata, build_capture_burn,
     burns::solve_tangential_burn,
     capture_sma_from_targets,
     nbody::{propagate_to_apoapsis_nbody, propagate_to_periapsis_nbody, require_nbody_model},
-    solve_corrected_velocity, tangential_burn,
+    tangential_burn,
 };
 use crate::{
     dynamics::{
         maneuvers::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        transfers::{
-            flyby::bplane_from_rp_beta,
-            kepler::{ic2par_true_anomaly, propagate_kep, signed_time_to_periapsis},
-        },
+        transfers::kepler::{ic2par_true_anomaly, propagate_kep, signed_time_to_periapsis},
     },
-    math::numerics::math::{add3, join_state, norm3, split_pos_vel},
+    math::numerics::math::{add3, dot3, join_state, norm3, split_pos_vel},
     mission::objectives::types::{
         DynamicsMode, OrbitalElement, PreparedPlanningContext, StepResult,
     },
@@ -86,84 +80,48 @@ fn solve_hyperbolic_capture_twobody(
     )
 }
 
-/// N-body capture: use the two-body solution as initial guess, then refine
-/// via B-plane targeting differential correction to ensure the approach
-/// trajectory is consistent with multi-body dynamics.
+/// N-body capture from the actual executable incoming state.
+///
+/// A pre-periapsis approach is propagated without changing its velocity. A
+/// handoff already at periapsis burns directly from that exact state. No
+/// differential-corrector control may alter the approach unless it is emitted
+/// as an executable maneuver.
 fn solve_hyperbolic_capture_nbody(
     ctx: &PreparedPlanningContext,
     targets: &[crate::mission::objectives::types::ElementTarget],
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let mu = ctx.mu();
-
-    // Compute the current B-plane from the approach state.
-    let (bp_current, _v_inf_in) = bplane_from_state(r, v, mu)?;
-
-    // Use the osculating two-body periapsis only to seed the N-body target.
+    let arrival_metadata = arrival_metadata(r, v, mu)?;
     let el = ic2par_true_anomaly(r, v, mu)?;
     let dt_to_peri = signed_time_to_periapsis(el, mu)?;
-    let (r_peri, _) = propagate_kep(r, v, dt_to_peri, mu)?;
-    let r_peri_mag = norm3(r_peri);
+    let radius = norm3(r);
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(LeibnizError::validation(
+            "n-body capture requires a finite non-zero approach radius",
+        ));
+    }
+    let radial_velocity = dot3(r, v) / radius;
+    const PERIAPSIS_RADIAL_VELOCITY_TOLERANCE_KM_S: f64 = 1.0e-8;
+    if radial_velocity > PERIAPSIS_RADIAL_VELOCITY_TOLERANCE_KM_S || dt_to_peri < -1.0e-6 {
+        return Err(LeibnizError::validation(
+            "n-body capture requires an inbound approach or an exact periapsis handoff",
+        ));
+    }
 
-    // Compute v_inf magnitude for B-plane targeting.
-    let energy = norm3(v).powi(2) / 2.0 - mu / norm3(r);
-    let v_inf_mag = (2.0 * energy).sqrt();
-
-    // Target B-plane: preserve the current B-plane angle (orbit plane
-    // orientation) but correct the B magnitude to hit the desired periapsis.
-    let b_target = bplane_from_rp_beta(v_inf_mag, r_peri_mag, bp_current.beta, mu)?;
-
-    // Run B-plane differential correction. This adjusts the approach velocity
-    // so that, under the provided dynamics, the B-plane matches the target.
-    // The operator propagates the approach arc before evaluating the B-plane,
-    // following the GMAT DifferentialCorrector pattern.
-    let dt_peri_abs = dt_to_peri.abs();
-    let correction_window = dt_peri_abs * 1.5 + 3600.0;
-    let nbody_model = require_nbody_model(
-        ctx,
-        ctx.epoch,
-        ctx.epoch + correction_window,
-        "n-body hyperbolic capture",
-    )?;
-
-    let operator = BPlaneTargetingOperator {
-        r0: r,
-        v0_guess: v,
-        b_target,
-        mu_body: mu,
-        model: &nbody_model,
-        integrator: ctx.integrator,
-        propagation_time: dt_peri_abs,
-    };
-
-    let v_corrected = solve_corrected_velocity(
-        &operator,
-        bplane_convergence(),
-        shooting_line_search(),
-        "n-body hyperbolic capture",
-    )?;
-    let r_corrected = r;
-    let arrival_metadata = arrival_metadata(r, v_corrected, mu)?;
-
-    // Re-derive the capture burn from the corrected state under N-body
-    // propagation. Rebuild the model for the corrected search window so the
-    // ephemeris span cannot be shorter than the requested coast.
-    let el_corrected = ic2par_true_anomaly(r_corrected, v_corrected, mu)?;
-    let dt_kepler = signed_time_to_periapsis(el_corrected, mu)?;
-    let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
-    let periapsis_model = require_nbody_model(
-        ctx,
-        ctx.epoch,
-        ctx.epoch + max_dt,
-        "n-body capture periapsis search",
-    )?;
-    let (r_peri_c, v_peri_c, dt_peri) = propagate_to_periapsis_nbody(
-        r_corrected,
-        v_corrected,
-        &periapsis_model,
-        ctx.integrator,
-        max_dt,
-    )?;
+    let (r_peri_c, v_peri_c, dt_peri) =
+        if radial_velocity.abs() <= PERIAPSIS_RADIAL_VELOCITY_TOLERANCE_KM_S {
+            (r, v, 0.0)
+        } else {
+            let max_dt = dt_to_peri * 1.5 + 3600.0;
+            let periapsis_model = require_nbody_model(
+                ctx,
+                ctx.epoch,
+                ctx.epoch + max_dt,
+                "n-body capture periapsis search",
+            )?;
+            propagate_to_periapsis_nbody(r, v, &periapsis_model, ctx.integrator, max_dt)?
+        };
 
     let peri_epoch = ctx.epoch + dt_peri;
     let r_peri_c_mag = norm3(r_peri_c);
@@ -179,7 +137,7 @@ fn solve_hyperbolic_capture_nbody(
         build_capture_burn(r_peri_c, v_peri_c, peri_epoch, a_capture, mu)?;
 
     StepResult::from_impulsive_burns(
-        format!("Capture burn at periapsis [n-body corrected] (Δv {dv_abs:.3} km/s)"),
+        format!("Capture burn at physical n-body periapsis (Δv {dv_abs:.3} km/s)"),
         burns,
         join_state(r_peri_c, v_post),
         peri_epoch,
@@ -202,6 +160,9 @@ pub fn solve_capture_and_circularize(
 
     let peri_ctx = ctx.with_state_and_epoch(capture.final_state, capture.final_epoch);
     let sma_burn = solve_tangential_burn(&peri_ctx, target_sma)?;
+    if sma_burn.delta_v <= 1.0e-10 {
+        return Ok(capture);
+    }
 
     let plan = ManeuverPlan::new(
         capture

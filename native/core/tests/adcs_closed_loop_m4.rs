@@ -258,9 +258,8 @@ fn closed_loop_momentum_bookkeeping_is_consistent() {
 
     // (a) Exact ZOH bookkeeping — the M3 invariant carried into the closed
     // loop: per wheel, the momentum change over the run equals the sum of
-    // the ZOH-held wheel torque commands times dt. The terminal sample
-    // repeats the last command channel and is excluded from the sum (it
-    // labels the still-active hold, not an extra applied tick).
+    // the ZOH-held wheel torque commands times dt. The terminal sample is the
+    // right-continuous Ceased state and is excluded from the applied-tick sum.
     for wheel in 0..3 {
         let mut commanded_impulse_nms = 0.0;
         for tick in 0..samples - 1 {
@@ -349,9 +348,9 @@ fn lvlh_hold_tracks_rotating_reference() {
         );
     }
 
-    // Terminal sample: the recorder's FROZEN semantics pair the truth at
+    // Terminal sample: the recorder's boundary semantics pair the truth at
     // t_final with the active mode's reference RE-EVALUATED at t_final
-    // (fresh reference, ZOH-repeated command channels), so the terminal
+    // (fresh reference, Ceased command channels), so the terminal
     // pointing error obeys the same bound as every live tick — no stale
     // n*dt reference lag may appear in the pointing-error channel.
     let terminal = view.len() - 1;

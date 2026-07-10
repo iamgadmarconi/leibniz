@@ -3,9 +3,10 @@ use std::sync::Arc;
 use super::{
     coast::coast_to_event,
     problems::{
-        element::solve_element_targeting,
+        element::{solve_element_targeting, validate_replayed_targets},
         transfer::{
-            nbody::require_nbody_model, solve_bielliptic, solve_capture_and_circularize,
+            BallisticWorkReceipt, nbody::require_nbody_model, resolve_ballistic_handoff,
+            solve_ballistic_periapsis_candidates, solve_bielliptic, solve_capture_and_circularize,
             solve_circularize, solve_escape, solve_hohmann, solve_hyperbolic_capture,
             solve_lambert_arc, solve_match_plane, solve_multi_burn_insertion,
             solve_tangential_burn,
@@ -24,15 +25,16 @@ use crate::{
     dynamics::maneuvers::{
         event_conditions::build_event_fn,
         primer::propagate_plan_response,
-        types::{BurnTrigger, ManeuverCommand, ManeuverPlan},
+        types::{BurnTrigger, ManeuverCommand, ManeuverPlan, ManeuverPlanWorkBudget},
     },
     environment::{bodies::BodyRegistryKey, frames::FrameAxes},
     math::numerics::math::{join_state, split_pos_vel},
     mission::objectives::types::{
-        BurnTimingHint, DynamicsMode, ObjectiveConstraints, PlanningResult,
-        PreparedPlanningContext, SolverDiagnostics, SolverStrategy, StepResult, TimeWindow,
+        BurnTimingHint, CaptureTargetProvenance, DynamicsMode, ObjectiveConstraints,
+        ObjectiveTreeBudget, PlanningResult, PreparedPlanningContext, SolverDiagnostics,
+        SolverStrategy, StepResult, TimeWindow, TransferMetadata,
     },
-    mission::recipes::types::{CoastUntil, RecipeStep, StepKind},
+    mission::recipes::types::{BallisticEncounterCompletion, CoastUntil, RecipeStep, StepKind},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -49,15 +51,30 @@ pub(crate) fn execute_steps(
     let mut current_ctx = ctx.clone();
 
     for step in steps {
-        let candidate_results = execute_step(
-            planner,
-            step,
-            constraints,
-            &current_ctx,
-            integrator,
-            strategy,
-        )?;
-        let step_results = canonical_replay_steps(&current_ctx, &candidate_results)?;
+        let step_results = if matches!(&step.kind, StepKind::BallisticEncounter { .. }) {
+            // Ballistic insertion must design capture from the canonical
+            // replayed transfer handoff, so this step owns its replay order.
+            execute_step(
+                planner,
+                step,
+                constraints,
+                &current_ctx,
+                integrator,
+                strategy,
+            )?
+        } else {
+            let candidate_results = execute_step(
+                planner,
+                step,
+                constraints,
+                &current_ctx,
+                integrator,
+                strategy,
+            )?;
+            let replayed = canonical_replay_steps(&current_ctx, &candidate_results)?;
+            validate_replayed_step_targets(step, &replayed, &current_ctx)?;
+            replayed
+        };
 
         // Thread state: next step starts from this step's final state/epoch
         if let Some(last_result) = step_results.last() {
@@ -131,6 +148,18 @@ fn execute_step(
             )?])
         }
 
+        StepKind::BallisticEncounter {
+            selected_encounter,
+            completion,
+        } => solve_ballistic_encounter_step(
+            ctx,
+            selected_encounter,
+            completion,
+            constraints,
+            integrator,
+            strategy,
+        ),
+
         StepKind::Escape {
             c3,
             direction,
@@ -166,6 +195,278 @@ fn execute_step(
     }
 }
 
+fn solve_ballistic_encounter_step(
+    ctx: &PreparedPlanningContext,
+    selected_encounter: &crate::mission::objectives::types::SelectedBallisticEncounter,
+    completion: &BallisticEncounterCompletion,
+    constraints: &ObjectiveConstraints,
+    integrator: IntegratorConfig,
+    strategy: SolverStrategy,
+) -> LeibnizResult<Vec<StepResult>> {
+    let batch = solve_ballistic_periapsis_candidates(ctx, selected_encounter, true)?;
+    let (candidates, receipt) = batch.into_parts();
+    let maximum_integration_steps = ctx.integrator.max_steps.max(integrator.max_steps);
+    let _reserved_work = reserve_ballistic_downstream_work(
+        receipt,
+        completion,
+        maximum_integration_steps,
+        strategy,
+    )?;
+    let mut best: Option<(f64, Vec<StepResult>)> = None;
+    let mut rejected = Vec::new();
+
+    for candidate in candidates {
+        let candidate_steps = (|| {
+            // The executable transfer, rather than the Lambert boundary
+            // value, owns the encounter handoff used by every downstream
+            // operation.
+            let transfer = canonical_replay_steps(ctx, &[candidate.transfer])?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    LeibnizError::runtime("ballistic transfer replay returned no result step")
+                })?;
+            let encounter = resolve_ballistic_handoff(selected_encounter, &transfer.final_state)?;
+
+            let steps_result: LeibnizResult<Vec<StepResult>> = match completion {
+                BallisticEncounterCompletion::Flyby => Ok(vec![transfer]),
+                BallisticEncounterCompletion::OrbitInsertion { target_elements } => {
+                    let capture_ctx =
+                        ctx.with_state_and_epoch(transfer.final_state, transfer.final_epoch);
+                    let capture = solve_capture_step(
+                        &capture_ctx,
+                        &encounter,
+                        target_elements,
+                        integrator,
+                        strategy,
+                    )?;
+
+                    // Replay transfer and capture together. This makes the
+                    // same handoff authoritative for capture design, target
+                    // validation, and final result projection.
+                    let replayed = canonical_replay_steps(ctx, &[transfer, capture])?;
+                    let replayed_transfer = replayed.first().ok_or_else(|| {
+                        LeibnizError::runtime(
+                            "ballistic insertion replay omitted the transfer step",
+                        )
+                    })?;
+                    resolve_ballistic_handoff(selected_encounter, &replayed_transfer.final_state)?;
+                    let replayed_capture = replayed.last().ok_or_else(|| {
+                        LeibnizError::runtime("ballistic insertion replay omitted the capture step")
+                    })?;
+                    validate_body_relative_targets(
+                        ctx,
+                        selected_encounter.intent().body(),
+                        replayed_capture,
+                        target_elements,
+                    )?;
+                    Ok(replayed)
+                }
+            };
+            let steps = steps_result?;
+            Ok(steps)
+        })();
+
+        match candidate_steps {
+            Ok(steps) => {
+                if let Err(error) = consider_ballistic_candidate(&mut best, steps, constraints, ctx)
+                {
+                    match error {
+                        LeibnizError::Validation(message) => {
+                            if rejected.len() < 8 {
+                                rejected.push(message);
+                            }
+                        }
+                        error => return Err(error),
+                    }
+                }
+            }
+            Err(LeibnizError::Validation(message)) => {
+                if rejected.len() < 8 {
+                    rejected.push(message);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    best.map(|(_, steps)| steps).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "no ballistic encounter candidate satisfies the requested completion; first rejection: {}",
+            rejected.first().map_or("none", String::as_str)
+        ))
+    })
+}
+
+const BALLISTIC_TRANSFER_COMMAND_COUNT: usize = 1;
+const BALLISTIC_INSERTION_PHYSICAL_COMMAND_COUNT: usize = 3;
+const BALLISTIC_INSERTION_REFINEMENT_COMMAND_COUNT: usize = 2;
+const BALLISTIC_INSERTION_DESIGN_PROPAGATIONS_PER_CANDIDATE: usize = 3;
+
+/// Conservative integration-segment count for canonical replay.
+///
+/// `canonical_replay_steps` propagates every `StepResult` independently. Each
+/// fixed-epoch impulsive plan therefore owns one execution tick plus two
+/// boundaries per command as counted by `ManeuverPlanWorkBudget`, matching
+/// `ManeuverPlan::maximum_integration_segments()` for a materialized plan.
+fn canonical_replay_integration_segments(step_command_counts: &[usize]) -> LeibnizResult<usize> {
+    step_command_counts.iter().try_fold(0usize, |total, count| {
+        let step_segments = ManeuverPlanWorkBudget
+            .estimate_epoch_impulsive_execution(*count, 1)?
+            .retained_segment_count();
+        total.checked_add(step_segments).ok_or_else(|| {
+            LeibnizError::validation(
+                "ballistic canonical-replay integration-segment count overflowed",
+            )
+        })
+    })
+}
+
+fn reserve_ballistic_downstream_work(
+    receipt: BallisticWorkReceipt,
+    completion: &BallisticEncounterCompletion,
+    maximum_integration_steps: usize,
+    strategy: SolverStrategy,
+) -> LeibnizResult<BallisticWorkReceipt> {
+    if maximum_integration_steps == 0 {
+        return Err(LeibnizError::validation(
+            "ballistic downstream work requires a positive integrator max_steps bound",
+        ));
+    }
+
+    let transfer_replay_segments =
+        canonical_replay_integration_segments(&[BALLISTIC_TRANSFER_COMMAND_COUNT])?;
+    let (segments_per_candidate, winner_finalization_segments, capture_solver_work) =
+        match completion {
+            BallisticEncounterCompletion::Flyby => {
+                (transfer_replay_segments, transfer_replay_segments, 0)
+            }
+            BallisticEncounterCompletion::OrbitInsertion { target_elements } => {
+                let capture_solver_work =
+                    ObjectiveTreeBudget::element_solver_work(2, target_elements.len(), strategy)?.1;
+                // The physical insertion contributes at most three commands;
+                // angular element refinement can append at most two more. The
+                // combined replay executes the one-command transfer and the
+                // capture as separate plans, so it owns 3 + 11 segments.
+                let capture_command_count = BALLISTIC_INSERTION_PHYSICAL_COMMAND_COUNT
+                    .checked_add(BALLISTIC_INSERTION_REFINEMENT_COMMAND_COUNT)
+                    .ok_or_else(|| {
+                        LeibnizError::validation(
+                            "ballistic capture command-count arithmetic overflow",
+                        )
+                    })?;
+                let combined_replay_segments = canonical_replay_integration_segments(&[
+                    BALLISTIC_TRANSFER_COMMAND_COUNT,
+                    capture_command_count,
+                ])?;
+                let segments_per_candidate = transfer_replay_segments
+                    .checked_add(BALLISTIC_INSERTION_DESIGN_PROPAGATIONS_PER_CANDIDATE)
+                    .and_then(|count| count.checked_add(combined_replay_segments))
+                    .ok_or_else(|| {
+                        LeibnizError::validation(
+                            "ballistic insertion integration-segment count overflow",
+                        )
+                    })?;
+                (
+                    segments_per_candidate,
+                    combined_replay_segments,
+                    capture_solver_work,
+                )
+            }
+        };
+    let propagation_work_per_candidate = maximum_integration_steps
+        .checked_mul(segments_per_candidate)
+        .ok_or_else(|| {
+            LeibnizError::validation(
+                "ballistic per-candidate propagation work-count arithmetic overflow",
+            )
+        })?;
+    let work_per_candidate = propagation_work_per_candidate
+        .checked_add(capture_solver_work)
+        .ok_or_else(|| {
+            LeibnizError::validation(
+                "ballistic per-candidate capture work-count arithmetic overflow",
+            )
+        })?;
+    let winner_finalization_work = maximum_integration_steps
+        .checked_mul(winner_finalization_segments)
+        .ok_or_else(|| {
+            LeibnizError::validation("ballistic winner-finalization work-count arithmetic overflow")
+        })?;
+
+    receipt
+        .checked_charge_per_candidate("ballistic candidate replay and capture", work_per_candidate)?
+        .checked_charge("ballistic winner finalization", winner_finalization_work)
+}
+
+fn consider_ballistic_candidate(
+    best: &mut Option<(f64, Vec<StepResult>)>,
+    steps: Vec<StepResult>,
+    constraints: &ObjectiveConstraints,
+    ctx: &PreparedPlanningContext,
+) -> LeibnizResult<()> {
+    let candidate_plan = merge_steps(steps.clone(), "ballistic encounter candidate")?.plan;
+    validate_result_constraints(&candidate_plan, &steps, constraints, ctx)?;
+    retain_lower_total_delta_v(best, steps)
+}
+
+fn retain_lower_total_delta_v(
+    best: &mut Option<(f64, Vec<StepResult>)>,
+    steps: Vec<StepResult>,
+) -> LeibnizResult<()> {
+    let total_delta_v = steps.iter().map(|step| step.delta_v).sum::<f64>();
+    if !total_delta_v.is_finite() || total_delta_v < 0.0 {
+        return Err(LeibnizError::runtime(
+            "ballistic candidate produced a non-finite or negative total delta-v",
+        ));
+    }
+    if best
+        .as_ref()
+        .is_none_or(|(best_delta_v, _)| total_delta_v < *best_delta_v)
+    {
+        *best = Some((total_delta_v, steps));
+    }
+    Ok(())
+}
+
+fn validate_replayed_step_targets(
+    step: &RecipeStep,
+    replayed: &[StepResult],
+    ctx: &PreparedPlanningContext,
+) -> LeibnizResult<()> {
+    let StepKind::Capture {
+        encounter,
+        target_elements,
+    } = &step.kind
+    else {
+        return Ok(());
+    };
+    let [capture] = replayed else {
+        return Err(LeibnizError::runtime(format!(
+            "capture recipe step replay returned {} results instead of one",
+            replayed.len()
+        )));
+    };
+    validate_body_relative_targets(ctx, encounter.body(), capture, target_elements)
+}
+
+fn validate_body_relative_targets(
+    ctx: &PreparedPlanningContext,
+    body_name: &BodyRegistryKey,
+    capture: &StepResult,
+    target_elements: &[crate::mission::objectives::types::ElementTarget],
+) -> LeibnizResult<()> {
+    let body = ctx.find_body(body_name).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "capture body '{body_name}' is missing prepared gravity and ephemeris data"
+        ))
+    })?;
+    let body_state = body.state_at(capture.final_epoch)?;
+    let relative_state =
+        std::array::from_fn(|index| capture.final_state[index] - body_state[index]);
+    validate_replayed_targets(&relative_state, target_elements, body.mu())
+}
+
 /// Solve a `StepKind::Capture` step.
 ///
 /// The selected encounter supplies the mandatory body identity, authoritative
@@ -191,9 +492,20 @@ fn solve_capture_step(
     })?;
 
     let body_mu = body_table.mu();
-    let mut capture_ctx = ctx.centered_on_body(body_name)?;
-    let encounter_body_state = encounter.body_state();
-    capture_ctx.state = std::array::from_fn(|index| ctx.state[index] - encounter_body_state[index]);
+    let prepared_body_state = body_table.state_at(ctx.epoch)?;
+    for (index, (encounter_value, prepared_value)) in encounter
+        .body_state()
+        .into_iter()
+        .zip(prepared_body_state)
+        .enumerate()
+    {
+        if encounter_value.to_bits() != prepared_value.to_bits() {
+            return Err(LeibnizError::validation(format!(
+                "capture encounter body state for '{body_name}' diverges from the prepared provider at component {index}"
+            )));
+        }
+    }
+    let capture_ctx = ctx.centered_on_body(body_name)?;
 
     // Use analytical capture for hyperbolic approach, NLP for bound orbits
     let (r_rel, v_rel) = split_pos_vel(&capture_ctx.state);
@@ -267,6 +579,10 @@ fn solve_capture_step(
         result.final_state[4] + body_state_final[4],
         result.final_state[5] + body_state_final[5],
     ];
+    result.metadata.get_or_insert_default().capture_target = Some(CaptureTargetProvenance {
+        body: body_name.clone(),
+        target_elements: target_elements.to_vec(),
+    });
 
     Ok(result)
 }
@@ -308,6 +624,12 @@ fn ensure_solver_supported(step: &StepKind, strategy: SolverStrategy) -> Leibniz
         } if !target_elements.is_empty() => Err(LeibnizError::validation(
             "analytical solver strategy does not support optimized element-targeting steps",
         )),
+        StepKind::BallisticEncounter {
+            completion: BallisticEncounterCompletion::OrbitInsertion { target_elements },
+            ..
+        } if !target_elements.is_empty() => Err(LeibnizError::validation(
+            "analytical solver strategy does not support optimized element-targeting steps",
+        )),
         _ => Ok(()),
     }
 }
@@ -319,6 +641,35 @@ fn ensure_step_supported(ctx: &PreparedPlanningContext, step: &StepKind) -> Leib
         return Err(LeibnizError::validation(
             "CR3BP objective planning does not support translational orbit-targeting or transfer steps",
         ));
+    }
+
+    if let StepKind::BallisticEncounter {
+        selected_encounter, ..
+    } = step
+    {
+        if !matches!(ctx.dynamics_mode(), DynamicsMode::NBody) {
+            return Err(LeibnizError::validation(
+                "ballistic encounter planning requires n-body dynamics with executable target-body gravity; two-body and CR3BP plans are rejected",
+            ));
+        }
+        let target_body = selected_encounter.intent().body();
+        let ephemeris = ctx.environment().nbody_ephemeris().ok_or_else(|| {
+            LeibnizError::validation(
+                "ballistic encounter planning requires prepared n-body force ephemerides",
+            )
+        })?;
+        if !ephemeris.body_ids.contains(target_body) {
+            return Err(LeibnizError::validation(format!(
+                "ballistic encounter target '{target_body}' is absent from the prepared n-body force model"
+            )));
+        }
+        ctx.centered_on_body(selected_encounter.intent().body())
+            .map_err(|error| {
+                LeibnizError::validation(format!(
+                    "ballistic encounter target '{}' is not executable in the prepared n-body force model: {error}",
+                    selected_encounter.intent().body()
+                ))
+            })?;
     }
 
     Ok(())
@@ -464,6 +815,7 @@ pub(crate) fn build_dynamics_model(
         central_mu,
         mus,
         positions,
+        velocities,
         sample_times,
     } = &model_spec
     {
@@ -480,6 +832,7 @@ pub(crate) fn build_dynamics_model(
                 *central_mu,
                 mus,
                 Arc::clone(positions),
+                Arc::clone(velocities),
                 Arc::clone(sample_times),
                 *axes,
             )?,
@@ -568,6 +921,7 @@ pub(crate) fn merge_steps(
 
 const REPLAY_EPOCH_TOLERANCE_S: f64 = 1.0e-6;
 const MIN_REPLAY_SPAN_S: f64 = 1.0e-3;
+const BALLISTIC_REPLAY_STATE_TOLERANCE: f64 = 1.0e-7;
 
 /// One normalized execution of an absolute-epoch planning plan on the
 /// scenario-relative model clock owned by the prepared planning context.
@@ -705,6 +1059,21 @@ pub(crate) fn finalize_planning_result(
     }
 
     let replayed_steps = canonical_replay_steps(ctx, &result.report.steps_completed)?;
+    validate_ballistic_replay_stability(&result.report.steps_completed, &replayed_steps)?;
+    for replayed_step in &replayed_steps {
+        if let Some(capture_target) = replayed_step
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.capture_target.as_ref())
+        {
+            validate_body_relative_targets(
+                ctx,
+                &capture_target.body,
+                replayed_step,
+                &capture_target.target_elements,
+            )?;
+        }
+    }
     let replayed_plan = merge_steps(replayed_steps.clone(), &result.report.recipe_used)?.plan;
     validate_result_constraints(&replayed_plan, &replayed_steps, constraints, ctx)?;
 
@@ -712,6 +1081,48 @@ pub(crate) fn finalize_planning_result(
     result.report.steps_completed = replayed_steps;
     result.report.converged = true;
     Ok(result)
+}
+
+fn validate_ballistic_replay_stability(
+    declared: &[StepResult],
+    replayed: &[StepResult],
+) -> LeibnizResult<()> {
+    if declared.len() != replayed.len() {
+        return Err(LeibnizError::runtime(
+            "ballistic replay stability check received different step counts",
+        ));
+    }
+    for (declared_step, replayed_step) in declared.iter().zip(replayed) {
+        let is_ballistic_handoff = declared_step
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.ballistic_handoff_authority)
+            .is_some();
+        if !is_ballistic_handoff {
+            continue;
+        }
+        if (declared_step.final_epoch - replayed_step.final_epoch).abs() > REPLAY_EPOCH_TOLERANCE_S
+        {
+            return Err(LeibnizError::runtime(format!(
+                "authoritative ballistic handoff epoch changed during final replay for step '{}'",
+                declared_step.label
+            )));
+        }
+        for (index, (expected, actual)) in declared_step
+            .final_state
+            .iter()
+            .zip(replayed_step.final_state)
+            .enumerate()
+        {
+            if (*expected - actual).abs() > BALLISTIC_REPLAY_STATE_TOLERANCE {
+                return Err(LeibnizError::runtime(format!(
+                    "authoritative ballistic handoff changed at state component {index} during final replay for step '{}'",
+                    declared_step.label
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn canonical_replay_steps(
@@ -852,7 +1263,7 @@ fn validate_result_constraints(
     if let Some(max_burns) = constraints.max_burns
         && plan.len() > max_burns as usize
     {
-        return Err(LeibnizError::runtime(format!(
+        return Err(LeibnizError::validation(format!(
             "planning result requires {} burns, exceeding max_burns {max_burns}",
             plan.len()
         )));
@@ -862,7 +1273,7 @@ fn validate_result_constraints(
     if let Some(max_delta_v) = constraints.max_total_dv_km_s
         && total_delta_v > max_delta_v
     {
-        return Err(LeibnizError::runtime(format!(
+        return Err(LeibnizError::validation(format!(
             "planning result delta-v {total_delta_v} km/s exceeds max_total_dv_km_s {max_delta_v}"
         )));
     }
@@ -880,7 +1291,7 @@ fn validate_result_constraints(
         BurnTimingHint::Free => {}
         BurnTimingHint::AtEvent(expected) => {
             if plan.is_empty() {
-                return Err(LeibnizError::runtime(
+                return Err(LeibnizError::validation(
                     "burn_timing=AtEvent cannot be satisfied by a plan with no burns",
                 ));
             }
@@ -901,7 +1312,7 @@ fn validate_result_constraints(
                         }
                     };
                     if !satisfies {
-                        return Err(LeibnizError::runtime(
+                        return Err(LeibnizError::validation(
                             "planning result contains a burn that does not satisfy burn_timing=AtEvent",
                         ));
                     }
@@ -916,7 +1327,7 @@ fn validate_result_constraints(
                 latest: epoch + tolerance_s,
             };
             if plan.is_empty() {
-                return Err(LeibnizError::runtime(
+                return Err(LeibnizError::validation(
                     "burn_timing=NearEpoch cannot be satisfied by a plan with no burns",
                 ));
             }
@@ -930,7 +1341,7 @@ fn validate_result_constraints(
         }
         BurnTimingHint::WithinWindow(window) => {
             if plan.is_empty() {
-                return Err(LeibnizError::runtime(
+                return Err(LeibnizError::validation(
                     "burn_timing=WithinWindow cannot be satisfied by a plan with no burns",
                 ));
             }
@@ -1000,7 +1411,7 @@ fn require_trigger_in_window(
         BurnTrigger::Epoch(epoch) => require_epoch_in_window(*epoch, window, constraint),
         BurnTrigger::Event(trigger) => {
             let event_window = trigger.window.ok_or_else(|| {
-                LeibnizError::runtime(format!(
+                LeibnizError::validation(format!(
                     "{constraint} cannot prove an unbounded event-trigger epoch"
                 ))
             })?;
@@ -1012,7 +1423,7 @@ fn require_trigger_in_window(
 
 fn require_epoch_in_window(epoch: f64, window: TimeWindow, constraint: &str) -> LeibnizResult<()> {
     if epoch < window.earliest || epoch > window.latest {
-        return Err(LeibnizError::runtime(format!(
+        return Err(LeibnizError::validation(format!(
             "{constraint} epoch {epoch} is outside [{}, {}]",
             window.earliest, window.latest
         )));
@@ -1040,12 +1451,45 @@ fn accept_primer_replacement(
         ));
     }
 
-    let label = format!("Primer-refined {}", result.report.recipe_used);
-    let metadata = result
+    if result.report.steps_completed.iter().any(|step| {
+        step.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.ballistic_handoff_authority)
+            .is_some()
+    }) {
+        return Err(LeibnizError::runtime(
+            "primer replacement cannot collapse an authoritative ballistic handoff until refinement preserves and revalidates a typed intermediate encounter checkpoint",
+        ));
+    }
+
+    let capture_checkpoint_count = result
+        .report
+        .steps_completed
+        .iter()
+        .filter(|step| {
+            step.metadata
+                .as_ref()
+                .and_then(|metadata| metadata.capture_target.as_ref())
+                .is_some()
+        })
+        .count();
+    let terminal_has_capture_checkpoint = result
         .report
         .steps_completed
         .last()
-        .and_then(|step| step.metadata.clone());
+        .and_then(|step| step.metadata.as_ref())
+        .and_then(|metadata| metadata.capture_target.as_ref())
+        .is_some();
+    if capture_checkpoint_count > 1
+        || (capture_checkpoint_count == 1 && !terminal_has_capture_checkpoint)
+    {
+        return Err(LeibnizError::runtime(
+            "primer replacement cannot collapse intermediate or multiple capture checkpoints; capture-target replay validation requires exactly one terminal capture checkpoint or none",
+        ));
+    }
+
+    let label = format!("Primer-refined {}", result.report.recipe_used);
+    let metadata = primer_replacement_metadata(result);
     let refined_step = StepResult::from_plan(
         label,
         refined_plan.clone(),
@@ -1064,6 +1508,25 @@ fn accept_primer_replacement(
         constraint_violation,
     });
     finalize_planning_result(refined, ctx, constraints)
+}
+
+/// Retain only the terminal capture request that final replay validates.
+///
+/// A collapsed primer step has no authoritative transfer or encounter
+/// checkpoint from which to recompute departure, arrival, B-plane, or search
+/// metadata. Carrying any of those fields forward would silently describe the
+/// pre-refinement trajectory rather than the executable replacement.
+fn primer_replacement_metadata(result: &PlanningResult) -> Option<TransferMetadata> {
+    result
+        .report
+        .steps_completed
+        .last()
+        .and_then(|step| step.metadata.as_ref())
+        .and_then(|metadata| metadata.capture_target.clone())
+        .map(|capture_target| TransferMetadata {
+            capture_target: Some(capture_target),
+            ..TransferMetadata::default()
+        })
 }
 
 /// Refine a plan using primer vector theory.
@@ -1212,9 +1675,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        accept_primer_replacement, build_dynamics_model, ensure_solver_supported, execute_coast,
-        execute_step, finalize_planning_result, merge_steps, propagate_planning_plan,
-        refine_with_primer, validate_result_constraints,
+        BALLISTIC_REPLAY_STATE_TOLERANCE, BallisticWorkReceipt, accept_primer_replacement,
+        build_dynamics_model, canonical_replay_integration_segments, canonical_replay_steps,
+        consider_ballistic_candidate, ensure_solver_supported, execute_coast, execute_step,
+        execute_steps, finalize_planning_result, merge_steps, propagate_planning_plan,
+        refine_with_primer, reserve_ballistic_downstream_work, retain_lower_total_delta_v,
+        validate_result_constraints,
     };
     use crate::{
         dynamics::{
@@ -1234,19 +1700,26 @@ mod tests {
             bodies::BodyRegistryKey,
             frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         },
+        math::numerics::math::{join_state, split_pos_vel},
         mission::{
             objectives::types::{
-                AltitudeOrRadius, ArrivalType, BurnTimingHint, ElementRepr, ElementTarget,
-                ManeuverObjective, ObjectiveConstraints, OrbitalElement, PreparedPlanningContext,
-                SolverStrategy, StepResult, TimeWindow, TourLeg, WaitCondition,
+                AltitudeOrRadius, ArrivalType, BPlaneInfo, BallisticEncounterIntent,
+                BallisticHandoffAuthority, BurnTimingHint, CaptureTargetProvenance, ElementRepr,
+                ElementTarget, EncounterGeometry, EncounterTarget, ManeuverObjective,
+                ObjectiveConstraints, ObjectiveTreeBudget, OrbitalElement, PreparedPlanningContext,
+                SelectedBallisticEncounter, SolverStrategy, StepResult, TimeWindow, TourLeg,
+                TransferMetadata, TransferSearchAssessment, WaitCondition,
             },
             recipes::{
                 element::{match_plane_steps, validate_target_geometry},
                 registry::RecipeRegistry,
-                types::{CoastUntil, RecipeStep, StepKind},
+                types::{BallisticEncounterCompletion, CoastUntil, RecipeStep, StepKind},
             },
         },
-        runtime::units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
+        runtime::{
+            errors::LeibnizError,
+            units::{Cr3bpMassRatio, GravitationalParameterKm3S2},
+        },
     };
 
     /// Canonical two-body fixture used only to exercise primer acceptance.
@@ -1505,6 +1978,7 @@ mod tests {
             central_mu: sun.mu_km3_s2,
             third_body_mus: vec![mars.mu_km3_s2],
             third_body_positions_flat: Arc::from(vec![100_000.0, 0.0, 0.0, 101_000.0, 0.0, 0.0]),
+            third_body_velocities_flat: Arc::from(vec![0.0, 24.0, 0.0, 0.0, 24.0, 0.0]),
             sample_times_rel: times.clone(),
             n_third_bodies: 1,
             all_positions_flat: vec![
@@ -1615,6 +2089,485 @@ mod tests {
             Arc::new(environment),
         )
         .expect("Sun-centered two-body planning context should be consistent")
+    }
+
+    fn ballistic_earth_context() -> (PreparedPlanningContext, SelectedBallisticEncounter) {
+        let registry = crate::environment::bodies::BodyRegistry::default_solar_system();
+        let sun = registry.get("sun").expect("Sun should exist in catalog");
+        let earth = registry
+            .get("earth")
+            .expect("Earth should exist in catalog");
+        let orbit_radius: f64 = 1.496e8;
+        let circular_speed = (sun.mu_km3_s2 / orbit_radius).sqrt();
+        let arrival_epoch =
+            0.5 * std::f64::consts::PI * (orbit_radius.powi(3) / sun.mu_km3_s2).sqrt();
+        let periapsis_km = earth.radius_km + 1_000.0;
+        let v_inf: f64 = 3.0;
+        let periapsis_speed = (v_inf.powi(2) + 2.0 * earth.mu_km3_s2 / periapsis_km).sqrt();
+        let departure_state = join_state([orbit_radius, 0.0, 0.0], [0.0, circular_speed, 0.0]);
+        let arrival_state = join_state([0.0, orbit_radius, 0.0], [-circular_speed, 0.0, 0.0]);
+        let body_position = [-periapsis_km, orbit_radius, 0.0];
+        let body_velocity = [-circular_speed, -periapsis_speed, 0.0];
+        let body_state = join_state(body_position, body_velocity);
+        let known_encounter = EncounterTarget::from_hyperbolic_handoff(
+            earth.key.clone(),
+            arrival_epoch,
+            body_state,
+            arrival_state,
+            earth.mu_km3_s2,
+            earth.radius_km,
+        )
+        .expect("known tangential Earth encounter should define a B-plane");
+        let EncounterGeometry::Hyperbolic { inbound_v_inf, .. } = known_encounter.geometry() else {
+            panic!("known Earth encounter should be hyperbolic");
+        };
+        let selected = SelectedBallisticEncounter::new(
+            0.0,
+            BallisticEncounterIntent::new(
+                earth.key.clone(),
+                arrival_epoch,
+                body_state,
+                *inbound_v_inf,
+                periapsis_km,
+                earth.mu_km3_s2,
+                earth.radius_km,
+            )
+            .expect("ballistic Earth intent should be physical"),
+        )
+        .expect("ballistic Earth encounter should follow departure");
+
+        let times = Arc::<[f64]>::from(vec![0.0, arrival_epoch, arrival_epoch + 1.0]);
+        let earth_positions = times
+            .iter()
+            .flat_map(|epoch| {
+                let dt = *epoch - arrival_epoch;
+                std::array::from_fn::<_, 3, _>(|index| {
+                    body_position[index] + body_velocity[index] * dt
+                })
+            })
+            .collect::<Vec<_>>();
+        let earth_velocities = times.iter().flat_map(|_| body_velocity).collect::<Vec<_>>();
+        let environment = ResolvedEnvironment::from_two_body_ephemerides_for_test(
+            sun.key.clone(),
+            vec![
+                (
+                    sun.key.clone(),
+                    Arc::new(
+                        EphemerisProvider::new_with_state_samples(
+                            Arc::from(vec![0.0; 9]),
+                            Arc::from(vec![0.0; 9]),
+                            times.clone(),
+                        )
+                        .expect("Sun ephemeris should build"),
+                    ),
+                ),
+                (
+                    earth.key.clone(),
+                    Arc::new(
+                        EphemerisProvider::new_with_state_samples(
+                            Arc::from(earth_positions),
+                            Arc::from(earth_velocities),
+                            times,
+                        )
+                        .expect("Earth ephemeris should build"),
+                    ),
+                ),
+            ],
+        )
+        .expect("Sun-centered two-body environment should resolve");
+        let model = environment.dynamics().to_model_spec().unwrap();
+        let context = PreparedPlanningContext::new(
+            departure_state,
+            0.0,
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-11,
+                atol: 1.0e-13,
+                max_step: 86_400.0,
+                min_step: 1.0e-6,
+                max_steps: 100_000,
+            },
+            TimeWindow {
+                earliest: 0.0,
+                latest: arrival_epoch + 1.0,
+            },
+            model,
+            0.0,
+            Arc::new(environment),
+        )
+        .expect("ballistic Earth context should be consistent");
+
+        (context, selected)
+    }
+
+    #[test]
+    fn ballistic_encounter_rejects_two_body_plans_before_search() {
+        let (context, selected) = ballistic_earth_context();
+        let steps = [RecipeStep::ballistic_insertion(
+            selected,
+            vec![ElementTarget {
+                element: OrbitalElement::SemiMajorAxis,
+                value: 10_000.0,
+            }],
+        )];
+        let error = execute_steps(
+            &crate::mission::objectives::service::ObjectivePlanner::new(),
+            &steps,
+            &ObjectiveConstraints::default(),
+            &context,
+            context.integrator,
+            SolverStrategy::Auto,
+        )
+        .expect_err("two-body dynamics cannot execute target-body gravity");
+
+        assert!(error.to_string().contains("requires n-body dynamics"));
+    }
+
+    #[test]
+    fn ballistic_encounter_rejects_target_absent_from_nbody_force_model() {
+        let (_, selected) = ballistic_earth_context();
+        let context = sun_mars_nbody_context();
+        let steps = [RecipeStep::ballistic_flyby(selected)];
+        let error = execute_steps(
+            &crate::mission::objectives::service::ObjectivePlanner::new(),
+            &steps,
+            &ObjectiveConstraints::default(),
+            &context,
+            context.integrator,
+            SolverStrategy::Auto,
+        )
+        .expect_err("a target absent from the force model must fail closed");
+
+        assert!(
+            error
+                .to_string()
+                .contains("absent from the prepared n-body force model")
+        );
+    }
+
+    #[test]
+    fn nbody_ballistic_insertion_replays_capture_from_exact_transfer_handoff() {
+        let mut context = sun_mars_nbody_context();
+        context.state = [120_000.0, 20_000.0, 0.0, 0.0, 30.0, 0.0];
+        let mars_key = BodyRegistryKey::from_static("mars");
+        let mars = context.find_body(&mars_key).unwrap();
+        let arrival_epoch = 80.0;
+        let body_state = mars.state_at(arrival_epoch).unwrap();
+        let body_mu = mars.mu();
+        let body_radius = mars.radius_km();
+        let selected = SelectedBallisticEncounter::new(
+            context.epoch,
+            BallisticEncounterIntent::new(
+                mars_key.clone(),
+                arrival_epoch,
+                body_state,
+                [3.0, 1.0, 0.25],
+                50_000.0,
+                body_mu,
+                body_radius,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let target_sma = 75_000.0;
+        let target = ElementTarget::new(OrbitalElement::SemiMajorAxis, target_sma).unwrap();
+        let recipe = [RecipeStep::ballistic_insertion(selected, vec![target])];
+
+        let results = execute_steps(
+            &crate::mission::objectives::service::ObjectivePlanner::new(),
+            &recipe,
+            &ObjectiveConstraints::default(),
+            &context,
+            context.integrator,
+            SolverStrategy::Auto,
+        )
+        .expect("the prepared Mars force model should execute ballistic insertion");
+
+        assert_eq!(results.len(), 2);
+        let transfer_burns = results[0].plan.impulsive_burns().collect::<Vec<_>>();
+        let capture_burns = results[1].plan.impulsive_burns().collect::<Vec<_>>();
+        assert_eq!(transfer_burns.len(), 1);
+        assert_eq!(capture_burns.len(), 1);
+        assert_eq!(capture_burns[0].epoch(), Some(arrival_epoch));
+        assert!(capture_burns[0].delta_v[0] < 0.0);
+
+        let body_at_handoff = context
+            .find_body(&mars_key)
+            .unwrap()
+            .state_at(arrival_epoch)
+            .unwrap();
+        let relative_handoff = std::array::from_fn::<_, 6, _>(|index| {
+            results[0].final_state[index] - body_at_handoff[index]
+        });
+        let (r_handoff, v_handoff) = split_pos_vel(&relative_handoff);
+        let radius = crate::math::numerics::math::norm3(r_handoff);
+        let incoming_speed = crate::math::numerics::math::norm3(v_handoff);
+        let captured_speed = (body_mu * (2.0 / radius - 1.0 / target_sma)).sqrt();
+        let expected_capture_delta_v = captured_speed - incoming_speed;
+        assert!((capture_burns[0].delta_v[0] - expected_capture_delta_v).abs() <= 1.0e-10);
+        assert!(crate::math::numerics::math::dot3(r_handoff, v_handoff).abs() / radius <= 1.0e-8);
+
+        let replayed = canonical_replay_steps(&context, &results)
+            .expect("the emitted transfer and capture burns should replay together");
+        for (declared, replayed) in results.iter().zip(&replayed) {
+            for (expected, actual) in declared.final_state.iter().zip(replayed.final_state) {
+                assert!((*expected - actual).abs() <= BALLISTIC_REPLAY_STATE_TOLERANCE);
+            }
+        }
+        super::validate_body_relative_targets(
+            &context,
+            &mars_key,
+            replayed.last().unwrap(),
+            &[target],
+        )
+        .expect("the replayed capture must satisfy the requested Mars-relative orbit");
+    }
+
+    #[test]
+    fn ballistic_insertion_ranks_transfer_plus_capture_cost() {
+        let cost_step = |label: &str, delta_v: f64| StepResult {
+            label: label.to_string(),
+            plan: ManeuverPlan::default(),
+            delta_v,
+            final_state: [0.0; 6],
+            final_epoch: 0.0,
+            metadata: None,
+        };
+        let mut best = None;
+        retain_lower_total_delta_v(
+            &mut best,
+            vec![
+                cost_step("cheap transfer", 1.0),
+                cost_step("costly capture", 10.0),
+            ],
+        )
+        .unwrap();
+        retain_lower_total_delta_v(
+            &mut best,
+            vec![
+                cost_step("costlier transfer", 2.0),
+                cost_step("cheap capture", 1.0),
+            ],
+        )
+        .unwrap();
+
+        let (total, steps) = best.expect("one insertion candidate should be retained");
+        assert_eq!(total.to_bits(), 3.0_f64.to_bits());
+        assert_eq!(steps[0].label, "costlier transfer");
+    }
+
+    #[test]
+    fn ballistic_downstream_preflight_rejects_large_candidate_set_before_evaluation() {
+        let completion = BallisticEncounterCompletion::OrbitInsertion {
+            target_elements: vec![
+                ElementTarget::new(OrbitalElement::SemiMajorAxis, 10_000.0).unwrap(),
+            ],
+        };
+        assert_eq!(
+            canonical_replay_integration_segments(&[1]).unwrap(),
+            3,
+            "one transfer burn owns one tick and two command boundaries"
+        );
+        assert_eq!(
+            canonical_replay_integration_segments(&[1, 5]).unwrap(),
+            14,
+            "separate transfer and five-command capture plans own 3 + 11 segments"
+        );
+
+        let maximum_integration_steps = 100_000;
+        let capture_solver_work =
+            ObjectiveTreeBudget::element_solver_work(2, 1, SolverStrategy::Auto)
+                .unwrap()
+                .1;
+        let small = BallisticWorkReceipt::new(1, 1)
+            .expect("one candidate should fit the receipt result bound");
+        let reserved = reserve_ballistic_downstream_work(
+            small,
+            &completion,
+            maximum_integration_steps,
+            SolverStrategy::Auto,
+        )
+        .expect("one candidate should fit the shared downstream-work ceiling");
+        assert_eq!(
+            reserved.solver_work_units(),
+            1 + 20 * maximum_integration_steps
+                + capture_solver_work
+                + 14 * maximum_integration_steps,
+            "candidate work must include transfer replay, three direct capture propagations, combined replay, and winner replay"
+        );
+
+        let old_undercount_boundary = BallisticWorkReceipt::new(1, 1)
+            .expect("one candidate should fit the receipt result bound");
+        let error = reserve_ballistic_downstream_work(
+            old_undercount_boundary,
+            &completion,
+            1_500_000,
+            SolverStrategy::Auto,
+        )
+        .expect_err(
+            "the corrected 34-segment reservation must reject work that the old eight-propagation count admitted",
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("aggregate ballistic encounter operation"),
+            "unexpected mutation-control error: {error}"
+        );
+
+        let formerly_unbounded = BallisticWorkReceipt::new(1, 100)
+            .expect("one hundred candidates fit the materialized-result bound");
+        let error = reserve_ballistic_downstream_work(
+            formerly_unbounded,
+            &completion,
+            100_000,
+            SolverStrategy::Auto,
+        )
+        .expect_err("replay and capture work for every candidate must be rejected before the loop");
+        assert!(
+            error
+                .to_string()
+                .contains("ballistic candidate replay and capture")
+        );
+    }
+
+    #[test]
+    fn ballistic_ranking_skips_cheaper_constraint_failure() {
+        let context = two_body_context();
+        let constraints = ObjectiveConstraints {
+            max_burns: Some(1),
+            ..ObjectiveConstraints::default()
+        };
+        let cheaper = vec![step_result(
+            "cheaper but infeasible",
+            [
+                ImpulsiveBurnSpec::new(10.0, [0.0, 0.01, 0.0]),
+                ImpulsiveBurnSpec::new(20.0, [0.0, 0.01, 0.0]),
+            ],
+            30.0,
+        )];
+        let feasible = vec![step_result(
+            "more expensive and feasible",
+            [ImpulsiveBurnSpec::new(10.0, [0.0, 0.05, 0.0])],
+            30.0,
+        )];
+        let mut best = None;
+
+        let rejected = consider_ballistic_candidate(&mut best, cheaper, &constraints, &context)
+            .expect_err("the cheaper two-burn candidate must be rejected");
+        assert!(matches!(rejected, LeibnizError::Validation(_)));
+        consider_ballistic_candidate(&mut best, feasible, &constraints, &context)
+            .expect("the more expensive feasible candidate must remain eligible");
+
+        let (_, selected) = best.expect("one feasible candidate should win");
+        assert_eq!(selected[0].label, "more expensive and feasible");
+    }
+
+    #[test]
+    fn capture_targets_are_checked_against_replayed_body_relative_state() {
+        let (context, selected) = ballistic_earth_context();
+        let body_key = selected.intent().body();
+        let body = context.find_body(body_key).unwrap();
+        let epoch = selected.intent().epoch();
+        let body_state = body.state_at(epoch).unwrap();
+        let radius = 10_000.0_f64;
+        let speed = (body.mu() / radius).sqrt();
+        let relative = [radius, 0.0, 0.0, 0.0, speed, 0.0];
+        let final_state = std::array::from_fn(|index| body_state[index] + relative[index]);
+        let mut capture = StepResult {
+            label: "replayed capture".to_string(),
+            plan: ManeuverPlan::default(),
+            delta_v: 0.0,
+            final_state,
+            final_epoch: epoch,
+            metadata: None,
+        };
+        let targets = [ElementTarget::new(OrbitalElement::SemiMajorAxis, radius).unwrap()];
+
+        super::validate_body_relative_targets(&context, body_key, &capture, &targets)
+            .expect("the exact replayed target orbit should pass");
+        capture.final_state[4] -= 0.1;
+        super::validate_body_relative_targets(&context, body_key, &capture, &targets)
+            .expect_err("capture target drift after canonical replay must be rejected");
+    }
+
+    #[test]
+    fn final_capture_replay_rejects_body_relative_target_drift() {
+        let context = sun_mars_nbody_context();
+        let body_key = BodyRegistryKey::from_static("mars");
+        let body = context.find_body(&body_key).unwrap();
+        let body_state = body.state_at(context.epoch).unwrap();
+        let relative_state =
+            std::array::from_fn::<_, 6, _>(|index| context.state[index] - body_state[index]);
+        let (position, velocity) = split_pos_vel(&relative_state);
+        let target_sma =
+            crate::dynamics::transfers::kepler::ic2par_ta(position, velocity, body.mu()).unwrap()
+                [0];
+        let target = ElementTarget::new(OrbitalElement::SemiMajorAxis, target_sma).unwrap();
+        let capture = StepResult {
+            label: "direct capture replay".to_string(),
+            plan: ManeuverPlan::default(),
+            delta_v: 0.0,
+            final_state: context.state,
+            final_epoch: context.epoch,
+            metadata: Some(TransferMetadata {
+                capture_target: Some(CaptureTargetProvenance {
+                    body: body_key,
+                    target_elements: vec![target],
+                }),
+                ..TransferMetadata::default()
+            }),
+        };
+        let result = merge_steps(vec![capture], "direct capture").unwrap();
+
+        finalize_planning_result(result.clone(), &context, &ObjectiveConstraints::default())
+            .expect("an unchanged canonical replay must retain the requested capture orbit");
+
+        let mut drifted_context = context;
+        drifted_context.state[4] -= 0.1;
+        let error =
+            finalize_planning_result(result, &drifted_context, &ObjectiveConstraints::default())
+                .expect_err(
+                    "a final replay that misses the requested capture orbit must be rejected",
+                );
+        assert!(
+            error
+                .to_string()
+                .contains("canonical replay residual for SemiMajorAxis"),
+            "unexpected mutation-control error: {error}"
+        );
+    }
+
+    #[test]
+    fn finalization_rejects_ballistic_handoff_reprojection_drift() {
+        let context = two_body_context();
+        let mut transfer = step_result(
+            "Ballistic hyperbolic encounter",
+            [ImpulsiveBurnSpec::new(10.0, [0.0, 0.01, 0.0])],
+            20.0,
+        );
+        transfer.metadata = Some(TransferMetadata {
+            b_plane: Some(BPlaneInfo {
+                b_t: 1.0,
+                b_r: 0.0,
+                b_mag: 1.0,
+                theta: 0.0,
+            }),
+            ballistic_handoff_authority: Some(BallisticHandoffAuthority::StepFinalState),
+            ..TransferMetadata::default()
+        });
+        let mut canonical = canonical_replay_steps(&context, &[transfer])
+            .expect("ballistic transfer fixture should replay");
+        canonical[0].final_state[0] += 1.0e-3;
+        let result = merge_steps(canonical, "ballistic replay drift").unwrap();
+        let error = finalize_planning_result(result, &context, &ObjectiveConstraints::default())
+            .expect_err("finalization must not overwrite an authoritative ballistic handoff");
+
+        assert!(
+            error
+                .to_string()
+                .contains("authoritative ballistic handoff changed")
+        );
     }
 
     #[test]
@@ -1856,6 +2809,201 @@ mod tests {
         assert_eq!(
             normalized.response().trajectory.final_state().unwrap(),
             reference.trajectory.final_state().unwrap()
+        );
+    }
+
+    #[test]
+    fn primer_replacement_rejects_capture_checkpoint_before_follow_up_objective() {
+        let context = two_body_context();
+        let mut capture = step_result(
+            "capture",
+            [ImpulsiveBurnSpec::new(10.0, [0.0, 0.02, 0.0])],
+            15.0,
+        );
+        capture.metadata = Some(TransferMetadata {
+            capture_target: Some(CaptureTargetProvenance {
+                body: BodyRegistryKey::from_static("moon"),
+                target_elements: vec![
+                    ElementTarget::new(OrbitalElement::SemiMajorAxis, 10_000.0)
+                        .expect("capture target should validate"),
+                ],
+            }),
+            ..TransferMetadata::default()
+        });
+        let follow_up = step_result(
+            "follow-up objective",
+            [ImpulsiveBurnSpec::new(20.0, [0.0, -0.01, 0.0])],
+            30.0,
+        );
+        let source = merge_steps(
+            vec![capture, follow_up],
+            "capture followed by another objective",
+        )
+        .expect("source sequence should assemble");
+        let replacement = ManeuverPlan::new(vec![
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(10.0, [0.0, 0.01, 0.0])),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(20.0, [0.0, -0.01, 0.0])),
+        ])
+        .expect("replacement plan should validate")
+        .into_inner();
+
+        let error = accept_primer_replacement(
+            &source,
+            replacement,
+            30.0,
+            1,
+            0.0,
+            &context,
+            &ObjectiveConstraints::default(),
+        )
+        .expect_err("primer replacement must not erase an intermediate capture checkpoint");
+
+        assert!(
+            error
+                .to_string()
+                .contains("intermediate or multiple capture checkpoints"),
+            "unexpected mutation-control error: {error}"
+        );
+    }
+
+    #[test]
+    fn primer_replacement_rejects_ballistic_handoff_without_typed_intermediate_checkpoint() {
+        let context = two_body_context();
+        let mut handoff = step_result(
+            "ballistic handoff",
+            [ImpulsiveBurnSpec::new(10.0, [0.0, 0.02, 0.0])],
+            15.0,
+        );
+        handoff.metadata = Some(TransferMetadata {
+            ballistic_handoff_authority: Some(BallisticHandoffAuthority::StepFinalState),
+            search_assessment: Some(TransferSearchAssessment::BoundedDeterministicBallistic),
+            ..TransferMetadata::default()
+        });
+        let capture = step_result(
+            "terminal capture",
+            [ImpulsiveBurnSpec::new(20.0, [0.0, -0.01, 0.0])],
+            30.0,
+        );
+        let source = merge_steps(vec![handoff, capture], "ballistic insertion")
+            .expect("source ballistic insertion should assemble");
+
+        let error = accept_primer_replacement(
+            &source,
+            source.plan.clone(),
+            30.0,
+            1,
+            0.0,
+            &context,
+            &ObjectiveConstraints::default(),
+        )
+        .expect_err("primer replacement must retain a typed intermediate handoff checkpoint");
+
+        assert!(
+            error
+                .to_string()
+                .contains("cannot collapse an authoritative ballistic handoff"),
+            "unexpected mutation-control error: {error}"
+        );
+    }
+
+    #[test]
+    fn primer_replacement_preserves_only_revalidated_terminal_capture_provenance() {
+        let context = sun_mars_two_body_context();
+        let mars = BodyRegistryKey::from_static("mars");
+        let departure = ImpulsiveBurnSpec::new(0.0, [0.0; 3]);
+        let insertion = ImpulsiveBurnSpec::new(10.0, [0.0; 3]);
+        let replacement = ManeuverPlan::new(vec![
+            ManeuverCommand::Impulsive(departure.clone()),
+            ManeuverCommand::Impulsive(insertion.clone()),
+        ])
+        .expect("replacement plan should validate")
+        .into_inner();
+
+        let mut source_steps = canonical_replay_steps(
+            &context,
+            &[
+                step_result("pre-refinement transfer", [departure], 10.0),
+                step_result("terminal capture", [insertion], 20.0),
+            ],
+        )
+        .expect("source transfer and capture should replay");
+        let terminal = source_steps
+            .last()
+            .expect("source capture step must be present");
+        let body_state = context
+            .find_body(&mars)
+            .expect("Mars should remain prepared")
+            .state_at(terminal.final_epoch)
+            .expect("Mars state should cover the terminal epoch");
+        let relative_state =
+            std::array::from_fn::<_, 6, _>(|index| terminal.final_state[index] - body_state[index]);
+        let (relative_position, relative_velocity) = split_pos_vel(&relative_state);
+        let eccentricity = crate::dynamics::transfers::kepler::ic2par_ta(
+            relative_position,
+            relative_velocity,
+            context
+                .find_body(&mars)
+                .expect("Mars should remain prepared")
+                .mu(),
+        )
+        .expect("terminal Mars-relative state should define osculating elements")[1];
+        let capture_target = CaptureTargetProvenance {
+            body: mars,
+            target_elements: vec![
+                ElementTarget::new(OrbitalElement::Eccentricity, eccentricity)
+                    .expect("replayed eccentricity should be a valid target"),
+            ],
+        };
+
+        source_steps[0].metadata = Some(TransferMetadata {
+            v_inf_departure: Some([1.0, 2.0, 3.0]),
+            c3_departure: Some(14.0),
+            b_plane: Some(BPlaneInfo {
+                b_t: 1.0,
+                b_r: 0.0,
+                b_mag: 1.0,
+                theta: 0.0,
+            }),
+            search_assessment: Some(TransferSearchAssessment::BoundedDeterministicBallistic),
+            ..TransferMetadata::default()
+        });
+        source_steps[1].metadata = Some(TransferMetadata {
+            v_inf_arrival: Some([4.0, 5.0, 6.0]),
+            v_inf_arrival_mag: Some(77.0_f64.sqrt()),
+            b_plane: Some(BPlaneInfo {
+                b_t: 2.0,
+                b_r: 0.0,
+                b_mag: 2.0,
+                theta: 0.0,
+            }),
+            capture_target: Some(capture_target.clone()),
+            ..TransferMetadata::default()
+        });
+        let source = merge_steps(source_steps, "ballistic insertion")
+            .expect("source ballistic insertion should assemble");
+
+        let rebuilt = accept_primer_replacement(
+            &source,
+            replacement,
+            20.0,
+            2,
+            0.0,
+            &context,
+            &ObjectiveConstraints::default(),
+        )
+        .expect("one terminal capture checkpoint should survive primer replacement");
+        let metadata = rebuilt.report.steps_completed[0]
+            .metadata
+            .as_ref()
+            .expect("replacement should retain terminal capture provenance");
+
+        assert_eq!(
+            metadata,
+            &TransferMetadata {
+                capture_target: Some(capture_target),
+                ..TransferMetadata::default()
+            },
+            "collapsed replacement must not project stale transfer geometry or search provenance"
         );
     }
 
@@ -2219,6 +3367,7 @@ mod tests {
                 central_mu: 398600.4418,
                 mus: Vec::new(),
                 positions: Arc::from(Vec::<f64>::new()),
+                velocities: Arc::from(Vec::<f64>::new()),
                 sample_times: Arc::from(vec![0.0, 60.0]),
             },
             0.0,

@@ -27,7 +27,7 @@ pytestmark = pytest.mark.validation
 
 
 def _ctx() -> Context:
-    return Context()
+    return Context.analytic()
 
 
 def _earth(ctx: Context):
@@ -83,7 +83,7 @@ def _angle_delta_deg(actual: float, expected: float) -> float:
 
 
 def test_j2_zonal_gravity_raan_regression_matches_secular_sign_and_scale():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     elements = KeplerianElements(
         a=7_000.0,
@@ -136,7 +136,7 @@ def test_j2_zonal_gravity_raan_regression_matches_secular_sign_and_scale():
 
 
 def test_degree_four_zonal_gravity_short_arc_differs_from_j2_only_case():
-    ctx = _ctx()
+    ctx = Context.spice()
     state = _state_from_elements(
         ctx,
         KeplerianElements(
@@ -171,7 +171,7 @@ def test_degree_four_zonal_gravity_short_arc_differs_from_j2_only_case():
 
 
 def test_srp_conical_eclipse_shadow_suppression():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     sun = ctx.bodies().get("sun")
     sun_state = np.asarray(
@@ -224,7 +224,7 @@ def test_srp_conical_eclipse_shadow_suppression():
 
 
 def test_exponential_drag_low_orbit_energy_decay_exceeds_two_body_case():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     radius_km = earth.radius_km + 200.0
     state = [radius_km, 0.0, 0.0, 0.0, math.sqrt(earth.mu / radius_km), 0.0]
@@ -254,7 +254,7 @@ def test_exponential_drag_low_orbit_energy_decay_exceeds_two_body_case():
 
 
 def test_nbody_third_body_moon_sun_perturbation_departs_from_earth_only_case():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     radius_km = earth.radius_km + 700.0
     state = [radius_km, 0.0, 0.0, 0.0, math.sqrt(earth.mu / radius_km), 0.0]
@@ -292,7 +292,7 @@ def test_nbody_third_body_moon_sun_perturbation_departs_from_earth_only_case():
 
 
 def test_spice_time_utc_round_trip_preserves_epoch_string():
-    ctx = _ctx()
+    ctx = Context.spice()
 
     j2000_et = ctx.native.epoch_to_et("2000-01-01T12:00:00")
     utc_et = ctx.native.epoch_to_et("2026-05-15T00:00:00")

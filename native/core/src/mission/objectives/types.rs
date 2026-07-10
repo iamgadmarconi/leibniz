@@ -12,16 +12,13 @@ use crate::{
         maneuvers::types::{EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         propagation::SharedPropagationContext,
         transfers::{
-            flyby::{
-                bplane_frame, bplane_from_rp_beta, bplane_from_state, rp_beta_from_bplane,
-                types::BPlane,
-            },
+            flyby::{bplane_frame, bplane_from_state, rp_beta_from_bplane, types::BPlane},
             scan::PreparedBodyEphemeris,
         },
     },
     environment::{bodies::CelestialBody, frames::Frame},
     math::{
-        numerics::math::{add3, cross3, norm3, scale3, split_pos_vel, sub3},
+        numerics::math::{add3, norm3, scale3, split_pos_vel, sub3},
         optimization::types::TerminationReason,
     },
     mission::scenario::BodyRegistryKey,
@@ -260,6 +257,147 @@ pub(crate) enum EncounterGeometry {
     },
 }
 
+/// Requested unpowered hyperbolic encounter before its executable handoff is
+/// resolved. The periapsis radius is fixed by the objective, while the B-plane
+/// orientation is selected by the Lambert boundary-value solve so no arrival
+/// impulse is needed to manufacture the encounter state.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BallisticEncounterIntent {
+    body: BodyRegistryKey,
+    epoch: f64,
+    body_state: [f64; 6],
+    reference_inbound_v_inf: [f64; 3],
+    periapsis_km: f64,
+    body_mu: f64,
+    minimum_radius_km: f64,
+}
+
+impl BallisticEncounterIntent {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The constructor atomically binds all physical encounter invariants."
+    )]
+    pub(crate) fn new(
+        body: BodyRegistryKey,
+        epoch: f64,
+        body_state: [f64; 6],
+        reference_inbound_v_inf: [f64; 3],
+        periapsis_km: f64,
+        body_mu: f64,
+        minimum_radius_km: f64,
+    ) -> LeibnizResult<Self> {
+        validate_encounter_epoch_and_state(epoch, &body_state)?;
+        validate_hyperbolic_encounter_request(
+            reference_inbound_v_inf,
+            periapsis_km,
+            body_mu,
+            minimum_radius_km,
+        )?;
+        Ok(Self {
+            body,
+            epoch,
+            body_state,
+            reference_inbound_v_inf,
+            periapsis_km,
+            body_mu,
+            minimum_radius_km,
+        })
+    }
+
+    /// Point on the complete requested-periapsis sphere.
+    ///
+    /// The reference asymptote defines only a stable coordinate basis; it
+    /// does not constrain the resolved Lambert endpoint to the reference
+    /// hyperbola's one-dimensional periapsis cone.
+    pub(crate) fn periapsis_position(
+        &self,
+        azimuth_rad: f64,
+        polar_rad: f64,
+    ) -> LeibnizResult<[f64; 3]> {
+        if !azimuth_rad.is_finite()
+            || !polar_rad.is_finite()
+            || !(0.0..=std::f64::consts::PI).contains(&polar_rad)
+        {
+            return Err(LeibnizError::validation(
+                "ballistic periapsis sphere angles must be finite with polar angle in [0, pi]",
+            ));
+        }
+        let (s_axis, t_axis, r_axis) = bplane_frame(self.reference_inbound_v_inf)?;
+        let transverse = add3(
+            scale3(t_axis, azimuth_rad.cos()),
+            scale3(r_axis, azimuth_rad.sin()),
+        );
+        let direction = add3(
+            scale3(s_axis, polar_rad.cos()),
+            scale3(transverse, polar_rad.sin()),
+        );
+        let (body_position, _) = split_pos_vel(&self.body_state);
+        Ok(add3(body_position, scale3(direction, self.periapsis_km)))
+    }
+
+    pub(crate) fn body(&self) -> &BodyRegistryKey {
+        &self.body
+    }
+
+    pub(crate) fn epoch(&self) -> f64 {
+        self.epoch
+    }
+
+    pub(crate) fn body_state(&self) -> [f64; 6] {
+        self.body_state
+    }
+
+    pub(crate) fn periapsis_km(&self) -> f64 {
+        self.periapsis_km
+    }
+
+    pub(crate) fn body_mu(&self) -> f64 {
+        self.body_mu
+    }
+
+    pub(crate) fn minimum_radius_km(&self) -> f64 {
+        self.minimum_radius_km
+    }
+}
+
+/// Exact departure paired with an unpowered encounter intent whose B-plane
+/// orientation and handoff velocity still have to be solved together.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SelectedBallisticEncounter {
+    departure_epoch: f64,
+    intent: BallisticEncounterIntent,
+}
+
+impl SelectedBallisticEncounter {
+    pub(crate) fn new(
+        departure_epoch: f64,
+        intent: BallisticEncounterIntent,
+    ) -> LeibnizResult<Self> {
+        if !departure_epoch.is_finite() || departure_epoch >= intent.epoch() {
+            return Err(LeibnizError::validation(format!(
+                "selected ballistic encounter departure {departure_epoch} must be finite and precede arrival {}",
+                intent.epoch()
+            )));
+        }
+        Ok(Self {
+            departure_epoch,
+            intent,
+        })
+    }
+
+    pub(crate) fn departure_epoch(&self) -> f64 {
+        self.departure_epoch
+    }
+
+    pub(crate) fn intent(&self) -> &BallisticEncounterIntent {
+        &self.intent
+    }
+
+    pub(crate) fn time_of_flight(&self) -> f64 {
+        self.intent.epoch() - self.departure_epoch
+    }
+}
+
 /// One invariant-bearing target shared by Lambert, flyby, insertion, and
 /// capture planning.
 #[derive(Debug, Clone, PartialEq)]
@@ -285,53 +423,6 @@ impl EncounterTarget {
             handoff_state: body_state,
             geometry: EncounterGeometry::Rendezvous,
         })
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The constructor atomically binds all physical encounter invariants."
-    )]
-    pub(crate) fn hyperbolic_periapsis(
-        body: BodyRegistryKey,
-        epoch: f64,
-        body_state: [f64; 6],
-        inbound_v_inf: [f64; 3],
-        periapsis_km: f64,
-        beta_rad: f64,
-        body_mu: f64,
-        minimum_radius_km: f64,
-    ) -> LeibnizResult<Self> {
-        validate_encounter_epoch_and_state(epoch, &body_state)?;
-        validate_hyperbolic_encounter_inputs(
-            inbound_v_inf,
-            periapsis_km,
-            beta_rad,
-            body_mu,
-            minimum_radius_km,
-        )?;
-
-        let v_inf_mag = norm3(inbound_v_inf);
-        let b_plane = bplane_from_rp_beta(v_inf_mag, periapsis_km, beta_rad, body_mu)?;
-        let (relative_position, relative_velocity) =
-            hyperbolic_periapsis_state(inbound_v_inf, periapsis_km, beta_rad, body_mu)?;
-        let (body_position, body_velocity) = split_pos_vel(&body_state);
-        let handoff_state = crate::math::numerics::math::join_state(
-            add3(body_position, relative_position),
-            add3(body_velocity, relative_velocity),
-        );
-        let target = Self {
-            body,
-            epoch,
-            body_state,
-            handoff_state,
-            geometry: EncounterGeometry::Hyperbolic {
-                periapsis_km,
-                b_plane,
-                inbound_v_inf,
-            },
-        };
-        target.validate_hyperbolic_geometry(body_mu, minimum_radius_km)?;
-        Ok(target)
     }
 
     pub(crate) fn from_hyperbolic_handoff(
@@ -498,14 +589,29 @@ fn validate_hyperbolic_encounter_inputs(
     body_mu: f64,
     minimum_radius_km: f64,
 ) -> LeibnizResult<()> {
+    validate_hyperbolic_encounter_request(inbound_v_inf, periapsis_km, body_mu, minimum_radius_km)?;
+    if !beta_rad.is_finite() {
+        return Err(LeibnizError::validation(
+            "encounter B-plane angle must be finite",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hyperbolic_encounter_request(
+    inbound_v_inf: [f64; 3],
+    periapsis_km: f64,
+    body_mu: f64,
+    minimum_radius_km: f64,
+) -> LeibnizResult<()> {
     if inbound_v_inf.iter().any(|value| !value.is_finite()) || norm3(inbound_v_inf) <= 1.0e-12 {
         return Err(LeibnizError::validation(
             "encounter inbound asymptote must be finite and non-zero",
         ));
     }
-    if !body_mu.is_finite() || body_mu <= 0.0 || !beta_rad.is_finite() {
+    if !body_mu.is_finite() || body_mu <= 0.0 {
         return Err(LeibnizError::validation(
-            "encounter body mu and B-plane angle must be finite and physical",
+            "encounter body mu must be finite and physical",
         ));
     }
     if !minimum_radius_km.is_finite()
@@ -518,55 +624,6 @@ fn validate_hyperbolic_encounter_inputs(
         )));
     }
     Ok(())
-}
-
-fn hyperbolic_periapsis_state(
-    inbound_v_inf: [f64; 3],
-    periapsis_km: f64,
-    beta_rad: f64,
-    body_mu: f64,
-) -> LeibnizResult<([f64; 3], [f64; 3])> {
-    let v_inf_mag = norm3(inbound_v_inf);
-    let (_, t_axis, r_axis) = bplane_frame(inbound_v_inf)?;
-    let b_hat = add3(
-        scale3(t_axis, beta_rad.cos()),
-        scale3(r_axis, beta_rad.sin()),
-    );
-    let inbound_asymptote = scale3(inbound_v_inf, 1.0 / v_inf_mag);
-    let angular_momentum_hat = cross3(b_hat, inbound_asymptote);
-    let angular_momentum_mag = norm3(angular_momentum_hat);
-    if !angular_momentum_mag.is_finite() || angular_momentum_mag <= 1.0e-12 {
-        return Err(LeibnizError::validation(
-            "encounter B-plane does not define an orbital plane",
-        ));
-    }
-
-    let eccentricity = 1.0 + periapsis_km * v_inf_mag * v_inf_mag / body_mu;
-    let cos_nu_inf = -1.0 / eccentricity;
-    let sin_nu_inf = (1.0 - cos_nu_inf * cos_nu_inf).sqrt();
-    let e_hat = add3(
-        scale3(inbound_asymptote, -cos_nu_inf),
-        scale3(b_hat, sin_nu_inf),
-    );
-    let p_hat = add3(
-        scale3(inbound_asymptote, sin_nu_inf),
-        scale3(b_hat, cos_nu_inf),
-    );
-    let periapsis_speed = (v_inf_mag * v_inf_mag + 2.0 * body_mu / periapsis_km).sqrt();
-    let position = scale3(e_hat, periapsis_km);
-    let velocity = scale3(p_hat, periapsis_speed);
-
-    let (recovered_b_plane, recovered_v_inf) = bplane_from_state(position, velocity, body_mu)?;
-    let expected_b_plane = bplane_from_rp_beta(v_inf_mag, periapsis_km, beta_rad, body_mu)?;
-    if norm3(sub3(recovered_v_inf, inbound_v_inf)) > 1.0e-8
-        || (recovered_b_plane.b_t - expected_b_plane.b_t).abs() > 1.0e-6
-        || (recovered_b_plane.b_r - expected_b_plane.b_r).abs() > 1.0e-6
-    {
-        return Err(LeibnizError::runtime(
-            "constructed encounter handoff does not reproduce its asymptote and B-plane",
-        ));
-    }
-    Ok((position, velocity))
 }
 
 /// Departure direction constraints for escape maneuvers.
@@ -1450,6 +1507,14 @@ fn validate_objective_event(event: &EventCondition) -> LeibnizResult<()> {
         | EventCondition::SoiExit { .. }
         | EventCondition::EclipseEntry { .. }
         | EventCondition::EclipseExit { .. } => Ok(()),
+        EventCondition::InOrbitalFrame { condition, .. } => {
+            if !condition.is_unframed_orbital() {
+                return Err(LeibnizError::validation(
+                    "an explicit orbital event frame must wrap exactly one unframed apsis, node, plane-crossing, true-anomaly, or radius condition",
+                ));
+            }
+            validate_objective_event(condition)
+        }
     }
 }
 
@@ -1569,6 +1634,7 @@ impl PreparedPlanningDynamics {
                 central_mu,
                 mus,
                 positions,
+                velocities,
                 sample_times,
             } => {
                 let ephemeris = environment.nbody_ephemeris().ok_or_else(|| {
@@ -1586,6 +1652,7 @@ impl PreparedPlanningDynamics {
                 if *central_mu != ephemeris.central_mu
                     || mus.as_slice() != ephemeris.third_body_mus.as_slice()
                     || positions.as_ref() != ephemeris.third_body_positions_flat.as_ref()
+                    || velocities.as_ref() != ephemeris.third_body_velocities_flat.as_ref()
                     || sample_times.as_ref() != ephemeris.sample_times_rel.as_ref()
                 {
                     return Err(LeibnizError::validation(
@@ -1894,6 +1961,8 @@ impl PreparedPlanningContext {
 
         let mut positions =
             Vec::with_capacity(ephemeris.n_third_bodies * sample_times_rel.len() * 3);
+        let mut velocities =
+            Vec::with_capacity(ephemeris.n_third_bodies * sample_times_rel.len() * 3);
         for (index, body_id) in ephemeris.body_ids.iter().enumerate() {
             if ephemeris.central_body_index == Some(index) {
                 continue;
@@ -1904,7 +1973,9 @@ impl PreparedPlanningContext {
                 )));
             };
             for sample_time in &sample_times_rel {
-                positions.extend_from_slice(&provider.try_position_at(*sample_time)?);
+                let state = provider.try_state_at(*sample_time)?;
+                positions.extend_from_slice(&state[..3]);
+                velocities.extend_from_slice(&state[3..]);
             }
         }
 
@@ -1912,6 +1983,7 @@ impl PreparedPlanningContext {
             ephemeris.central_mu,
             &ephemeris.third_body_mus,
             Arc::<[f64]>::from(positions),
+            Arc::<[f64]>::from(velocities),
             Arc::<[f64]>::from(
                 sample_times_rel
                     .into_iter()
@@ -1928,42 +2000,206 @@ impl PreparedPlanningContext {
 }
 
 #[cfg(test)]
+mod body_state_authority_tests {
+    use std::sync::Arc;
+
+    use super::{PreparedPlanningContext, TimeWindow};
+    use crate::{
+        dynamics::{
+            dynamics::{NBodyEphemerisData, providers::ResolvedEnvironment},
+            integrators::IntegratorConfig,
+        },
+        environment::{
+            bodies::BodyRegistryKey,
+            frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+        },
+    };
+
+    fn norm(vector: [f64; 3]) -> f64 {
+        vector.iter().map(|value| value * value).sum::<f64>().sqrt()
+    }
+
+    #[test]
+    fn off_grid_encounter_body_state_matches_nbody_force_center() {
+        const DAY: f64 = 86_400.0;
+        const TIME_ORIGIN: f64 = 2_000_000.0;
+        const RADIUS: f64 = 100_000.0;
+        const ANGLE: f64 = 0.6;
+        const FRACTION: f64 = 0.37;
+
+        let earth = BodyRegistryKey::from_static("earth");
+        let moon = BodyRegistryKey::from_static("moon");
+        let angular_rate = ANGLE / DAY;
+        let endpoint_position = [RADIUS * ANGLE.cos(), RADIUS * ANGLE.sin(), 0.0];
+        let endpoint_velocity = [
+            -RADIUS * angular_rate * ANGLE.sin(),
+            RADIUS * angular_rate * ANGLE.cos(),
+            0.0,
+        ];
+        let target_positions = vec![
+            RADIUS,
+            0.0,
+            0.0,
+            endpoint_position[0],
+            endpoint_position[1],
+            endpoint_position[2],
+        ];
+        let target_velocities = vec![
+            0.0,
+            RADIUS * angular_rate,
+            0.0,
+            endpoint_velocity[0],
+            endpoint_velocity[1],
+            endpoint_velocity[2],
+        ];
+        let mut all_positions = vec![0.0; 6];
+        all_positions.extend_from_slice(&target_positions);
+        let mut all_velocities = vec![0.0; 6];
+        all_velocities.extend_from_slice(&target_velocities);
+
+        let environment = ResolvedEnvironment::from_nbody_ephemeris_for_test(NBodyEphemerisData {
+            reference_frame: Frame::new(
+                FrameOrigin::CentralBody(earth.clone()),
+                FrameAxes::Inertial(InertialAxes::J2000),
+            ),
+            central_mu: 398_600.441_8,
+            third_body_mus: vec![4_902.800_066],
+            third_body_positions_flat: Arc::from(target_positions.clone()),
+            third_body_velocities_flat: Arc::from(target_velocities),
+            sample_times_rel: Arc::from([0.0, DAY]),
+            n_third_bodies: 1,
+            all_positions_flat: all_positions,
+            all_velocities_flat: all_velocities,
+            all_n_bodies: 2,
+            body_ids: vec![earth.clone(), moon.clone()],
+            body_radii: vec![6_378.137, 1_737.4],
+            soi_radii: vec![Some(924_645.0), Some(66_100.0)],
+            sun_body_index: None,
+            central_body_index: Some(0),
+        })
+        .expect("curved N-body ephemeris should prepare");
+        let model_spec = environment
+            .dynamics()
+            .to_model_spec()
+            .expect("prepared ephemeris should lower to the canonical N-body model");
+        let encounter_epoch = TIME_ORIGIN + FRACTION * DAY;
+        let prepared_state = environment
+            .body_provider(&moon)
+            .expect("target provider should be prepared")
+            .try_state_at(FRACTION * DAY)
+            .expect("off-grid target state should be covered");
+        let mut spacecraft_state = prepared_state;
+        spacecraft_state[0] += 2_000.0;
+        spacecraft_state[4] += 1.0;
+        let context = PreparedPlanningContext::new(
+            spacecraft_state,
+            encounter_epoch,
+            IntegratorConfig::default(),
+            TimeWindow::new(TIME_ORIGIN, TIME_ORIGIN + DAY).expect("valid planning window"),
+            model_spec,
+            TIME_ORIGIN,
+            Arc::new(environment),
+        )
+        .expect("planning context should preserve the prepared N-body authority");
+
+        let encounter_state = context
+            .find_body(&moon)
+            .expect("target body should remain prepared")
+            .state_at(encounter_epoch)
+            .expect("target state should cover the encounter epoch");
+        let nbody = context
+            .build_nbody_model(TIME_ORIGIN, TIME_ORIGIN + DAY)
+            .expect("N-body model should rebuild from prepared states")
+            .expect("N-body dynamics should produce a force model");
+        let force_center_state = nbody
+            .third_body_state_at(0, FRACTION * DAY)
+            .expect("force-center state should cover the encounter epoch");
+
+        assert_eq!(encounter_state, force_center_state);
+
+        let old_linear_position: [f64; 3] = std::array::from_fn(|axis| {
+            target_positions[axis]
+                + FRACTION * (target_positions[3 + axis] - target_positions[axis])
+        });
+        let authority_shift: [f64; 3] =
+            std::array::from_fn(|axis| encounter_state[axis] - old_linear_position[axis]);
+        assert!(
+            norm(authority_shift) > 1_000.0,
+            "daily linear interpolation should expose a material off-grid origin error"
+        );
+
+        let correct_relative_position: [f64; 3] =
+            std::array::from_fn(|axis| spacecraft_state[axis] - force_center_state[axis]);
+        let old_relative_position: [f64; 3] =
+            std::array::from_fn(|axis| spacecraft_state[axis] - old_linear_position[axis]);
+        assert_eq!(correct_relative_position, [2_000.0, 0.0, 0.0]);
+        assert!(
+            (norm(old_relative_position) - 2_000.0).abs() > 1_000.0,
+            "the former interpolated origin should produce a different periapsis radius"
+        );
+
+        let centered = context
+            .centered_on_body(&moon)
+            .expect("capture preparation should re-center the same body-state authority");
+        assert_eq!(&centered.state[..3], [2_000.0, 0.0, 0.0]);
+        assert_eq!(&centered.state[3..], [0.0, 1.0, 0.0]);
+        let centered_earth_state = centered
+            .find_body(&earth)
+            .expect("former central body should remain prepared after re-centering")
+            .state_at(encounter_epoch)
+            .expect("re-centered provider should cover the encounter epoch");
+        let centered_nbody = centered
+            .build_nbody_model(TIME_ORIGIN, TIME_ORIGIN + DAY)
+            .expect("re-centered N-body model should rebuild from prepared states")
+            .expect("re-centered dynamics should retain its N-body force model");
+        assert_eq!(
+            centered_earth_state,
+            centered_nbody
+                .third_body_state_at(0, FRACTION * DAY)
+                .expect("re-centered force center should cover the encounter epoch")
+        );
+    }
+}
+
+#[cfg(test)]
 mod architecture_tests {
     use super::{
-        ArrivalType, C3OrVinf, DepartureDirection, ElementRepr, ElementTarget, EncounterTarget,
-        MAX_OBJECTIVE_ELEMENT_TARGETS, MAX_OBJECTIVE_SOLVER_WORK, MAX_OBJECTIVE_TREE_DEPTH,
-        MAX_OBJECTIVE_TREE_ELEMENT_TARGETS, MAX_OBJECTIVE_TREE_NODES, ManeuverObjective,
-        ObjectiveConstraints, ObjectiveTreeBudget, OrbitalElement, SolverStrategy, TimeWindow,
-        TourLeg, WaitCondition,
+        ArrivalType, C3OrVinf, DepartureDirection, ElementRepr, ElementTarget, EncounterGeometry,
+        EncounterTarget, MAX_OBJECTIVE_ELEMENT_TARGETS, MAX_OBJECTIVE_SOLVER_WORK,
+        MAX_OBJECTIVE_TREE_DEPTH, MAX_OBJECTIVE_TREE_ELEMENT_TARGETS, MAX_OBJECTIVE_TREE_NODES,
+        ManeuverObjective, ObjectiveConstraints, ObjectiveTreeBudget, OrbitalElement,
+        SolverStrategy, TimeWindow, TourLeg, WaitCondition,
     };
     use crate::dynamics::maneuvers::types::EventCondition;
 
     #[test]
     fn hyperbolic_handoff_uses_the_inbound_periapsis_velocity_branch() {
-        let inbound_v_inf = [5.0, 0.0, 0.0];
-        let target = EncounterTarget::hyperbolic_periapsis(
+        let v_inf_mag: f64 = 5.0;
+        let periapsis_km: f64 = 7_000.0;
+        let body_mu: f64 = 398_600.4418;
+        let eccentricity = 1.0 + periapsis_km * v_inf_mag * v_inf_mag / body_mu;
+        let sin_nu_inf = (1.0 - 1.0 / (eccentricity * eccentricity)).sqrt();
+        let expected_inbound_v_inf = [v_inf_mag / eccentricity, v_inf_mag * sin_nu_inf, 0.0];
+        let periapsis_speed = (v_inf_mag * v_inf_mag + 2.0 * body_mu / periapsis_km).sqrt();
+        let handoff = [periapsis_km, 0.0, 0.0, 0.0, periapsis_speed, 0.0];
+
+        let target = EncounterTarget::from_hyperbolic_handoff(
             crate::environment::bodies::BodyRegistryKey::from_static("earth"),
             0.0,
             [0.0; 6],
-            inbound_v_inf,
-            7_000.0,
-            0.0,
-            398_600.4418,
+            handoff,
+            body_mu,
             6_378.0,
         )
         .expect("physical Earth encounter should construct");
-        let state = target.handoff_state();
-        let (_, recovered_v_inf) = crate::dynamics::transfers::flyby::bplane_from_state(
-            [state[0], state[1], state[2]],
-            [state[3], state[4], state[5]],
-            398_600.4418,
-        )
-        .expect("constructed handoff should remain hyperbolic");
+        let EncounterGeometry::Hyperbolic { inbound_v_inf, .. } = target.geometry() else {
+            panic!("physical periapsis handoff should remain hyperbolic");
+        };
 
         assert!(
             crate::math::numerics::math::norm3(crate::math::numerics::math::sub3(
-                recovered_v_inf,
-                inbound_v_inf,
+                *inbound_v_inf,
+                expected_inbound_v_inf,
             )) < 1.0e-8
         );
     }
@@ -2407,6 +2643,81 @@ pub struct TransferMetadata {
     pub e_departure: Option<f64>,
     /// Arrival B-plane coordinates.
     pub b_plane: Option<BPlaneInfo>,
+    /// Typed marker that the owning [`StepResult`]'s final epoch and state are
+    /// the executable ballistic encounter handoff.
+    ///
+    /// B-plane geometry alone is not sufficient: capture steps also report the
+    /// incoming B-plane, but their final state is post-insertion rather than an
+    /// encounter handoff.
+    pub ballistic_handoff_authority: Option<BallisticHandoffAuthority>,
+    /// Search method and proof limits for candidates produced by bounded discovery.
+    ///
+    /// `None` means this transfer was not produced by a candidate-search method.
+    pub search_assessment: Option<TransferSearchAssessment>,
+    /// Requested body-relative capture orbit that must still hold after every
+    /// canonical replay. This is solver provenance, not a claim based on the
+    /// pre-replay analytical state.
+    pub capture_target: Option<CaptureTargetProvenance>,
+}
+
+/// Authority carried only by the transfer step that ends at a ballistic
+/// encounter handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BallisticHandoffAuthority {
+    /// The owning [`StepResult::final_epoch`] and [`StepResult::final_state`]
+    /// are the canonical executable handoff that downstream capture consumes.
+    StepFinalState,
+}
+
+impl BallisticHandoffAuthority {
+    /// Stable machine-readable authority tag.
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::StepFinalState => "step_final_state",
+        }
+    }
+}
+
+/// Replay-validation authority carried by a capture result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureTargetProvenance {
+    pub body: BodyRegistryKey,
+    pub target_elements: Vec<ElementTarget>,
+}
+
+/// Machine-readable limits on the search that produced a transfer candidate.
+///
+/// The variant encodes the proof contract instead of storing independently
+/// mutable booleans that could contradict the method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferSearchAssessment {
+    /// Deterministic, work-bounded ballistic sphere sampling plus local root
+    /// refinement. It returns replayable candidates, but proves neither a
+    /// global optimum nor physical infeasibility when no candidate is found.
+    BoundedDeterministicBallistic,
+}
+
+impl TransferSearchAssessment {
+    /// Stable machine-readable method tag.
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::BoundedDeterministicBallistic => "bounded_deterministic_ballistic",
+        }
+    }
+
+    /// Whether the method proves that its returned candidate is globally optimal.
+    pub const fn global_optimality_proven(self) -> bool {
+        match self {
+            Self::BoundedDeterministicBallistic => false,
+        }
+    }
+
+    /// Whether an empty result from the method proves physical infeasibility.
+    pub const fn physical_infeasibility_proven(self) -> bool {
+        match self {
+            Self::BoundedDeterministicBallistic => false,
+        }
+    }
 }
 
 /// B-plane coordinates for transfer metadata output.

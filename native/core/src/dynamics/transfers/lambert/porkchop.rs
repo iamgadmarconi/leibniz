@@ -43,8 +43,7 @@ impl LambertPorkchopRequest {
                 ("arrival sample count", self.arrival_states.len(), 1),
             ],
         )?;
-        budget
-            .checked_solver_evaluations("Lambert porkchop solve", &[("grid cells", grid_cells)])?;
+        budget.checked_solver_work("Lambert porkchop solve", &[("Lambert solves", grid_cells)])?;
         budget.validate_revolutions(self.revolutions)?;
 
         fn validate_states(label: &str, states: &[[f64; 6]]) -> LeibnizResult<()> {

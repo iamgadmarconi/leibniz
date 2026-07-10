@@ -710,14 +710,14 @@ def test_bdot_run_exports_commanded_dipole_channel() -> None:
 
     dipole = result.mtq_dipole_cmd
     assert dipole is not None, "magnetorquers are configured"
-    # One row per control tick plus the ZOH-held terminal row.
+    # One row per control tick plus the right-continuous Ceased terminal row.
     assert dipole.shape == (11, 3)
     assert np.isfinite(dipole).all()
     assert np.linalg.norm(dipole, axis=1).max() > 0.0, (
         "B-dot commands a nonzero dipole while detumbling"
     )
-    assert np.array_equal(dipole[-1], dipole[-2]), (
-        "the terminal sample repeats the held command"
+    assert np.array_equal(dipole[-1], np.zeros(3)), (
+        "terminal component telemetry agrees with authoritative command cessation"
     )
     # No attitude sensors configured on this run: sensors is empty.
     assert result.sensors == []

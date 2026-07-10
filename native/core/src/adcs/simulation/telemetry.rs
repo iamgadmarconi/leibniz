@@ -160,13 +160,13 @@ impl AocsTelemetryRecorder {
 
     /// Record the terminal truth sample after the final segment.
     ///
-    /// The COMMAND channels repeat the previous tick's values — commands
-    /// are ZOH-held, so the terminal sample carries the still-active hold —
-    /// while the REFERENCE channels come from `reference`, the active
-    /// guidance mode evaluated AT the terminal time. Repeating the previous
-    /// tick's reference instead would pair fresh truth with a one-tick-stale
-    /// reference and corrupt downstream pointing metrics for
-    /// rotating-reference modes (a spurious `n*dt` error sample).
+    /// Command channels are right-continuous state at `t_s`. Component
+    /// finalization publishes `CommandState::Ceased` at the same boundary, so
+    /// the terminal row records exact zero command/achieved channels rather
+    /// than relabeling the preceding interval's ZOH command as still active.
+    /// Reference channels still come from `reference`, the active guidance
+    /// mode evaluated AT the terminal time; repeating the previous tick's
+    /// reference would pair fresh truth with a one-tick-stale reference.
     pub(crate) fn record_terminal(
         &mut self,
         t_s: f64,
@@ -175,30 +175,25 @@ impl AocsTelemetryRecorder {
         wheel_momenta: &[f64],
         reference: &AttitudeReference,
     ) -> LeibnizResult<()> {
-        let recorded = self.times_s.len();
-        if recorded == 0 {
+        if self.times_s.is_empty() {
             return Err(LeibnizError::validation(
                 "aocs telemetry recorder: record_terminal requires at least one \
-                 recorded tick to repeat the held command channels",
+                 recorded tick before publishing terminal command cessation",
             ));
         }
         self.require_wheel_len("wheel_momenta", wheel_momenta.len())?;
 
         let q_ref = reference.q_ri;
         let omega_ref = reference.omega_ref_b_rad_s;
-        let torque_cmd = self.torque_cmd_b_nm[recorded - 1];
-        let torque_achieved = self.torque_achieved_b_nm[recorded - 1];
-        // The commanded dipole is a command channel: the terminal sample
-        // repeats the still-active ZOH hold (absent stays absent).
+        let torque_cmd = [0.0; 3];
+        let torque_achieved = [0.0; 3];
+        // The commanded dipole is a command channel: present suites retain a
+        // zero row at cessation, while absent suites remain absent.
         if self.has_mtq {
-            let held = self.mtq_dipole_cmd_b_a_m2[recorded - 1];
-            self.mtq_dipole_cmd_b_a_m2.push(held);
+            self.mtq_dipole_cmd_b_a_m2.push([0.0; 3]);
         }
-        let last_row = (recorded - 1) * self.wheel_count;
-        for wheel in 0..self.wheel_count {
-            let held = self.wheel_torque_nm[last_row + wheel];
-            self.wheel_torque_nm.push(held);
-        }
+        self.wheel_torque_nm
+            .extend(std::iter::repeat_n(0.0, self.wheel_count));
 
         self.times_s.push(t_s);
         self.q_true_bi.push(q_true);
@@ -216,14 +211,13 @@ impl AocsTelemetryRecorder {
     /// Terminate-policy safety condition or capture criterion already
     /// satisfied at `t_0` — before the first FSW tick).
     ///
-    /// Unlike [`AocsTelemetryRecorder::record_terminal`] there is no held
-    /// ZOH command to repeat: the FSW never commanded, so the command
-    /// channels are zero. The commanded-dipole channel follows the
+    /// Like [`AocsTelemetryRecorder::record_terminal`], command channels are
+    /// zero. Here the FSW never commanded at all. The commanded-dipole channel follows the
     /// construction-time actuator-suite truth (`has_mtq`): a magnetorquer-
     /// equipped run records a zero dipole row so the channel's presence
     /// never depends on WHEN the run terminated. Rejected once any tick has
-    /// been recorded — a ticked run must repeat its live hold via
-    /// `record_terminal`.
+    /// been recorded because the other method also records fresh terminal
+    /// reference and truth after a nonempty history.
     pub(crate) fn record_terminal_without_ticks(
         &mut self,
         t_s: f64,
@@ -236,7 +230,7 @@ impl AocsTelemetryRecorder {
             return Err(LeibnizError::validation(
                 "aocs telemetry recorder: record_terminal_without_ticks is \
                  only for a run whose FSW never ticked; use record_terminal \
-                 to repeat the held command channels",
+                 to publish terminal command cessation after a tick",
             ));
         }
         self.require_wheel_len("wheel_momenta", wheel_momenta.len())?;
@@ -407,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_sample_records_fresh_reference_and_repeats_command_channels() {
+    fn terminal_sample_records_fresh_reference_and_ceased_command_channels() {
         let tick_count = 3;
         let view = recorded_view(tick_count);
         let last = tick_output(tick_count - 1);
@@ -422,17 +416,15 @@ mod tests {
             view.omega_ref_b_rad_s[terminal], last.reference.omega_ref_b_rad_s,
             "terminal reference must not be the previous tick's repeat",
         );
-        // The command channels repeat the previous tick (still-active ZOH).
-        assert_eq!(view.torque_cmd_b_nm[terminal], last.torque_cmd_b_nm);
-        assert_eq!(
-            view.torque_achieved_b_nm[terminal],
-            last.allocation.torque_achieved_b_nm
-        );
+        // The scheduler ceases commands at the terminal boundary. The
+        // component telemetry at that same epoch is right-continuous with it.
+        assert_eq!(view.torque_cmd_b_nm[terminal], [0.0; 3]);
+        assert_eq!(view.torque_achieved_b_nm[terminal], [0.0; 3]);
         for w in 0..WHEEL_COUNT {
             assert_eq!(
                 view.wheel_torque_at(terminal, w).to_bits(),
-                last.allocation.commands.wheel_torques_nm[w].to_bits(),
-                "terminal wheel torque repeats the ZOH hold (wheel {w})",
+                0.0_f64.to_bits(),
+                "terminal wheel torque is ceased (wheel {w})",
             );
             // The terminal momentum is the fresh truth sample, not a repeat.
             assert_eq!(
@@ -497,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn mtq_runs_record_the_commanded_dipole_channel_and_terminal_hold() {
+    fn mtq_runs_record_the_commanded_dipole_channel_and_terminal_cessation() {
         let tick_count = 2;
         let mut recorder = AocsTelemetryRecorder::new(WHEEL_COUNT, true, tick_count + 1);
         for k in 0..tick_count {
@@ -532,11 +524,8 @@ mod tests {
                 mtq_tick_output(k).mtq_dipole_cmd_b_a_m2,
             );
         }
-        // The terminal sample repeats the previous tick's ZOH-held command.
-        assert_eq!(
-            view.mtq_dipole_cmd_b_a_m2[tick_count],
-            mtq_tick_output(tick_count - 1).mtq_dipole_cmd_b_a_m2,
-        );
+        // The terminal sample retains the MTQ channel shape but ceases it.
+        assert_eq!(view.mtq_dipole_cmd_b_a_m2[tick_count], [0.0; 3],);
     }
 
     #[test]
@@ -696,7 +685,7 @@ mod tests {
                     &terminal_reference(1),
                 )
                 .is_err(),
-            "a ticked run must repeat its live hold via record_terminal",
+            "a ticked run must publish cessation via record_terminal",
         );
     }
 }

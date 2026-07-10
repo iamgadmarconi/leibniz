@@ -320,7 +320,7 @@ class TestCoverageAnalyzerContext:
             to_native=lambda: _native.Sensor.circular("camera", 1.0)
         )
 
-        with pytest.raises(ValueError, match="frame transforms"):
+        with pytest.raises(ValueError, match="frame-transform capability"):
             CoverageAnalyzer().coverage_grid(
                 trajectory,
                 instrument,

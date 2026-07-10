@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use super::types::{EventBodyRef, EventCondition, FrameOriginRef, FrameReference};
+use super::types::{
+    EventBodyRef, EventCondition, FrameOriginRef, FrameReference, OrbitalEventFrameRef,
+};
 use crate::{
     dynamics::{
         dynamics::{
@@ -317,25 +319,33 @@ impl EventCondition {
         &self,
         environment: &dyn ProviderWorldQuery,
     ) -> LeibnizResult<PreparedEventCondition> {
+        self.prepare_with_orbital_frame(environment, None)
+    }
+
+    fn prepare_with_orbital_frame(
+        &self,
+        environment: &dyn ProviderWorldQuery,
+        orbital_frame: Option<&OrbitalEventFrameRef>,
+    ) -> LeibnizResult<PreparedEventCondition> {
         match self {
             EventCondition::Periapsis => Ok(PreparedEventCondition::new(
                 PreparedEventConditionData::Periapsis {
-                    frame: prepare_default_event_frame(self, environment)?,
+                    frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                 },
             )),
             EventCondition::Apoapsis => Ok(PreparedEventCondition::new(
                 PreparedEventConditionData::Apoapsis {
-                    frame: prepare_default_event_frame(self, environment)?,
+                    frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                 },
             )),
             EventCondition::AscendingNode => Ok(PreparedEventCondition::new(
                 PreparedEventConditionData::AscendingNode {
-                    frame: prepare_default_event_frame(self, environment)?,
+                    frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                 },
             )),
             EventCondition::DescendingNode => Ok(PreparedEventCondition::new(
                 PreparedEventConditionData::DescendingNode {
-                    frame: prepare_default_event_frame(self, environment)?,
+                    frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                 },
             )),
             EventCondition::PlaneCrossing { normal } => {
@@ -347,7 +357,7 @@ impl EventCondition {
                 }
                 Ok(PreparedEventCondition::new(
                     PreparedEventConditionData::PlaneCrossing {
-                        frame: prepare_default_event_frame(self, environment)?,
+                        frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                         normal_hat: [
                             normal[0] / magnitude,
                             normal[1] / magnitude,
@@ -358,7 +368,7 @@ impl EventCondition {
             }
             EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::new(
                 PreparedEventConditionData::TrueAnomaly {
-                    frame: prepare_default_event_frame(self, environment)?,
+                    frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                     target_rad: angle_deg.to_radians(),
                 },
             )),
@@ -367,7 +377,7 @@ impl EventCondition {
                 direction,
             } => Ok(PreparedEventCondition::new(
                 PreparedEventConditionData::Radius {
-                    frame: prepare_default_event_frame(self, environment)?,
+                    frame: prepare_orbital_event_frame(self, orbital_frame, environment)?,
                     radius_km: *radius_km,
                     direction: *direction,
                 },
@@ -409,6 +419,14 @@ impl EventCondition {
                     sun: resolve_body_source(sun, environment)?,
                 },
             )),
+            EventCondition::InOrbitalFrame { condition, frame } => {
+                if orbital_frame.is_some() || !condition.is_unframed_orbital() {
+                    return Err(LeibnizError::validation(
+                        "an explicit orbital event frame must wrap exactly one unframed apsis, node, plane-crossing, true-anomaly, or radius condition",
+                    ));
+                }
+                condition.prepare_with_orbital_frame(environment, Some(frame))
+            }
         }
     }
 }
@@ -623,8 +641,9 @@ pub(crate) fn resolve_frame_origin(
     resolver.state_at(sc_state, t)
 }
 
-fn prepare_default_event_frame(
+fn prepare_orbital_event_frame(
     condition: &EventCondition,
+    frame_ref: Option<&OrbitalEventFrameRef>,
     environment: &dyn ProviderWorldQuery,
 ) -> LeibnizResult<PreparedOrbitalEventFrame> {
     let resolve = |body_id: &crate::mission::scenario::BodyRegistryKey| {
@@ -637,26 +656,25 @@ fn prepare_default_event_frame(
         })
     };
 
-    if let Some(central_body_id) = environment.central_body_id() {
-        return resolve(central_body_id).ok_or_else(|| {
+    if let Some(OrbitalEventFrameRef::Body(body_ref)) = frame_ref {
+        let body_id = resolve_body_id(body_ref, environment)?;
+        return resolve(body_id).ok_or_else(|| {
             LeibnizError::validation(format!(
-                "{condition:?} requires declared central body '{central_body_id}' to have matching ephemeris and a finite positive gravitational parameter"
+                "{condition:?} requires explicit orbital event body '{body_id}' to have matching ephemeris and a finite positive gravitational parameter"
             ))
         });
     }
 
-    let mut candidates = environment.body_order().iter().filter_map(resolve);
-    let candidate = candidates.next().ok_or_else(|| {
+    let central_body_id = environment.central_body_id().ok_or_else(|| {
         LeibnizError::validation(format!(
-            "{condition:?} requires one prepared body with matching identity, ephemeris, and gravitational parameter"
+            "{condition:?} requires an explicitly declared central body; bind the event to an explicit body instead"
         ))
     })?;
-    if candidates.next().is_some() {
-        return Err(LeibnizError::validation(format!(
-            "{condition:?} cannot infer an orbital event frame from multiple prepared bodies; declare a central body"
-        )));
-    }
-    Ok(candidate)
+    resolve(central_body_id).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "{condition:?} requires declared central body '{central_body_id}' to have matching ephemeris and a finite positive gravitational parameter"
+        ))
+    })
 }
 
 fn resolve_body_source(
@@ -886,12 +904,13 @@ mod tests {
     use crate::{
         dynamics::{
             dynamics::{
-                perturbations::ephemeris::EphemerisProvider,
-                providers::{ResolvedDynamicsData, ResolvedEnvironment},
+                perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+                providers::{BodyQuery, ProviderQuery, ResolvedDynamicsData, ResolvedEnvironment},
             },
             maneuvers::{EventBodyRef, EventCondition},
         },
-        environment::bodies::BodyRegistry,
+        environment::bodies::{BodyRegistry, CelestialBody},
+        mission::scenario::BodyRegistryKey,
         runtime::units::GravitationalParameterKm3S2,
     };
 
@@ -900,6 +919,52 @@ mod tests {
     fn earth_mu() -> GravitationalParameterKm3S2 {
         GravitationalParameterKm3S2::new(MU_EARTH)
             .expect("Earth gravitational parameter should be valid")
+    }
+
+    struct ProviderWorldWithoutCentralBody {
+        body_id: BodyRegistryKey,
+        body: CelestialBody,
+        provider: Arc<EphemerisProvider>,
+    }
+
+    impl BodyQuery for ProviderWorldWithoutCentralBody {
+        fn central_body(&self) -> Option<&CelestialBody> {
+            None
+        }
+
+        fn central_body_id(&self) -> Option<&BodyRegistryKey> {
+            None
+        }
+
+        fn body_order(&self) -> &[BodyRegistryKey] {
+            std::slice::from_ref(&self.body_id)
+        }
+
+        fn resolved_body(&self, id: &BodyRegistryKey) -> Option<&CelestialBody> {
+            (id == &self.body_id).then_some(&self.body)
+        }
+
+        fn soi_radius_km(&self, _id: &BodyRegistryKey) -> Option<f64> {
+            None
+        }
+    }
+
+    impl ProviderQuery for ProviderWorldWithoutCentralBody {
+        fn body_provider(&self, id: &BodyRegistryKey) -> Option<&Arc<EphemerisProvider>> {
+            (id == &self.body_id).then_some(&self.provider)
+        }
+
+        fn rotation_provider(&self, _id: &BodyRegistryKey) -> Option<&Arc<RotationProvider>> {
+            None
+        }
+
+        fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+            None
+        }
+
+        fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+            None
+        }
     }
 
     #[test]
@@ -985,7 +1050,7 @@ mod tests {
     fn prepared_body_state_source_preserves_authoritative_velocity_samples() {
         let provider = Arc::new(
             EphemerisProvider::new_with_state_samples(
-                Arc::from(vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0]),
+                Arc::from(vec![0.0, 0.0, 0.0, 2.0, 3.0, 4.0]),
                 Arc::from(vec![2.0, 3.0, 4.0, 2.0, 3.0, 4.0]),
                 Arc::from(vec![0.0, 1.0]),
             )
@@ -1078,9 +1143,9 @@ mod tests {
                     position[0],
                     position[1],
                     position[2],
-                    position[0],
-                    position[1],
-                    position[2],
+                    position[0] + velocity[0] * 60.0,
+                    position[1] + velocity[1] * 60.0,
+                    position[2] + velocity[2] * 60.0,
                 ]),
                 Arc::from([
                     velocity[0],
@@ -1140,6 +1205,63 @@ mod tests {
         assert_eq!(frame.state_at(&state, 60.0).unwrap(), [0.0; 6]);
         let mut event = build_event_fn(&prepared);
         assert!((event.func)(0.0, &state).unwrap().abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn earth_moon_lunar_periapsis_uses_explicit_moon_frame() {
+        let earth_id = crate::mission::scenario::BodyRegistryKey::from_static("earth");
+        let moon_id = crate::mission::scenario::BodyRegistryKey::from_static("moon");
+        let moon_position = [384_400.0, 10_000.0, 0.0];
+        let moon_velocity = [0.0, 1.0, 0.0];
+        let environment = ResolvedEnvironment::from_two_body_ephemerides_for_test(
+            earth_id,
+            vec![
+                (
+                    moon_id.clone(),
+                    constant_state_provider(moon_position, moon_velocity),
+                ),
+                (
+                    crate::mission::scenario::BodyRegistryKey::from_static("earth"),
+                    constant_state_provider([0.0; 3], [0.0; 3]),
+                ),
+            ],
+        )
+        .expect("Earth-Moon event environment should prepare");
+        let moon_at_event =
+            std::array::from_fn::<_, 3, _>(|axis| moon_position[axis] + moon_velocity[axis] * 30.0);
+        let state = [
+            moon_at_event[0] + 1_800.0,
+            moon_at_event[1],
+            moon_at_event[2],
+            moon_velocity[0],
+            moon_velocity[1] + 1.6,
+            moon_velocity[2],
+        ];
+
+        let lunar = EventCondition::Periapsis
+            .about_body("moon")
+            .expect("periapsis supports an explicit event body")
+            .prepare(&environment)
+            .expect("lunar periapsis frame should resolve");
+        let central = EventCondition::Periapsis
+            .prepare(&environment)
+            .expect("central-body periapsis frame should resolve");
+        let mut lunar_fn = build_event_fn(&lunar);
+        let mut central_fn = build_event_fn(&central);
+
+        assert!((lunar_fn.func)(30.0, &state).unwrap().abs() < 1.0e-12);
+        assert!((central_fn.func)(30.0, &state).unwrap() > 0.01);
+        let PreparedEventConditionData::Periapsis { frame } = lunar.data() else {
+            panic!("expected lunar periapsis condition");
+        };
+        assert_eq!(&frame.body_id, &moon_id);
+        assert_eq!(
+            frame.mu_km3_s2(),
+            environment
+                .resolved_body(&moon_id)
+                .expect("Moon metadata should be present")
+                .mu_km3_s2
+        );
     }
 
     #[test]
@@ -1231,6 +1353,53 @@ mod tests {
             .expect_err("a named central body without ephemeris must not fall back");
 
         assert!(error.to_string().contains("declared central body 'earth'"));
+    }
+
+    #[test]
+    fn orbital_event_central_frame_requires_explicit_central_body_declaration() {
+        let earth_id = BodyRegistryKey::from_static("earth");
+        let earth = BodyRegistry::default_solar_system()
+            .get(earth_id.as_str())
+            .expect("earth should exist in the default catalog")
+            .clone();
+        let environment = ProviderWorldWithoutCentralBody {
+            body_id: earth_id.clone(),
+            body: earth,
+            provider: zero_body_provider(),
+        };
+
+        let bare_error = EventCondition::Periapsis
+            .prepare(&environment)
+            .expect_err("a sole registered body must not become an implicit central body");
+        assert!(
+            bare_error
+                .to_string()
+                .contains("requires an explicitly declared central body"),
+            "{bare_error}"
+        );
+
+        let central_error = EventCondition::InOrbitalFrame {
+            condition: Box::new(EventCondition::Periapsis),
+            frame: OrbitalEventFrameRef::CentralBody,
+        }
+        .prepare(&environment)
+        .expect_err("an explicit CentralBody reference still requires a declaration");
+        assert!(
+            central_error
+                .to_string()
+                .contains("requires an explicitly declared central body"),
+            "{central_error}"
+        );
+
+        let explicit = EventCondition::Periapsis
+            .about_body(earth_id.clone())
+            .expect("periapsis supports an explicit event body")
+            .prepare(&environment)
+            .expect("an explicitly named prepared body should remain supported");
+        let PreparedEventConditionData::Periapsis { frame } = explicit.data() else {
+            panic!("expected a prepared periapsis condition");
+        };
+        assert_eq!(frame.body_id, earth_id);
     }
 
     // The former `build_fn_rejects_mismatched_event_condition_and_prepared_variant`

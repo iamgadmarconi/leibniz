@@ -16,7 +16,7 @@ pub use primer::{
 pub use types::{
     BurnFrame, BurnTrigger, CrossingDirection, EventBodyRef, EventCondition, EventTrigger,
     FiniteBurnDuration, FiniteBurnSpec, FrameOriginRef, FrameReference, ImpulsiveBurnSpec,
-    ManeuverCommand, ManeuverPlan,
+    ManeuverCommand, ManeuverPlan, OrbitalEventFrameRef,
 };
 
 #[cfg(test)]

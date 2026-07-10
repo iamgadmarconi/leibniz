@@ -7,10 +7,10 @@ use crate::{
         scan::{PlanningBodyTransferScanRequest, scan_state_to_body},
     },
     environment::bodies::BodyRegistryKey,
-    math::numerics::math::{orbit_normal, split_pos_vel},
+    math::numerics::math::{add3, orbit_normal, split_pos_vel, sub3},
     mission::objectives::types::{
-        ElementTarget, EncounterTarget, EpochRef, ManeuverObjective, OrbitalElement,
-        PreparedPlanningContext, SelectedEncounter,
+        BallisticEncounterIntent, ElementTarget, EncounterTarget, EpochRef, ManeuverObjective,
+        OrbitalElement, PreparedPlanningContext, SelectedBallisticEncounter, SelectedEncounter,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -47,6 +47,19 @@ fn body_elements(
     let state = table.state_at(epoch)?;
     let (r, v) = crate::math::numerics::math::split_pos_vel(&state);
     ic2par_ta(r, v, ctx.mu())
+}
+
+/// Re-express the scan-selected Lambert arrival velocity relative to the
+/// prepared body-state authority used by N-body force evaluation and replay.
+fn prepared_reference_inbound_v_inf(
+    scan_target_state: [f64; 6],
+    scan_inbound_v_inf: [f64; 3],
+    prepared_body_state: [f64; 6],
+) -> [f64; 3] {
+    let (_, scan_body_velocity) = split_pos_vel(&scan_target_state);
+    let (_, prepared_body_velocity) = split_pos_vel(&prepared_body_state);
+    let lambert_arrival_velocity = add3(scan_inbound_v_inf, scan_body_velocity);
+    sub3(lambert_arrival_velocity, prepared_body_velocity)
 }
 
 // ---------------------------------------------------------------------------
@@ -267,8 +280,16 @@ impl Recipe for RendezvousRecipe {
             body_ephemeris,
         })?;
 
-        let target =
-            EncounterTarget::rendezvous(body.clone(), scan.arrival_epoch, scan.target_state)?;
+        // The exact scan selects the epoch, while the prepared body provider
+        // owns the executable N-body force center and replay state at that
+        // epoch. Bind the final rendezvous target to that one authority.
+        let target_body = ctx.find_body(body).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "rendezvous body '{body}' is missing its prepared ephemeris provider"
+            ))
+        })?;
+        let target_state = target_body.state_at(scan.arrival_epoch)?;
+        let target = EncounterTarget::rendezvous(body.clone(), scan.arrival_epoch, target_state)?;
         let selected = SelectedEncounter::new(scan.departure_epoch, target)?;
         let mut steps = Vec::new();
 
@@ -332,24 +353,26 @@ impl Recipe for FlybyRecipe {
                 "flyby body '{body}' is missing prepared state or physical metadata"
             ))
         })?;
-        let target = EncounterTarget::hyperbolic_periapsis(
+        let body_state = encounter_body.state_at(scan.arrival_epoch)?;
+        let reference_inbound_v_inf =
+            prepared_reference_inbound_v_inf(scan.target_state, scan.inbound_v_inf, body_state);
+        let intent = BallisticEncounterIntent::new(
             body.clone(),
             scan.arrival_epoch,
-            scan.target_state,
-            scan.inbound_v_inf,
+            body_state,
+            reference_inbound_v_inf,
             *periapsis_km,
-            0.0,
             encounter_body.mu(),
             encounter_body.radius_km(),
         )?;
-        let selected = SelectedEncounter::new(scan.departure_epoch, target)?;
+        let selected = SelectedBallisticEncounter::new(scan.departure_epoch, intent)?;
         let mut steps = Vec::new();
 
         if scan.departure_epoch > ctx.epoch {
             steps.push(RecipeStep::coast(CoastUntil::Epoch(scan.departure_epoch)));
         }
 
-        steps.push(RecipeStep::lambert(selected));
+        steps.push(RecipeStep::ballistic_flyby(selected));
 
         Ok(steps)
     }
@@ -404,32 +427,30 @@ impl Recipe for OrbitInsertionRecipe {
                 "insertion body '{body}' is missing prepared state or physical metadata"
             ))
         })?;
+        let body_state = encounter_body.state_at(scan.arrival_epoch)?;
+        let reference_inbound_v_inf =
+            prepared_reference_inbound_v_inf(scan.target_state, scan.inbound_v_inf, body_state);
         let periapsis_km = insertion_periapsis(target_orbit)?;
-        let encounter = EncounterTarget::hyperbolic_periapsis(
+        let intent = BallisticEncounterIntent::new(
             body.clone(),
             scan.arrival_epoch,
-            scan.target_state,
-            scan.inbound_v_inf,
+            body_state,
+            reference_inbound_v_inf,
             periapsis_km,
-            0.0,
             encounter_body.mu(),
             encounter_body.radius_km(),
         )?;
-        let selected = SelectedEncounter::new(scan.departure_epoch, encounter.clone())?;
+        let selected = SelectedBallisticEncounter::new(scan.departure_epoch, intent)?;
         let mut steps = Vec::new();
 
         if scan.departure_epoch > ctx.epoch {
             steps.push(RecipeStep::coast(CoastUntil::Epoch(scan.departure_epoch)));
         }
 
-        steps.push(RecipeStep::lambert(selected));
-
-        steps.push(RecipeStep {
-            kind: StepKind::Capture {
-                encounter,
-                target_elements: target_orbit.clone(),
-            },
-        });
+        steps.push(RecipeStep::ballistic_insertion(
+            selected,
+            target_orbit.clone(),
+        ));
 
         Ok(steps)
     }
@@ -461,23 +482,38 @@ fn insertion_periapsis(target_orbit: &[ElementTarget]) -> LeibnizResult<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::prepared_reference_inbound_v_inf;
+
     #[test]
-    fn body_transfer_recipes_require_prepared_exact_ephemerides_and_finite_c3() {
+    fn body_transfer_recipes_select_epochs_exactly_then_bind_prepared_body_authority() {
         let source = include_str!("body.rs");
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
 
         assert_eq!(
             production.matches("ctx.body_transfer_ephemeris(").count(),
             3,
-            "rendezvous, flyby, and insertion must all consume prepared exact ephemerides"
+            "rendezvous, flyby, and insertion must all use exact states for scan selection"
+        );
+        assert_eq!(
+            production.matches(".state_at(scan.arrival_epoch)?").count(),
+            3,
+            "every selected endpoint must be rebound to the prepared force/replay body state"
         );
         assert!(
             !production.contains("best_c3.unwrap_or"),
             "a missing C3 must not be reported as zero"
         );
-        assert!(
-            !production.contains("provider.state_at"),
-            "recipes must not interpolate or clamp a propagation provider"
-        );
+    }
+
+    #[test]
+    fn inbound_reference_is_rebased_without_changing_lambert_arrival_velocity() {
+        let scan_body_state = [0.0, 0.0, 0.0, 1.0, 2.0, 3.0];
+        let scan_v_inf = [4.0, 5.0, 6.0];
+        let prepared_body_state = [10.0, 20.0, 30.0, 0.5, 1.5, 2.5];
+
+        let rebased =
+            prepared_reference_inbound_v_inf(scan_body_state, scan_v_inf, prepared_body_state);
+
+        assert_eq!(rebased, [4.5, 5.5, 6.5]);
     }
 }

@@ -38,7 +38,9 @@ pub struct GravityConfig {
     pub body_radius: BodyRadiusKm,
     pub j_coeffs: Vec<f64>,
     /// Body north-pole unit vector expressed in the propagated inertial axes.
-    pub pole_unit_inertial: [f64; 3],
+    /// Explicit provider-free fallback pole. Resolved scenarios set this to
+    /// `None` and require their prepared rotation provider.
+    pub pole_unit_inertial: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +76,9 @@ pub enum PerturbationConfig {
         body_mu: GravitationalParameterKm3S2,
         body_radius: BodyRadiusKm,
         j_coeffs: Vec<f64>,
-        pole_unit_inertial: [f64; 3],
+        /// Explicit provider-free fallback pole. Resolved scenarios use
+        /// `None`, so losing the prepared rotation provider fails closed.
+        pole_unit_inertial: Option<[f64; 3]>,
     },
     SphericalHarmonics {
         body: BodyRegistryKey,

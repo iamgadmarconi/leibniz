@@ -303,7 +303,12 @@ fn integrate_fixed<'py>(
         integrators::budget::MAX_INTEGRATION_DIMENSION,
     )?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
-    validate_time_array(&t_vec, "t_eval")?;
+    // A one-point symplectic request returns the validated initial state and
+    // performs no integration step. Multi-point requests retain the shared
+    // strictly-increasing propagation-grid contract.
+    if t_vec.len() > 1 {
+        validate_time_array(&t_vec, "t_eval")?;
+    }
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
