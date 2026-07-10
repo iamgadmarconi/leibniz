@@ -295,6 +295,56 @@ where
         .collect()
 }
 
+fn exact_body_ephemeris<E>(
+    environment: &E,
+    scenario: &Validated<ScenarioSpec>,
+    central_body: &str,
+    body_ids: &[String],
+    sample_times: &[f64],
+    launch_epoch: f64,
+    ctx: Context<'_>,
+) -> LeibnizResult<Vec<NamedTrajectory>>
+where
+    E: EnvironmentQuery + ?Sized,
+{
+    let absolute_epochs = sample_times
+        .iter()
+        .map(|offset| launch_epoch + *offset)
+        .collect::<Vec<_>>();
+    let mut render_bodies = Vec::<String>::new();
+    for body in std::iter::once(central_body).chain(body_ids.iter().map(String::as_str)) {
+        if !render_bodies.iter().any(|existing| existing == body) {
+            render_bodies.push(body.to_string());
+        }
+    }
+
+    render_bodies
+        .into_iter()
+        .map(|body| {
+            let states_flat =
+                exact_body_states(environment, scenario, &body, &absolute_epochs, ctx)?
+                    .into_iter()
+                    .flat_map(|state| state.into_iter())
+                    .collect::<Vec<_>>();
+            Ok(NamedTrajectory {
+                body_id: body,
+                trajectory: make_translational_trajectory(
+                    sample_times.to_vec(),
+                    states_flat,
+                    central_body,
+                    launch_epoch,
+                )?,
+            })
+        })
+        .collect()
+}
+
+fn transfer_arc_sample_times(tof_seconds: f64, samples_per_arc: usize) -> Vec<f64> {
+    let samples = samples_per_arc.max(2);
+    let step = tof_seconds / (samples - 1) as f64;
+    (0..samples).map(|index| index as f64 * step).collect()
+}
+
 fn scenario_central_body(scenario: &Validated<ScenarioSpec>) -> LeibnizResult<&str> {
     scenario
         .central_body()
@@ -341,9 +391,7 @@ struct PreparedLambertPropagationBodyLookup {
     /// heliocentric velocity, used downstream for `v_inf_departure`).
     departure_state: SpacecraftState,
     arrival_state: SpacecraftState,
-    /// Scenario time origin for `materialize_body_ephemeris` lookups.
-    time_origin_epoch: f64,
-    environment: Arc<dyn EnvironmentQuery>,
+    body_ephemeris: Vec<NamedTrajectory>,
 }
 
 impl std::fmt::Debug for PreparedLambertPropagationBodyLookup {
@@ -454,8 +502,7 @@ impl PreparedTransfer {
                     samples_per_arc,
                     departure_state,
                     arrival_state,
-                    time_origin_epoch,
-                    environment,
+                    body_ephemeris,
                 } = prepared;
 
                 let solution = LambertService::solve(request)?;
@@ -479,14 +526,6 @@ impl PreparedTransfer {
                     sample_times.clone(),
                     states_flat,
                     &central_body,
-                    departure_et,
-                )?;
-                let body_ephemeris = materialize_body_ephemeris(
-                    environment.as_ref(),
-                    time_origin_epoch,
-                    &central_body,
-                    &[departure_body.clone(), arrival_body.clone()],
-                    &sample_times,
                     departure_et,
                 )?;
                 Ok(TransferResult::with_lambert_propagation_body_lookup(
@@ -631,6 +670,42 @@ where
     })
 }
 
+fn exact_body_states<E>(
+    environment: &E,
+    scenario: &Validated<ScenarioSpec>,
+    body_id: &str,
+    epochs: &[f64],
+    ctx: Context<'_>,
+) -> LeibnizResult<Vec<[f64; 6]>>
+where
+    E: EnvironmentQuery + ?Sized,
+{
+    let central_body_id = scenario_central_body(scenario)?;
+    let body = resolved_body_from_environment(environment, body_id)?;
+    let central_body = resolved_body_from_environment(environment, central_body_id)?;
+
+    // Environment providers intentionally interpolate sampled positions for
+    // propagation. Transfer metrics also need the ephemeris source's exact
+    // velocity, so evaluate all six components at the requested epochs.
+    body.states_at(epochs, central_body, scenario.frame(), &ctx)
+}
+
+fn exact_body_state<E>(
+    environment: &E,
+    scenario: &Validated<ScenarioSpec>,
+    body_id: &str,
+    epoch: f64,
+    ctx: Context<'_>,
+) -> LeibnizResult<[f64; 6]>
+where
+    E: EnvironmentQuery + ?Sized,
+{
+    exact_body_states(environment, scenario, body_id, &[epoch], ctx)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LeibnizError::runtime("body ephemeris returned no state for one epoch"))
+}
+
 fn state_from_environment<E>(
     environment: &E,
     time_origin_epoch: f64,
@@ -744,9 +819,9 @@ fn trajectory_relative_time(
 }
 
 fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
-    // Frame-audit note: correct — the state comes from environment providers
-    // sampled in the transfer scenario frame (TRANSFER_FRAME_NAME), and the
-    // tag makes that explicit for downstream consumers.
+    // Frame-audit note: exact ephemeris states are evaluated in the transfer
+    // scenario frame (TRANSFER_FRAME_NAME), and the tag makes that explicit
+    // for downstream consumers.
     SpacecraftState::translational(
         TimeTag::EphemerisTime(epoch_et),
         FrameSpec::physical(TRANSFER_FRAME_NAME),
@@ -772,9 +847,6 @@ fn prepare_lambert_body_lookup(
     request: LambertBodyLookupRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedLambertBodyLookup> {
-    let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
-        LeibnizError::validation("named-body Lambert request requires scenario epoch_et")
-    })?;
     let central_body = scenario_central_body(&request.scenario)?;
     let environment = resolve_transfer_environment(
         &request.scenario,
@@ -783,17 +855,19 @@ fn prepare_lambert_body_lookup(
         ctx,
     )?;
     let central = resolved_body_from_environment(environment.as_ref(), central_body)?;
-    let departure_state = state_from_environment(
+    let departure_state = exact_body_state(
         environment.as_ref(),
-        time_origin_epoch,
+        &request.scenario,
         &request.departure_body,
         request.departure_et,
+        ctx,
     )?;
-    let arrival_state = state_from_environment(
+    let arrival_state = exact_body_state(
         environment.as_ref(),
-        time_origin_epoch,
+        &request.scenario,
         &request.arrival_body,
         request.arrival_et,
+        ctx,
     )?;
     let lambert_request = LambertRequest::from_spec(LambertSpec {
         r1: [departure_state[0], departure_state[1], departure_state[2]],
@@ -861,9 +935,6 @@ fn prepare_lambert_porkchop_body_lookup(
         .arrival_epochs
         .last()
         .ok_or_else(|| LeibnizError::validation("arrival_epochs must be non-empty"))?;
-    let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
-        LeibnizError::validation("named-body Lambert porkchop request requires scenario epoch_et")
-    })?;
     let central_body = scenario_central_body(&request.scenario)?;
     let environment =
         resolve_transfer_environment(&request.scenario, departure_start, arrival_end, ctx)?;
@@ -871,17 +942,19 @@ fn prepare_lambert_porkchop_body_lookup(
 
     Ok(PreparedLambertPorkchopBodyLookup {
         request: LambertPorkchopRequest {
-            departure_states: states_from_environment(
+            departure_states: exact_body_states(
                 environment.as_ref(),
-                time_origin_epoch,
+                &request.scenario,
                 &request.departure_body,
                 &request.departure_epochs,
+                ctx,
             )?,
-            arrival_states: states_from_environment(
+            arrival_states: exact_body_states(
                 environment.as_ref(),
-                time_origin_epoch,
+                &request.scenario,
                 &request.arrival_body,
                 &request.arrival_epochs,
+                ctx,
             )?,
             departures: request.departure_epochs,
             arrivals: request.arrival_epochs,
@@ -900,11 +973,6 @@ fn prepare_lambert_propagation_body_lookup(
     request: LambertPropagationBodyLookupRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedLambertPropagationBodyLookup> {
-    let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
-        LeibnizError::validation(
-            "named-body Lambert propagation request requires scenario epoch_et",
-        )
-    })?;
     let central_body = scenario_central_body(&request.scenario)?.to_string();
     let environment = resolve_transfer_environment(
         &request.scenario,
@@ -915,17 +983,19 @@ fn prepare_lambert_propagation_body_lookup(
     let central = resolved_body_from_environment(environment.as_ref(), &central_body)?;
     let mu = central.mu_km3_s2;
 
-    let departure_state_vec = state_from_environment(
+    let departure_state_vec = exact_body_state(
         environment.as_ref(),
-        time_origin_epoch,
+        &request.scenario,
         &request.departure_body,
         request.departure_et,
+        ctx,
     )?;
-    let arrival_state_vec = state_from_environment(
+    let arrival_state_vec = exact_body_state(
         environment.as_ref(),
-        time_origin_epoch,
+        &request.scenario,
         &request.arrival_body,
         request.arrival_et,
+        ctx,
     )?;
     let lambert_request = LambertRequest::from_spec(LambertSpec {
         r1: [
@@ -946,6 +1016,19 @@ fn prepare_lambert_propagation_body_lookup(
         branch: request.branch,
     })?;
 
+    let samples_per_arc = request.samples_per_arc.max(2);
+    let body_sample_times =
+        transfer_arc_sample_times(request.arrival_et - request.departure_et, samples_per_arc);
+    let body_ephemeris = exact_body_ephemeris(
+        environment.as_ref(),
+        &request.scenario,
+        &central_body,
+        &[request.departure_body.clone(), request.arrival_body.clone()],
+        &body_sample_times,
+        request.departure_et,
+        ctx,
+    )?;
+
     Ok(PreparedLambertPropagationBodyLookup {
         request: lambert_request,
         central_body,
@@ -954,11 +1037,10 @@ fn prepare_lambert_propagation_body_lookup(
         arrival_body: request.arrival_body,
         departure_et: request.departure_et,
         arrival_et: request.arrival_et,
-        samples_per_arc: request.samples_per_arc.max(2),
+        samples_per_arc,
         departure_state: inertial_ephemeris_state(request.departure_et, departure_state_vec)?,
         arrival_state: inertial_ephemeris_state(request.arrival_et, arrival_state_vec)?,
-        time_origin_epoch,
-        environment,
+        body_ephemeris,
     })
 }
 
@@ -1221,6 +1303,7 @@ mod tests {
             poincare::synodic::SynodicDetectionSpec,
             trajectory::{Trajectory, TrajectoryMetadata},
             transfers::{
+                LambertPorkchopSolution, LambertRequest, LambertService,
                 ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
                 ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, MultiRevBranch,
                 TrajectoryTimeDirection, TransferPath,
@@ -1345,6 +1428,31 @@ mod tests {
         }
     }
 
+    fn circular_state(radius_km: f64, period_days: f64, phase: f64, et: f64) -> [f64; 6] {
+        let angular_rate = std::f64::consts::TAU / (period_days * 86_400.0);
+        let angle = phase + angular_rate * et;
+        let (sin_angle, cos_angle) = angle.sin_cos();
+        [
+            radius_km * cos_angle,
+            radius_km * sin_angle,
+            0.0,
+            -radius_km * angular_rate * sin_angle,
+            radius_km * angular_rate * cos_angle,
+            0.0,
+        ]
+    }
+
+    fn curved_absolute_state(body: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+        match body {
+            "10" => Ok([0.0; 6]),
+            "3" | "399" => Ok(circular_state(149_597_870.7, 365.25, 0.2, et)),
+            "4" | "499" => Ok(circular_state(227_939_200.0, 686.98, 1.0, et)),
+            other => Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "unsupported target {other}"
+            ))),
+        }
+    }
+
     struct BatchOnlySpice;
 
     impl SpiceBackend for BatchOnlySpice {
@@ -1390,7 +1498,7 @@ mod tests {
             _observer: &str,
         ) -> LeibnizResult<[f64; 6]> {
             Err(crate::runtime::errors::LeibnizError::validation(
-                "transfer preparation should consume resolved environment providers instead of direct spkezr lookups",
+                "test backend requires batched ephemeris lookup",
             ))
         }
 
@@ -1402,21 +1510,10 @@ mod tests {
             _abcorr: &str,
             observer: &str,
         ) -> LeibnizResult<Vec<[f64; 6]>> {
-            fn absolute_state(body: &str, et: f64) -> LeibnizResult<[f64; 6]> {
-                match body {
-                    "10" => Ok([0.0; 6]),
-                    "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
-                    "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
-                    other => Err(crate::runtime::errors::LeibnizError::validation(format!(
-                        "unsupported target {other}"
-                    ))),
-                }
-            }
-
             ets.iter()
                 .map(|&et| {
-                    let target_state = absolute_state(target, et)?;
-                    let observer_state = absolute_state(observer, et)?;
+                    let target_state = curved_absolute_state(target, et)?;
+                    let observer_state = curved_absolute_state(observer, et)?;
                     Ok([
                         target_state[0] - observer_state[0],
                         target_state[1] - observer_state[1],
@@ -1442,6 +1539,57 @@ mod tests {
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
         Context::new(spice, bodies)
+    }
+
+    fn solve_body_porkchop(
+        ctx: Context<'static>,
+        departures: Vec<f64>,
+        arrivals: Vec<f64>,
+    ) -> LambertPorkchopSolution {
+        let request = TransferRequest::from_spec_with_context(
+            TransferSpec::lambert_porkchop_body_lookup(
+                "earth".into(),
+                "mars".into(),
+                departures,
+                arrivals,
+                None,
+                0,
+                true,
+                TransferPath::ShortWay,
+                MultiRevBranch::Right,
+            ),
+            ctx,
+        )
+        .expect("porkchop request should validate");
+        let prepared = TransferService::prepare_with_context(request, ctx)
+            .expect("porkchop request should prepare");
+        let result = TransferService::run(prepared).expect("porkchop request should solve");
+        match result.outcome() {
+            TransferOutcome::LambertPorkchopBodyLookup(payload) => payload.solution.clone(),
+            other => panic!("expected porkchop outcome, got {other:?}"),
+        }
+    }
+
+    fn porkchop_cell(
+        solution: &LambertPorkchopSolution,
+        departure: f64,
+        arrival: f64,
+    ) -> (f64, f64) {
+        let departure_index = solution
+            .departures
+            .iter()
+            .position(|epoch| epoch.to_bits() == departure.to_bits())
+            .expect("departure epoch should be present");
+        let arrival_index = solution
+            .arrivals
+            .iter()
+            .position(|epoch| epoch.to_bits() == arrival.to_bits())
+            .expect("arrival epoch should be present");
+        let flat_index = arrival_index * solution.n_departures + departure_index;
+        (
+            solution.c3_departure_grid[flat_index],
+            solution.v_inf_arrival_grid[flat_index],
+        )
     }
 
     #[test]
@@ -1592,6 +1740,97 @@ mod tests {
             .expect("named-body Lambert should materialize departure and arrival states from the resolved environment");
 
         assert_eq!(result.strategy, TransferStrategyId::LambertBodyLookup);
+    }
+
+    #[test]
+    fn porkchop_shared_cell_is_bit_identical_across_grid_spans() {
+        const DAY: f64 = 86_400.0;
+        let departure = 40.0 * DAY;
+        let arrival = 280.0 * DAY;
+        let ctx = batch_only_context();
+
+        let narrow = solve_body_porkchop(
+            ctx,
+            vec![departure, departure + 5.0 * DAY],
+            vec![arrival, arrival + 5.0 * DAY],
+        );
+        let wide = solve_body_porkchop(
+            ctx,
+            vec![departure - 300.0 * DAY, departure],
+            vec![arrival, arrival + 700.0 * DAY],
+        );
+        let narrow_cell = porkchop_cell(&narrow, departure, arrival);
+        let wide_cell = porkchop_cell(&wide, departure, arrival);
+
+        assert_eq!(
+            (narrow_cell.0.to_bits(), narrow_cell.1.to_bits()),
+            (wide_cell.0.to_bits(), wide_cell.1.to_bits()),
+            "the same transfer cell must not depend on the surrounding grid span"
+        );
+    }
+
+    #[test]
+    fn porkchop_cell_matches_direct_lambert_from_exact_body_states() {
+        const DAY: f64 = 86_400.0;
+        let departure = 40.0 * DAY;
+        let arrival = 280.0 * DAY;
+        let ctx = batch_only_context();
+        let porkchop = solve_body_porkchop(ctx, vec![departure], vec![arrival]);
+        let porkchop_cell = porkchop_cell(&porkchop, departure, arrival);
+
+        let sun = ctx.bodies().get("sun").expect("sun should be registered");
+        let earth = ctx
+            .bodies()
+            .get("earth")
+            .expect("earth should be registered");
+        let mars = ctx.bodies().get("mars").expect("mars should be registered");
+        let departure_state = earth
+            .state_at(departure, sun, "ECLIPJ2000", &ctx)
+            .expect("exact departure state should resolve");
+        let arrival_state = mars
+            .state_at(arrival, sun, "ECLIPJ2000", &ctx)
+            .expect("exact arrival state should resolve");
+        let direct = LambertService::solve(LambertRequest {
+            r1: [departure_state[0], departure_state[1], departure_state[2]],
+            r2: [arrival_state[0], arrival_state[1], arrival_state[2]],
+            tof_seconds: arrival - departure,
+            revolutions: 0,
+            mu: sun.mu_km3_s2,
+            prograde: true,
+            path: TransferPath::ShortWay,
+            branch: MultiRevBranch::Right,
+        })
+        .expect("direct Lambert solve should converge");
+        let departure_v_inf = [
+            direct.v1[0] - departure_state[3],
+            direct.v1[1] - departure_state[4],
+            direct.v1[2] - departure_state[5],
+        ];
+        let arrival_v_inf = [
+            direct.v2[0] - arrival_state[3],
+            direct.v2[1] - arrival_state[4],
+            direct.v2[2] - arrival_state[5],
+        ];
+        let direct_c3 = departure_v_inf
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>();
+        let direct_arrival_v_inf = arrival_v_inf
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+
+        assert!(
+            (porkchop_cell.0 - direct_c3).abs() <= 1.0e-12,
+            "porkchop C3 {} differs from direct Lambert C3 {direct_c3}",
+            porkchop_cell.0
+        );
+        assert!(
+            (porkchop_cell.1 - direct_arrival_v_inf).abs() <= 1.0e-12,
+            "porkchop arrival v_inf {} differs from direct Lambert value {direct_arrival_v_inf}",
+            porkchop_cell.1
+        );
     }
 
     #[test]
