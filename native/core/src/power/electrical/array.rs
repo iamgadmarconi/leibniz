@@ -83,12 +83,15 @@
 //! # Determinism and scope
 //!
 //! Pure deterministic math — no RNG anywhere; identical inputs give
-//! bit-identical outputs. This file is pure math: no service, no
-//! mission-spec types. Spec-level plumbing arrives in P3.
+//! bit-identical outputs. This file is pure math plus the P3
+//! spec-to-model lowering constructors (`from_spec` / `from_specs`);
+//! the datasheet/circuit bounds validation is single-homed in
+//! `mission::power::solar` and shared with the P3 spec types.
 
 use crate::analysis::{LeibnizError, LeibnizResult};
 use crate::math::numerics::rootfinding::{amsterdam, golden_section_max};
-use crate::mission::attitude::validate_finite_positive;
+use crate::mission::power::solar::{validate_array_circuit_counts, validate_solar_cell_values};
+use crate::mission::power::{ArrayCircuitSpec, SolarCellSpec};
 
 /// Maximum iterations for the golden-section MPP voltage search.
 pub const MPP_GOLDEN_SECTION_MAX_ITER: usize = 200;
@@ -170,54 +173,28 @@ pub struct SolarCellModel {
 impl SolarCellModel {
     /// Fit the model shape parameters from the datasheet; errors are
     /// `LeibnizError::validation` naming the offending field.
-    // Negated comparisons are deliberate: `!(a < b)` also rejects NaN
-    // operands, unlike the positive `a >= b` rewrite clippy suggests.
+    ///
+    /// The closed-form datasheet bounds checks are single-homed in
+    /// `mission::power::solar::validate_solar_cell_values` (shared with
+    /// `SolarCellSpec::validate`); only the c2-solve bracket/root checks
+    /// stay inline here — they need the fit machinery.
+    // Negated comparison is deliberate: `!(a <= b)` also rejects NaN
+    // operands, unlike the positive `a > b` rewrite clippy suggests.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn new(datasheet: SolarCellDatasheet) -> LeibnizResult<Self> {
-        validate_finite_positive(datasheet.voc_v, "solar cell datasheet voc_v")?;
-        validate_finite_positive(datasheet.isc_a, "solar cell datasheet isc_a")?;
-        validate_finite_positive(datasheet.vmp_v, "solar cell datasheet vmp_v")?;
-        validate_finite_positive(datasheet.imp_a, "solar cell datasheet imp_a")?;
-        validate_finite_positive(datasheet.g_ref_w_m2, "solar cell datasheet g_ref_w_m2")?;
-        validate_finite_positive(datasheet.t_ref_k, "solar cell datasheet t_ref_k")?;
-        if !(datasheet.vmp_v < datasheet.voc_v) {
-            return Err(LeibnizError::validation(format!(
-                "solar cell datasheet vmp_v ({}) must be strictly less than voc_v ({})",
-                datasheet.vmp_v, datasheet.voc_v
-            )));
-        }
-        if !(datasheet.imp_a < datasheet.isc_a) {
-            return Err(LeibnizError::validation(format!(
-                "solar cell datasheet imp_a ({}) must be strictly less than isc_a ({})",
-                datasheet.imp_a, datasheet.isc_a
-            )));
-        }
-        if !datasheet.alpha_isc_a_per_k.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "solar cell datasheet alpha_isc_a_per_k ({}) must be finite",
-                datasheet.alpha_isc_a_per_k
-            )));
-        }
-        if !datasheet.beta_voc_v_per_k.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "solar cell datasheet beta_voc_v_per_k ({}) must be finite",
-                datasheet.beta_voc_v_per_k
-            )));
-        }
+        validate_solar_cell_values(
+            datasheet.voc_v,
+            datasheet.isc_a,
+            datasheet.vmp_v,
+            datasheet.imp_a,
+            datasheet.g_ref_w_m2,
+            datasheet.t_ref_k,
+            datasheet.alpha_isc_a_per_k,
+            datasheet.beta_voc_v_per_k,
+        )?;
 
         let vmp_over_voc = datasheet.vmp_v / datasheet.voc_v;
         let imp_over_isc = datasheet.imp_a / datasheet.isc_a;
-        // Model fill-factor condition: the supremum of r(c2) over c2 is
-        // vmp_v/voc_v, so a root of r(c2) = 1 - imp_a/isc_a exists only when
-        // vmp_v/voc_v + imp_a/isc_a > 1 (strictly).
-        if !(vmp_over_voc + imp_over_isc > 1.0) {
-            return Err(LeibnizError::validation(format!(
-                "solar cell datasheet is inconsistent with the simplified explicit IV model: \
-                 vmp_v/voc_v + imp_a/isc_a ({}) must be strictly greater than 1 \
-                 (model fill-factor condition)",
-                vmp_over_voc + imp_over_isc
-            )));
-        }
         let r_target = 1.0 - imp_over_isc;
         let mut residual = |c2: f64| c2_fit_ratio(c2, vmp_over_voc) - r_target;
         let residual_lo = residual(C2_SOLVE_BRACKET_LO);
@@ -246,6 +223,28 @@ impl SolarCellModel {
         // Exact open-circuit constraint: I(Voc) = 0 <=> c1 * expm1(1/c2) = 1.
         let c1 = 1.0 / (1.0 / c2).exp_m1();
         Ok(Self { datasheet, c1, c2 })
+    }
+
+    /// P3 spec-to-model lowering SINGLE HOME for the solar cell: build
+    /// the model from a validated
+    /// [`crate::mission::power::SolarCellSpec`] (mission-layer config;
+    /// `power` imports `mission` — the allowed layering direction).
+    ///
+    /// Builds a [`SolarCellDatasheet`] from the spec getters
+    /// (units V, A, W/m^2, K, A/K, V/K — the frozen P3 conventions) and
+    /// delegates to [`Self::new`] so the shared bounds validation AND
+    /// the c2-solve fit checks re-run — defense in depth.
+    pub fn from_spec(spec: &SolarCellSpec) -> LeibnizResult<Self> {
+        Self::new(SolarCellDatasheet {
+            voc_v: spec.voc_v(),
+            isc_a: spec.isc_a(),
+            vmp_v: spec.vmp_v(),
+            imp_a: spec.imp_a(),
+            g_ref_w_m2: spec.g_ref_w_m2(),
+            t_ref_k: spec.t_ref_k(),
+            alpha_isc_a_per_k: spec.alpha_isc_a_per_k(),
+            beta_voc_v_per_k: spec.beta_voc_v_per_k(),
+        })
     }
 
     /// The fitted datasheet.
@@ -369,21 +368,26 @@ pub struct ArrayCircuit {
 
 impl ArrayCircuit {
     /// Validated constructor; both counts must be positive.
+    ///
+    /// The count validation is single-homed in
+    /// `mission::power::solar::validate_array_circuit_counts` (shared
+    /// with `ArrayCircuitSpec::validate`).
     pub fn new(cells_per_string: u32, strings: u32) -> LeibnizResult<Self> {
-        if cells_per_string == 0 {
-            return Err(LeibnizError::validation(
-                "array circuit cells_per_string must be at least 1 (got 0)",
-            ));
-        }
-        if strings == 0 {
-            return Err(LeibnizError::validation(
-                "array circuit strings must be at least 1 (got 0)",
-            ));
-        }
+        validate_array_circuit_counts(cells_per_string, strings)?;
         Ok(Self {
             cells_per_string,
             strings,
         })
+    }
+
+    /// P3 spec-to-model lowering SINGLE HOME for the array circuit:
+    /// build the circuit from a validated
+    /// [`crate::mission::power::ArrayCircuitSpec`] (mission-layer
+    /// config; `power` imports `mission` — the allowed layering
+    /// direction). Delegates to [`Self::new`] so the shared count
+    /// validation re-runs — defense in depth.
+    pub fn from_spec(spec: &ArrayCircuitSpec) -> LeibnizResult<Self> {
+        Self::new(spec.cells_per_string(), spec.strings())
     }
 
     /// Number of series cells per string.
@@ -415,6 +419,24 @@ impl SolarArrayModel {
     /// parts were already validated by their own constructors).
     pub fn new(cell: SolarCellModel, circuit: ArrayCircuit) -> Self {
         Self { cell, circuit }
+    }
+
+    /// P3 spec-to-model lowering SINGLE HOME for the full array: build
+    /// the array model from validated mission-layer specs
+    /// ([`crate::mission::power::SolarCellSpec`] +
+    /// [`crate::mission::power::ArrayCircuitSpec`]; `power` imports
+    /// `mission` — the allowed layering direction). Composes
+    /// [`SolarCellModel::from_spec`] with [`ArrayCircuit::from_spec`],
+    /// so both shared validations and the c2 fit re-run — defense in
+    /// depth.
+    pub fn from_specs(
+        cell_spec: &SolarCellSpec,
+        circuit_spec: &ArrayCircuitSpec,
+    ) -> LeibnizResult<Self> {
+        Ok(Self::new(
+            SolarCellModel::from_spec(cell_spec)?,
+            ArrayCircuit::from_spec(circuit_spec)?,
+        ))
     }
 
     /// The underlying cell model.

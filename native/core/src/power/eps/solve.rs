@@ -85,26 +85,24 @@
 //!     loss_p_w`, discharge appearing as negative `battery_p_w`,
 //!     tested at 1e-12 relative.
 
-use crate::analysis::{LeibnizError, LeibnizResult};
-use crate::mission::power::validate_fraction_in_unit_interval;
-use crate::power::electrical::{BatteryPackModel, SolarArrayModel};
-use crate::power::eps::det::det_operating_point;
-use crate::power::eps::taper::apply_charge;
-
-/// EPS bus topology.
-///
-/// CLOSED enum, plan-frozen; consumers must match exhaustively without
-/// wildcard arms.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum EpsTopology {
-    /// Array, battery, and loads share one unregulated bus node.
-    DirectEnergyTransfer,
-    /// Array held at its maximum power point through a converter.
-    PeakPowerTracking {
-        /// MPPT converter efficiency, fraction.
-        mppt_efficiency: f64,
+// P3: `EpsTopology` moved VERBATIM to `mission/power/eps.rs` (its
+// mission-layer spec home); this re-export keeps every pre-P3 path —
+// `power::EpsTopology`, `power::eps::EpsTopology`,
+// `power::eps::solve::EpsTopology` — valid (the P2 re-export lock in
+// `power_eps_solve_p2` proves it).
+pub use crate::mission::power::EpsTopology;
+use crate::{
+    analysis::LeibnizResult,
+    mission::power::{
+        BatterySpec, EpsSpec,
+        eps::{validate_eps_topology, validate_soc_window},
+        validate_fraction_in_unit_interval,
     },
-}
+    power::{
+        electrical::{BatteryPackModel, SolarArrayModel},
+        eps::{det::det_operating_point, taper::apply_charge},
+    },
+};
 
 /// Inputs to one EPS step, evaluated at step START on the explicit grid
 /// (frozen convention 4).
@@ -174,10 +172,14 @@ pub struct EpsStepResult {
 ///
 /// SoC floor follows frozen convention 2:
 /// `soc_floor = 1 - depth_of_discharge_limit`. The floor is supplied
-/// RAW here; P3 derives it exactly once from `BatterySpec` as
-/// `1.0 - depth_of_discharge_limit` — the Wh floor formula stays
-/// single-homed in `BatterySpec::floor_wh` and is never re-derived
-/// inside `power/eps`.
+/// RAW to [`EpsModel::new`]; the P3 derivation point is now LANDED:
+/// [`EpsModel::from_spec`] lowers an
+/// [`EpsSpec`](crate::mission::power::EpsSpec) plus a
+/// [`BatterySpec`](crate::mission::power::BatterySpec) by calling
+/// [`BatterySpec::soc_floor`](crate::mission::power::BatterySpec::soc_floor)
+/// — the SINGLE home of the SoC-floor formula. Neither it nor the Wh
+/// twin (`BatterySpec::floor_wh`) is ever re-derived inside
+/// `power/eps`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EpsModel {
     topology: EpsTopology,
@@ -198,6 +200,12 @@ impl EpsModel {
     /// `pub`, so the model constructor owns its validation (the netflow
     /// defensive-validation idiom). `soc_taper_start` and `soc_floor`
     /// must each be finite, at least `0.0`, and STRICTLY below `1.0`.
+    ///
+    /// P3 single-homed the topology and SoC-window checks in
+    /// `mission::power::eps` (`validate_eps_topology`,
+    /// `validate_soc_window`) — shared with `EpsSpec::validate`, so an
+    /// invalid value fails identically (byte-identical message) through
+    /// either constructor.
     pub fn new(
         topology: EpsTopology,
         harness_efficiency: f64,
@@ -205,28 +213,31 @@ impl EpsModel {
         soc_floor: f64,
     ) -> LeibnizResult<Self> {
         validate_fraction_in_unit_interval(harness_efficiency, "eps harness_efficiency")?;
-        match topology {
-            EpsTopology::DirectEnergyTransfer => {}
-            EpsTopology::PeakPowerTracking { mppt_efficiency } => {
-                validate_fraction_in_unit_interval(mppt_efficiency, "eps mppt_efficiency")?;
-            }
-        }
-        if !soc_taper_start.is_finite() || soc_taper_start < 0.0 || soc_taper_start >= 1.0 {
-            return Err(LeibnizError::validation(format!(
-                "eps soc_taper_start must be finite, >= 0, and strictly < 1, got {soc_taper_start}"
-            )));
-        }
-        if !soc_floor.is_finite() || soc_floor < 0.0 || soc_floor >= 1.0 {
-            return Err(LeibnizError::validation(format!(
-                "eps soc_floor must be finite, >= 0, and strictly < 1, got {soc_floor}"
-            )));
-        }
+        validate_eps_topology(topology)?;
+        validate_soc_window(soc_taper_start, "eps soc_taper_start")?;
+        validate_soc_window(soc_floor, "eps soc_floor")?;
         Ok(Self {
             topology,
             harness_efficiency,
             soc_taper_start,
             soc_floor,
         })
+    }
+
+    /// Lower a validated mission-layer [`EpsSpec`] plus [`BatterySpec`]
+    /// into an [`EpsModel`] — the P3 spec-to-model lowering.
+    ///
+    /// The SoC floor is derived exactly ONCE, here, from
+    /// [`BatterySpec::soc_floor`] (frozen convention 2: `soc_floor =
+    /// 1 - depth_of_discharge_limit`) — never re-derived inside
+    /// `power/eps`.
+    pub fn from_spec(spec: &EpsSpec, battery: &BatterySpec) -> LeibnizResult<EpsModel> {
+        EpsModel::new(
+            spec.topology(),
+            spec.harness_efficiency(),
+            spec.soc_taper_start(),
+            battery.soc_floor(),
+        )
     }
 
     /// EPS bus topology.

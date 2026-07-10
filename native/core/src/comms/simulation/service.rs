@@ -124,7 +124,11 @@ use crate::{
         },
     },
     environment::frames::FrameOrigin,
-    mission::{comms::RecorderSpec, power::PowerSubsystem},
+    mission::{
+        comms::RecorderSpec,
+        power::{PowerModelFidelity, PowerSubsystem, resolve_power_subsystem},
+        spacecraft::Spacecraft,
+    },
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -213,8 +217,22 @@ pub struct CommsDataFlowRequest {
     pub overhead_efficiency: f64,
     /// Optional C7 power subsystem gating the transmit (drain) side; v1
     /// gates only ground downlink sources. `None` means ungated — the
-    /// exact C6 behavior (regression-locked).
+    /// exact C6 behavior (regression-locked) — UNLESS the request is
+    /// gate-eligible (ground downlink) and `spacecraft` carries a power
+    /// subsystem: validation rule (a3) then adopts the spacecraft's
+    /// subsystem here (the documented P3 precedence — after validation
+    /// this field carries the EFFECTIVE subsystem). The march starts
+    /// the battery at the subsystem's `initial_battery_wh()`
+    /// (`initial_soc * capacity_wh`; the default `1.0` reproduces the
+    /// frozen pre-P3 start-full behavior bit-identically).
     pub power: Option<PowerSubsystem>,
+    /// Optional spacecraft carrying a fallback power subsystem — the P3
+    /// precedence seam (validation rule (a3), through the single home
+    /// `mission::power::resolve_power_subsystem`): the explicit `power`
+    /// field wins; the fallback is adopted ONLY for gate-eligible
+    /// (ground downlink) requests. Relay/uplink requests never adopt it
+    /// and simply run ungated (the exact C6 path).
+    pub spacecraft: Option<Spacecraft>,
     /// Optional C8 schedule intervals, absolute `et` seconds
     /// `(start, end)`: when present the recorder drains only over
     /// scheduled INTERSECT link-closed intervals (the frozen throughput
@@ -279,6 +297,27 @@ impl Validatable for CommsDataFlowRequest {
     ///   most `2^53` (checked through [`buffer_spec_from_recorder`] —
     ///   rejected loudly, never rounded). Downlink and relay sources
     ///   keep the float-bit C6 path and are NOT subject to this rule;
+    /// - (a3) P3 power precedence (a documented NORMALIZATION rule, not
+    ///   a silent fallback): when `power` is `None` and the request is
+    ///   gate-ELIGIBLE — a [`ContactSource::Ground`] source with
+    ///   `link.direction` = [`LinkDirection::Downlink`] — the
+    ///   spacecraft's own subsystem ([`Spacecraft::power`]) is adopted
+    ///   into the `power` slot through the SINGLE precedence home
+    ///   [`resolve_power_subsystem`], so the (f) rules below apply
+    ///   unchanged to the RESOLVED subsystem and, after validation,
+    ///   `power` carries the effective subsystem. The EXPLICIT `power`
+    ///   field always wins. Eligibility ASYMMETRY (deliberate): an
+    ///   EXPLICIT `power` field on a relay or uplink request keeps the
+    ///   loud (f2)/(f3) rejections below (regression-locked), but the
+    ///   `Spacecraft.power` FALLBACK is intentionally NOT adopted for
+    ///   relay/uplink requests — a spacecraft that owns a power
+    ///   subsystem (e.g. for the P6 standalone power sim) must not make
+    ///   its non-gateable comms requests invalid; such requests simply
+    ///   run ungated, exactly the C6 path. The N4 network path
+    ///   (`comms/network`) is explicitly OUT of this rule's scope:
+    ///   per-node initial SoC and network-side `Spacecraft` precedence
+    ///   are a documented P7 deferral (`NodePowerModel` is
+    ///   scaffold-frozen);
     /// - (b) the [`DataGenerationProfile`] validates;
     /// - (c) the [`RecorderSpec`] validates (defense in depth: an
     ///   invalid spec is unconstructible through its public API);
@@ -290,7 +329,15 @@ impl Validatable for CommsDataFlowRequest {
     ///   most `1.0`;
     /// - (f) `power`, when `Some`: (f1) the [`PowerSubsystem`] validates
     ///   (defense in depth: an invalid subsystem is unconstructible
-    ///   through its public API); (f2) the source is
+    ///   through its public API); (f1') the subsystem's fidelity tier is
+    ///   [`PowerModelFidelity::EnergyBalance`] — the comms march runs the
+    ///   bit-frozen C7 energy-balance math ONLY until the P7 per-tier
+    ///   model selection lands, so an `Electrical`-tier subsystem
+    ///   (explicit OR adopted from `Spacecraft.power` via rule (a3)) is
+    ///   rejected loudly instead of silently discarding its configured
+    ///   [`crate::mission::power::ElectricalPowerSpec`] (exhaustive
+    ///   match on the closed convention-5 enum — no wildcard arm);
+    ///   (f2) the source is
     ///   [`ContactSource::Ground`] — power gating v1 supports ground
     ///   downlink sources only (relay-fed power gating is a documented
     ///   deferral, matching the C5 no-modem-on-relay precedent);
@@ -316,6 +363,7 @@ impl Validatable for CommsDataFlowRequest {
             sim_step_s,
             overhead_efficiency,
             power,
+            spacecraft,
             schedule,
         } = self;
 
@@ -342,6 +390,23 @@ impl Validatable for CommsDataFlowRequest {
         {
             buffer_spec_from_recorder(&recorder)?;
         }
+
+        // (a3) P3 power precedence: gate-ELIGIBLE (ground downlink)
+        // requests resolve their effective subsystem through the single
+        // precedence home — the explicit `power` field wins, the
+        // spacecraft's own subsystem is the fallback — BEFORE the (f)
+        // rules run, so (f1)-(f4) apply to the RESOLVED subsystem.
+        // Relay/uplink requests NEVER adopt the fallback (they run
+        // ungated — the C6 path), while an EXPLICIT power block there
+        // still hits the loud (f2)/(f3) rejections below.
+        let power = match &source {
+            ContactSource::Ground(contact)
+                if contact.link.direction == LinkDirection::Downlink =>
+            {
+                resolve_power_subsystem(power.as_ref(), spacecraft.as_ref()).cloned()
+            }
+            _ => power,
+        };
 
         // (b) Generation profile.
         generation.validate()?;
@@ -390,6 +455,26 @@ impl Validatable for CommsDataFlowRequest {
             //      invalid PowerSubsystem is unconstructible through its
             //      public API, mirroring the recorder rule (c)).
             subsystem.validate()?;
+            // (f1') Fidelity tier: the comms march runs the bit-frozen
+            //       EnergyBalance math ONLY until the P7 per-tier model
+            //       selection lands — an Electrical-tier subsystem
+            //       (explicit or adopted via rule (a3)) is rejected
+            //       loudly, never silently downgraded (exhaustive match
+            //       on the closed convention-5 enum — no wildcard arm).
+            match subsystem.fidelity() {
+                PowerModelFidelity::EnergyBalance => {}
+                PowerModelFidelity::Electrical => {
+                    return Err(LeibnizError::validation(
+                        "comms data-flow power subsystem carries fidelity \
+                         PowerModelFidelity::Electrical, but the comms march runs the \
+                         bit-frozen EnergyBalance tier only until the P7 per-tier model \
+                         selection lands — running the legacy math would silently \
+                         discard the configured ElectricalPowerSpec; select \
+                         PowerModelFidelity::EnergyBalance explicitly (with_fidelity) \
+                         to run this request with the legacy tier",
+                    ));
+                }
+            }
             // (f2) Ground sources only: relay-fed power gating is a
             //      documented v1 deferral.
             let contact = match &source {
@@ -455,6 +540,7 @@ impl Validatable for CommsDataFlowRequest {
             sim_step_s,
             overhead_efficiency,
             power,
+            spacecraft,
             schedule,
         }))
     }
@@ -562,8 +648,15 @@ impl CommsDataFlowService {
     /// 6. march [`DataFlowSim`] (which applies the closure gate, and —
     ///    when `power` is `Some` — the C7 transmit power gate through a
     ///    [`PowerFlowInput`] built from the subsystem's battery, base
-    ///    load, the transmitter's transmit load, and the precomputed
-    ///    solar series);
+    ///    load, the transmitter's transmit load, the precomputed solar
+    ///    series, and the P3 march start state
+    ///    `initial_battery_wh = subsystem.initial_battery_wh()` — the
+    ///    mission single home, `initial_soc * capacity_wh`: the battery
+    ///    starts at `initial_soc` times capacity, and the default
+    ///    `initial_soc = 1.0` is BIT-IDENTICAL to the frozen pre-P3
+    ///    start-full behavior (an IEEE multiply by exactly `1.0` is
+    ///    exact), which is why the `comms_power_c7` and
+    ///    `comms_golden_c10` goldens stay byte-green);
     /// 7. assemble [`CommsTelemetry`] — the five OPTIONAL C7 power
     ///    channels are filled from the march (plus
     ///    [`TransmitGateEvent::from_flags`] over the gate flags) when
@@ -593,6 +686,9 @@ impl CommsDataFlowService {
                 sim_step_s,
                 overhead_efficiency,
                 power,
+                // Consumed by validation rule (a3): the RESOLVED
+                // effective subsystem already sits in `power`.
+                spacecraft: _,
                 schedule,
             } = request.validate()?.into_inner();
 
@@ -819,6 +915,11 @@ impl CommsDataFlowService {
                         battery: subsystem.battery(),
                         base_load_w: subsystem.loads().base_load_w(),
                         transmit_load_w: pre.transmit_load_w,
+                        // P3: the march start state through the mission
+                        // single home (`initial_soc * capacity_wh`; the
+                        // default 1.0 is bit-identical to the frozen
+                        // pre-P3 start-full behavior).
+                        initial_battery_wh: subsystem.initial_battery_wh(),
                         solar_input_w: &pre.solar_series,
                     }),
             })?;
@@ -1391,6 +1492,7 @@ mod tests {
             sim_step_s,
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         }
     }
@@ -1564,6 +1666,7 @@ mod tests {
             sim_step_s: None,
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         }
     }
@@ -2073,6 +2176,7 @@ mod tests {
             sim_step_s: Some(SIM_STEP_S),
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         })
         .expect("big-epoch simulate should succeed");
@@ -2448,6 +2552,7 @@ mod tests {
             overhead_efficiency: 1.0,
             // Huge battery: the gate never interferes with the oracle.
             power: Some(power_subsystem(1.0e6, 0.5)),
+            spacecraft: None,
             schedule: None,
         };
         let response = simulate_with_sun(request, SUN_ECLIPSE_POS_KM)

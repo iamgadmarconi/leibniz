@@ -108,7 +108,7 @@ use crate::{
     },
     dynamics::trajectory::Trajectory,
     environment::frames::FrameOrigin,
-    mission::power::PowerSubsystem,
+    mission::power::{PowerModelFidelity, PowerSubsystem},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -213,7 +213,11 @@ pub struct NetworkNodeRequest {
     /// edge's Tx-side transmitter name; the solar series is
     /// precomputed from the node's trajectory read off its
     /// LOWEST-INDEX incident edge (central-body-centered — the C6
-    /// rule (f) precedent). `None` means ungated.
+    /// rule (f) precedent). `None` means ungated. P7 deferrals policed
+    /// at validation (rule (i1'), loud — never silently ignored): the
+    /// fidelity tier must be `EnergyBalance` and `initial_soc` exactly
+    /// `1.0` — the network march runs the bit-frozen C7 math with a
+    /// start-FULL battery until P7.
     pub power: Option<PowerSubsystem>,
 }
 
@@ -453,6 +457,13 @@ impl Validatable for CommsNetworkDataFlowRequest {
     ///   [`sample_count`]) at most [`MAX_DATA_FLOW_SAMPLES`];
     /// - (i) per powered node (the N4 rule, mirroring the C6 rule
     ///   (f)): the [`PowerSubsystem`] re-validates (defense in depth);
+    ///   the fidelity tier is [`PowerModelFidelity::EnergyBalance`] and
+    ///   `initial_soc` is exactly `1.0` — the network march runs the
+    ///   bit-frozen C7 math with a start-FULL battery until the P7
+    ///   per-tier/per-node upgrade lands, so an `Electrical`-tier
+    ///   subsystem or a non-default initial SoC is rejected loudly
+    ///   instead of silently ignored (the P3 deferral, policed at this
+    ///   boundary);
     ///   the node kind is `Spacecraft` (ground Tx is UNGATED by the
     ///   FROZEN convention — a power block on a ground node is
     ///   rejected loudly); every Tx edge from the node resolves a
@@ -607,6 +618,41 @@ impl Validatable for CommsNetworkDataFlowRequest {
                     "network multihop simulation nodes[{i}].power: {err}"
                 ))
             })?;
+            // (i1') P7 deferrals policed loudly at this boundary (never
+            //       silently ignored): the network march runs the
+            //       bit-frozen EnergyBalance math with a start-FULL
+            //       battery (`netflow.rs` seeds `capacity_wh` — the
+            //       frozen C7 v1 convention), so an Electrical-tier
+            //       subsystem or a non-default `initial_soc` would be
+            //       silently discarded — both reject until the P7
+            //       per-tier/per-node upgrade lands (exhaustive match
+            //       on the closed convention-5 enum — no wildcard arm).
+            match subsystem.fidelity() {
+                PowerModelFidelity::EnergyBalance => {}
+                PowerModelFidelity::Electrical => {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation nodes[{i}].power carries fidelity \
+                         PowerModelFidelity::Electrical, but the network march runs \
+                         the bit-frozen EnergyBalance tier only until the P7 per-tier \
+                         model selection lands — running the legacy math would \
+                         silently discard the configured ElectricalPowerSpec; select \
+                         PowerModelFidelity::EnergyBalance explicitly (with_fidelity) \
+                         for node '{}'",
+                        node.id
+                    )));
+                }
+            }
+            if subsystem.initial_soc() != 1.0 {
+                return Err(LeibnizError::validation(format!(
+                    "network multihop simulation nodes[{i}].power carries initial_soc \
+                     {}, but the network march starts every node battery FULL (the \
+                     frozen C7 v1 convention) until the P7 per-node initial-SoC \
+                     upgrade lands — a non-default initial_soc would be silently \
+                     ignored, so it is rejected for node '{}' (use the default 1.0)",
+                    subsystem.initial_soc(),
+                    node.id
+                )));
+            }
             // (i2) Spacecraft nodes ONLY: ground Tx is UNGATED by the
             //      FROZEN convention, so a ground power block would be
             //      silently meaningless — reject it loudly instead.

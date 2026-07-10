@@ -302,6 +302,7 @@ fn uplink_request(
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power: None,
+        spacecraft: None,
         schedule,
     }
 }
@@ -556,6 +557,7 @@ fn uplink_direction_marker_gates_the_latency_metric() {
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power: None,
+        spacecraft: None,
         schedule: None,
     });
     assert_eq!(response.telemetry.direction, FlowDirection::Downlink);
@@ -674,6 +676,7 @@ fn downlink_reproduces_the_documented_c6_closed_forms() {
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power: None,
+        spacecraft: None,
         schedule: None,
     });
     let telemetry = &response.telemetry;
@@ -916,6 +919,7 @@ fn non_whole_bit_recorder_on_uplink_rejects() {
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power: None,
+        spacecraft: None,
         schedule: None,
     };
     request

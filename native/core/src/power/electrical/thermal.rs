@@ -87,9 +87,9 @@
 //! home is `mission::power::validate_fraction_in_unit_interval`). Pure
 //! deterministic math — no RNG, no service plumbing.
 
-use crate::analysis::{LeibnizError, LeibnizResult};
-use crate::mission::attitude::{validate_finite_non_negative, validate_finite_positive};
-use crate::mission::power::validate_fraction_in_unit_interval;
+use crate::analysis::LeibnizResult;
+use crate::mission::power::solar::validate_flat_plate_thermal_values;
+use crate::mission::power::ArrayThermalSpec;
 
 /// Stefan–Boltzmann constant, W m^-2 K^-4 (CODATA 2018 exact value).
 ///
@@ -122,29 +122,21 @@ impl FlatPlateThermalModel {
     /// `sink_temperature_k` finite non-negative (0.0 legal — deep
     /// space); `areal_heat_capacity_j_per_m2_k` finite strictly
     /// positive.
+    ///
+    /// The bounds validation is single-homed in
+    /// `mission::power::solar::validate_flat_plate_thermal_values`
+    /// (shared with `ArrayThermalSpec::validate`).
     pub fn new(
         absorptivity: f64,
         emissivity_effective: f64,
         sink_temperature_k: f64,
         areal_heat_capacity_j_per_m2_k: f64,
     ) -> LeibnizResult<Self> {
-        validate_fraction_in_unit_interval(absorptivity, "flat-plate thermal absorptivity")?;
-        if !emissivity_effective.is_finite()
-            || emissivity_effective <= 0.0
-            || emissivity_effective > 2.0
-        {
-            return Err(LeibnizError::validation(format!(
-                "flat-plate thermal emissivity_effective must be finite, > 0, and <= 2 \
-                 (two faces of emissivity at most 1 each), got {emissivity_effective}"
-            )));
-        }
-        validate_finite_non_negative(
+        validate_flat_plate_thermal_values(
+            absorptivity,
+            emissivity_effective,
             sink_temperature_k,
-            "flat-plate thermal sink_temperature_k",
-        )?;
-        validate_finite_positive(
             areal_heat_capacity_j_per_m2_k,
-            "flat-plate thermal areal_heat_capacity_j_per_m2_k",
         )?;
         Ok(Self {
             absorptivity,
@@ -152,6 +144,22 @@ impl FlatPlateThermalModel {
             sink_temperature_k,
             areal_heat_capacity_j_per_m2_k,
         })
+    }
+
+    /// P3 spec-to-model lowering SINGLE HOME for the array thermal
+    /// model: build the model from a validated
+    /// [`crate::mission::power::ArrayThermalSpec`] (mission-layer
+    /// config; `power` imports `mission` — the allowed layering
+    /// direction). Units: temperature K, areal heat capacity
+    /// J/(m^2 K). Delegates to [`Self::new`] so the shared bounds
+    /// validation re-runs — defense in depth.
+    pub fn from_spec(spec: &ArrayThermalSpec) -> LeibnizResult<Self> {
+        Self::new(
+            spec.absorptivity(),
+            spec.emissivity_effective(),
+            spec.sink_temperature_k(),
+            spec.areal_heat_capacity_j_per_m2_k(),
+        )
     }
 
     /// Solar absorptivity, fraction in (0, 1].

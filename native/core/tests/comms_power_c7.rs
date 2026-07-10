@@ -367,6 +367,7 @@ fn simulation_request(
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power,
+        spacecraft: None,
         schedule: None,
     }
 }
@@ -987,6 +988,7 @@ fn battery_bounds_property() {
                 battery: &battery,
                 base_load_w,
                 transmit_load_w,
+                initial_battery_wh: battery.capacity_wh(),
                 solar_input_w: &solar_input_w,
             }),
         })

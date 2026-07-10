@@ -893,7 +893,8 @@ are defects.
 | `PowerFlowInput` | `native/core/src/power/energy.rs:72` (P0 move) | NEW (C7). Borrowed power-model input to one data-flow march: `battery: &BatterySpec`, scalar `base_load_w` / `transmit_load_w` (W), per-sample `solar_input_w: &[f64]` parallel to the march grid; re-exported at `power::`, `comms::`, and `comms::simulation::` |
 | `DataFlowInput.power` | `native/core/src/comms/simulation/flow.rs:68` | NEW (C7). `Option<PowerFlowInput>` on the march input — `None` means ungated, the exact C6 behavior (regression-locked bit-identical float ops) |
 | `DataFlowOutput.battery_wh` / `.load_w` / `.transmit_gated` | `native/core/src/comms/simulation/flow.rs:94` / `:97` / `:101` | NEW (C7). The OPTIONAL march power group (empty when the run had no power input): battery Wh state-at-sample (before any update, mirroring `fill_bits`), total electrical load W (the final sample records the base load, ungated), and the per-sample gate-blocked flag |
-| `CommsSimulationRequest.power` | `native/core/src/comms/simulation/service.rs:150` | NEW (C7). `Option<PowerSubsystem>` gating the transmit (drain) side; v1 gates ground downlink sources only (rules (f1)–(f4)); `None` means ungated (C6, regression-locked) |
+| `CommsSimulationRequest.power` | `native/core/src/comms/simulation/service.rs:150` | NEW (C7). `Option<PowerSubsystem>` gating the transmit (drain) side; v1 gates ground downlink sources only (rules (f1)–(f4)); `None` means ungated (C6, regression-locked). Since P3, `None` on a gate-ELIGIBLE request may be filled from the `spacecraft` fallback by validation rule (a3) — after validation this field carries the EFFECTIVE subsystem |
+| `CommsDataFlowRequest.spacecraft` | `native/core/src/comms/simulation/service.rs:235` | NEW (P3). `Option<Spacecraft>` carrying the fallback power subsystem — the P3 precedence seam through the single home `mission::power::resolve_power_subsystem` (validation rule (a3): the explicit `power` field wins; the fallback is adopted ONLY for gate-eligible ground-downlink requests; relay/uplink requests never adopt it and simply run ungated, the exact C6 path). Full seam docs in [power.md](power.md) |
 | `TransmitGateEvent` | `native/core/src/analysis/comms/telemetry.rs:87` | NEW (C7). One grid-quantized maximal run of power-gated samples: `start_et_s` / `end_et_s` absolute TDB `et` seconds (a single-sample run has `start_et_s == end_et_s`); analysis-layer home, re-exported at `analysis::comms` |
 | `CommsTelemetry` power group | `native/core/src/analysis/comms/telemetry.rs:169`-`:181` | NEW (C7). The OPTIONAL five-field power group (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, `transmit_gate_events`) — empty-Vec-means-absent, the ONE exception to the C6 all-required rule; see [comms-analysis.md](comms-analysis.md) and [power.md](power.md) |
 | `SolarArrayPointing` / `SolarArraySpec` / `BatterySpec` / `LoadSpec` / `PowerSubsystem` | `native/core/src/mission/power.rs:41` / `:56` / `:114` / `:194` / `:253` | NEW (C7). The power hardware spec single home consumed by `CommsSimulationRequest.power` — full rows in [power.md](power.md) |
@@ -1265,6 +1266,15 @@ are defects.
   over the source span (single-home `sample_count`) at most
   `MAX_DATA_FLOW_SAMPLES`; (e) `overhead_efficiency` finite, strictly
   positive, at most 1.0
+- `CommsDataFlowRequest` power-precedence rule (a3) (P3,
+  `native/core/src/comms/simulation/service.rs`): after the engine
+  checks and BEFORE the (f) power rules, a gate-ELIGIBLE request
+  (`ContactSource::Ground` with `LinkDirection::Downlink`) whose
+  `power` is `None` adopts `Spacecraft::power` from the `spacecraft`
+  field via the single home `mission::power::resolve_power_subsystem`,
+  so (f1)–(f4) police the RESOLVED subsystem; relay/uplink requests
+  never adopt the fallback (deliberate asymmetry) — full rules in
+  [power.md](power.md), Validation Rules
 - `CommsSimulationRequest` power rules (C7, rule (f), in check order,
   `native/core/src/comms/simulation/service.rs:271`-`:312`), applied
   when `power` is `Some`: (f1) the `PowerSubsystem` validates (defense

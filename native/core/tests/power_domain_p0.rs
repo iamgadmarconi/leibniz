@@ -669,7 +669,9 @@ fn p0_power_single_home_doc_pointers() {
     // (c) In-tree REUSE / single-home comments: the spec home and the
     // N4 network consumers must point at the new home, never the shim.
     for relative in [
-        "native/core/src/mission/power.rs",
+        // P3: the spec home became a directory module (mission/power.rs
+        // moved byte-verbatim to mission/power/mod.rs).
+        "native/core/src/mission/power/mod.rs",
         "native/core/src/comms/network/mod.rs",
         "native/core/src/comms/network/netflow.rs",
     ] {

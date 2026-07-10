@@ -20,8 +20,12 @@
 //! - Power-gate ZOH rule: the transmit gate is decided at step start and
 //!   held across the whole step — a gated step suppresses the WHOLE
 //!   step's drain (its `scheduled_bps` becomes `0.0`).
-//! - The battery starts FULL (at `capacity_wh`) — the frozen v1
-//!   convention.
+//! - The battery march start state is spec-driven since P3:
+//!   [`PowerFlowInput::initial_battery_wh`] (sourced from
+//!   `PowerSubsystem::initial_battery_wh`, `initial_soc * capacity_wh`),
+//!   validated within `[floor_wh, capacity_wh]`. The default
+//!   `initial_soc = 1.0` starts the battery FULL (at `capacity_wh`) —
+//!   bit-identical to the frozen pre-P3 behavior.
 //! - The battery state is clamped with the direct min/max ASSIGNMENT
 //!   form ([`battery_step_wh`]), so it lies within the closed interval
 //!   `floor_wh..=capacity_wh` EXACTLY by construction at every sample.
@@ -138,8 +142,12 @@ impl DataFlowSim {
     /// FROZEN C7 power extension, active only when `power` is `Some(p)`
     /// (with `power: None` the executed float operations are
     /// BIT-IDENTICAL to the C6 march above — regression-locked). State:
-    /// the battery `b` starts at `p.battery.capacity_wh()` (FROZEN v1:
-    /// the battery starts FULL). Per sample `i`:
+    /// the battery `b` starts at `p.initial_battery_wh` (spec-driven
+    /// since P3, validated within `[floor_wh, capacity_wh]`; the default
+    /// subsystem value equals `capacity_wh` exactly — the frozen pre-P3
+    /// start-FULL behavior, bit-identical). Starting EXACTLY at the
+    /// floor is accepted: the gate's strictly-above-floor rule then
+    /// keeps the first step gated (no special case). Per sample `i`:
     /// 1. State-at-sample additionally pushes `battery_wh[i] = b`
     ///    (before any update, mirroring `fill_bits`).
     /// 3. Final sample (`i == n - 1`): push the downlink `0.0` as today,
@@ -188,8 +196,11 @@ impl DataFlowSim {
     /// zero, unequal to `link_closed.len()`, or above
     /// [`MAX_DATA_FLOW_SAMPLES`]; any non-finite or negative
     /// `drain_rate_bps` entry. When `power` is `Some(p)`: an invalid
-    /// `p.battery` (re-run defensively); a non-finite or negative
-    /// `p.base_load_w` or `p.transmit_load_w`; a `p.solar_input_w`
+    /// `p.battery` (re-run defensively); a `p.initial_battery_wh` that
+    /// is non-finite, below `p.battery.floor_wh()`, or above
+    /// `p.battery.capacity_wh()` (getters, never re-derived; exactly
+    /// floor and exactly capacity are ACCEPTED); a non-finite or
+    /// negative `p.base_load_w` or `p.transmit_load_w`; a `p.solar_input_w`
     /// length unequal to `n`; any non-finite or negative solar entry
     /// (naming the index). Additionally, a step whose per-step volume
     /// overflows f64 (a validated-finite rate times a huge step, the
@@ -232,6 +243,23 @@ impl DataFlowSim {
         }
         if let Some(p) = &input.power {
             p.battery.validate()?;
+            // P3 march start state: within the closed battery interval
+            // (both bounds through the single-home getters, never
+            // re-derived). Exactly-floor and exactly-capacity are
+            // accepted — starting exactly at the floor simply leaves
+            // the first step gated (the strictly-above-floor gate rule).
+            let floor_wh = p.battery.floor_wh();
+            let capacity_wh = p.battery.capacity_wh();
+            if !p.initial_battery_wh.is_finite()
+                || p.initial_battery_wh < floor_wh
+                || p.initial_battery_wh > capacity_wh
+            {
+                return Err(LeibnizError::validation(format!(
+                    "data-flow power initial_battery_wh must be finite and within \
+                     [floor_wh = {floor_wh}, capacity_wh = {capacity_wh}], got {}",
+                    p.initial_battery_wh
+                )));
+            }
             if !p.base_load_w.is_finite() || p.base_load_w < 0.0 {
                 return Err(LeibnizError::validation(format!(
                     "data-flow power base_load_w must be finite and >= 0, got {}",
@@ -266,10 +294,14 @@ impl DataFlowSim {
         let mut gen_cum = 0.0;
         let mut down_cum = 0.0;
         let mut drop_cum = 0.0;
-        // C7 power state: the battery starts FULL (frozen v1). The value
-        // is unused (and the channels stay empty) when `power` is `None`.
+        // C7 power state: the march start is spec-driven since P3
+        // (`initial_battery_wh`, validated within [floor_wh,
+        // capacity_wh] above; the default subsystem value is full
+        // capacity — the frozen pre-P3 behavior, bit-identical). The
+        // value is unused (and the channels stay empty) when `power` is
+        // `None`.
         let mut battery_state_wh = match &input.power {
-            Some(p) => p.battery.capacity_wh(),
+            Some(p) => p.initial_battery_wh,
             None => 0.0,
         };
         let power_len = if input.power.is_some() { n } else { 0 };
@@ -978,6 +1010,7 @@ mod tests {
                 battery: &battery,
                 base_load_w,
                 transmit_load_w: 50.0,
+                initial_battery_wh: battery.capacity_wh(),
                 solar_input_w: &solar_input_w,
             }),
         })
@@ -1081,6 +1114,7 @@ mod tests {
                     battery: &battery,
                     base_load_w,
                     transmit_load_w,
+                    initial_battery_wh: battery.capacity_wh(),
                     solar_input_w: &solar_input_w,
                 }),
             })
@@ -1152,6 +1186,7 @@ mod tests {
                 battery: &battery,
                 base_load_w: 0.0,
                 transmit_load_w: 25.0,
+                initial_battery_wh: battery.capacity_wh(),
                 solar_input_w: &solar_input_w,
             }),
         })
@@ -1256,6 +1291,7 @@ mod tests {
                 battery: &battery,
                 base_load_w: 10.0,
                 transmit_load_w: 20.0,
+                initial_battery_wh: battery.capacity_wh(),
                 solar_input_w: &solar_input_w,
             }),
             ..base_input
@@ -1311,6 +1347,7 @@ mod tests {
                 battery: &battery,
                 base_load_w: 30.0,
                 transmit_load_w: 70.0,
+                initial_battery_wh: battery.capacity_wh(),
                 solar_input_w: &solar_input_w,
             }),
         };
@@ -1396,6 +1433,7 @@ mod tests {
                     battery,
                     base_load_w,
                     transmit_load_w,
+                    initial_battery_wh: battery.capacity_wh(),
                     solar_input_w: solar,
                 }),
             }
@@ -1477,6 +1515,7 @@ mod tests {
                 battery: &battery,
                 base_load_w: 0.0,
                 transmit_load_w: 0.0,
+                initial_battery_wh: battery.capacity_wh(),
                 solar_input_w: &solar_input_w,
             }),
         })

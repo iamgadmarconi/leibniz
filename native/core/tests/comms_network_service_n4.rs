@@ -76,7 +76,11 @@ use native_core::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
         },
-        power::{BatterySpec, LoadSpec, PowerSubsystem, SolarArrayPointing, SolarArraySpec},
+        power::{
+            ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
+            ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerModelFidelity,
+            PowerSubsystem, SolarArrayPointing, SolarArraySpec, SolarCellSpec,
+        },
     },
     runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
 };
@@ -870,6 +874,116 @@ fn power_gated_vs_ungated_delivered_delta_matches_closed_form() {
         100 - TX_STEPS,
         "suppressed-step count"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Oracle 3': rule (i1') — the P7 power deferrals reject LOUDLY at the
+// network request boundary (never silently ignored)
+// ---------------------------------------------------------------------------
+
+fn expect_validation_error(request: CommsNetworkDataFlowRequest, needles: &[&str]) {
+    let err = request
+        .validate()
+        .map(|_| ())
+        .expect_err("the request must be rejected")
+        .to_string();
+    for needle in needles {
+        assert!(
+            err.contains(needle),
+            "error '{err}' should contain '{needle}'"
+        );
+    }
+}
+
+/// The known-valid electrical fixture (values proven against the P1
+/// component validation — the `power_subsystem_p3.rs` fixture).
+fn electrical_fixture() -> ElectricalPowerSpec {
+    let solar_cell = SolarCellSpec::new(2.69, 0.462, 2.39, 0.446, 1361.0, 301.15, 3.2e-4, -6.2e-3)
+        .expect("solar cell should build");
+    let array_circuit = ArrayCircuitSpec::new(20, 4).expect("array circuit should build");
+    let array_thermal =
+        ArrayThermalSpec::new(0.9, 1.7, 3.0, 8000.0).expect("array thermal should build");
+    let battery_cell = BatteryCellSpec::new(vec![(0.0, 3.0), (1.0, 4.2)], 0.05, 3.0, None)
+        .expect("battery cell should build");
+    let battery_pack = BatteryPackSpec::new(8, 2).expect("battery pack should build");
+    let eps = EpsSpec::new(
+        EpsTopology::PeakPowerTracking {
+            mppt_efficiency: 0.95,
+        },
+        0.98,
+        0.9,
+    )
+    .expect("eps should build");
+    ElectricalPowerSpec::new(
+        solar_cell,
+        array_circuit,
+        Some(array_thermal),
+        battery_cell,
+        battery_pack,
+        eps,
+    )
+    .expect("electrical spec should build")
+}
+
+/// Rule (i1'): a per-node Electrical-tier subsystem rejects loudly —
+/// the network march runs the bit-frozen EnergyBalance tier only until
+/// the P7 per-tier model selection lands, and running the legacy math
+/// would silently discard the node's configured `ElectricalPowerSpec`.
+#[test]
+fn node_electrical_tier_rejected_until_p7() {
+    let mut request = power_request(true);
+    request.nodes[0].power = Some(
+        power_subsystem()
+            .with_electrical(electrical_fixture())
+            .expect("electrical subsystem should build"),
+    );
+    expect_validation_error(
+        request,
+        &[
+            "nodes[0].power",
+            "PowerModelFidelity::Electrical",
+            "EnergyBalance",
+            "P7",
+        ],
+    );
+}
+
+/// Rule (i1'): a per-node non-default `initial_soc` rejects loudly —
+/// `netflow.rs` hard-starts every node battery FULL (the frozen C7 v1
+/// convention) until the P7 per-node initial-SoC upgrade lands, so a
+/// configured start state would be silently ignored.
+#[test]
+fn node_non_default_initial_soc_rejected_until_p7() {
+    let mut request = power_request(true);
+    request.nodes[0].power = Some(
+        power_subsystem()
+            .with_initial_soc(0.75)
+            .expect("initial_soc 0.75 should validate against the DoD-0.5 battery"),
+    );
+    expect_validation_error(
+        request,
+        &["nodes[0].power", "initial_soc", "0.75", "P7"],
+    );
+}
+
+/// The documented downgrade stays legal at the network boundary: an
+/// `EnergyBalance`-tier node subsystem CARRYING an electrical block
+/// (explicit `with_fidelity` downgrade, default `initial_soc` 1.0)
+/// validates — the tier and the start state, not the mere presence of
+/// the block, drive rule (i1').
+#[test]
+fn node_energy_balance_downgrade_with_carried_electrical_validates() {
+    let mut request = power_request(true);
+    request.nodes[0].power = Some(
+        power_subsystem()
+            .with_electrical(electrical_fixture())
+            .expect("electrical subsystem should build")
+            .with_fidelity(PowerModelFidelity::EnergyBalance)
+            .expect("downgrade should validate"),
+    );
+    request
+        .validate()
+        .expect("EnergyBalance-tier node with a carried electrical block must validate");
 }
 
 // ---------------------------------------------------------------------------

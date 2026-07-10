@@ -63,14 +63,22 @@
 //!
 //! No depth-of-discharge floor here — SoC clamps to the physical
 //! [0, 1]; the DoD floor is EPS-level business (P2) whose single home
-//! is `BatterySpec::floor_wh` in `mission/power.rs`. No spec plumbing
-//! (P3) either: these are pure component models.
+//! is `BatterySpec::floor_wh` in `mission/power` (with its `soc_floor`
+//! twin). The ONLY P3 plumbing here is the spec-to-model lowering
+//! single home ([`BatteryCellModel::from_spec`] /
+//! [`BatteryPackModel::from_spec`]); the voc-curve and pack-count
+//! validation rules are single-homed in `mission::power::battery` and
+//! shared with the P3 specs.
 
 use crate::{
-    analysis::{LeibnizError, LeibnizResult},
+    analysis::LeibnizResult,
     mission::{
         attitude::{validate_finite_non_negative, validate_finite_positive},
-        power::validate_fraction_in_unit_interval,
+        power::{
+            BatteryCellSpec, BatteryPackSpec,
+            battery::{validate_battery_pack_counts, validate_voc_soc_points},
+            validate_fraction_in_unit_interval,
+        },
     },
     power::energy::SECONDS_PER_HOUR,
 };
@@ -144,56 +152,12 @@ impl VocSocTable {
     /// Validation: at least 2 points; every value finite; soc strictly
     /// increasing with first exactly `0.0` and last exactly `1.0`; every
     /// voc strictly positive; voc monotonic non-decreasing (any strict
-    /// decrease rejected, ties legal).
+    /// decrease rejected, ties legal). The rules (and their frozen error
+    /// messages) are single-homed in
+    /// `mission::power::battery::validate_voc_soc_points`, shared with
+    /// the P3 `BatteryCellSpec`.
     pub fn new(points: Vec<(f64, f64)>) -> LeibnizResult<Self> {
-        if points.len() < 2 {
-            return Err(LeibnizError::validation(format!(
-                "voc table points must have at least 2 entries, got {}",
-                points.len()
-            )));
-        }
-        for (index, &(soc, voc_v)) in points.iter().enumerate() {
-            if !soc.is_finite() {
-                return Err(LeibnizError::validation(format!(
-                    "voc table soc must be finite, got {soc} at point {index}"
-                )));
-            }
-            if !voc_v.is_finite() || voc_v <= 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "voc table voc_v must be finite and > 0, got {voc_v} at point {index}"
-                )));
-            }
-        }
-        if points[0].0 != 0.0 {
-            return Err(LeibnizError::validation(format!(
-                "voc table soc must start exactly at 0.0 (full coverage), got {}",
-                points[0].0
-            )));
-        }
-        let last_index = points.len() - 1;
-        if points[last_index].0 != 1.0 {
-            return Err(LeibnizError::validation(format!(
-                "voc table soc must end exactly at 1.0 (full coverage), got {}",
-                points[last_index].0
-            )));
-        }
-        for index in 1..points.len() {
-            if points[index].0 <= points[index - 1].0 {
-                return Err(LeibnizError::validation(format!(
-                    "voc table soc must be strictly increasing, got {} then {} at point {index}",
-                    points[index - 1].0,
-                    points[index].0
-                )));
-            }
-            if points[index].1 < points[index - 1].1 {
-                return Err(LeibnizError::validation(format!(
-                    "voc table voc_v must be monotonic non-decreasing, got {} then {} at point \
-                     {index}",
-                    points[index - 1].1,
-                    points[index].1
-                )));
-            }
-        }
+        validate_voc_soc_points(&points)?;
         let soc = points.iter().map(|&(s, _)| s).collect();
         let voc_v = points.iter().map(|&(_, v)| v).collect();
         Ok(Self { soc, voc_v })
@@ -281,6 +245,23 @@ impl BatteryCellModel {
         })
     }
 
+    /// Lower a P3 mission-layer [`BatteryCellSpec`] into a cell model —
+    /// the P3 spec-to-model lowering single home (cell level).
+    ///
+    /// Builds the [`VocSocTable`] from the spec's points, then runs the
+    /// full [`BatteryCellModel::new`] validation again (defense in
+    /// depth: the spec already validated, but the model boundary
+    /// re-checks its own invariants).
+    pub fn from_spec(spec: &BatteryCellSpec) -> LeibnizResult<Self> {
+        let voc_table = VocSocTable::new(spec.voc_points().to_vec())?;
+        Self::new(
+            voc_table,
+            spec.r_int_ohm(),
+            spec.capacity_ah(),
+            Some(spec.coulombic_efficiency()),
+        )
+    }
+
     /// The Voc(SoC) table.
     pub fn voc_table(&self) -> &VocSocTable {
         &self.voc_table
@@ -366,23 +347,31 @@ pub struct BatteryPackModel {
 }
 
 impl BatteryPackModel {
-    /// Validated constructor; both counts must be positive.
+    /// Validated constructor; both counts must be positive. The count
+    /// rules (and their frozen error messages) are single-homed in
+    /// `mission::power::battery::validate_battery_pack_counts`, shared
+    /// with the P3 `BatteryPackSpec`.
     pub fn new(cell: BatteryCellModel, series: u32, parallel: u32) -> LeibnizResult<Self> {
-        if series == 0 {
-            return Err(LeibnizError::validation(
-                "battery pack series count must be > 0, got 0",
-            ));
-        }
-        if parallel == 0 {
-            return Err(LeibnizError::validation(
-                "battery pack parallel count must be > 0, got 0",
-            ));
-        }
+        validate_battery_pack_counts(series, parallel)?;
         Ok(Self {
             cell,
             series,
             parallel,
         })
+    }
+
+    /// Lower a P3 mission-layer spec pair into a pack model — the P3
+    /// spec-to-model lowering single home (pack level).
+    ///
+    /// Composes [`BatteryCellModel::from_spec`] with
+    /// [`BatteryPackModel::new`]; full model validation re-runs
+    /// (defense in depth).
+    pub fn from_spec(cell: &BatteryCellSpec, pack: &BatteryPackSpec) -> LeibnizResult<Self> {
+        Self::new(
+            BatteryCellModel::from_spec(cell)?,
+            pack.series(),
+            pack.parallel(),
+        )
     }
 
     /// The underlying cell model.

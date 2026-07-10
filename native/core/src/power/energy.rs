@@ -13,8 +13,13 @@
 //! FROZEN conventions: power is W, energy Wh (via the single named
 //! [`SECONDS_PER_HOUR`] conversion), positions central-body-centered
 //! inertial J2000 km, time steps seconds (time is TDB `et` seconds past
-//! J2000 at the simulation boundary). The battery starts FULL (at
-//! `capacity_wh`) at march start — the frozen v1 convention. The eclipse
+//! J2000 at the simulation boundary). The battery starts at
+//! [`PowerFlowInput::initial_battery_wh`] — the P3 spec-driven start
+//! (`initial_soc * capacity_wh`, single-homed in
+//! `PowerSubsystem::initial_battery_wh`), validated by the march into
+//! the closed interval `[floor_wh, capacity_wh]`; the default
+//! `initial_soc = 1.0` reproduces the frozen pre-P3 start-FULL
+//! (`capacity_wh`) behavior bit-identically. The eclipse
 //! model is the CYLINDRICAL binary lit/dark shadow from
 //! `environment/eclipse` (frozen v1 choice, matching the
 //! rectangular-eclipse closed-form oracle; the conical model is a
@@ -76,6 +81,15 @@ pub struct PowerFlowInput<'a> {
     pub base_load_w: f64,
     /// Transmit load while the transmitter is on, W.
     pub transmit_load_w: f64,
+    /// Battery energy at march start, Wh — sourced from
+    /// `PowerSubsystem::initial_battery_wh` (the single home of the
+    /// SoC-to-Wh conversion, `initial_soc * capacity_wh`; frozen
+    /// convention 2). The march validates it into the closed interval
+    /// `[battery.floor_wh(), battery.capacity_wh()]`. The frozen pre-P3
+    /// behavior (the battery starts FULL) equals `capacity_wh` exactly
+    /// and is reproduced bit-identically by the default `initial_soc`
+    /// of `1.0` (an IEEE multiply by exactly `1.0` is exact).
+    pub initial_battery_wh: f64,
     /// Per-sample solar input, W (parallel to the march sample grid).
     pub solar_input_w: &'a [f64],
 }

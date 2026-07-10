@@ -12,7 +12,8 @@ comms simulation. It is NOT a kernel component: sim-time FSW power
 explicitly out of scope for the whole plan.
 
 The plan promotes and extends the C7 power subsystem that shipped
-inside comms: validated hardware specs (`mission/power.rs`), the
+inside comms: validated hardware specs (`mission/power/` — a directory
+module since P3, previously the single file `mission/power.rs`), the
 deterministic Wh energy-balance math (now `power/energy.rs` — moved in
 P0), the power-gated comms data-flow march, the N4 per-node network
 gating, and the optional power group of the comms telemetry contract.
@@ -54,9 +55,14 @@ items, all re-exported at the `native_core::power` root
 
 The in-module `#[cfg(test)]` unit tests moved with the math into
 `energy.rs`. Additional C7-era frozen details carried by this math: the
-battery starts FULL at `capacity_wh` at march start (v1 convention,
-closes in P3), and `power: None` is bit-identical to the un-powered C6
-march (regression-locked).
+battery started FULL at `capacity_wh` at march start (the v1
+convention; CLOSED in P3 — `PowerSubsystem.initial_soc` landed, default
+exactly `1.0`, consumed by the C7 march through the new
+`PowerFlowInput.initial_battery_wh` field, and the default is
+bit-identical to the frozen start-full behavior because an IEEE
+multiply of `capacity_wh` by exactly `1.0` is exact — see "Current
+State After P3"), and `power: None` is bit-identical to the un-powered
+C6 march (regression-locked).
 
 The legacy path `native/core/src/comms/simulation/power.rs` is now a
 pure re-export shim keeping every pre-P0 public path valid
@@ -66,7 +72,9 @@ P7; no code may be added there.
 
 ### Unchanged pieces
 
-- **Spec home** `native/core/src/mission/power.rs` (untouched):
+- **Spec home** `native/core/src/mission/power/mod.rs` (untouched at
+  P0; P3 promoted the single file `mission/power.rs` byte-verbatim to
+  the directory module's `mod.rs` — see "Current State After P3"):
   `SolarArrayPointing` (`SunTracking` | `BodyFixedLvlh {normal_lvlh}`),
   `SolarArraySpec`, `BatterySpec` — carrying the DoD-floor SINGLE HOME
   `floor_wh = capacity_wh · (1 − depth_of_discharge_limit)`; consumers
@@ -274,9 +282,9 @@ its limits explicitly — see the limits list below.
   by `series`, resistance by `series/parallel`, capacity by
   `parallel`.
 - **DoD-floor boundary**: the depth-of-discharge floor stays
-  single-homed in `BatterySpec::floor_wh` (`mission/power.rs`) — P2
-  (the EPS solve) consumes it; P1 NEVER touches it (`step_soc` clamps
-  to the physical [0, 1] only).
+  single-homed in `BatterySpec::floor_wh` (`mission/power/mod.rs`) —
+  P2 (the EPS solve) consumes it; P1 NEVER touches it (`step_soc`
+  clamps to the physical [0, 1] only).
 
 ### P1 seam decisions
 
@@ -286,7 +294,7 @@ its limits explicitly — see the limits list below.
   the analysis `observability` re-export) because the frozen
   convention-7 `crate::` allow-list for `power/` excludes
   `crate::runtime`. Same items, a re-export, never a second home.
-- **Fraction-validation visibility**: `mission/power.rs`
+- **Fraction-validation visibility**: `mission/power/mod.rs`
   `validate_fraction_in_unit_interval` became `pub(crate)` in P1 for
   reuse by `power/electrical` (thermal absorptivity, battery coulombic
   efficiency) — the single (0, 1] fraction-validation home. It stays
@@ -321,7 +329,11 @@ arrive P3/P6). Guarded by the three separate-crate integration files
   `DirectEnergyTransfer` (array, battery, and loads share one
   unregulated bus node) | `PeakPowerTracking { mppt_efficiency }`
   (array held at its maximum power point through a converter).
-  Consumers must match exhaustively without wildcard arms.
+  Consumers must match exhaustively without wildcard arms. (P3
+  relocated the enum VERBATIM to its mission-layer spec home
+  `mission/power/eps.rs`; the `pub use` re-export in
+  `power/eps/solve.rs` keeps every pre-P3 path valid — see "Current
+  State After P3".)
 - **`EpsModel`** — validating constructor
   `new(topology, harness_efficiency, soc_taper_start, soc_floor)`
   returning `LeibnizResult`, every rejection a `Validation` error
@@ -329,13 +341,15 @@ arrive P3/P6). Guarded by the three separate-crate integration files
   topology, `mppt_efficiency` (a `pub` enum field, so the model
   constructor owns its validation, the netflow defensive-validation
   idiom) — validate through the shared (0, 1] fraction single home
-  `mission/power.rs::validate_fraction_in_unit_interval`;
+  `mission/power/mod.rs::validate_fraction_in_unit_interval`;
   `soc_taper_start` and `soc_floor` must each be finite and in
-  [0, 1) — STRICTLY below 1. `soc_floor` is supplied RAW in P2; P3
-  derives it exactly once from `BatterySpec` as
-  `1 − depth_of_discharge_limit` per frozen convention 2 — the Wh
-  floor formula stays single-homed in `BatterySpec::floor_wh` and is
-  never re-derived inside `power/eps`.
+  [0, 1) — STRICTLY below 1 (since P3 both windows validate through
+  the shared `mission/power/eps.rs::validate_soc_window` helper,
+  messages unchanged). `soc_floor` is supplied RAW in P2; P3 now
+  derives it exactly once (LANDED: `EpsModel::from_spec` in
+  `power/eps/solve.rs` calls `BatterySpec::soc_floor`) per frozen
+  convention 2 — the Wh floor formula stays single-homed in
+  `BatterySpec::floor_wh` and is never re-derived inside `power/eps`.
 
 ### The FROZEN ten-step solve order
 
@@ -532,6 +546,185 @@ discharge appearing as negative `P_battery_charge`.
   service needs the P5 load composition to decide which loads
   survive).
 
+## Current State After P3
+
+P3 landed the validated spec surface and the fidelity-tier plumbing.
+The mission-layer spec home was promoted from the single file
+`mission/power.rs` to the DIRECTORY MODULE
+`native/core/src/mission/power/`: `mod.rs` (the pre-P3 content moved
+byte-verbatim — `SolarArrayPointing`, `SolarArraySpec`, `BatterySpec`,
+`LoadSpec`, `PowerSubsystem` — plus the new P3 aggregate surface) with
+the submodules `solar.rs`, `battery.rs`, and `eps.rs`, each re-exported
+at the `mission::power` root so `mission::power::TYPE` stays the single
+public path. Back-compat is total: every pre-P3 constructor keeps
+working, the legacy `PowerSubsystem::new` defaults map bit-identically
+onto the frozen C7 math, and the PRIMARY regression oracle is the three
+bit-frozen goldens (`comms_power_c7`, `comms_network_power_n4`,
+`comms_golden_c10`) passing unchanged. Guarded by the five
+separate-crate integration files
+`native/core/tests/power_specs_solar_p3.rs` /
+`power_specs_battery_p3.rs` / `power_specs_eps_p3.rs` /
+`power_subsystem_p3.rs` / `power_precedence_p3.rs` (matrix section
+"Spec Surface and Tier Plumbing (P3) Native Cases").
+
+### New spec types (`mission/power/` submodules + `mod.rs`)
+
+All follow the frozen spec idiom: private fields,
+`new(...) -> LeibnizResult<Self>` calling `validate()`, one getter per
+field, no serde/PyO3. Frozen units: power W, energy Wh, capacity Ah,
+voltage V, current A, temperature K, areas m², resistance Ω.
+
+| Type (home) | Fields (units) | Validation rules |
+|---|---|---|
+| `SolarCellSpec` (`mission/power/solar.rs`) | `voc_v` V, `isc_a` A, `vmp_v` V, `imp_a` A, `g_ref_w_m2` W/m², `t_ref_k` K, `alpha_isc_a_per_k` A/K, `beta_voc_v_per_k` V/K | the six reference-condition parameters finite and strictly positive; `vmp_v` STRICTLY below `voc_v`; `imp_a` STRICTLY below `isc_a`; both temperature coefficients finite (any sign — negative is physical); the model fill-factor condition `vmp/voc + imp/isc > 1` (strictly), without which the P1 IV model has no c2 fit |
+| `ArrayCircuitSpec` (`mission/power/solar.rs`) | `cells_per_string`, `strings` (u32 counts) | both counts at least 1 |
+| `ArrayThermalSpec` (`mission/power/solar.rs`) | `absorptivity` (fraction), `emissivity_effective` (fraction, two-sided), `sink_temperature_k` K, `areal_heat_capacity_j_per_m2_k` J/(m²·K) | absorptivity a fraction in (0, 1] through the single fraction home; effective emissivity finite in (0, 2] (two radiating faces of at most 1 each); sink temperature finite non-negative (0.0 legal — deep space); areal heat capacity finite strictly positive |
+| `BatteryCellSpec` (`mission/power/battery.rs`) | `voc_points` (soc, V) pairs, `r_int_ohm` Ω, `capacity_ah` Ah, `coulombic_efficiency` fraction (constructor takes `Option<f64>`; `None` resolves to exactly `1.0`) | voc curve: at least 2 points, soc finite and STRICTLY increasing with full [0, 1] coverage (first exactly 0.0, last exactly 1.0), voc finite strictly positive and monotone NON-decreasing (ties legal — the constant-voltage idealization); `r_int_ohm` finite NON-negative (0.0 legal — the lossless round-trip oracle needs it); `capacity_ah` finite strictly positive; coulombic efficiency a fraction in (0, 1] |
+| `BatteryPackSpec` (`mission/power/battery.rs`) | `series`, `parallel` (u32 counts) | both counts strictly positive |
+| `EpsSpec` (`mission/power/eps.rs`) | `topology` (`EpsTopology`), `harness_efficiency` fraction, `soc_taper_start` SoC | harness efficiency a fraction in (0, 1]; the topology through `validate_eps_topology` (exhaustive match; a `PeakPowerTracking` `mppt_efficiency` is a fraction in (0, 1]); `soc_taper_start` through `validate_soc_window` — finite, at least 0.0, STRICTLY below 1.0. NO `soc_floor` field: it is derived at lowering from `BatterySpec::soc_floor`, never carried twice |
+| `ElectricalPowerSpec` (`mission/power/mod.rs`) | `solar_cell`, `array_circuit`, `array_thermal: Option<ArrayThermalSpec>`, `battery_cell`, `battery_pack`, `eps` | a pure cascade of the component validates — every rule stays single-homed in its component spec. An ABSENT `array_thermal` is legal: the P6 march holds the array at the cell reference temperature `t_ref_k`. Array GEOMETRY (area, pointing) still comes from the legacy `SolarArraySpec` until the P4 panels land |
+| `PowerModelFidelity` (`mission/power/mod.rs`) | CLOSED enum `EnergyBalance` \| `Electrical` (derives `Copy`/`Eq`) | closed by convention 5 — consumers match exhaustively, never with a wildcard arm |
+
+**Extended `PowerSubsystem`** (`mission/power/mod.rs`): three new
+private fields with getters — `fidelity` (default
+`PowerModelFidelity::EnergyBalance`), `electrical:
+Option<ElectricalPowerSpec>` (default `None`), `initial_soc` (default
+exactly `1.0`) — and three re-validating builders, `with_fidelity`,
+`with_electrical` (ALSO sets the tier to `Electrical` — the plan's
+Electrical-is-default-for-new-specs rule; an explicit `with_fidelity`
+afterwards can downgrade), and `with_initial_soc`. Aggregate validation
+rules, in order: the pre-P3 component cascade; `electrical` (when
+present) cascades; fidelity/electrical consistency by EXHAUSTIVE match
+— `Electrical` REQUIRES `electrical` present, while `EnergyBalance`
+with `electrical` present is LEGAL (the data is carried, the tier
+ignores it); `initial_soc` finite, at most `1.0`, and at least
+`BatterySpec::soc_floor` (BOTH boundaries accept exactly).
+
+### Single-home moves
+
+- **Validation helpers relocated to the mission spec submodules** —
+  the P1/P2 model constructors now call them (messages byte-unchanged;
+  the untouched P1/P2 suites prove it, and
+  `eps_spec_and_model_share_one_validation_home` asserts message
+  EQUALITY through both constructors):
+  `mission/power/solar.rs` — `validate_solar_cell_values` (called by
+  `SolarCellModel::new`, which keeps the c2-solve bracket/root checks
+  inline), `validate_array_circuit_counts` (`ArrayCircuit::new`),
+  `validate_flat_plate_thermal_values` (`FlatPlateThermalModel::new`);
+  `mission/power/battery.rs` — `validate_voc_soc_points`
+  (`VocSocTable::new`), `validate_battery_pack_counts`
+  (`BatteryPackModel::new`); `mission/power/eps.rs` —
+  `validate_eps_topology` and `validate_soc_window` (`EpsModel::new`).
+- **`EpsTopology` relocated VERBATIM** from `power/eps/solve.rs` (its
+  P2 birthplace) to `mission/power/eps.rs`; the
+  `pub use crate::mission::power::EpsTopology` re-export in
+  `power/eps/solve.rs` keeps every pre-P3 path valid
+  (`power::EpsTopology`, `power::eps::EpsTopology`,
+  `power::eps::solve::EpsTopology`) — locked by
+  `eps_topology_paths_are_one_type` plus the P2
+  `eps_p2_reexports_reachable`.
+- **`BatterySpec::soc_floor`** — the SoC twin of `floor_wh`:
+  `soc_floor = 1 − depth_of_discharge_limit`, the SINGLE home of the
+  SoC-floor formula (frozen convention 2); `EpsModel::from_spec`
+  consumes the getter and never re-derives.
+- **`PowerSubsystem::initial_battery_wh`** — the SINGLE home of the
+  soc-to-Wh conversion `initial_soc · capacity_wh` (frozen
+  convention 2); the comms service sources
+  `PowerFlowInput.initial_battery_wh` from it.
+
+### Spec-to-model lowering inventory
+
+Every lowering re-runs the FULL model validation (defense in depth), is
+bit-identical to the direct P1/P2 construction, and replays
+deterministically (locked by the P3 suites, `to_bits` tolerance 0):
+
+| Constructor | Home | Lowers |
+|---|---|---|
+| `SolarCellModel::from_spec` | `power/electrical/array.rs` | `SolarCellSpec` → datasheet + full `new()` (the c2 fit re-runs) |
+| `ArrayCircuit::from_spec` | `power/electrical/array.rs` | `ArrayCircuitSpec` |
+| `SolarArrayModel::from_specs` | `power/electrical/array.rs` | `SolarCellSpec` + `ArrayCircuitSpec` (composes the two lowerings) |
+| `FlatPlateThermalModel::from_spec` | `power/electrical/thermal.rs` | `ArrayThermalSpec` |
+| `BatteryCellModel::from_spec` | `power/electrical/battery.rs` | `BatteryCellSpec` (rebuilds the `VocSocTable`) |
+| `BatteryPackModel::from_spec` | `power/electrical/battery.rs` | `BatteryCellSpec` + `BatteryPackSpec` |
+| `EpsModel::from_spec` | `power/eps/solve.rs` | `EpsSpec` + `BatterySpec` — derives the SoC floor exactly ONCE from `BatterySpec::soc_floor` |
+
+### Fidelity-tier semantics (landed)
+
+`PowerModelFidelity` is the CLOSED convention-5 enum. `EnergyBalance`
+is the exact existing C7 math in `power/energy.rs`, bit-frozen forever
+and enforced by the three goldens; it is the `PowerSubsystem::new`
+default, so every legacy caller is bit-identical. `Electrical` selects
+the P1/P2 component models and REQUIRES the `electrical` block
+(`ElectricalPowerSpec`) on the subsystem — validation rejects the
+combination `Electrical` + `electrical: None` loudly.
+`with_electrical` attaches the block AND sets the tier to `Electrical`
+in one step; `EnergyBalance` with a retained `electrical` block is a
+legal documented downgrade (carried but ignored).
+
+### Consumption seam: `resolve_power_subsystem` precedence
+
+`mission/power/mod.rs::resolve_power_subsystem(explicit, spacecraft)`
+is the SINGLE documented precedence home: the EXPLICIT request field
+wins; `Spacecraft::power` is the fallback. The comms data-flow request
+(`comms/simulation/service.rs`) gained a
+`spacecraft: Option<Spacecraft>` field, and validation rule (a3) in
+`CommsDataFlowRequest::validate` adopts the spacecraft's subsystem into
+the `power` slot ONLY for gate-ELIGIBLE requests — a
+`ContactSource::Ground` source with `link.direction = Downlink` —
+BEFORE the (f) power rules run, so (f1)–(f4) police the RESOLVED
+subsystem exactly like an explicit one (after validation, `power`
+carries the effective subsystem). Eligibility ASYMMETRY (deliberate,
+documented in rule (a3)): an EXPLICIT `power` field on a relay or
+uplink request keeps the loud (f2)/(f3) rejections
+(regression-locked), but the `Spacecraft.power` FALLBACK is
+intentionally NOT adopted there — a spacecraft that owns a power
+subsystem (e.g. for the P6 standalone power sim) must not make its
+non-gateable comms requests invalid; such requests simply run ungated,
+exactly the C6 path. The march starts the battery at
+`PowerSubsystem::initial_battery_wh()`; `PowerFlowInput`
+(`power/energy.rs`) gained the `initial_battery_wh` field, which
+`DataFlowSim::run` (`comms/simulation/flow.rs`) validates into the
+closed interval `[floor_wh, capacity_wh]` (both boundaries accepted;
+an exactly-floor start leaves the first step gated by the
+strictly-above-floor gate rule, no special case).
+
+### P3 deferrals (explicit)
+
+- NO transport/config and NO python power surface until P8. The plan's
+  existing-comms-config-roundtrip key test is discharged by the
+  `leibniz-config` suite staying green: the RETIRED `simulate-comms`
+  surface carried the old C7 `power` block and no live operation
+  carries one, so there is no config power block to roundtrip.
+- N4 per-node initial SoC and network-side `Spacecraft` precedence:
+  deferred to P7 (`NodePowerModel` is scaffold-frozen; rule (a3)
+  explicitly scopes the network path out). POLICED LOUDLY at the
+  network request boundary (rule (i1') in
+  `comms/network/service.rs`): a per-node subsystem with a non-default
+  `initial_soc` (anything but exactly `1.0`) or fidelity `Electrical`
+  is rejected — the march would otherwise silently start the battery
+  FULL on the legacy math.
+- Per-tier model selection on the comms data-flow path: deferred to
+  P7. POLICED LOUDLY at the comms request boundary (rule (f1') in
+  `comms/simulation/service.rs`): a resolved subsystem (explicit or
+  adopted via rule (a3)) with fidelity `Electrical` is rejected — the
+  march would otherwise silently run the bit-frozen `EnergyBalance`
+  math and discard the configured `ElectricalPowerSpec`. Downgrade
+  explicitly via `with_fidelity(EnergyBalance)` to run such a
+  subsystem through the legacy tier.
+- Solar-cell model-consistency gap at lowering: the closed-form
+  fill-factor check in `validate_solar_cell_values` is necessary but
+  not sufficient for the c2 fit — a datasheet whose fill-factor margin
+  is below about 1e-7 validates as a spec but is rejected (loudly, a
+  validation error) by the c2 bracket-sign-change check when
+  `SolarCellModel::from_spec` lowers it. Closing the gap would pull
+  the fit machinery into the spec layer; pinned by
+  `near_degenerate_fill_factor_validates_but_fails_lowering`
+  (`power_specs_solar_p3.rs`).
+- Panel geometry (multi-panel `PanelSpec`, attitude-driven incidence,
+  conical eclipse selector): P4 — `ElectricalPowerSpec` deliberately
+  carries no geometry; area/pointing stay on the legacy
+  `SolarArraySpec`.
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -557,8 +750,11 @@ Frozen at P0 for the whole plan; violations are defects.
    is the exact existing C7 math, bit-frozen FOREVER — the
    `comms_power_c7`, `comms_network_power_n4`, and `comms_golden_c10`
    goldens enforce it and must never change. `Electrical` is the
-   default for new specs (arrives P1/P2).
-6. **Single homes**: power specs in `mission/power.rs`; electrical
+   default for new specs (component math landed P1/P2; the spec-level
+   selector landed P3 — `PowerSubsystem::with_electrical` sets it).
+6. **Single homes**: power specs in `mission/power/` (the directory
+   module since P3: `mod.rs` + `solar.rs` + `battery.rs` + `eps.rs`,
+   each re-exported at the `mission::power` root); electrical
    component math in `power/electrical/`; the EPS topology/bus solve in
    `power/eps/`; load composition in `power/loads/`; the march/service
    in `power/simulation/`; the solar constant and inverse-square
@@ -606,8 +802,10 @@ Frozen at P0 for the whole plan; violations are defects.
   coulomb counting). The P1 component math has LANDED
   (`power/electrical/` — see "Electrical Component Models (P1)"
   above); the P2 EPS solve has LANDED too (`power/eps/` — see "EPS
-  Topology and Bus Solve (P2)" above); the default tier for new specs
-  from P3.
+  Topology and Bus Solve (P2)" above); the P3 spec surface and tier
+  selector have LANDED (see "Current State After P3" — `Electrical`
+  requires the `ElectricalPowerSpec` block, and
+  `PowerSubsystem::with_electrical` selects the tier for new specs).
 
 Tiers are selected per run and share the geometry (panels, incidence,
 eclipse), load composition, and march infrastructure.
@@ -619,7 +817,7 @@ eclipse), load composition, and march infrastructure.
 | P0 | Extract power domain + freeze — **COMPLETE** (this extraction) | `power/` domain module; C7 math moved to `power/energy.rs` (signatures unchanged, comms re-imports via the P7-scheduled shim); conventions frozen; NO behavior change (goldens byte-unchanged) |
 | P1 | Electrical component models (pure math) — **COMPLETE** | `power/electrical/`: datasheet 4-point IV array + temp coefficients + deterministic MPP; parametric flat-plate array thermal (radiative equilibrium + first-order lag); equivalent-circuit battery (voc(soc) table, r_int, exact quadratic power-to-current solve, coulomb counting) — see "Electrical Component Models (P1)" |
 | P2 | EPS topology + bus solve — **COMPLETE** | `power/eps/`: closed enum `EpsTopology { DirectEnergyTransfer, PeakPowerTracking { mppt_efficiency } }` + validated `EpsModel` with the FROZEN ten-step per-step bus solve (harness efficiency, linear charge taper + coulomb-headroom cap, shunt, AT-OR-BELOW-floor load shed at step start); `EpsStepResult` with the 1e-12 balance identity — see "EPS Topology and Bus Solve (P2)" |
-| P3 | Spec surface + tier plumbing | `mission/power.rs` extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs, `initial_soc` (closes the start-full deferral), `PowerModelFidelity` selector; services consume `Spacecraft.power` with request-field precedence (closes that deferral) |
+| P3 | Spec surface + tier plumbing — **COMPLETE** | `mission/power/` directory-module extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs + `ElectricalPowerSpec`, `initial_soc` (closed the start-full deferral), `PowerModelFidelity` selector; the comms service consumes `Spacecraft.power` with request-field precedence (closed that deferral) — see "Current State After P3" |
 | P4 | Geometry: panels, attitude incidence, conical eclipse | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }`; pointing-source enum `TrueAttitude` (`AttitudeSource`) / analytic fallbacks; frozen-convention-9 incidence; eclipse model selector (cylindrical default, conical via `environment/eclipse`) |
 | P5 | Load timeline composition | `power/loads/`: `LoadTimeline` — per-source named channels + exact total; `Base`, `ModeTimeline`, `CommsTransmit`, `AdcsActuators` (wheel + MTQ electrical from ADCS telemetry, new optional electrical spec params), `PayloadDuty` |
 | P6 | Standalone power service + analysis | `power/simulation/`: `PowerSimulationService` over a trajectory / `SimulationRun` adapter; `analysis/power/`: `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, eclipse depth, energy shares, throughput) |
@@ -645,10 +843,16 @@ Plan v2 deferrals (out of scope for P0–P10):
 
 Still-open C7 deferrals and the milestones that close them:
 
-- the comms service does not consume `Spacecraft.power` (the request
-  carries the `PowerSubsystem` directly) — closes P3
-- the battery starts FULL with no `initial_soc` configuration — closes
-  P3
+- ~~the comms service does not consume `Spacecraft.power`~~ — CLOSED
+  in P3: validation rule (a3) adopts `Spacecraft.power` for
+  gate-eligible (ground downlink) requests through
+  `resolve_power_subsystem`; the explicit request field wins (see
+  "Current State After P3"). The N4 network path stays out of scope
+  until P7
+- ~~the battery starts FULL with no `initial_soc` configuration~~ —
+  CLOSED in P3: `PowerSubsystem.initial_soc` (default exactly `1.0`,
+  bit-identical to start-full) feeds the march through
+  `PowerFlowInput.initial_battery_wh`
 - cylindrical-only eclipse — the conical selector arrives P4
 - no attitude-driven incidence (analytic `SunTracking` /
   `BodyFixedLvlh` only) — closes P4
@@ -691,11 +895,18 @@ Still-open C7 deferrals and the milestones that close them:
 - P2 EPS solve guards: `native/core/tests/power_eps_taper_p2.rs`,
   `native/core/tests/power_eps_det_p2.rs`,
   `native/core/tests/power_eps_solve_p2.rs`
+- P3 spec-surface + tier-plumbing guards:
+  `native/core/tests/power_specs_solar_p3.rs`,
+  `native/core/tests/power_specs_battery_p3.rs`,
+  `native/core/tests/power_specs_eps_p3.rs`,
+  `native/core/tests/power_subsystem_p3.rs`,
+  `native/core/tests/power_precedence_p3.rs`
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
-  Models (P1) Native Cases", and "EPS Topology and Bus Solve (P2)
-  Native Cases"
+  Models (P1) Native Cases", "EPS Topology and Bus Solve (P2)
+  Native Cases", and "Spec Surface and Tier Plumbing (P3) Native
+  Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`
