@@ -1,0 +1,243 @@
+{
+ "schema_version": "1",
+ "operation": "simulate",
+ "spec": {
+  "scenario": {
+   "dynamics": {
+    "type": "two_body"
+   },
+   "frame": "J2000",
+   "epoch_et_s": 833544069.1849113,
+   "central_body": "earth",
+   "body_ids": [
+    "earth"
+   ],
+   "perturbations": []
+  },
+  "spacecraft": [
+   {
+    "id": "sat",
+    "spacecraft": {
+     "mass_kg": 500.0,
+     "area_m2": 10.0,
+     "cd": 2.2,
+     "cr": 1.2,
+     "attitude": {
+      "mass_properties": {
+       "inertia_b_kg_m2": [
+        [
+         10.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         10.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         8.0
+        ]
+       ],
+       "com_offset_b_m": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "reaction_wheels": [
+       {
+        "name": "rw-x",
+        "spin_axis_b": [
+         1.0,
+         0.0,
+         0.0
+        ],
+        "max_torque_nm": 0.2,
+        "max_momentum_nms": 50.0,
+        "rotor_inertia_kg_m2": 0.05
+       },
+       {
+        "name": "rw-y",
+        "spin_axis_b": [
+         0.0,
+         1.0,
+         0.0
+        ],
+        "max_torque_nm": 0.2,
+        "max_momentum_nms": 50.0,
+        "rotor_inertia_kg_m2": 0.05
+       },
+       {
+        "name": "rw-z",
+        "spin_axis_b": [
+         0.0,
+         0.0,
+         1.0
+        ],
+        "max_torque_nm": 0.2,
+        "max_momentum_nms": 50.0,
+        "rotor_inertia_kg_m2": 0.05
+       }
+      ],
+      "gyros": [
+       {
+        "name": "imu",
+        "sample_rate_hz": 10.0,
+        "arw_rad_per_sqrt_s": 0.0001,
+        "rrw_rad_per_s_per_sqrt_s": 1e-06,
+        "initial_bias_sigma_rad_s": 1e-05
+       }
+      ],
+      "star_trackers": [
+       {
+        "name": "st",
+        "sample_rate_hz": 0.25,
+        "q_bs": [
+         1.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "sigma_cross_rad": 1e-05,
+        "sigma_roll_rad": 5e-05,
+        "sun_exclusion_rad": 0.35,
+        "earth_exclusion_rad": 0.35,
+        "max_rate_rad_s": 0.2
+       }
+      ]
+     }
+    },
+    "initial_state": {
+     "time": {
+      "type": "ephemeris_time",
+      "epoch_et_s": 833544069.1849113
+     },
+     "frame": {
+      "name": "J2000",
+      "semantics": "physical_cartesian"
+     },
+     "layout": {
+      "type": "rigid_body",
+      "coupled": true,
+      "has_mass": false,
+      "wheel_count": 3,
+      "gimbal_count": 0,
+      "translational_km": {
+       "position_km": [
+        7000.0,
+        0.0,
+        0.0
+       ],
+       "velocity_kms": [
+        0.0,
+        4.68721425101214,
+        5.913792592089408
+       ]
+      },
+      "attitude_q_bi": [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "angular_rate_rad_s": [
+       0.01,
+       -0.005,
+       0.02
+      ],
+      "wheel_momenta_nms": [
+       0.0,
+       0.0,
+       0.0
+      ],
+      "gimbal_angles_rad": []
+     }
+    },
+    "components": [
+     {
+      "type": "adcs",
+      "id": "adcs",
+      "spec": {
+       "environment": {},
+       "fsw": {
+        "control_dt_s": 2.0,
+        "estimator": {
+         "type": "mekf",
+         "sigma_v_rad_per_sqrt_s": 0.0001,
+         "sigma_u_rad_per_s_per_sqrt_s": 1e-06,
+         "initial_attitude": {
+          "type": "quaternion",
+          "q_bi": [
+           1.0,
+           0.0,
+           0.0,
+           0.0
+          ]
+         },
+         "sigma_att0_rad": 0.001,
+         "sigma_bias0_rad_s": 1e-05
+        },
+        "guidance": [
+         {
+          "start_s": 0.0,
+          "mode": {
+           "type": "lvlh_hold"
+          }
+         }
+        ],
+        "controller": {
+         "type": "pd",
+         "kp_nm_per_rad": [
+          0.02,
+          0.02,
+          0.016
+         ],
+         "kd_nms_per_rad": [
+          0.4,
+          0.4,
+          0.32
+         ]
+        }
+       },
+       "run": {
+        "tick_count": 2914,
+        "seed": 42
+       }
+      }
+     }
+    ],
+    "dynamics": {
+     "model": {
+      "type": "two_body",
+      "mu_km3_s2": 398600.4418
+     },
+     "torques": [
+      {
+       "type": "gravity_gradient",
+       "mu_km3_s2": 398600.4418
+      }
+     ]
+    }
+   }
+  ],
+  "options": {
+   "t_eval_s": {
+    "start": 0.0,
+    "stop": 5828.0,
+    "num": 2915
+   },
+   "integrator": {
+    "method": "dop853",
+    "order": 8,
+    "rtol": 1e-09,
+    "atol": 1e-09,
+    "max_step": 30.0,
+    "min_step": 1e-06,
+    "max_steps": 100000
+   }
+  }
+ }
+}
