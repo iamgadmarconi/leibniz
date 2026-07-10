@@ -222,6 +222,48 @@ pub fn energy_balance_march(input: EnergyMarchInput<'_>) -> LeibnizResult<Energy
     Ok(EnergyMarchOutput { battery_wh, soc })
 }
 
+/// The SINGLE HOME of the array temperature-series rule (the P6
+/// `electrical_march` step (1); consumed unchanged by the P7
+/// `ElectricalModel` — never re-derived anywhere else).
+///
+/// FROZEN rule: with no thermal model every sample is held at the cell
+/// reference temperature `t_ref_k` (the documented
+/// `ElectricalPowerSpec::validate` forward note). With a thermal
+/// model: `array_temp_k[0] = thermal.equilibrium_temperature_k(g[0])`
+/// — the FROZEN deterministic initial condition, radiative equilibrium
+/// at the first sample's incident flux — then for `i` in `0..n-1`:
+/// `array_temp_k[i+1] = thermal.step_temperature_k(array_temp_k[i],
+/// g[i], step_s)`, the exact P1 exponential ZOH update
+/// (`power/electrical/thermal.rs`).
+///
+/// An empty `g_effective_w_m2` returns an empty series (callers
+/// validate non-emptiness at their own boundaries). Fully
+/// deterministic — no RNG; bit-identical on replay.
+pub fn array_temperature_series_k(
+    thermal: Option<&FlatPlateThermalModel>,
+    t_ref_k: f64,
+    g_effective_w_m2: &[f64],
+    step_s: f64,
+) -> Vec<f64> {
+    let n = g_effective_w_m2.len();
+    let mut array_temp_k = Vec::with_capacity(n);
+    if n == 0 {
+        return array_temp_k;
+    }
+    match thermal {
+        None => array_temp_k.resize(n, t_ref_k),
+        Some(thermal) => {
+            array_temp_k.push(thermal.equilibrium_temperature_k(g_effective_w_m2[0]));
+            for i in 0..n - 1 {
+                let next =
+                    thermal.step_temperature_k(array_temp_k[i], g_effective_w_m2[i], step_s);
+                array_temp_k.push(next);
+            }
+        }
+    }
+    array_temp_k
+}
+
 /// March the Electrical tier (array/battery/EPS solve per step) over
 /// the input grid.
 ///
@@ -281,27 +323,14 @@ pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<Electr
         )));
     }
 
-    // (1) FROZEN temperature series first. No thermal model: the array
-    // is held at the cell reference temperature (the documented
-    // ElectricalPowerSpec forward note). With a thermal model: frozen
-    // deterministic initial condition — radiative equilibrium at the
-    // first sample's incident flux — then the exact P1 exponential ZOH
-    // update per step.
-    let mut array_temp_k = Vec::with_capacity(n);
-    match input.thermal {
-        None => array_temp_k.resize(n, input.t_ref_k),
-        Some(thermal) => {
-            array_temp_k.push(thermal.equilibrium_temperature_k(input.g_effective_w_m2[0]));
-            for i in 0..n - 1 {
-                let next = thermal.step_temperature_k(
-                    array_temp_k[i],
-                    input.g_effective_w_m2[i],
-                    input.step_s,
-                );
-                array_temp_k.push(next);
-            }
-        }
-    }
+    // (1) FROZEN temperature series first, through the single home
+    // `array_temperature_series_k` (this file — never re-derived).
+    let array_temp_k = array_temperature_series_k(
+        input.thermal,
+        input.t_ref_k,
+        input.g_effective_w_m2,
+        input.step_s,
+    );
 
     // (2) FROZEN EPS series: one P2 10-step solve per sample on the
     // step-START state; the final sample's step is evaluated (its

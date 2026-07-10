@@ -9,15 +9,23 @@
 //! second home). Fully deterministic — no RNG anywhere.
 //!
 //! This mod.rs is scaffold-owned; the P6 packages edit only
-//! `march.rs` (p6-march) and `service.rs` (p6-service).
+//! `march.rs` (p6-march) and `service.rs` (p6-service); the P7
+//! per-step transmit power coupling (`transmit.rs`) is owned by
+//! package p7-transmit-models.
 
+pub mod flux;
 pub mod march;
 pub mod service;
+pub mod transmit;
 
+pub use flux::{SolarFluxSample, default_panel_array, evaluate_solar_flux_sample};
 pub use march::{
     ElectricalMarchInput, ElectricalMarchOutput, EnergyMarchInput, EnergyMarchOutput,
-    electrical_march, energy_balance_march,
+    array_temperature_series_k, electrical_march, energy_balance_march,
 };
 pub use service::{
     MAX_POWER_SIM_SAMPLES, PowerSimulationRequest, PowerSimulationResponse, PowerSimulationService,
+};
+pub use transmit::{
+    ElectricalModel, EnergyBalanceModel, TransmitPowerModel, TransmitPowerSample, TransmitPowerStep,
 };

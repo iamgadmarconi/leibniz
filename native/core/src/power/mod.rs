@@ -15,7 +15,9 @@
 //!
 //! Submodules per the plan: `electrical/` landed in P1, `eps/` landed
 //! in P2, `geometry/` landed in P4, `loads/` landed in P5, and
-//! `simulation/` landed in P6; still future is `degradation/` (P9).
+//! `simulation/` landed in P6 (extended in P7 with the per-step
+//! transmit power coupling, `simulation/transmit.rs`); still future is
+//! `degradation/` (P9).
 
 pub mod electrical;
 pub mod energy;
@@ -46,7 +48,9 @@ pub use loads::{
     wheel_electrical_power_w, zoh_resample_index,
 };
 pub use simulation::{
-    ElectricalMarchInput, ElectricalMarchOutput, EnergyMarchInput, EnergyMarchOutput,
-    MAX_POWER_SIM_SAMPLES, PowerSimulationRequest, PowerSimulationResponse, PowerSimulationService,
-    electrical_march, energy_balance_march,
+    ElectricalMarchInput, ElectricalMarchOutput, ElectricalModel, EnergyBalanceModel,
+    EnergyMarchInput, EnergyMarchOutput, MAX_POWER_SIM_SAMPLES, PowerSimulationRequest,
+    PowerSimulationResponse, PowerSimulationService, SolarFluxSample, TransmitPowerModel,
+    TransmitPowerSample, TransmitPowerStep, array_temperature_series_k, default_panel_array,
+    electrical_march, energy_balance_march, evaluate_solar_flux_sample,
 };

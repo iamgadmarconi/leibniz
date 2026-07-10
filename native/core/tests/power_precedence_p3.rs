@@ -43,7 +43,7 @@ use native_core::{
         CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, ContactRequest,
         ContactSource, DataFlowSim, DataGenerationProfile, GainPattern, GroundTerminalSpec,
         LinkBudgetRequest, LinkDirection, LinkEnd, LinkSpec, RelayContactRequest, RelayPath,
-        simulation::{DataFlowInput, PowerFlowInput, power::battery_step_wh},
+        simulation::DataFlowInput,
     },
     dynamics::{
         dynamics::context::{StateLayout, UnitSystem},
@@ -67,6 +67,7 @@ use native_core::{
         },
         spacecraft::{PhysicalProperties, Spacecraft},
     },
+    power::{PowerFlowInput, battery_step_wh},
     runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
 };
 
@@ -974,36 +975,79 @@ fn electrical_fixture() -> ElectricalPowerSpec {
     .expect("electrical spec should build")
 }
 
-/// Rule (f1'): an EXPLICIT Electrical-tier subsystem on a downlink
-/// request is rejected LOUDLY — the comms march runs the bit-frozen
-/// EnergyBalance tier only until the P7 per-tier model selection
-/// lands, and running the legacy math would silently discard the
-/// configured `ElectricalPowerSpec` (frozen convention 5: the closed
-/// enum is consumed with an exhaustive match, never ignored).
+/// P7 rule (f1'): an EXPLICIT Electrical-tier subsystem on a ground
+/// downlink request is now ACCEPTED — the service selects the transmit
+/// power model per fidelity tier (frozen convention 5: the closed enum
+/// is consumed with an exhaustive match, never ignored) and the run
+/// populates the P7 electrical channels. Locked here (frozen
+/// convention 2, `to_bits` tolerance 0): the power group is present,
+/// `soc` / `bus_v` carry exactly `n` samples, `battery_wh[i] = soc[i]
+/// * capacity_wh` bit-exactly at every sample, and `battery_wh[0]`
+/// equals the mission single home `initial_battery_wh()` bit-exactly.
 #[test]
-fn explicit_electrical_tier_rejected_until_p7() {
+fn explicit_electrical_tier_accepted_p7() {
     let electrical = subsystem_b()
         .with_electrical(electrical_fixture())
         .expect("electrical subsystem should build");
     assert_eq!(electrical.fidelity(), PowerModelFidelity::Electrical);
-    expect_validation_error(
-        downlink_request(Some(electrical), None),
-        &["PowerModelFidelity::Electrical", "EnergyBalance", "P7"],
+    let capacity_wh = electrical.battery().capacity_wh();
+    let initial_battery_wh = electrical.initial_battery_wh();
+
+    let response = simulate_with_sun(downlink_request(Some(electrical), None));
+    let telemetry = &response.telemetry;
+    let n = telemetry.times_s.len();
+
+    // The power group is PRESENT (the C7 empty-Vec-means-absent
+    // convention, extended by the P7 electrical channels).
+    assert!(!telemetry.battery_wh.is_empty(), "battery_wh present");
+    assert!(!telemetry.load_w.is_empty(), "load_w present");
+    assert!(
+        !telemetry.transmit_gated.is_empty(),
+        "transmit_gated present"
+    );
+    assert_eq!(telemetry.soc.len(), n, "soc carries exactly n samples");
+    assert_eq!(telemetry.bus_v.len(), n, "bus_v carries exactly n samples");
+
+    // Frozen convention 2: battery_wh = soc * capacity_wh, bit-exact
+    // per sample (the single derivation in the electrical model).
+    for i in 0..n {
+        assert_eq!(
+            telemetry.battery_wh[i].to_bits(),
+            (telemetry.soc[i] * capacity_wh).to_bits(),
+            "battery_wh[{i}] must equal soc[{i}] * capacity_wh bit-exactly"
+        );
+    }
+    // The P3 march start state through the mission single home.
+    assert_eq!(
+        telemetry.battery_wh[0].to_bits(),
+        initial_battery_wh.to_bits(),
+        "battery_wh[0] must equal initial_battery_wh() bit-exactly"
     );
 }
 
-/// Rule (f1') polices the ADOPTED `Spacecraft.power` fallback exactly
-/// like an explicit block: a spacecraft owning an Electrical-tier
-/// subsystem makes a `power: None` ground-downlink request invalid
-/// (loud), never a silent legacy-math run on the wrong tier.
+/// The ADOPTED `Spacecraft.power` fallback flows through the same P7
+/// per-tier selection as an explicit block: a spacecraft owning an
+/// Electrical-tier subsystem makes a `power: None` ground-downlink
+/// request run the ELECTRICAL model (populated `soc` / `bus_v`, the
+/// adopted subsystem's capacity driving the march start) — never a
+/// silent legacy-math run on the wrong tier.
 #[test]
-fn adopted_spacecraft_electrical_tier_rejected_until_p7() {
+fn adopted_spacecraft_electrical_tier_accepted_p7() {
     let electrical = subsystem_a()
         .with_electrical(electrical_fixture())
         .expect("electrical subsystem should build");
-    expect_validation_error(
-        downlink_request(None, Some(spacecraft_with(electrical))),
-        &["PowerModelFidelity::Electrical", "EnergyBalance", "P7"],
+    let initial_battery_wh = electrical.initial_battery_wh();
+    let response = simulate_with_sun(downlink_request(None, Some(spacecraft_with(electrical))));
+    let telemetry = &response.telemetry;
+    let n = telemetry.times_s.len();
+    assert_eq!(telemetry.soc.len(), n, "soc carries exactly n samples");
+    assert_eq!(telemetry.bus_v.len(), n, "bus_v carries exactly n samples");
+    // Subsystem A ran through the adoption (capacity 200, initial_soc
+    // 1.0 — the mission single home), pinning WHICH subsystem ran.
+    assert_eq!(
+        telemetry.battery_wh[0].to_bits(),
+        initial_battery_wh.to_bits(),
+        "the adopted spacecraft subsystem (A) must drive the march"
     );
 }
 

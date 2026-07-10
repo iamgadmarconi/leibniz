@@ -16,32 +16,47 @@
 //! the step, so window edges between grid points are quantized to the
 //! grid.
 //!
-//! C7 power extension (FROZEN):
-//! - Power-gate ZOH rule: the transmit gate is decided at step start and
-//!   held across the whole step — a gated step suppresses the WHOLE
+//! C7 power extension (FROZEN consumption contract; since P7 the
+//! per-step power ALGORITHM itself lives in
+//! `power/simulation/transmit.rs` — the single home — behind the
+//! [`TransmitPowerModel`] trait; this module documents only how the
+//! march consumes it):
+//! - Power-gate ZOH rule: the transmit gate is decided at step start
+//!   (via [`TransmitPowerModel::step`], called once per step in order)
+//!   and held across the whole step — a gated step suppresses the WHOLE
 //!   step's drain (its `scheduled_bps` becomes `0.0`).
-//! - The battery march start state is spec-driven since P3:
-//!   [`PowerFlowInput::initial_battery_wh`] (sourced from
-//!   `PowerSubsystem::initial_battery_wh`, `initial_soc * capacity_wh`),
-//!   validated within `[floor_wh, capacity_wh]`. The default
-//!   `initial_soc = 1.0` starts the battery FULL (at `capacity_wh`) —
-//!   bit-identical to the frozen pre-P3 behavior.
-//! - The battery state is clamped with the direct min/max ASSIGNMENT
-//!   form ([`battery_step_wh`]), so it lies within the closed interval
-//!   `floor_wh..=capacity_wh` EXACTLY by construction at every sample.
+//! - Final-sample rule: no step follows the final sample —
+//!   [`TransmitPowerModel::final_sample`] supplies its state, and
+//!   `transmit_gated[n - 1]` is `false` by convention.
+//! - [`DataFlowSim::run`] keeps [`PowerFlowInput`] as the ergonomic
+//!   energy-tier adapter: `power: Some(p)` wraps `p` in
+//!   [`EnergyBalanceModel::new`] (which carries the five moved power
+//!   validations with byte-identical messages, so every pre-P7
+//!   rejection reproduces) and delegates to the same march — the model
+//!   executes the same float operations on the same inputs, so the
+//!   delegation is BIT-IDENTICAL to the frozen C7 inline math (the
+//!   `comms_power_c7` / `comms_golden_c10` goldens enforce it forever).
+//! - [`DataFlowSim::run_with_model`] is the electrical-tier entry: an
+//!   externally built model supplies the per-step power state, and the
+//!   OPTIONAL `soc` / `bus_v` output channels forward the model's
+//!   electrical channels (empty for the energy tier).
 //! - `transmit_gated[i] == true` means the drain at step `i` was
 //!   suppressed by power: the link was closed and data was scheduled,
 //!   power said no.
-//! - When `power` is `None` the executed float operations are
-//!   BIT-IDENTICAL to the C6 march (regression-locked) and the three
-//!   power output channels stay empty.
+//! - When `power` is `None` (and no external model is given) the
+//!   executed float operations are BIT-IDENTICAL to the C6 march
+//!   (regression-locked) and all five power output channels stay empty.
+//! - DOCUMENTED P7 error-precedence change: the battery-update overflow
+//!   rejection (raised inside the energy model's `step`) now fires
+//!   BEFORE the scheduled-drain-volume overflow guard within one step
+//!   (pre-P7 it fired after the drain). Only the error precedence in a
+//!   doubly-overflowing step changed; no golden value changes.
 
 use crate::{
-    comms::simulation::{
-        power::{PowerFlowInput, battery_delta_wh, battery_step_wh, transmit_gate_allows},
-        profile::DataGenerationProfile,
-    },
+    comms::simulation::profile::DataGenerationProfile,
     mission::comms::RecorderSpec,
+    power::energy::PowerFlowInput,
+    power::simulation::transmit::{EnergyBalanceModel, TransmitPowerModel},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -103,6 +118,14 @@ pub struct DataFlowOutput {
     /// drain at each sample (empty `Vec` means the run had no power
     /// input).
     pub transmit_gated: Vec<bool>,
+    /// OPTIONAL P7 electrical channel: state of charge at each sample
+    /// (empty when the run had no power input or the model carries no
+    /// electrical channels).
+    pub soc: Vec<f64>,
+    /// OPTIONAL P7 electrical channel: bus voltage at each sample, V
+    /// (empty when the run had no power input or the model carries no
+    /// electrical channels).
+    pub bus_v: Vec<f64>,
 }
 
 /// Deterministic recorder fill/drain simulator (C6 data-volume core).
@@ -141,39 +164,18 @@ impl DataFlowSim {
     ///
     /// FROZEN C7 power extension, active only when `power` is `Some(p)`
     /// (with `power: None` the executed float operations are
-    /// BIT-IDENTICAL to the C6 march above — regression-locked). State:
-    /// the battery `b` starts at `p.initial_battery_wh` (spec-driven
-    /// since P3, validated within `[floor_wh, capacity_wh]`; the default
-    /// subsystem value equals `capacity_wh` exactly — the frozen pre-P3
-    /// start-FULL behavior, bit-identical). Starting EXACTLY at the
-    /// floor is accepted: the gate's strictly-above-floor rule then
-    /// keeps the first step gated (no special case). Per sample `i`:
-    /// 1. State-at-sample additionally pushes `battery_wh[i] = b`
-    ///    (before any update, mirroring `fill_bits`).
-    /// 3. Final sample (`i == n - 1`): push the downlink `0.0` as today,
-    ///    plus `load_w[n - 1] = p.base_load_w` and
-    ///    `transmit_gated[n - 1] = false` (FROZEN: no step follows the
-    ///    final sample; the recorded load is the base load only), then
-    ///    stop. Step body, FROZEN order:
-    ///    (a) `scheduled_bps` computed exactly as C6 (zero when
-    ///    `link_closed[i]` is false);
-    ///    (b) `want_transmit = scheduled_bps > 0.0`;
-    ///    (c) `allowed = transmit_gate_allows(p.battery, b,
-    ///    p.solar_input_w[i], p.base_load_w, p.transmit_load_w, step_s)`;
-    ///    (d) `transmitting = want_transmit && allowed`; when
-    ///    `want_transmit && !allowed`, `scheduled_bps` becomes `0.0` —
-    ///    the power gate suppresses the WHOLE step's drain (ZOH: the
-    ///    gate is decided at step start and held across the step);
-    ///    (e) `transmit_gated[i] = want_transmit && !allowed`;
-    ///    (f) the drain proceeds through the unchanged C6 code path
-    ///    (overflow guards, starvation clamp, drop-new);
-    ///    (g) `load_w_step = p.base_load_w` plus `p.transmit_load_w`
-    ///    when transmitting; `load_w[i] = load_w_step`;
-    ///    (h) battery update `b = battery_step_wh(p.battery, b,
-    ///    p.solar_input_w[i] - load_w_step, step_s)`, clamped within
-    ///    `floor_wh..=capacity_wh` exactly by construction; a non-finite
-    ///    unclamped intermediate `b + delta` rejects loudly naming the
-    ///    sample (mirroring the C6 per-step overflow guard).
+    /// BIT-IDENTICAL to the C6 march above — regression-locked). Since
+    /// P7 the per-step power ALGORITHM lives in
+    /// `power/simulation/transmit.rs` (the single home): `p` is wrapped
+    /// in [`EnergyBalanceModel::new`] — which carries the five moved
+    /// power validations with byte-identical messages, so every pre-P7
+    /// rejection reproduces — and the shared march consumes it through
+    /// the [`TransmitPowerModel`] trait (see [`DataFlowSim::march`] for
+    /// the consumption contract). The model executes the same float
+    /// operations on the same inputs, so the delegation stays
+    /// BIT-IDENTICAL to the frozen C7 inline math (the `comms_power_c7`
+    /// / `comms_golden_c10` goldens enforce it). The energy tier
+    /// carries no electrical channels: `soc` / `bus_v` stay empty.
     ///
     /// Invariants guaranteed by construction:
     /// - `fill` stays within `0.0..=capacity` at every sample (exact:
@@ -202,12 +204,87 @@ impl DataFlowSim {
     /// floor and exactly capacity are ACCEPTED); a non-finite or
     /// negative `p.base_load_w` or `p.transmit_load_w`; a `p.solar_input_w`
     /// length unequal to `n`; any non-finite or negative solar entry
-    /// (naming the index). Additionally, a step whose per-step volume
-    /// overflows f64 (a validated-finite rate times a huge step, the
-    /// generated volume added to the fill, or the battery update)
-    /// rejects at the offending sample instead of poisoning the output
-    /// channels with NaN/inf.
+    /// (naming the index) — all five raised byte-identically by
+    /// [`EnergyBalanceModel::new`] since P7. Additionally, a step whose
+    /// per-step volume overflows f64 (a validated-finite rate times a
+    /// huge step, the generated volume added to the fill, or the
+    /// battery update) rejects at the offending sample instead of
+    /// poisoning the output channels with NaN/inf. DOCUMENTED P7
+    /// error-precedence change: the battery-update overflow rejection
+    /// (raised inside the model's `step`) now fires BEFORE the
+    /// scheduled-drain-volume overflow guard within one step (pre-P7 it
+    /// fired after the drain); only the error precedence in a
+    /// doubly-overflowing step changed.
     pub fn run(input: &DataFlowInput<'_>) -> LeibnizResult<DataFlowOutput> {
+        let n = Self::validate_c6(input)?;
+        match &input.power {
+            Some(p) => {
+                // The ergonomic energy-tier adapter: the five moved C7
+                // power validations run inside `EnergyBalanceModel::new`
+                // (byte-identical messages — every pre-P7 rejection
+                // reproduces), then the shared march consumes the model
+                // through the trait.
+                let mut model = EnergyBalanceModel::new(*p, input.step_s, n)?;
+                Self::march(input, n, Some(&mut model))
+            }
+            None => Self::march(input, n, None),
+        }
+    }
+
+    /// March the recorder fill/drain with an EXTERNAL per-step transmit
+    /// power model (the P7 electrical-tier entry — the comms service
+    /// builds an `ElectricalModel` and hands it in here).
+    ///
+    /// The march semantics are identical to [`DataFlowSim::run`] with a
+    /// power input (gate decided at step START via
+    /// [`TransmitPowerModel::step`], whole-step ZOH suppression,
+    /// [`TransmitPowerModel::final_sample`] for the terminal sample);
+    /// the model's OPTIONAL electrical channels are forwarded into the
+    /// `soc` / `bus_v` output channels (exactly `n` entries when the
+    /// model carries them, empty otherwise).
+    ///
+    /// # Errors
+    ///
+    /// Rejects loudly (`LeibnizError::validation`):
+    /// - when `input.power` is `Some` — an ambiguous DOUBLE power
+    ///   source (the `DataFlowInput::power` `PowerFlowInput` adapter of
+    ///   [`DataFlowSim::run`] AND an external [`TransmitPowerModel`]);
+    ///   supply exactly one;
+    /// - every C6 input rejection of [`DataFlowSim::run`], verbatim;
+    /// - when `model.sample_count()` differs from
+    ///   `n = drain_rate_bps.len()` (the message names both counts);
+    /// - any error propagated from the model's `step` /
+    ///   `final_sample`, and the mixed-electrical-channel guard (see
+    ///   [`DataFlowSim::march`]).
+    pub fn run_with_model(
+        input: &DataFlowInput<'_>,
+        model: &mut dyn TransmitPowerModel,
+    ) -> LeibnizResult<DataFlowOutput> {
+        if input.power.is_some() {
+            return Err(LeibnizError::validation(
+                "data-flow run_with_model received an external TransmitPowerModel while \
+                 input.power is Some (the DataFlowInput::power PowerFlowInput adapter \
+                 consumed by DataFlowSim::run) — ambiguous double power source; supply \
+                 exactly one (set power: None here, or use DataFlowSim::run for the \
+                 adapter path)"
+                    .to_string(),
+            ));
+        }
+        let n = Self::validate_c6(input)?;
+        let model_sample_count = model.sample_count();
+        if model_sample_count != n {
+            return Err(LeibnizError::validation(format!(
+                "data-flow run_with_model model sample_count ({model_sample_count}) must \
+                 equal the march drain_rate_bps length ({n})"
+            )));
+        }
+        Self::march(input, n, Some(model))
+    }
+
+    /// The C6 input validations, VERBATIM and in the frozen order
+    /// (`step_s`, sample count, lengths, cap, drain entries), shared by
+    /// both entry points. Returns `n = drain_rate_bps.len()`.
+    fn validate_c6(input: &DataFlowInput<'_>) -> LeibnizResult<usize> {
         input.profile.validate()?;
         input.recorder.validate()?;
         if !input.step_s.is_finite() || input.step_s <= 0.0 {
@@ -241,70 +318,76 @@ impl DataFlowSim {
                 )));
             }
         }
-        if let Some(p) = &input.power {
-            p.battery.validate()?;
-            // P3 march start state: within the closed battery interval
-            // (both bounds through the single-home getters, never
-            // re-derived). Exactly-floor and exactly-capacity are
-            // accepted — starting exactly at the floor simply leaves
-            // the first step gated (the strictly-above-floor gate rule).
-            let floor_wh = p.battery.floor_wh();
-            let capacity_wh = p.battery.capacity_wh();
-            if !p.initial_battery_wh.is_finite()
-                || p.initial_battery_wh < floor_wh
-                || p.initial_battery_wh > capacity_wh
-            {
-                return Err(LeibnizError::validation(format!(
-                    "data-flow power initial_battery_wh must be finite and within \
-                     [floor_wh = {floor_wh}, capacity_wh = {capacity_wh}], got {}",
-                    p.initial_battery_wh
-                )));
-            }
-            if !p.base_load_w.is_finite() || p.base_load_w < 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "data-flow power base_load_w must be finite and >= 0, got {}",
-                    p.base_load_w
-                )));
-            }
-            if !p.transmit_load_w.is_finite() || p.transmit_load_w < 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "data-flow power transmit_load_w must be finite and >= 0, got {}",
-                    p.transmit_load_w
-                )));
-            }
-            if p.solar_input_w.len() != n {
-                return Err(LeibnizError::validation(format!(
-                    "data-flow power solar_input_w length ({}) must equal drain_rate_bps \
-                     length ({n})",
-                    p.solar_input_w.len()
-                )));
-            }
-            for (index, &solar_w) in p.solar_input_w.iter().enumerate() {
-                if !solar_w.is_finite() || solar_w < 0.0 {
-                    return Err(LeibnizError::validation(format!(
-                        "data-flow power solar_input_w[{index}] must be finite and >= 0, \
-                         got {solar_w}"
-                    )));
-                }
-            }
-        }
+        Ok(n)
+    }
 
+    /// Forward one OPTIONAL electrical channel entry from the model,
+    /// enforcing the P7 channel-consistency guard: a model must be
+    /// UNIFORM — a channel is either present at EVERY sample or at
+    /// none, so after the march `soc.len()` and `bus_v.len()` are each
+    /// exactly `0` or `n`. A mixed model (`Some` at one sample, `None`
+    /// at another) rejects loudly naming the sample (defensive; never
+    /// a panic).
+    fn push_electrical_channel(
+        channel: &mut Vec<f64>,
+        value: Option<f64>,
+        name: &str,
+        sample: usize,
+    ) -> LeibnizResult<()> {
+        if let Some(value) = value {
+            channel.push(value);
+        }
+        if !channel.is_empty() && channel.len() != sample + 1 {
+            return Err(LeibnizError::validation(format!(
+                "data-flow transmit power model emitted a MIXED {name} channel (present \
+                 at some samples, absent at others) — the electrical channels must be \
+                 uniformly present or uniformly absent; inconsistency detected at \
+                 sample {sample}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The private generic march body serving BOTH entry points (`run`
+    /// wraps the `PowerFlowInput` adapter in an [`EnergyBalanceModel`];
+    /// `run_with_model` hands in an external model). The C6 arithmetic
+    /// is FROZEN character-for-character (see the `run` doc); the P7
+    /// power consumption contract, per sample `i` in `0..n` with a
+    /// model present:
+    ///
+    /// - Final sample (`i == n - 1`): push the downlink `0.0` as
+    ///   always, then `sample = model.final_sample()` (errors
+    ///   propagate); push `battery_wh` / `load_w` from it,
+    ///   `transmit_gated = false` (FROZEN: no step follows the final
+    ///   sample), and the `soc` / `bus_v` entries when the sample
+    ///   carries them.
+    /// - Otherwise, after `scheduled_bps` is known (C6 rule (a)):
+    ///   `want_transmit = scheduled_bps > 0.0`; `step = model.step(i,
+    ///   want_transmit)` (errors propagate; the gate is decided at
+    ///   step START and held ZOH — the battery-update overflow
+    ///   rejection of the energy model therefore fires BEFORE the
+    ///   scheduled-drain-volume guard, the documented P7 precedence
+    ///   change); when `want_transmit && !step.transmit_allowed` the
+    ///   WHOLE step's drain is suppressed (`scheduled_bps = 0.0`);
+    ///   `transmit_gated[i] = want_transmit && !step.transmit_allowed`;
+    ///   push `battery_wh` / `load_w` from the step sample, plus `soc`
+    ///   / `bus_v` when carried. The UNCHANGED C6 drain body follows
+    ///   (scheduled-bits guard, starvation clamp, drop-new, cumulative
+    ///   totals).
+    /// - Channel-consistency guard: `soc` and `bus_v` end up with
+    ///   exactly `0` or `n` entries each; a mixed model rejects loudly
+    ///   naming the sample ([`DataFlowSim::push_electrical_channel`]).
+    fn march(
+        input: &DataFlowInput<'_>,
+        n: usize,
+        mut model: Option<&mut dyn TransmitPowerModel>,
+    ) -> LeibnizResult<DataFlowOutput> {
         let capacity = input.recorder.capacity_bits();
         let mut fill = input.recorder.initial_fill_bits();
         let mut gen_cum = 0.0;
         let mut down_cum = 0.0;
         let mut drop_cum = 0.0;
-        // C7 power state: the march start is spec-driven since P3
-        // (`initial_battery_wh`, validated within [floor_wh,
-        // capacity_wh] above; the default subsystem value is full
-        // capacity — the frozen pre-P3 behavior, bit-identical). The
-        // value is unused (and the channels stay empty) when `power` is
-        // `None`.
-        let mut battery_state_wh = match &input.power {
-            Some(p) => p.initial_battery_wh,
-            None => 0.0,
-        };
-        let power_len = if input.power.is_some() { n } else { 0 };
+        let power_len = if model.is_some() { n } else { 0 };
 
         let mut output = DataFlowOutput {
             fill_bits: Vec::with_capacity(n),
@@ -316,6 +399,8 @@ impl DataFlowSim {
             battery_wh: Vec::with_capacity(power_len),
             load_w: Vec::with_capacity(power_len),
             transmit_gated: Vec::with_capacity(power_len),
+            soc: Vec::new(),
+            bus_v: Vec::new(),
         };
 
         for i in 0..n {
@@ -324,10 +409,6 @@ impl DataFlowSim {
             output.cumulative_generated_bits.push(gen_cum);
             output.cumulative_downlinked_bits.push(down_cum);
             output.cumulative_dropped_bits.push(drop_cum);
-            if input.power.is_some() {
-                // C7: battery state BEFORE any update (mirrors fill_bits).
-                output.battery_wh.push(battery_state_wh);
-            }
             // (2) Rates on the relative grid (product, never repeated
             // addition — keeps the grid time exact for dyadic steps;
             // the index cast is exact below MAX_DATA_FLOW_SAMPLES).
@@ -336,11 +417,17 @@ impl DataFlowSim {
             // (3) Step to sample i + 1 (none follows the final sample).
             if i == n - 1 {
                 output.downlink_rate_bps.push(0.0);
-                if let Some(p) = &input.power {
-                    // FROZEN: no step follows the final sample; the
-                    // recorded load is the base load only, ungated.
-                    output.load_w.push(p.base_load_w);
+                if let Some(m) = model.as_deref_mut() {
+                    // FROZEN final-sample rule: no step follows the
+                    // final sample — the model supplies its terminal
+                    // state (for the energy tier: the post-last-step
+                    // battery and the base load only), ungated.
+                    let sample = m.final_sample()?;
+                    output.battery_wh.push(sample.battery_wh);
+                    output.load_w.push(sample.load_w);
                     output.transmit_gated.push(false);
+                    Self::push_electrical_channel(&mut output.soc, sample.soc, "soc", i)?;
+                    Self::push_electrical_channel(&mut output.bus_v, sample.bus_v, "bus_v", i)?;
                 }
                 break;
             }
@@ -364,30 +451,32 @@ impl DataFlowSim {
             } else {
                 0.0
             };
-            // C7 power gate (ZOH: decided at step start, held across the
-            // step). A gated step suppresses the WHOLE step's drain.
-            let mut transmitting = false;
-            if let Some(p) = &input.power {
-                // (b) The step wants to transmit iff data is scheduled.
+            // P7 power step (ZOH: the gate is decided at step START via
+            // the model and held across the step). A gated step
+            // suppresses the WHOLE step's drain.
+            if let Some(m) = model.as_deref_mut() {
+                // The step wants to transmit iff data is scheduled.
                 let want_transmit = scheduled_bps > 0.0;
-                // (c) Frozen gate rule, evaluated on the step-start state.
-                let allowed = transmit_gate_allows(
-                    p.battery,
-                    battery_state_wh,
-                    p.solar_input_w[i],
-                    p.base_load_w,
-                    p.transmit_load_w,
-                    input.step_s,
-                );
-                // (d) Suppress the whole step's drain when power says no.
-                transmitting = want_transmit && allowed;
-                if want_transmit && !allowed {
+                // One model step: gate decision on the step-START state
+                // plus the internal battery/EPS advance (errors — e.g.
+                // the energy model's battery-update overflow guard —
+                // propagate; the documented P7 precedence change puts
+                // them BEFORE the scheduled-drain-volume guard below).
+                let step = m.step(i, want_transmit)?;
+                // Suppress the whole step's drain when power says no;
+                // gated means: link closed, data scheduled, power no.
+                let gated = want_transmit && !step.transmit_allowed;
+                if gated {
                     scheduled_bps = 0.0;
                 }
-                // (e) Gated means: link closed, data scheduled, power no.
-                output.transmit_gated.push(want_transmit && !allowed);
+                output.transmit_gated.push(gated);
+                // Forward the model's sample channels verbatim.
+                output.battery_wh.push(step.sample.battery_wh);
+                output.load_w.push(step.sample.load_w);
+                Self::push_electrical_channel(&mut output.soc, step.sample.soc, "soc", i)?;
+                Self::push_electrical_channel(&mut output.bus_v, step.sample.bus_v, "bus_v", i)?;
             }
-            // (f) The drain proceeds through the unchanged C6 code path.
+            // The drain proceeds through the unchanged C6 code path.
             let scheduled_bits = scheduled_bps * input.step_s;
             if !scheduled_bits.is_finite() {
                 return Err(LeibnizError::validation(format!(
@@ -410,29 +499,6 @@ impl DataFlowSim {
             down_cum += drained;
             drop_cum += dropped;
             output.downlink_rate_bps.push(drained / input.step_s);
-            if let Some(p) = &input.power {
-                // (g) Electrical load over the step: the base load plus
-                // the transmit load while actually transmitting.
-                let load_w_step =
-                    p.base_load_w + if transmitting { p.transmit_load_w } else { 0.0 };
-                output.load_w.push(load_w_step);
-                // (h) Battery update, clamped within floor..=capacity
-                // exactly by construction; a non-finite unclamped
-                // intermediate rejects loudly (mirrors the C6 per-step
-                // overflow guard) instead of poisoning the channels.
-                let net_power_w = p.solar_input_w[i] - load_w_step;
-                let delta_wh = battery_delta_wh(p.battery, net_power_w, input.step_s);
-                if !(battery_state_wh + delta_wh).is_finite() {
-                    return Err(LeibnizError::validation(format!(
-                        "data-flow battery update over the step starting at sample {i} \
-                         overflows f64 (net power {net_power_w} W over step_s = {} s on \
-                         battery {battery_state_wh} Wh)",
-                        input.step_s
-                    )));
-                }
-                battery_state_wh =
-                    battery_step_wh(p.battery, battery_state_wh, net_power_w, input.step_s);
-            }
         }
         Ok(output)
     }
@@ -1250,6 +1316,9 @@ mod tests {
         assert!(ungated.battery_wh.is_empty());
         assert!(ungated.load_w.is_empty());
         assert!(ungated.transmit_gated.is_empty());
+        // P7 electrical channels: also empty without a power input.
+        assert!(ungated.soc.is_empty());
+        assert!(ungated.bus_v.is_empty());
 
         for (a, b, channel) in [
             (&ungated.fill_bits, &ungated_again.fill_bits, "fill_bits"),
@@ -1298,6 +1367,9 @@ mod tests {
         })
         .expect("never-gating power march should run");
         assert!(gated_never.transmit_gated.iter().all(|&gated| !gated));
+        // P7: the energy tier carries no electrical channels.
+        assert!(gated_never.soc.is_empty());
+        assert!(gated_never.bus_v.is_empty());
         assert_bits_identical(&ungated.fill_bits, &gated_never.fill_bits, "fill_bits");
         assert_bits_identical(
             &ungated.downlink_rate_bps,
@@ -1522,6 +1594,334 @@ mod tests {
         .expect_err("overflowing battery update must be rejected")
         .to_string();
         for needle in ["battery update", "overflows", "sample 0"] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // P7 trait-consumption tests.
+    // ------------------------------------------------------------------
+
+    use crate::power::simulation::transmit::{TransmitPowerSample, TransmitPowerStep};
+
+    /// Scripted [`TransmitPowerModel`] test double: per-step gate
+    /// verdicts plus per-sample channel values forwarded verbatim, with
+    /// full call recording (order, count, requested flags).
+    struct MockModel {
+        sample_count: usize,
+        /// Scripted gate verdict per STEP (length `sample_count - 1`).
+        allowed: Vec<bool>,
+        /// Per-SAMPLE scripted channels (length `sample_count`).
+        battery_wh: Vec<f64>,
+        load_w: Vec<f64>,
+        /// Per-sample electrical channels; `None` entries emit `None`.
+        soc: Vec<Option<f64>>,
+        bus_v: Vec<Option<f64>>,
+        /// Recorded `(index, transmit_requested)` per `step` call.
+        step_calls: Vec<(usize, bool)>,
+        final_sample_calls: usize,
+    }
+
+    impl MockModel {
+        /// A fully-electrical mock over `n` samples with distinct,
+        /// recognizable channel values and the given per-step verdicts.
+        fn electrical(n: usize, allowed: Vec<bool>) -> Self {
+            assert_eq!(allowed.len(), n - 1, "one verdict per step");
+            Self {
+                sample_count: n,
+                allowed,
+                battery_wh: (0..n).map(|i| 100.0 + i as f64).collect(),
+                load_w: (0..n).map(|i| 10.0 + 0.5 * i as f64).collect(),
+                soc: (0..n).map(|i| Some(0.9 - 0.01 * i as f64)).collect(),
+                bus_v: (0..n).map(|i| Some(28.0 + 0.125 * i as f64)).collect(),
+                step_calls: Vec::new(),
+                final_sample_calls: 0,
+            }
+        }
+
+        fn sample_at(&self, index: usize) -> TransmitPowerSample {
+            TransmitPowerSample {
+                battery_wh: self.battery_wh[index],
+                load_w: self.load_w[index],
+                soc: self.soc[index],
+                bus_v: self.bus_v[index],
+            }
+        }
+    }
+
+    impl TransmitPowerModel for MockModel {
+        fn sample_count(&self) -> usize {
+            self.sample_count
+        }
+
+        fn step(
+            &mut self,
+            index: usize,
+            transmit_requested: bool,
+        ) -> LeibnizResult<TransmitPowerStep> {
+            self.step_calls.push((index, transmit_requested));
+            Ok(TransmitPowerStep {
+                transmit_allowed: self.allowed[index],
+                sample: self.sample_at(index),
+            })
+        }
+
+        fn final_sample(&mut self) -> LeibnizResult<TransmitPowerSample> {
+            self.final_sample_calls += 1;
+            Ok(self.sample_at(self.sample_count - 1))
+        }
+    }
+
+    /// P7 KEY TEST: the trait march calls the model once per step in
+    /// order (with the correct `transmit_requested` flags), suppresses
+    /// exactly the scripted gated steps (whole-step ZOH), records
+    /// `transmit_gated` correctly, and forwards `battery_wh` / `load_w`
+    /// / `soc` / `bus_v` verbatim (bit-exact), with the final sample
+    /// coming from `final_sample()` and ungated by convention.
+    #[test]
+    fn trait_march_with_mock_model_gates_and_channels() {
+        let n = 6;
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1.0e9, 1.0e6).expect("recorder should build");
+        let step_s = 1.0;
+        // Step wants: i0 yes, i1 yes, i2 no (zero rate), i3 no (link
+        // open), i4 yes.
+        let drain_rate_bps = [1000.0, 1000.0, 0.0, 1000.0, 1000.0, 1000.0];
+        let link_closed = [true, true, true, false, true, true];
+        // Scripted verdicts: gate the wanting steps 1 and 4 only.
+        let mut model = MockModel::electrical(n, vec![true, false, true, true, false]);
+
+        let out = DataFlowSim::run_with_model(
+            &DataFlowInput {
+                profile: &profile,
+                recorder: &recorder,
+                step_s,
+                drain_rate_bps: &drain_rate_bps,
+                link_closed: &link_closed,
+                power: None,
+            },
+            &mut model,
+        )
+        .expect("trait march should run");
+
+        // The model was marched in lockstep: one step per index in
+        // order with the C6 want-transmit flags, then one final sample.
+        assert_eq!(
+            model.step_calls,
+            vec![(0, true), (1, true), (2, false), (3, false), (4, true)]
+        );
+        assert_eq!(model.final_sample_calls, 1);
+
+        // Gated exactly where scripted (want && !allowed); the final
+        // sample is ungated by convention.
+        assert_eq!(
+            out.transmit_gated,
+            vec![false, true, false, false, true, false]
+        );
+        // Whole-step ZOH suppression: the gated steps drain nothing;
+        // the allowed wanting steps drain at the scheduled rate.
+        assert_eq!(
+            out.downlink_rate_bps,
+            vec![1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+
+        // All five power channels forwarded verbatim, bit-exact.
+        assert_bits_identical(&out.battery_wh, &model.battery_wh, "battery_wh");
+        assert_bits_identical(&out.load_w, &model.load_w, "load_w");
+        let expected_soc: Vec<f64> = model.soc.iter().map(|s| s.unwrap()).collect();
+        let expected_bus_v: Vec<f64> = model.bus_v.iter().map(|v| v.unwrap()).collect();
+        assert_bits_identical(&out.soc, &expected_soc, "soc");
+        assert_bits_identical(&out.bus_v, &expected_bus_v, "bus_v");
+    }
+
+    /// `run_with_model` with `input.power: Some` is an ambiguous DOUBLE
+    /// power source: rejected loudly naming both homes.
+    #[test]
+    fn run_with_model_rejects_double_power_source() {
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1000.0, 0.0).expect("recorder should build");
+        let battery = power_battery(100.0, 0.5, 0.9, 0.9);
+        let solar_input_w = [100.0, 100.0, 100.0];
+        let mut model = MockModel::electrical(3, vec![true, true]);
+        let err = DataFlowSim::run_with_model(
+            &DataFlowInput {
+                profile: &profile,
+                recorder: &recorder,
+                step_s: 1.0,
+                drain_rate_bps: &[1.0, 2.0, 3.0],
+                link_closed: &[true, true, true],
+                power: Some(PowerFlowInput {
+                    battery: &battery,
+                    base_load_w: 1.0,
+                    transmit_load_w: 1.0,
+                    initial_battery_wh: battery.capacity_wh(),
+                    solar_input_w: &solar_input_w,
+                }),
+            },
+            &mut model,
+        )
+        .expect_err("double power source must be rejected")
+        .to_string();
+        for needle in [
+            "input.power",
+            "PowerFlowInput",
+            "TransmitPowerModel",
+            "double power source",
+        ] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+        // Rejected before any model interaction.
+        assert!(model.step_calls.is_empty());
+        assert_eq!(model.final_sample_calls, 0);
+    }
+
+    /// `run_with_model` rejects a model whose grid disagrees with the
+    /// march sample count, naming both counts.
+    #[test]
+    fn run_with_model_rejects_sample_count_mismatch() {
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1000.0, 0.0).expect("recorder should build");
+        let mut model = MockModel::electrical(5, vec![true; 4]);
+        let err = DataFlowSim::run_with_model(
+            &DataFlowInput {
+                profile: &profile,
+                recorder: &recorder,
+                step_s: 1.0,
+                drain_rate_bps: &[1.0, 2.0, 3.0],
+                link_closed: &[true, true, true],
+                power: None,
+            },
+            &mut model,
+        )
+        .expect_err("sample-count mismatch must be rejected")
+        .to_string();
+        for needle in ["sample_count (5)", "drain_rate_bps length (3)"] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+        assert!(model.step_calls.is_empty());
+    }
+
+    /// The OPTIONAL electrical channels: exactly `n` entries when the
+    /// model supplies them; EMPTY for the `PowerFlowInput` path (the
+    /// energy tier) and for `power: None`.
+    #[test]
+    fn electrical_channels_forwarded_from_model() {
+        let n = 4;
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 100.0 };
+        let recorder = RecorderSpec::new(1.0e6, 0.0).expect("recorder should build");
+        let drain_rate_bps = vec![500.0; n];
+        let link_closed = vec![true; n];
+        let input = DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s: 2.0,
+            drain_rate_bps: &drain_rate_bps,
+            link_closed: &link_closed,
+            power: None,
+        };
+
+        // An electrical model fills both channels with exactly n entries.
+        let mut model = MockModel::electrical(n, vec![true; n - 1]);
+        let electrical =
+            DataFlowSim::run_with_model(&input, &mut model).expect("trait march should run");
+        assert_eq!(electrical.soc.len(), n);
+        assert_eq!(electrical.bus_v.len(), n);
+        assert_eq!(electrical.battery_wh.len(), n);
+        assert_eq!(electrical.load_w.len(), n);
+        assert_eq!(electrical.transmit_gated.len(), n);
+
+        // A channel-free model (the energy tier through the trait
+        // entry) leaves them empty while the C7 group stays full.
+        let mut energy_like = MockModel::electrical(n, vec![true; n - 1]);
+        energy_like.soc = vec![None; n];
+        energy_like.bus_v = vec![None; n];
+        let energy_out =
+            DataFlowSim::run_with_model(&input, &mut energy_like).expect("march should run");
+        assert!(energy_out.soc.is_empty());
+        assert!(energy_out.bus_v.is_empty());
+        assert_eq!(energy_out.battery_wh.len(), n);
+
+        // The PowerFlowInput adapter path (DataFlowSim::run, energy
+        // tier): C7 group full, electrical channels empty.
+        let battery = power_battery(100.0, 0.5, 0.9, 0.9);
+        let solar_input_w = vec![50.0; n];
+        let adapter = DataFlowSim::run(&DataFlowInput {
+            power: Some(PowerFlowInput {
+                battery: &battery,
+                base_load_w: 5.0,
+                transmit_load_w: 10.0,
+                initial_battery_wh: battery.capacity_wh(),
+                solar_input_w: &solar_input_w,
+            }),
+            ..input
+        })
+        .expect("energy-tier march should run");
+        assert_eq!(adapter.battery_wh.len(), n);
+        assert_eq!(adapter.load_w.len(), n);
+        assert_eq!(adapter.transmit_gated.len(), n);
+        assert!(adapter.soc.is_empty());
+        assert!(adapter.bus_v.is_empty());
+
+        // power: None: all five power channels empty.
+        let none = DataFlowSim::run(&input).expect("C6 march should run");
+        assert!(none.battery_wh.is_empty());
+        assert!(none.load_w.is_empty());
+        assert!(none.transmit_gated.is_empty());
+        assert!(none.soc.is_empty());
+        assert!(none.bus_v.is_empty());
+    }
+
+    /// Channel-consistency guard (defensive, never a panic): a MIXED
+    /// model — `Some` at one sample, `None` at another — rejects
+    /// loudly naming the channel and the sample.
+    #[test]
+    fn run_with_model_rejects_mixed_electrical_channels() {
+        let n = 4;
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1000.0, 0.0).expect("recorder should build");
+        let drain_rate_bps = vec![0.0; n];
+        let link_closed = vec![false; n];
+        let input = DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s: 1.0,
+            drain_rate_bps: &drain_rate_bps,
+            link_closed: &link_closed,
+            power: None,
+        };
+
+        // Some-then-None flips at sample 1.
+        let mut mixed = MockModel::electrical(n, vec![true; n - 1]);
+        mixed.soc[1] = None;
+        let err = DataFlowSim::run_with_model(&input, &mut mixed)
+            .expect_err("mixed soc channel must be rejected")
+            .to_string();
+        for needle in ["MIXED soc channel", "sample 1"] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+
+        // None-then-Some (bus_v absent until the final sample only)
+        // rejects at the final sample.
+        let mut late = MockModel::electrical(n, vec![true; n - 1]);
+        for i in 0..n - 1 {
+            late.bus_v[i] = None;
+        }
+        let err = DataFlowSim::run_with_model(&input, &mut late)
+            .expect_err("mixed bus_v channel must be rejected")
+            .to_string();
+        for needle in ["MIXED bus_v channel", "sample 3"] {
             assert!(
                 err.contains(needle),
                 "error '{err}' should contain '{needle}'"

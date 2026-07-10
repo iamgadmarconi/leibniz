@@ -388,6 +388,8 @@ mod tests {
             load_w: Vec::new(),
             transmit_gated: Vec::new(),
             transmit_gate_events: Vec::new(),
+            soc: Vec::new(),
+            bus_v: Vec::new(),
         }
     }
 

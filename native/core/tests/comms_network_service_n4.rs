@@ -877,8 +877,10 @@ fn power_gated_vs_ungated_delivered_delta_matches_closed_form() {
 }
 
 // ---------------------------------------------------------------------------
-// Oracle 3': rule (i1') — the P7 power deferrals reject LOUDLY at the
-// network request boundary (never silently ignored)
+// Oracle 3': rule (i1') — the DOCUMENTED electrical-tier P7 deferral
+// rejects LOUDLY at the network request boundary (never silently
+// ignored), and the P7 per-node initial-SoC upgrade lowers a
+// configured start state into the march
 // ---------------------------------------------------------------------------
 
 fn expect_validation_error(request: CommsNetworkDataFlowRequest, needles: &[&str]) {
@@ -925,12 +927,15 @@ fn electrical_fixture() -> ElectricalPowerSpec {
     .expect("electrical spec should build")
 }
 
-/// Rule (i1'): a per-node Electrical-tier subsystem rejects loudly —
-/// the network march runs the bit-frozen EnergyBalance tier only until
-/// the P7 per-tier model selection lands, and running the legacy math
-/// would silently discard the node's configured `ElectricalPowerSpec`.
+/// Rule (i1'): a per-node Electrical-tier subsystem rejects loudly as
+/// a DOCUMENTED P7 deferral — the network march runs the bit-frozen
+/// EnergyBalance tier only (electrical-tier network power is deferred,
+/// a planner decision, not a pending upgrade), and running the
+/// energy-balance math would silently discard the node's configured
+/// `ElectricalPowerSpec`; the message still tells the caller to select
+/// `EnergyBalance` explicitly via `with_fidelity`.
 #[test]
-fn node_electrical_tier_rejected_until_p7() {
+fn node_electrical_tier_rejected_documented_deferral() {
     let mut request = power_request(true);
     request.nodes[0].power = Some(
         power_subsystem()
@@ -943,34 +948,77 @@ fn node_electrical_tier_rejected_until_p7() {
             "nodes[0].power",
             "PowerModelFidelity::Electrical",
             "EnergyBalance",
-            "P7",
+            "documented P7 deferral",
+            "with_fidelity",
+            "node 'sat'",
         ],
     );
 }
 
-/// Rule (i1'): a per-node non-default `initial_soc` rejects loudly —
-/// `netflow.rs` hard-starts every node battery FULL (the frozen C7 v1
-/// convention) until the P7 per-node initial-SoC upgrade lands, so a
-/// configured start state would be silently ignored.
+/// The P7 per-node initial-SoC upgrade: a per-node `initial_soc` of
+/// 0.75 is ACCEPTED (0.75 sits above the DoD-0.5 battery's soc_floor
+/// of 0.5) and lowers to the march start state — the node's battery
+/// series starts bit-exactly at the mission single home
+/// `PowerSubsystem::initial_battery_wh()` (`0.75 * 64 = 48` Wh,
+/// dyadic-exact; `to_bits` tolerance 0). A default-SoC (exactly 1.0)
+/// run stays bit-identical to the frozen pre-P7 start-FULL behavior
+/// across the battery, load, and suppression channels (the pinned
+/// dyadic closed form of the oracle-3 golden).
 #[test]
-fn node_non_default_initial_soc_rejected_until_p7() {
+fn node_initial_soc_lowers_to_march_start_state() {
+    // The 0.75 run: accepted, march starts at initial_battery_wh().
+    let subsystem = power_subsystem()
+        .with_initial_soc(0.75)
+        .expect("initial_soc 0.75 should validate against the DoD-0.5 battery");
+    let start_wh = subsystem.initial_battery_wh();
+    assert_eq!(start_wh.to_bits(), 48.0_f64.to_bits(), "0.75 * 64, exact");
     let mut request = power_request(true);
-    request.nodes[0].power = Some(
-        power_subsystem()
-            .with_initial_soc(0.75)
-            .expect("initial_soc 0.75 should validate against the DoD-0.5 battery"),
+    request.nodes[0].power = Some(subsystem);
+    let partial = simulate(request);
+    assert_exact_conservation(&partial, "initial-soc-0.75");
+    assert_eq!(partial.power.len(), 1, "one powered node");
+    assert_eq!(
+        partial.power[0].battery_wh[0].to_bits(),
+        start_wh.to_bits(),
+        "battery series sample 0 == PowerSubsystem::initial_battery_wh(), bit-exact"
     );
-    expect_validation_error(
-        request,
-        &["nodes[0].power", "initial_soc", "0.75", "P7"],
-    );
+
+    // The default-SoC (exactly 1.0) run: bit-identical to the frozen
+    // pre-P7 start-FULL behavior on every power channel (the dyadic
+    // closed form: 64 - 3.75 k while transmitting, parked at 34 after
+    // the 8 funded transmit steps).
+    let full = simulate(power_request(true));
+    let report = &full.power[0];
+    assert_eq!(report.battery_wh.len(), N_SAMPLES);
+    for k in 0..N_SAMPLES {
+        let expected_wh = if k <= TX_STEPS {
+            BATTERY_CAPACITY_WH - WH_PER_TX_STEP * k as f64
+        } else {
+            MIN_BATTERY_WH
+        };
+        assert_eq!(
+            report.battery_wh[k].to_bits(),
+            expected_wh.to_bits(),
+            "default-SoC battery at sample {k} must stay the frozen pre-P7 value"
+        );
+        let expected_load = if k < TX_STEPS { TX_LOAD_W } else { 0.0 };
+        assert_eq!(
+            report.total_load_w[k].to_bits(),
+            expected_load.to_bits(),
+            "default-SoC load at step {k} must stay the frozen pre-P7 value"
+        );
+        let expected_suppressed = (TX_STEPS..N_SAMPLES - 1).contains(&k);
+        assert_eq!(
+            report.transmit_suppressed[k], expected_suppressed,
+            "default-SoC suppression at step {k} must stay the frozen pre-P7 value"
+        );
+    }
 }
 
 /// The documented downgrade stays legal at the network boundary: an
 /// `EnergyBalance`-tier node subsystem CARRYING an electrical block
-/// (explicit `with_fidelity` downgrade, default `initial_soc` 1.0)
-/// validates — the tier and the start state, not the mere presence of
-/// the block, drive rule (i1').
+/// (explicit `with_fidelity` downgrade) validates — the tier, not the
+/// mere presence of the block, drives rule (i1').
 #[test]
 fn node_energy_balance_downgrade_with_carried_electrical_validates() {
     let mut request = power_request(true);

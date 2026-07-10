@@ -3,7 +3,8 @@
 //! OWNER: c7-docs-validation-integration. This file compiles as a
 //! separate crate: only `pub` items of native-core are reachable, so it
 //! guards the re-export wiring of the C7 packages (the `mission/power`
-//! spec home, the `comms/simulation/power` evaluation home, the
+//! spec home, the `power/energy.rs` evaluation home — the legacy
+//! `comms/simulation/power.rs` shim was DELETED in P7 as scheduled, the
 //! power-extended `DataFlowSim` march, the power-aware
 //! `CommsDataFlowService`, and the `analysis::comms` telemetry power
 //! group) and their composition with the landed C2/C6 machinery.
@@ -49,10 +50,7 @@ use native_core::{
     comms::{
         CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, ContactRequest,
         ContactSource, DataFlowSim, DataGenerationProfile, GainPattern, GroundTerminalSpec,
-        LinkBudgetRequest, LinkDirection,
-        simulation::{
-            DataFlowInput, PowerFlowInput, SECONDS_PER_HOUR, power::solar_irradiance_w_m2,
-        },
+        LinkBudgetRequest, LinkDirection, simulation::DataFlowInput,
     },
     dynamics::{
         dynamics::context::{StateLayout, UnitSystem},
@@ -77,6 +75,7 @@ use native_core::{
         power::{BatterySpec, LoadSpec, PowerSubsystem, SolarArrayPointing, SolarArraySpec},
         spacecraft::{PhysicalProperties, Spacecraft},
     },
+    power::{PowerFlowInput, SECONDS_PER_HOUR, solar_irradiance_w_m2},
     runtime::{context::Context, errors::LeibnizResult},
 };
 
@@ -1305,13 +1304,14 @@ fn determinism_bit_identical_replay() {
 /// Every new C7 pub item is reachable at its documented public path(s),
 /// with identity coercions proving that dual paths name the SAME item:
 /// the `mission::power` spec home, `Spacecraft::with_power`/`power()`,
-/// `PowerFlowInput` at BOTH `comms::` and
-/// `comms::simulation::power::`, the `SOLAR_CONSTANT_W_M2` /
+/// `PowerFlowInput` at BOTH the `power::` root and the
+/// `power::energy::` home (the legacy `comms::simulation::power::`
+/// shim was DELETED in P7 as scheduled), the `SOLAR_CONSTANT_W_M2` /
 /// `SECONDS_PER_HOUR` constants, and `TransmitGateEvent` at
 /// `analysis::comms`.
 #[test]
 fn c7_reexports_reachable() {
-    use native_core::{analysis, comms};
+    use native_core::{analysis, power};
 
     // mission::power spec home: all five public types construct.
     let array = SolarArraySpec::new(
@@ -1344,25 +1344,21 @@ fn c7_reexports_reachable() {
         100.0
     );
 
-    // PowerFlowInput at BOTH the comms root and its deep module path —
-    // the identity coercion only compiles when the types are equal.
-    let _: fn(comms::PowerFlowInput<'static>) -> comms::simulation::power::PowerFlowInput<'static> =
-        |x| x;
-    let _: fn(
-        comms::simulation::PowerFlowInput<'static>,
-    ) -> comms::simulation::power::PowerFlowInput<'static> = |x| x;
+    // PowerFlowInput at BOTH the power root and the power::energy home
+    // — the identity coercion only compiles when the types are equal.
+    let _: fn(power::PowerFlowInput<'static>) -> power::energy::PowerFlowInput<'static> = |x| x;
 
-    // The named constants, equal at the simulation root and deep paths.
+    // The named constants, equal at the power root and the deep path.
     assert_eq!(
-        comms::simulation::SOLAR_CONSTANT_W_M2.to_bits(),
-        comms::simulation::power::SOLAR_CONSTANT_W_M2.to_bits()
+        power::SOLAR_CONSTANT_W_M2.to_bits(),
+        power::energy::SOLAR_CONSTANT_W_M2.to_bits()
     );
-    assert_eq!(comms::simulation::power::SOLAR_CONSTANT_W_M2, 1361.0);
+    assert_eq!(power::energy::SOLAR_CONSTANT_W_M2, 1361.0);
     assert_eq!(
-        comms::simulation::SECONDS_PER_HOUR.to_bits(),
-        comms::simulation::power::SECONDS_PER_HOUR.to_bits()
+        power::SECONDS_PER_HOUR.to_bits(),
+        power::energy::SECONDS_PER_HOUR.to_bits()
     );
-    assert_eq!(comms::simulation::power::SECONDS_PER_HOUR, 3600.0);
+    assert_eq!(power::energy::SECONDS_PER_HOUR, 3600.0);
 
     // TransmitGateEvent at the analysis::comms root and its deep path.
     let _: fn(analysis::comms::TransmitGateEvent) -> analysis::comms::telemetry::TransmitGateEvent =
@@ -1379,7 +1375,7 @@ fn c7_reexports_reachable() {
 
     // The power-flow evaluation helpers are reachable at the deep path.
     let gate_battery = BatterySpec::new(100.0, 0.5, 1.0, 1.0).expect("battery should build");
-    assert!(!comms::simulation::power::transmit_gate_allows(
+    assert!(!power::energy::transmit_gate_allows(
         &gate_battery,
         50.0, // exactly at the floor: OFF (strict rule)
         1.0e6,
@@ -1388,14 +1384,14 @@ fn c7_reexports_reachable() {
         60.0,
     ));
     assert_eq!(
-        comms::simulation::power::battery_delta_wh(&gate_battery, 100.0, 3600.0),
+        power::energy::battery_delta_wh(&gate_battery, 100.0, 3600.0),
         100.0
     );
     assert_eq!(
-        comms::simulation::power::battery_step_wh(&gate_battery, 99.5, 100.0, 3600.0),
+        power::energy::battery_step_wh(&gate_battery, 99.5, 100.0, 3600.0),
         100.0
     );
-    let _ = comms::simulation::power::solar_input_w(
+    let _ = power::energy::solar_input_w(
         &SolarArraySpec::new(1.0, 0.3, SolarArrayPointing::SunTracking)
             .expect("solar array should build"),
         [7000.0, 0.0, 0.0],

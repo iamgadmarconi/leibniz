@@ -64,11 +64,13 @@ multiply of `capacity_wh` by exactly `1.0` is exact — see "Current
 State After P3"), and `power: None` is bit-identical to the un-powered
 C6 march (regression-locked).
 
-The legacy path `native/core/src/comms/simulation/power.rs` is now a
+The legacy path `native/core/src/comms/simulation/power.rs` remained a
 pure re-export shim keeping every pre-P0 public path valid
 (`comms::simulation::power::*`, the `comms::simulation::` root
-re-exports, `comms::PowerFlowInput`). It is scheduled for DELETION in
-P7; no code may be added there.
+re-exports, `comms::PowerFlowInput`) until P7 DELETED it as scheduled —
+the shim file and all its comms-root re-exports are gone;
+`power/energy.rs` (re-exported at the `power::` root) is the ONLY
+public home. See "Coupled Comms Transmit-Gate Upgrade (P7)".
 
 ### Unchanged pieces
 
@@ -83,10 +85,12 @@ P7; no code may be added there.
   `Spacecraft.power: Option<PowerSubsystem>` seam with the `with_power`
   revalidating builder and `power()` accessor
   (`native/core/src/mission/spacecraft.rs`) is likewise unchanged.
-- **Comms consumers** (untouched; they now reach the math through the
-  shim / the `power` re-imports): the power-gated data-flow march
+- **Comms consumers** (untouched at P0; they reached the math through
+  the shim / the `power` re-imports until P7 rewired them onto the
+  `power::` imports and the `TransmitPowerModel` trait — see the P7
+  section): the power-gated data-flow march
   (`native/core/src/comms/simulation/flow.rs` —
-  `DataFlowInput.power: Option<PowerFlowInput>`, the three optional
+  `DataFlowInput.power: Option<PowerFlowInput>`, the optional
   power output channels), the solar-series precompute and power
   validation rules of the simulation service
   (`native/core/src/comms/simulation/service.rs`), and the N4 per-node
@@ -376,7 +380,11 @@ at the distribution OUTPUT, downstream of harness losses.
    sheds, evaluated at step START. This EPS rule is DISTINCT from the
    frozen C7 transmit gate (STRICTLY-above-floor plus a projected
    end-of-step check, `power/energy.rs::transmit_gate_allows`), which
-   stays untouched in the `EnergyBalance` tier until P7. The step-6b
+   stays untouched in the `EnergyBalance` tier forever; the P7
+   `ElectricalModel` transmit gate COMPOSES the two rule families —
+   the C7 gate shape on SoC plus this EPS shed/brownout signal on the
+   with-transmit projection solve (see "Coupled Comms Transmit-Gate
+   Upgrade (P7)"). The step-6b
    brownout guard may ALSO raise `shed` when the bus cannot deliver
    the load.
 4. **Harness loss on the LOAD side**: `load_p_w = 0.0` if shed else
@@ -698,22 +706,20 @@ strictly-above-floor gate rule, no special case).
   `leibniz-config` suite staying green: the RETIRED `simulate-comms`
   surface carried the old C7 `power` block and no live operation
   carries one, so there is no config power block to roundtrip.
-- N4 per-node initial SoC and network-side `Spacecraft` precedence:
-  deferred to P7 (`NodePowerModel` is scaffold-frozen; rule (a3)
-  explicitly scopes the network path out). POLICED LOUDLY at the
-  network request boundary (rule (i1') in
-  `comms/network/service.rs`): a per-node subsystem with a non-default
-  `initial_soc` (anything but exactly `1.0`) or fidelity `Electrical`
-  is rejected — the march would otherwise silently start the battery
-  FULL on the legacy math.
-- Per-tier model selection on the comms data-flow path: deferred to
-  P7. POLICED LOUDLY at the comms request boundary (rule (f1') in
-  `comms/simulation/service.rs`): a resolved subsystem (explicit or
-  adopted via rule (a3)) with fidelity `Electrical` is rejected — the
-  march would otherwise silently run the bit-frozen `EnergyBalance`
-  math and discard the configured `ElectricalPowerSpec`. Downgrade
-  explicitly via `with_fidelity(EnergyBalance)` to run such a
-  subsystem through the legacy tier.
+- ~~N4 per-node initial SoC~~ — CLOSED in P7:
+  `NodePowerModel.initial_battery_wh` is now spec-driven through the
+  mission single home `PowerSubsystem::initial_battery_wh()` and rule
+  (i1') ACCEPTS a non-default `initial_soc` (see "Coupled Comms
+  Transmit-Gate Upgrade (P7)"). A per-node `Electrical`-tier subsystem
+  stays rejected loudly at the network request boundary (rule (i1') in
+  `comms/network/service.rs`) — now as a DOCUMENTED P7 deferral, not a
+  pending upgrade. Network-side `Spacecraft` precedence remains out of
+  scope (rule (a3) scopes the network path out).
+- ~~Per-tier model selection on the comms data-flow path~~ — CLOSED in
+  P7: rule (f1') in `comms/simulation/service.rs` accepts BOTH tiers of
+  the closed enum, and the service builds the matching
+  `TransmitPowerModel` per fidelity tier (see "Coupled Comms
+  Transmit-Gate Upgrade (P7)").
 - Solar-cell model-consistency gap at lowering: the closed-form
   fill-factor check in `validate_solar_cell_values` is necessary but
   not sufficient for the c2 fit — a datasheet whose fill-factor margin
@@ -1492,6 +1498,241 @@ attitude still flows ONLY through the `analysis/adcs` seam).
   no-silent-fallback rule). `epoch_et_s` is an EXPLICIT caller
   parameter (see the deferred list).
 
+## Coupled Comms Transmit-Gate Upgrade (P7)
+
+P7 generalized the comms march power hook behind a per-step trait,
+selected per fidelity tier by the comms service, deleted the P0
+re-export shim, added the two OPTIONAL electrical telemetry channels
+(`soc` / `bus_v`), and upgraded the N4 network path to spec-driven
+per-node initial SoC — while the three bit-identity goldens
+(`comms_power_c7.rs`, `comms_golden_c10.rs`,
+`comms_network_power_n4.rs`) pass UNCHANGED, proving the trait
+relocation of the `EnergyBalance` tier is bit-identical.
+
+### `power/simulation/transmit.rs` — the `TransmitPowerModel` trait
+
+`native/core/src/power/simulation/transmit.rs` is the single home of
+the per-step transmit power algorithm the comms data-flow march
+consumes (re-exported at `power::simulation` and the `power::` root).
+The FROZEN trait shape:
+
+- `sample_count()` — the march grid length (steps + 1 terminal
+  sample; the `sample_count` / `zoh_source_index` single-home
+  semantics);
+- `step(index, transmit_requested)` → `TransmitPowerStep {
+  transmit_allowed, sample }` — called once per step `index` in
+  `0..sample_count − 1`, in order, exactly once each; the gate is
+  decided at step START and held across the whole step (ZOH), and the
+  internal battery state advances across the step;
+- `final_sample()` → `TransmitPowerSample` — the terminal grid point;
+  no step follows it, so no gate decision is taken (the frozen C7
+  final-sample rule).
+
+`TransmitPowerSample` carries `battery_wh` (state at the sample START,
+before any update — the C7 state-at-sample rule), `load_w` (the
+composed step load), and the OPTIONAL electrical channels
+`soc: Option<f64>` / `bus_v: Option<f64>` (`None` on the energy tier).
+Fully deterministic — no RNG; bit-identical replay is a test invariant
+(`p7_transmit_models_deterministic_replay`).
+
+### `EnergyBalanceModel` — the bit-frozen C7 impl
+
+`EnergyBalanceModel::new(PowerFlowInput, step_s, sample_count)` wraps
+the EXACT bit-frozen C7 math (`power/energy.rs` single homes:
+`transmit_gate_allows`, `battery_delta_wh`, `battery_step_wh`) behind
+the trait. Its `step` executes EXACTLY the float operations the
+pre-P7 inline power block of `comms/simulation/flow.rs` executed per
+step, in the same order: the frozen gate rule evaluated
+UNCONDITIONALLY on the step-START state, `transmitting =
+transmit_requested && allowed`, the exact C7 load composition
+`base_load_w + (transmit_load_w when transmitting else 0.0)`, the
+PRE-update `battery_wh` emission, and the clamped `battery_step_wh`
+update with the VERBATIM pre-P7 overflow rejection on a non-finite
+unclamped intermediate. Construction carries the five power
+validation checks moved VERBATIM (byte-identical `data-flow power ...`
+message strings) from the pre-P7 `DataFlowSim::run` — battery
+validation, `initial_battery_wh` within the CLOSED
+`[floor_wh, capacity_wh]`, non-negative finite base/transmit loads,
+solar series length and per-entry checks — plus two new
+`transmit power model ...` checks (`step_s` finite strictly positive,
+`sample_count` at least 1). `soc` / `bus_v` stay `None`. The final
+sample is the frozen C7 rule: base load only, current state, no state
+change. DOCUMENTED P7 error-precedence change (the ONLY observable
+difference, no golden value changes): the battery-update overflow
+rejection now fires BEFORE the scheduled-drain-volume overflow guard
+within one doubly-overflowing step (pre-P7 it fired after the drain).
+
+### `ElectricalModel` — the P2 EPS wrap
+
+`ElectricalModel::new(subsystem, transmit_load_w, g_effective_w_m2,
+step_s)` requires `PowerModelFidelity::Electrical` plus a present
+`ElectricalPowerSpec` (exhaustive match on the closed enum, loud
+rejections otherwise) and lowers through the P3 spec-to-model single
+homes exactly as the P6 service does (`SolarArrayModel::from_specs`,
+`BatteryPackModel::from_spec`, `EpsModel::from_spec` — the SoC-floor
+single home — and the optional `FlatPlateThermalModel::from_spec`).
+The array temperature series is precomputed through the P6 single
+home `array_temperature_series_k` (`power/simulation/march.rs` — the
+march step (1) temperature-series rule, CALLED by both the march and
+`ElectricalModel::new`, never re-derived): no thermal spec holds
+`t_ref_k`; a thermal spec seeds radiative equilibrium at the first
+sample then the exact P1 exponential ZOH update per step.
+
+The FROZEN P7 electrical gate rule, all on step-START state: with
+`candidate` the UNCONDITIONAL with-transmit P2 EPS projection solve,
+
+    projected_soc = s0 + battery.delta_soc(candidate.battery_i_a, step_s)
+    allowed = s0 > eps.soc_floor()
+              && projected_soc >= eps.soc_floor()
+              && !candidate.shed
+
+— the C7 gate shape preserved (step-start SoC STRICTLY above the
+floor; UNCLAMPED projected end-of-step SoC AT LEAST the floor — the
+projection is the raw coulomb count, NEVER the P2 solve's `soc_next`,
+which is assignment-clamped onto `[soc_floor, 1.0]` and can therefore
+never express a projected breach; a projection landing EXACTLY on the
+floor stays allowed, mirroring the C7 `transmit_gate_allows` unclamped
+projection) plus the electrical-only brownout arm (`candidate.shed`
+while `s0` is above the floor gates OFF above the floor). A
+non-finite candidate current yields a NaN projection, which compares
+false — conservatively OFF. The committed solve is `candidate` when
+transmitting, else a second base-load-only `eps.step`; `soc` advances
+to `committed.soc_next`.
+
+Channel semantics (frozen): `battery_wh = soc · capacity_wh` — frozen
+convention 2, derived exactly ONCE (in `transmit.rs`), `capacity_wh`
+from the `BatterySpec::capacity_wh()` single home. SCALE CAVEAT
+(documented, not validated): the legacy `capacity_wh` and the
+electrical pack's coulomb scale (`voc · capacity_ah · series ·
+parallel`) are independent spec inputs and deliberately NOT
+cross-checked (a sloped voc curve has no single exact Wh equivalent),
+so electrical-tier `battery_wh` is a DISPLAY-SCALE rescaling of the
+SoC — energy accounting on this tier must use `soc` plus the pack
+parameters, never `battery_wh` deltas. `load_w` carries
+REQUESTED-load semantics (mirrors C7): base plus transmit while
+transmitting, base alone otherwise — an EPS-internal base-load shed
+(at-or-below-floor rule or a brownout inside the committed solve) is
+NOT reflected in this channel; the shed shows up in the electrical
+channels (`soc` holds, `bus_v` relaxes to open circuit). `soc =
+Some(s0)` (step-START state); `bus_v = Some(committed.bus_v)`. The
+final sample follows the P6 convention: a base-load-only solve at the
+final stored SoC, its `bus_v` recorded, its `soc_next` DISCARDED.
+
+### Comms march + service consumption
+
+`comms/simulation/flow.rs` consumes the trait instead of inlining the
+math: `DataFlowSim::run` keeps `DataFlowInput.power:
+Option<PowerFlowInput>` as the ergonomic energy-tier adapter —
+`Some(p)` wraps `p` in `EnergyBalanceModel::new` and delegates to the
+same trait march (bit-identical, goldens prove);
+`DataFlowSim::run_with_model` is the electrical-tier entry taking an
+externally built model (`input.power` must be `None` there — a `Some`
+is the loud ambiguous double-power-source rejection; a
+`sample_count` mismatch with the march grid also rejects naming both
+counts). `DataFlowOutput` gains the OPTIONAL `soc` / `bus_v` channels
+forwarded verbatim from the model (empty on the energy tier and for
+`power: None`).
+
+`CommsDataFlowService` (`comms/simulation/service.rs`) builds the
+model PER FIDELITY TIER (exhaustive match on the closed convention-5
+enum; rule (f1') now accepts BOTH tiers): `EnergyBalance` (and
+`power: None`) runs `DataFlowSim::run` VERBATIM over the bit-frozen
+C7 `solar_input_w` series; `Electrical` precomputes the
+`g_effective` series through the P7 flux single home
+`evaluate_solar_flux_sample` (`power/simulation/flux.rs` — the P4
+illumination plus the frozen mean-incidence / `g_effective` /
+`solar_incident` compositions, SHARED with the P6 power service steps
+(4)/(6), never re-derived) over the frozen DEFAULT single panel
+(`default_panel_array` — the legacy `SolarArraySpec` area, normal
+`[0, 0, 1]`) with the ANALYTIC
+`PointingSource::attitude_first(None, ..)` path — ENFORCED by
+validation rule (f5): a powered Electrical-tier request carrying a C9
+contact attitude source rejects loudly (the default panel's
+placeholder normal is meaningless under true attitude — the P6 rule
+(f) precedent; never a silent analytic downgrade of provided
+telemetry), while the EnergyBalance tier keeps accepting an attitude
+source (the bit-frozen C7 solar math never consumed attitude) — and
+the frozen cylindrical comms-v1 eclipse model, builds
+`ElectricalModel::new`, and runs `run_with_model`. The telemetry
+`solar_input_w` channel has TIER-DEPENDENT semantics: the CONVERTED
+array input W on the energy tier (the bit-frozen C7 series); the
+INCIDENT-on-array W (`max(0, irradiance · effective_area_m2 ·
+shadow_fraction)`) on the electrical tier — the conversion happens
+inside the EPS solve there, so a converted-W channel does not exist
+pre-solve. `CommsTelemetry` gains the two OPTIONAL electrical
+channels `soc` / `bus_v` (`analysis/comms/telemetry.rs`) — each
+independently optional within a present power group,
+empty-Vec-means-absent, `soc` bounded to `[0, 1]`, and a non-empty
+electrical channel alone marks the group present.
+
+### Shim deletion (P0 debt discharged)
+
+`native/core/src/comms/simulation/power.rs` is DELETED as scheduled,
+along with the comms-root re-exports (`comms::PowerFlowInput`, the
+`comms::simulation::` power re-exports). `power/energy.rs` is the
+ONLY public home of the energy math (`power::` root + `power::energy`
+paths). The P0 guards (`power_domain_p0.rs`) and
+`c7_reexports_reachable` were amended to assert the two `power` paths
+are the only homes, and the byte-locked N4 golden's header pointer
+was corrected to `power/energy.rs` (the exclusion recorded in the P0
+matrix row is discharged).
+
+### N4 network: per-node initial SoC + the EXPLICIT DEFERRAL RECORD
+
+The N4 per-node march start state is now spec-driven:
+`NodePowerModel.initial_battery_wh` (validated into the CLOSED
+`[floor_wh, capacity_wh]`, both boundaries accepted) lowers from the
+mission single home `PowerSubsystem::initial_battery_wh()` in
+`comms/network/service.rs` — rule (i1') ACCEPTS a non-default
+`initial_soc`, and the default (exactly `1.0`) is bit-identical to
+the frozen pre-P7 start-FULL behavior.
+
+DEFERRAL RECORD (electrical-tier and trait-based network power —
+a planner decision from recon of `comms/network/power.rs`, recorded
+here as the plan's "documented deferral" alternative): the N4 gate is
+PER-NODE and LOAD-VALUED with POST-ROUTING load booking —
+`comms/network/netflow.rs` `compute_gates` decides each node's gate
+at step start from the WOULD-BE transmit load summed over its closed
+declared Tx edges, and `finish_step` books the ACTUAL load only after
+routing determines which edges moved bits — which the
+single-spacecraft boolean-request `TransmitPowerModel` trait cannot
+express. The network march therefore runs the bit-frozen
+`EnergyBalance` math only; a per-node `Electrical`-tier subsystem
+rejects loudly at the request boundary (rule (i1'),
+`node_electrical_tier_rejected_documented_deferral`).
+
+### P7 non-goals (explicit)
+
+- NO `CommsTelemetry` shed channel — an EPS-internal shed is visible
+  only through the electrical channels (`soc` holds / `bus_v`
+  relaxes), never as a dedicated flag channel.
+- NO attitude-driven incidence on the comms request — the comms
+  electrical precompute runs the ANALYTIC pointing path only
+  (`attitude_first(None, ..)`), and validation rule (f5) REJECTS a
+  powered Electrical-tier request that carries a C9 contact attitude
+  source (a loud documented deferral — never a silent analytic
+  fallback while the RF chain consumes the true attitude); wiring an
+  `AttitudeSource` through the comms power path stays open.
+- NO relay or uplink power gating — the (f2)/(f3) rejections stay
+  VERBATIM and tier-independent
+  (`p7_electrical_relay_uplink_still_rejected`).
+
+### P7 guard tests
+
+`native/core/tests/power_transmit_model_p7.rs` (the trait + both
+models), `native/core/tests/comms_electrical_gate_p7.rs` (the
+electrical tier end to end through `CommsDataFlowService`), the
+in-module tests of `comms/simulation/flow.rs` (trait march + double
+source + mismatch + channel forwarding),
+`analysis/comms/telemetry.rs` (the `soc` / `bus_v` rules), and
+`comms/network/power.rs` (`initial_battery_wh` bounds), plus the
+renamed P3/N4 boundary tests (`explicit_electrical_tier_accepted_p7`,
+`adopted_spacecraft_electrical_tier_accepted_p7`,
+`node_initial_soc_lowers_to_march_start_state`,
+`node_electrical_tier_rejected_documented_deferral`) — see
+`validation/VALIDATION_MATRIX.md`, section "Coupled Comms
+Transmit-Gate Upgrade (P7) Native Cases".
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -1572,7 +1813,10 @@ Frozen at P0 for the whole plan; violations are defects.
   Topology and Bus Solve (P2)" above); the P3 spec surface and tier
   selector have LANDED (see "Current State After P3" — `Electrical`
   requires the `ElectricalPowerSpec` block, and
-  `PowerSubsystem::with_electrical` selects the tier for new specs).
+  `PowerSubsystem::with_electrical` selects the tier for new specs);
+  the P7 coupled comms gate has LANDED too (the comms service runs
+  the `Electrical` tier through `ElectricalModel` — see "Coupled
+  Comms Transmit-Gate Upgrade (P7)").
 
 Tiers are selected per run and share the geometry (panels, incidence,
 eclipse — the P4 layer, LANDED as pure geometry; the P6 march consumes
@@ -1582,14 +1826,14 @@ it), load composition, and march infrastructure.
 
 | # | Milestone | One-line contents |
 |---|-----------|-------------------|
-| P0 | Extract power domain + freeze — **COMPLETE** (this extraction) | `power/` domain module; C7 math moved to `power/energy.rs` (signatures unchanged, comms re-imports via the P7-scheduled shim); conventions frozen; NO behavior change (goldens byte-unchanged) |
+| P0 | Extract power domain + freeze — **COMPLETE** (this extraction) | `power/` domain module; C7 math moved to `power/energy.rs` (signatures unchanged; comms re-imported via a shim until its scheduled P7 deletion); conventions frozen; NO behavior change (goldens byte-unchanged) |
 | P1 | Electrical component models (pure math) — **COMPLETE** | `power/electrical/`: datasheet 4-point IV array + temp coefficients + deterministic MPP; parametric flat-plate array thermal (radiative equilibrium + first-order lag); equivalent-circuit battery (voc(soc) table, r_int, exact quadratic power-to-current solve, coulomb counting) — see "Electrical Component Models (P1)" |
 | P2 | EPS topology + bus solve — **COMPLETE** | `power/eps/`: closed enum `EpsTopology { DirectEnergyTransfer, PeakPowerTracking { mppt_efficiency } }` + validated `EpsModel` with the FROZEN ten-step per-step bus solve (harness efficiency, linear charge taper + coulomb-headroom cap, shunt, AT-OR-BELOW-floor load shed at step start); `EpsStepResult` with the 1e-12 balance identity — see "EPS Topology and Bus Solve (P2)" |
 | P3 | Spec surface + tier plumbing — **COMPLETE** | `mission/power/` directory-module extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs + `ElectricalPowerSpec`, `initial_soc` (closed the start-full deferral), `PowerModelFidelity` selector; the comms service consumes `Spacecraft.power` with request-field precedence (closed that deferral) — see "Current State After P3" |
 | P4 | Geometry: panels, attitude incidence, conical eclipse — **COMPLETE** | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }` + `PanelArraySpec`; the CLOSED `PointingSource` enum — `TrueAttitude` (`AttitudeSource`) / analytic fallbacks — with the frozen attitude-first rule and no-silent-fallback error semantics; the frozen-convention-9 incidence single home (`lvlh_incidence` relocated bit-identically out of `power/energy.rs`); the per-sample `evaluate_array_illumination` evaluator; eclipse model selector (cylindrical frozen default, conical via `environment/eclipse`) — see "Geometry: Panels, Attitude Incidence, Conical Eclipse (P4)" |
 | P5 | Load timeline composition — **COMPLETE** | `power/loads/`: `LoadTimeline` — per-source named channels + exact left-to-right total on an explicit `MarchGrid`; `Base`, `ModeScheduleSpec`, `CommsTransmit` (schedule or `CommsTelemetry`-derived energy intervals), `AdcsActuators` (wheel `\|τ·ω\|/η + idle` with momentum-derived ω + MTQ `(m/k)²·R` from the explicit `MtqDipoleSeries`), `PayloadDuty` (`from_payload` params-present rule); new optional electrical params on `ReactionWheelSpec` / `MagnetorquerSpec` / `PayloadSpec` (back-compat); grid trio relocated to `math/numerics/grid.rs` — see "Load Timeline Composition (P5)" |
 | P6 | Standalone power service + analysis — **COMPLETE** | `power/simulation/` (`march.rs` + `service.rs`): the two-tier ZOH march — `energy_balance_march` (the bit-frozen C7 `battery_step_wh` recurrence) / `electrical_march` (per-sample P2 EPS solve, frozen thermal initial condition) — and `PowerSimulationService` with the FROZEN simulate order over a trajectory `StateProvider` (`resolve_power_subsystem` precedence, attitude-first pointing, P4 geometry, P5 loads, `MAX_POWER_SIM_SAMPLES`); `analysis/power/` (`telemetry.rs` + `metrics.rs`): `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, worst eclipse, energy shares, FEC throughput); the run bridge `SimulationRunPowerAdapter` (`simulation/power.rs`) + `SimulationRun::power_analysis()` — see "Standalone Power Service and Analysis Layer (P6)" |
-| P7 | Coupled comms gate upgrade | Trait `TransmitPowerModel` in `power/`; `EnergyBalanceModel` (bit-identical, goldens prove) and `ElectricalModel` impls; comms flow consumes the trait; the P0 re-export shim is DELETED; optional electrical telemetry channels; N4 hook same treatment or documented deferral |
+| P7 | Coupled comms gate upgrade — **COMPLETE** | `power/simulation/transmit.rs`: trait `TransmitPowerModel` (`sample_count` / `step(index, transmit_requested)` → `{transmit_allowed, sample}` / `final_sample`); `EnergyBalanceModel` (bit-identical — goldens prove) and `ElectricalModel` (P2 EPS wrap, frozen gate: strictly-above-floor AND projected at-least-floor AND no candidate shed) impls; comms flow consumes the trait (`run` keeps the `PowerFlowInput` adapter, `run_with_model` is the electrical entry); per-tier model selection in the comms service; the P0 re-export shim DELETED; optional `soc`/`bus_v` telemetry channels; N4 per-node initial-SoC upgrade + the DOCUMENTED electrical/trait network deferral — see "Coupled Comms Transmit-Gate Upgrade (P7)" |
 | P8 | Transport + python surface | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI subcommand); bindings + `PowerAnalyzer` python facade with numpy channels; python example |
 | P9 | Mission-life degradation | `power/degradation/`: array annual-loss / BOL–EOL factor on the current axis; battery calendar fade + full-equivalent-cycle fade; all parameters optional (absent = zero degradation, bit-identical to P6) |
 | P10 | Validation, goldens, docs | `VALIDATION_MATRIX.md` power rows; golden LEO eclipse-cycle scenario; cross-tier consistency bound; pending-external-comparison baselines (M12 policy); this page finalized |
@@ -1615,8 +1859,9 @@ Still-open C7 deferrals and the milestones that close them:
   in P3: validation rule (a3) adopts `Spacecraft.power` for
   gate-eligible (ground downlink) requests through
   `resolve_power_subsystem`; the explicit request field wins (see
-  "Current State After P3"). The N4 network path stays out of scope
-  until P7
+  "Current State After P3"). The N4 network path got its per-node
+  initial-SoC upgrade in P7; network-side `Spacecraft` precedence
+  stays out of scope (see the P7 section)
 - ~~the battery starts FULL with no `initial_soc` configuration~~ —
   CLOSED in P3: `PowerSubsystem.initial_soc` (default exactly `1.0`,
   bit-identical to start-full) feeds the march through
@@ -1631,11 +1876,19 @@ Still-open C7 deferrals and the milestones that close them:
   `BodyFixedLvlh` only)~~ — CLOSED in P4 at the geometry level:
   `PointingSource::TrueAttitude` + the frozen-convention-9
   `attitude_incidence` single home. SERVICE consumption LANDED with
-  the P6 march (`PowerSimulationService`, Electrical tier) — the
-  comms march still runs the legacy analytic `SolarArraySpec` path
-  until P7
-- power gating is ground-downlink-only in the comms v1 march (relay-fed
-  and uplink gating rejected)
+  the P6 march (`PowerSimulationService`, Electrical tier). The comms
+  electrical precompute (P7) runs the P4 geometry too, but through
+  the ANALYTIC pointing path only — attitude-driven incidence on the
+  COMMS request is an explicit P7 non-goal (see the P7 section)
+- power gating is ground-downlink-only in the comms march (relay-fed
+  and uplink gating rejected) — confirmed as a P7 non-goal, the
+  (f2)/(f3) rejections are tier-independent
+- electrical-tier and trait-based N4 network power: the DOCUMENTED P7
+  deferral — the per-node load-valued gate with post-routing load
+  booking (`netflow.rs` `compute_gates` / `finish_step`) does not fit
+  the single-spacecraft boolean-request trait (see the P7 section)
+- `CommsTelemetry` shed channel: a P7 non-goal (shed is visible only
+  through the electrical channels)
 
 P6 scope boundaries and gotchas (explicit):
 
@@ -1721,6 +1974,12 @@ P6 scope boundaries and gotchas (explicit):
   `native/core/tests/power_simulation_march_p6.rs`,
   `native/core/tests/power_simulation_service_p6.rs`,
   `native/core/tests/power_run_adapter_p6.rs`
+- P7 coupled-gate guards:
+  `native/core/tests/power_transmit_model_p7.rs`,
+  `native/core/tests/comms_electrical_gate_p7.rs` (plus the in-module
+  tests of `comms/simulation/flow.rs`, `analysis/comms/telemetry.rs`,
+  and `comms/network/power.rs`, and the renamed boundary tests in
+  `power_precedence_p3.rs` / `comms_network_service_n4.rs`)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
@@ -1728,8 +1987,9 @@ P6 scope boundaries and gotchas (explicit):
   Native Cases", "Spec Surface and Tier Plumbing (P3) Native
   Cases", "Power Geometry: Panels, Attitude Incidence, Conical
   Eclipse (P4) Native Cases", "Power Load Timeline Composition
-  (P5) Native Cases", and "Standalone Power Service and Analysis
-  Layer (P6) Native Cases"
+  (P5) Native Cases", "Standalone Power Service and Analysis
+  Layer (P6) Native Cases", and "Coupled Comms Transmit-Gate
+  Upgrade (P7) Native Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`

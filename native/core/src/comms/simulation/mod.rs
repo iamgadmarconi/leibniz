@@ -13,14 +13,17 @@
 //! generalize to the achieved transfer rate across the requested
 //! link). The transport-level downlink gate in `native/config`
 //! intentionally stays until N4.
+//!
+//! P7 NOTE: the legacy `power` submodule (the P0 re-export shim) was
+//! DELETED in P7 as scheduled — the single home of the energy-balance
+//! math is `crate::power::energy`. Only `flow`/`profile`/`service`
+//! remain here.
 
 pub mod flow;
-pub mod power;
 pub mod profile;
 pub mod service;
 
 pub use flow::{DataFlowInput, DataFlowOutput, DataFlowSim, MAX_DATA_FLOW_SAMPLES};
-pub use power::{PowerFlowInput, SECONDS_PER_HOUR, SOLAR_CONSTANT_W_M2};
 pub use profile::DataGenerationProfile;
 pub use service::{
     CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, CommsDataFlowSummary,

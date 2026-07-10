@@ -1,14 +1,15 @@
 //! P0 milestone guards — domain extraction of the C7 EnergyBalance math
-//! into `power/energy.rs` with the legacy `comms/simulation/power.rs`
-//! shim, per the power master plan.
+//! into `power/energy.rs`, per the power master plan. (The legacy
+//! `comms/simulation/power.rs` re-export shim was DELETED in P7 as
+//! scheduled; the guards below now cover only the `power` homes.)
 //!
 //! Five frozen guards (names are documented in VALIDATION_MATRIX.md —
 //! do not rename):
-//! 1. `p0_power_reexports_identity` — old and new public paths name the
-//!    SAME items (type identity via fn-pointer coercion, behavioral
-//!    identity bit-exact).
+//! 1. `p0_power_reexports_identity` — the `power::` root and the
+//!    `power::energy::` home name the SAME items (type identity via
+//!    fn-pointer coercion, behavioral identity bit-exact).
 //! 2. `p0_power_constants_bit_frozen` — `SOLAR_CONSTANT_W_M2` and
-//!    `SECONDS_PER_HOUR` bit-frozen across all four public paths.
+//!    `SECONDS_PER_HOUR` bit-frozen across both public paths.
 //! 3. `p0_energy_math_reachable_at_new_home` — the frozen C7 semantics
 //!    exercised ONLY through `native_core::power` paths.
 //! 4. `p0_power_layering_source_audit` — on comment- AND
@@ -25,25 +26,23 @@
 //! Context is ever built here).
 
 use native_core::mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec};
-use native_core::{comms, power};
+use native_core::power;
 
-/// (1) Old and new paths name the SAME items.
+/// (1) The `power::` root and the `power::energy::` home name the SAME
+/// items. (The legacy `comms::simulation::power::` shim and its
+/// `comms::`/`comms::simulation::` re-exports were DELETED in P7 as
+/// scheduled — the two `power` paths below are the only public homes.)
 ///
 /// (a) Type identity: the identity coercion `|x| x` only compiles when
 /// the two named types are equal (the `c7_reexports_reachable` idiom).
 /// (b) Behavioral identity: every relocated function returns bit-equal
-/// results through the new `power::` home and the legacy
-/// `comms::simulation::power::` shim on identical inputs.
+/// results through the `power::` root and the `power::energy::` home
+/// on identical inputs.
 #[test]
 fn p0_power_reexports_identity() {
-    // (a) PowerFlowInput is one type across the new home, the legacy
-    // deep path, the comms root, and the comms::simulation root.
-    let _: fn(power::PowerFlowInput<'static>) -> comms::simulation::power::PowerFlowInput<'static> =
-        |x| x;
-    let _: fn(power::energy::PowerFlowInput<'static>) -> comms::PowerFlowInput<'static> = |x| x;
-    let _: fn(
-        power::energy::PowerFlowInput<'static>,
-    ) -> comms::simulation::PowerFlowInput<'static> = |x| x;
+    // (a) PowerFlowInput is one type across the power root and the
+    // power::energy home.
+    let _: fn(power::PowerFlowInput<'static>) -> power::energy::PowerFlowInput<'static> = |x| x;
 
     // (b) Behavioral identity on identical inputs, bit-exact
     // (to_bits tolerance 0 for every f64, plain equality for the bool).
@@ -54,25 +53,25 @@ fn p0_power_reexports_identity() {
     // battery_delta_wh at a discharging net power.
     assert_eq!(
         power::battery_delta_wh(&battery, -77.7, 12.5).to_bits(),
-        comms::simulation::power::battery_delta_wh(&battery, -77.7, 12.5).to_bits()
+        power::energy::battery_delta_wh(&battery, -77.7, 12.5).to_bits()
     );
 
     // battery_step_wh from a mid-range state.
     assert_eq!(
         power::battery_step_wh(&battery, 60.0, -77.7, 12.5).to_bits(),
-        comms::simulation::power::battery_step_wh(&battery, 60.0, -77.7, 12.5).to_bits()
+        power::energy::battery_step_wh(&battery, 60.0, -77.7, 12.5).to_bits()
     );
 
     // transmit_gate_allows at the projected-exactly-on-floor boundary.
     assert_eq!(
         power::transmit_gate_allows(&battery, 52.0, 0.0, 0.0, 120.0, 60.0),
-        comms::simulation::power::transmit_gate_allows(&battery, 52.0, 0.0, 0.0, 120.0, 60.0)
+        power::energy::transmit_gate_allows(&battery, 52.0, 0.0, 0.0, 120.0, 60.0)
     );
 
     // solar_irradiance_w_m2 at a near-1-au range.
     assert_eq!(
         power::solar_irradiance_w_m2(1.4e8).to_bits(),
-        comms::simulation::power::solar_irradiance_w_m2(1.4e8).to_bits()
+        power::energy::solar_irradiance_w_m2(1.4e8).to_bits()
     );
 
     // solar_input_w on a fully-lit sun-tracking geometry.
@@ -81,15 +80,14 @@ fn p0_power_reexports_identity() {
     let sun_pos = [1.5e8, 0.0, 0.0];
     assert_eq!(
         power::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137).to_bits(),
-        comms::simulation::power::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137)
-            .to_bits()
+        power::energy::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137).to_bits()
     );
 }
 
 /// (2) The named constants are bit-frozen (1361.0 and 3600.0 exactly)
-/// and bit-equal across all four public paths: the `power::` root, the
-/// `power::energy::` home, the `comms::simulation::` root, and the
-/// legacy `comms::simulation::power::` shim.
+/// and bit-equal across both public paths: the `power::` root and the
+/// `power::energy::` home. (The legacy `comms::simulation::` and
+/// `comms::simulation::power::` paths were DELETED in P7 as scheduled.)
 #[test]
 fn p0_power_constants_bit_frozen() {
     // Solar constant: frozen literal, then pairwise across paths.
@@ -98,28 +96,12 @@ fn p0_power_constants_bit_frozen() {
         power::SOLAR_CONSTANT_W_M2.to_bits(),
         power::energy::SOLAR_CONSTANT_W_M2.to_bits()
     );
-    assert_eq!(
-        power::SOLAR_CONSTANT_W_M2.to_bits(),
-        comms::simulation::SOLAR_CONSTANT_W_M2.to_bits()
-    );
-    assert_eq!(
-        power::SOLAR_CONSTANT_W_M2.to_bits(),
-        comms::simulation::power::SOLAR_CONSTANT_W_M2.to_bits()
-    );
 
     // Seconds per hour: frozen literal, then pairwise across paths.
     assert_eq!(power::SECONDS_PER_HOUR.to_bits(), 3600.0f64.to_bits());
     assert_eq!(
         power::SECONDS_PER_HOUR.to_bits(),
         power::energy::SECONDS_PER_HOUR.to_bits()
-    );
-    assert_eq!(
-        power::SECONDS_PER_HOUR.to_bits(),
-        comms::simulation::SECONDS_PER_HOUR.to_bits()
-    );
-    assert_eq!(
-        power::SECONDS_PER_HOUR.to_bits(),
-        comms::simulation::power::SECONDS_PER_HOUR.to_bits()
     );
 }
 

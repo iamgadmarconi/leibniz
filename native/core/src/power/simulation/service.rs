@@ -26,13 +26,10 @@ use crate::mission::power::{PowerModelFidelity, PowerSubsystem, resolve_power_su
 use crate::mission::spacecraft::Spacecraft;
 use crate::power::{
     electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
-    energy::solar_irradiance_w_m2,
     eps::EpsModel,
-    geometry::{
-        PanelArraySpec, PanelSpec, PointingSource, SolarSampleGeometry,
-        evaluate_array_illumination,
-    },
+    geometry::{PanelArraySpec, PointingSource, SolarSampleGeometry},
     loads::{LoadSource, LoadTimeline, MarchGrid},
+    simulation::flux::{default_panel_array, evaluate_solar_flux_sample},
     simulation::march::{
         ElectricalMarchInput, EnergyMarchInput, electrical_march, energy_balance_march,
     },
@@ -422,16 +419,14 @@ impl PowerSimulationService {
         // (3) FROZEN attitude-first pointing rule.
         let pointing = PointingSource::attitude_first(attitude, subsystem.solar_array().pointing());
 
-        // (4) Explicit panels, else the default single panel. The
-        // placeholder normal is ignored by both analytic pointing
-        // variants and rule (f) bars it from the true-attitude path.
+        // (4) Explicit panels, else the FROZEN default single panel
+        // through the single home `default_panel_array`
+        // (power/simulation/flux.rs). The placeholder normal is
+        // ignored by both analytic pointing variants and rule (f) bars
+        // it from the true-attitude path.
         let panels = match panels {
             Some(panels) => panels,
-            None => PanelArraySpec::new(vec![PanelSpec::new(
-                "array",
-                [0.0, 0.0, 1.0],
-                subsystem.solar_array().area_m2(),
-            )?])?,
+            None => default_panel_array(subsystem.solar_array().area_m2())?,
         };
 
         // (5) Load timeline through the P5 single home (FROZEN channel
@@ -475,57 +470,43 @@ impl PowerSimulationService {
                 occulting_body_radius_km: central.radius_km,
                 sun_radius_km: sun.radius_km,
             };
-            // The P4 single home: attitude errors PROPAGATE; degenerate
+            // The P7 flux single home (power/simulation/flux.rs — the
+            // P4 illumination plus the FROZEN mean-incidence /
+            // g_effective / solar_incident compositions, never
+            // re-derived here): attitude errors PROPAGATE; degenerate
             // translational geometry fail-softs to the zeroed sample.
-            let illum =
-                evaluate_array_illumination(&panels, &pointing, eclipse_model, t_i, &geometry)?;
-            // Inverse-square irradiance; an infinite (zeroed-sample)
-            // range gives exactly 0.0.
-            let irradiance = solar_irradiance_w_m2(illum.sun_range_km);
-            shadow_fraction.push(illum.shadow_fraction);
+            let flux = evaluate_solar_flux_sample(&panels, &pointing, eclipse_model, t_i, &geometry)?;
+            shadow_fraction.push(flux.illumination.shadow_fraction);
             // FROZEN definition: area-weighted mean incidence (equal to
             // the single panel's incidence up to one rounding for the
-            // default panel); in [0, 1]. The trailing `min` closes the
-            // ulp overshoot: a panel normal within the 1e-9 unit-norm
-            // spec tolerance (or `quat_rotate` rounding on an exactly
-            // unit normal) can push a sun-aligned dot product a hair
-            // above 1.0, and `PowerTelemetry::validate` bounds the
-            // channel to [0, 1] — for every in-range value the clamp is
-            // a bit-exact no-op.
-            let mean_incidence =
-                f64::min(1.0, illum.effective_area_m2 / panels.total_area_m2());
-            incidence.push(mean_incidence);
-            // Frozen left-to-right factor order; the trailing max is the
-            // never-NaN guard of `power::solar_input_w` step (e): an
-            // overflowed leading product against a zero shadow fraction
-            // would otherwise yield NaN, and for every finite product it
-            // is a bit-exact no-op (all factors are non-negative).
-            solar_incident_w.push(f64::max(
-                0.0,
-                irradiance * illum.effective_area_m2 * illum.shadow_fraction,
-            ));
+            // default panel); in [0, 1] — see the SolarFluxSample field
+            // doc for the ulp-overshoot clamp rationale
+            // (`PowerTelemetry::validate` bounds this channel to
+            // [0, 1]).
+            incidence.push(flux.mean_incidence);
+            solar_incident_w.push(flux.solar_incident_w);
             match fidelity {
                 // The EXACT frozen C7 factor order AND never-NaN max
                 // guard of power::solar_input_w (power/energy.rs): P4
                 // proved the analytic incidence path bit-identical, so
                 // this reproduces the legacy solar series bit-for-bit
                 // for analytic plus cylindrical configs (including the
-                // overflow-times-zero case the guard maps to 0.0).
+                // overflow-times-zero case the guard maps to 0.0). This
+                // legacy CONVERTED-power composition is the bit-frozen
+                // energy-tier exception that stays inline (it is not
+                // part of the flux single home).
                 PowerModelFidelity::EnergyBalance => energy_array_p_w.push(f64::max(
                     0.0,
-                    irradiance
+                    flux.irradiance_w_m2
                         * subsystem.solar_array().area_m2()
                         * subsystem.solar_array().cell_efficiency()
-                        * illum.incidence[0]
-                        * illum.shadow_fraction,
+                        * flux.illumination.incidence[0]
+                        * flux.illumination.shadow_fraction,
                 )),
-                // Frozen left-to-right; the plane-of-array irradiance
-                // contract of EpsStepInput (power/eps/solve.rs); same
-                // never-NaN max guard.
-                PowerModelFidelity::Electrical => g_effective_w_m2.push(f64::max(
-                    0.0,
-                    irradiance * mean_incidence * illum.shadow_fraction,
-                )),
+                // The plane-of-array irradiance contract of
+                // EpsStepInput (power/eps/solve.rs), composed in the
+                // flux single home.
+                PowerModelFidelity::Electrical => g_effective_w_m2.push(flux.g_effective_w_m2),
             }
         }
 
