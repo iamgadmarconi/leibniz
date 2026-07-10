@@ -17,8 +17,20 @@ Design summary
 ---------------
 * The **numerics** (spacecraft trajectory + ADCS telemetry, ground-station
   RF contact windows) come EXCLUSIVELY from running the caller's envelopes
-  through the real ``leibniz`` CLI binary (``target/release/leibniz``) as a
-  subprocess -- this script never re-derives physics.
+  through the real ``leibniz`` CLI binary (``target/release/leibniz``, or
+  ``$LEIBNIZ_CLI`` if set) as a subprocess -- this script never re-derives
+  physics.
+* The ``--simulate`` result MUST be a SimulationRun with output
+  ``schema_version == "3"`` -- there is deliberately no legacy raw-result
+  fallback (the request envelope itself stays ``schema_version: "1"``; output
+  and request schema versions are distinct numbers on purpose). Per-lane
+  visualization truth is ``object_state_samples[*].time_s`` (relative seconds
+  anchored at ``trajectory.metadata.epoch_et``) and
+  ``object_state_samples[*].state.state_vector``, sliced ONLY through the
+  lane's stable ``object_state_layout`` offsets. ``trajectory.metadata.
+  state_layout`` (a Debug-formatted string) and ``trajectory.states``/
+  ``trajectory.times`` are NEVER read as state truth; ``trajectory`` is kept
+  only for ``units``, ``frame`` axes/origin, and ``metadata.epoch_et``.
 * The **schema/validation** helpers (``channel``, ``build_adcs_block``,
   ``validate_v2_extras``, ``validate_adcs_block``, ``attach_frame_presets``,
   frame-preset builders, pole/pm channel builder) are imported directly from
@@ -52,6 +64,7 @@ import argparse
 import glob as _glob
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -61,7 +74,12 @@ from pathlib import Path
 import numpy as np
 
 LEIBNIZ_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CLI = LEIBNIZ_ROOT / "target" / "release" / "leibniz"
+# LEIBNIZ_CLI overrides the CLI executable path without editing this script
+# (e.g. pointing at a different build); LEIBNIZ_ROOT is honored by
+# --leibniz-cli/--kernels-dir/--data-dir's own defaults via this constant.
+DEFAULT_CLI = Path(
+    os.environ.get("LEIBNIZ_CLI", str(LEIBNIZ_ROOT / "target" / "release" / "leibniz"))
+)
 DEFAULT_KERNELS_DIR = LEIBNIZ_ROOT / "data" / "kernels"
 DEFAULT_DATA_DIR = LEIBNIZ_ROOT / "data"
 DEFAULT_SCHEMA_TOOLS_DIR = Path("/Users/gad/Documents/Code/Work/marengo-viz/tools")
@@ -111,38 +129,15 @@ def quats_body_to_eclip(q_body_to_j2000: np.ndarray) -> np.ndarray:
     )
 
 
-# ---------------------------------------------------------------------------
-# RigidBody state_layout parsing, REPLICATED from make_mission.py.
-# ---------------------------------------------------------------------------
-_RB_LAYOUT_RE = re.compile(
-    r"coupled:\s*(true|false),\s*has_mass:\s*(true|false),\s*"
-    r"wheel_count:\s*(\d+),\s*gimbal_count:\s*(\d+)"
-)
-
-
-def parse_rigid_body_layout(layout: str) -> tuple[bool, bool, int, int]:
-    """Parse a RigidBody metadata.state_layout debug string.
-
-    Returns (coupled, has_mass, wheel_count, gimbal_count). Column offsets
-    of the flat CLI state row are layout-dependent (see
-    ``extract_spacecraft_track`` below) and must never be guessed.
-    """
-    m = _RB_LAYOUT_RE.search(layout)
-    if m is None:
-        raise ValueError(f"unparseable RigidBody state_layout: {layout!r}")
-    return (
-        m.group(1) == "true",
-        m.group(2) == "true",
-        int(m.group(3)),
-        int(m.group(4)),
-    )
-
-
 def normalize_times(
     times: np.ndarray, metadata_epoch_et: float
 ) -> tuple[np.ndarray, float]:
-    """Leibniz frozen time convention: ``times`` are RELATIVE seconds anchored
-    at ``metadata.epoch_et``. Returns (rel_s, anchor_et)."""
+    """Leibniz frozen time convention: ``object_state_samples[*].time_s``
+    values are RELATIVE seconds anchored at ``trajectory.metadata.epoch_et``
+    (absolute ET = epoch_et + time_s). If the first sample is not zero, this
+    rebases it to relative t=0 and advances the epoch anchor by the same
+    amount, so the returned series always starts at 0. Returns
+    ``(rel_s, anchor_et)``."""
     times = np.asarray(times, dtype=np.float64)
     t0 = float(times[0])
     return times - t0, metadata_epoch_et + t0
@@ -449,41 +444,149 @@ def _wheel_specs_from_spec(sim_spec: dict, spacecraft_id: str) -> list[_WheelSpe
     return []
 
 
-def extract_spacecraft_track(sc_result: dict) -> dict:
-    """Parse one ``simulate`` CLI result spacecraft entry's trajectory into
-    a normalized ECLIPJ2000 track. Mirrors make_mission.py's
-    ``extract_spacecraft_tracks`` (replicated; see module docstring)."""
-    traj = sc_result["trajectory"]
-    frame = traj.get("frame", {})
-    axes = (frame.get("axes") or "j2000").lower()
-    metadata = traj.get("metadata", {})
-    epoch_et = float(metadata["epoch_et"])
-    layout = metadata.get("state_layout", "")
+def require_schema_v3_simulate_result(result: dict, source: str) -> None:
+    """Hard-reject any raw leibniz result that is not an ``ok`` SimulationRun
+    at output ``schema_version == "3"``. There is deliberately no fallback
+    for older/legacy raw-result shapes -- callers must re-run through a
+    current CLI build. (The *request* envelope schema_version, "1", is a
+    different number on purpose and is not checked here.)"""
+    if not result.get("ok", False):
+        raise RuntimeError(f"{source}: leibniz result not ok: {result.get('error')}")
+    if result.get("operation") != "simulate":
+        raise ValueError(
+            f"{source}: expected a leibniz 'simulate' result, got "
+            f"operation={result.get('operation')!r}"
+        )
+    schema_version = result.get("schema_version")
+    if schema_version != "3":
+        raise ValueError(
+            f"{source}: unsupported leibniz SimulationRun schema_version "
+            f"{schema_version!r}; make_viz_scene.py requires output "
+            "schema_version \"3\" and has NO legacy raw-result fallback -- "
+            "rebuild/rerun with a current leibniz CLI."
+        )
 
-    times = np.asarray(traj["times"], dtype=np.float64)
-    states = np.asarray(traj["states"], dtype=np.float64)
+
+def _layout_offset(
+    layout: dict, key: str, width: int, dim: int, sc_id: str, *, required: bool
+) -> int | None:
+    """Read one nullable numeric offset off a lane's stable
+    ``object_state_layout`` descriptor, bounds-checked against ``dim``.
+    Position/velocity are required to render; quat/omega are optional
+    (``None`` there means "no such track", e.g. no attitude)."""
+    value = layout.get(key)
+    if value is None:
+        if required:
+            raise ValueError(
+                f"spacecraft {sc_id!r}: object_state_layout.{key} is required to render "
+                "(missing position/velocity offset)"
+            )
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"spacecraft {sc_id!r}: object_state_layout.{key} must be an integer or null"
+        )
+    if value < 0 or value + width > dim:
+        raise ValueError(
+            f"spacecraft {sc_id!r}: object_state_layout.{key}={value} with width {width} "
+            f"is outside dim={dim}"
+        )
+    return value
+
+
+def extract_spacecraft_track(sc_result: dict) -> dict:
+    """Parse one schema-v3 ``simulate`` CLI result spacecraft lane into a
+    normalized ECLIPJ2000 track.
+
+    Per-lane visualization truth is ``object_state_samples[*].time_s``
+    (ascending, relative seconds anchored at ``trajectory.metadata.epoch_et``;
+    rebased to t=0 by ``normalize_times`` if the first sample is nonzero) and
+    ``object_state_samples[*].state.state_vector``, sliced ONLY via the
+    lane's stable ``object_state_layout`` descriptor (nullable numeric
+    ``position_offset``/``velocity_offset``/``quat_offset``/``omega_offset``,
+    ``dim``, optional ``mass_index``). This NEVER parses
+    ``trajectory.metadata.state_layout`` (a Debug-formatted string) and NEVER
+    treats ``trajectory.states``/``trajectory.times`` as state truth --
+    ``trajectory`` is consulted only for ``units``, ``frame`` axes/origin, and
+    ``metadata.epoch_et``. A null ``quat_offset`` simply means the lane has no
+    attitude track (not an error); missing position/velocity offsets are
+    rejected loudly since the lane would have nothing renderable.
+    """
+    sc_id = sc_result.get("id")
+    traj = sc_result.get("trajectory")
+    if not isinstance(traj, dict):
+        raise ValueError(f"spacecraft {sc_id!r}: trajectory is required (units/frame/epoch)")
+    if traj.get("units") != "dimensional_km":
+        raise ValueError(
+            f"spacecraft {sc_id!r}: trajectory.units must be 'dimensional_km', "
+            f"got {traj.get('units')!r}"
+        )
+    frame = traj.get("frame") or {}
+    axes = (frame.get("axes") or "j2000").lower()
+    metadata = traj.get("metadata") or {}
+    if metadata.get("epoch_et") is None:
+        raise ValueError(f"spacecraft {sc_id!r}: trajectory.metadata.epoch_et is required")
+    epoch_et = float(metadata["epoch_et"])
+
+    layout = sc_result.get("object_state_layout")
+    if not isinstance(layout, dict):
+        raise ValueError(f"spacecraft {sc_id!r}: object_state_layout is required")
+    dim = layout.get("dim")
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+        raise ValueError(f"spacecraft {sc_id!r}: object_state_layout.dim must be a positive int")
+
+    position_offset = _layout_offset(layout, "position_offset", 3, dim, sc_id, required=True)
+    velocity_offset = _layout_offset(layout, "velocity_offset", 3, dim, sc_id, required=True)
+    quat_offset = _layout_offset(layout, "quat_offset", 4, dim, sc_id, required=False)
+    omega_offset = _layout_offset(layout, "omega_offset", 3, dim, sc_id, required=False)
+
+    samples = sc_result.get("object_state_samples")
+    if not isinstance(samples, list) or len(samples) < 2:
+        raise ValueError(
+            f"spacecraft {sc_id!r}: object_state_samples must be an array with >= 2 rows"
+        )
+
+    times_list: list[float] = []
+    rows: list[list[float]] = []
+    for i, sample in enumerate(samples):
+        state = (sample or {}).get("state") or {}
+        vector = state.get("state_vector")
+        if not isinstance(vector, list) or len(vector) != dim:
+            raise ValueError(
+                f"spacecraft {sc_id!r}: object_state_samples[{i}].state.state_vector "
+                f"must have dim={dim} values"
+            )
+        try:
+            time_s = float(sample["time_s"])
+            row = [float(v) for v in vector]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"spacecraft {sc_id!r}: object_state_samples[{i}] has a non-numeric "
+                "time_s or state_vector"
+            ) from exc
+        times_list.append(time_s)
+        rows.append(row)
+
+    times = np.asarray(times_list, dtype=np.float64)
+    if (
+        times.size < 2
+        or not np.all(np.isfinite(times))
+        or not np.all(np.diff(times) > 0.0)
+    ):
+        raise ValueError(
+            f"spacecraft {sc_id!r}: object_state_samples[*].time_s must be finite and "
+            "strictly ascending"
+        )
+    states = np.asarray(rows, dtype=np.float64)
+    if not np.all(np.isfinite(states)):
+        raise ValueError(f"spacecraft {sc_id!r}: object_state_samples contain non-finite values")
+
     rel_s, anchor_et = normalize_times(times, epoch_et)
 
-    quats = None
-    omega = None
-    if layout.startswith("RigidBody"):
-        coupled, has_mass, wheels, gimbals = parse_rigid_body_layout(layout)
-        if not coupled:
-            raise ValueError(
-                f"spacecraft {sc_result['id']!r}: attitude-only RigidBody lane "
-                f"(coupled=false) carries no position/velocity to render"
-            )
-        trans_dim = 6 + (1 if has_mass else 0)
-        expected = trans_dim + 7 + wheels + gimbals
-        if states.shape[1] != expected:
-            raise ValueError(
-                f"spacecraft {sc_result['id']!r}: states width {states.shape[1]} "
-                f"does not match layout {layout!r} (expected {expected})"
-            )
-        quats = states[:, trans_dim : trans_dim + 4]
-        omega = states[:, trans_dim + 4 : trans_dim + 7]
-    pos = states[:, 0:3]
-    vel = states[:, 3:6]
+    pos = states[:, position_offset : position_offset + 3]
+    vel = states[:, velocity_offset : velocity_offset + 3]
+    quats = None if quat_offset is None else states[:, quat_offset : quat_offset + 4]
+    omega = None if omega_offset is None else states[:, omega_offset : omega_offset + 3]
 
     if axes == "j2000":
         pos = j2000_to_eclipj2000(pos)
@@ -496,7 +599,7 @@ def extract_spacecraft_track(sc_result: dict) -> dict:
         raise ValueError(f"unsupported trajectory frame axes: {axes!r}")
 
     return {
-        "id": sc_result["id"],
+        "id": sc_id,
         "rel_s": rel_s,
         "anchor_et": anchor_et,
         "positions_km": pos,
@@ -654,7 +757,12 @@ def main(argv=None) -> int:
         "simulate-envelope order",
     )
     p.add_argument("-o", "--output", required=True, help="scene JSON output path")
-    p.add_argument("--leibniz-cli", default=str(DEFAULT_CLI))
+    p.add_argument(
+        "--leibniz-cli",
+        default=str(DEFAULT_CLI),
+        help="leibniz CLI executable path (default: $LEIBNIZ_CLI if set, else "
+        "target/release/leibniz next to this script)",
+    )
     p.add_argument(
         "--cspice", default=None, help="libcspice path (default: auto-find in .venv)"
     )
@@ -688,8 +796,7 @@ def main(argv=None) -> int:
         )
     sim_stdout = cli.run_spec(["simulate"], sim_spec, fmt="json")
     sim_result = json.loads(sim_stdout)
-    if not sim_result.get("ok", False):
-        raise RuntimeError(f"simulate run failed: {sim_result}")
+    require_schema_v3_simulate_result(sim_result, args.simulate)
 
     colors = [c.strip() for c in args.colors.split(",")] if args.colors else []
     default_colors = ["#7ef0d4", "#f07ea0", "#c8f07e", "#7ea0f0", "#f0c87e"]

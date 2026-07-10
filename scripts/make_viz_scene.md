@@ -1,10 +1,27 @@
 # make_viz_scene.py
 
 Builds a marengo-viz `"marengo-viz/2"` scene JSON from leibniz envelopes, by
-running them through the real `leibniz` CLI binary (`target/release/leibniz`)
-and shaping the results per the frozen scene schema documented in
-`/Users/gad/Documents/Code/Work/marengo-viz/tools/README.md` ("Frozen
-conventions" / "Scene format marengo-viz/2" / "ADCS telemetry block").
+running them through the real `leibniz` CLI binary (`target/release/leibniz`,
+or `$LEIBNIZ_CLI` if set) and shaping the results per the frozen scene schema
+documented in `/Users/gad/Documents/Code/Work/marengo-viz/tools/README.md`
+("Frozen conventions" / "Scene format marengo-viz/2" / "ADCS telemetry
+block").
+
+**Raw `--simulate` result contract**: the CLI's `simulate` result MUST be a
+`SimulationRun` at output `schema_version == "3"` — `make_viz_scene.py`
+hard-rejects anything else with no legacy fallback (the *request* envelope
+you author stays `schema_version: "1"`; request and output schema versions
+are distinct numbers on purpose). Per lane, the script reads render truth
+ONLY from `object_state_samples[*].time_s` (ascending, relative seconds
+anchored at `trajectory.metadata.epoch_et`; rebased to t=0, with the epoch
+anchor advanced by the same amount, if the first sample is nonzero) and
+`object_state_samples[*].state.state_vector`, sliced through the lane's
+stable `object_state_layout` offsets (`position_offset`/`velocity_offset`
+required to render; `quat_offset`/`omega_offset` nullable — null means no
+attitude/rate track, not an error). It never parses
+`trajectory.metadata.state_layout` (a Debug-formatted string) and never
+reads `trajectory.states`/`trajectory.times` as state; `trajectory` is kept
+only for `units`, `frame` axes/origin, and `metadata.epoch_et`.
 
 Run with the leibniz venv python (needs `numpy` + `spiceypy`, both already
 present in `.venv`):
@@ -135,9 +152,12 @@ on every scene this script writes, aborting loudly before anything is
 written on any violation. `tools/make_mission.py` is deliberately NOT
 imported (it depends on `jpl_sbdb`, a network-calling module unrelated to
 this exporter); the handful of small dict-builders it also defines
-(`spacecraft_entry`, `body_entry`, the RigidBody `state_layout` regex
-parser, the J2000->ECLIPJ2000 rotation, `normalize_times`) are replicated
-locally in `make_viz_scene.py` instead, clearly marked as such.
+(`spacecraft_entry`, `body_entry`, the J2000->ECLIPJ2000 rotation,
+`normalize_times`) are replicated locally in `make_viz_scene.py` instead,
+clearly marked as such. The schema-v3 `object_state_layout`/
+`object_state_samples` extraction (`extract_spacecraft_track`,
+`require_schema_v3_simulate_result`) is likewise implemented locally (not
+imported), since it depends only on the raw CLI result shape.
 
 ## Invocation
 
@@ -160,10 +180,15 @@ locally in `make_viz_scene.py` instead, clearly marked as such.
 pole/pm still use `spiceypy` regardless, since kernels are always available
 under `data/kernels`.
 
+`--leibniz-cli` defaults to `$LEIBNIZ_CLI` if that environment variable is
+set, else `target/release/leibniz` next to this script — set `LEIBNIZ_CLI`
+to point the exporter at a different build without editing the script or
+passing the flag every time.
+
 ## Capture-PNG verification
 
 ```
-"/Users/gad/Documents/Code/Work/marengo-viz/unity/Build/MarengoViz.app/Contents/MacOS/Marengo Viz" \
+"${MARENGO_VIZ_ROOT:-/Users/gad/Documents/Code/Work/marengo-viz}/unity/Build/MarengoViz.app/Contents/MacOS/Marengo Viz" \
     --mission /tmp/viz_demo/scene.json \
     --capture /tmp/viz_demo/capture.png \
     --capture-delay 5 --time-fraction 0.3
@@ -172,4 +197,6 @@ under `data/kernels`.
 A nonempty PNG (megabytes, not a stub) with the mission's spacecraft/body
 labels visible is the gold end-to-end check; the app may briefly open a
 window, which is expected. See `examples/` for the exact demo envelopes
-used to produce `/tmp/viz_demo/scene.json` and its capture.
+used to produce `/tmp/viz_demo/scene.json` and its capture (verified with
+schema-v3 `viz_demo_simulate.json` + `viz_demo_comms.json` via
+`/tmp/viz_demo_v3/scene.json`).
