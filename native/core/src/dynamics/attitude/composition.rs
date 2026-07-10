@@ -7,9 +7,9 @@ use crate::{
             commands::ActuatorCommandSource,
             reference_orbit::ReferenceOrbit,
             rigid_body::RigidBodyDynamics,
-            torques::{TorqueModelConfig, build_torque_models},
+            torques::{TorqueModelConfig, build_torque_models, validate_torque_model_count},
         },
-        dynamics::{PropagationDynamics, providers::EnvironmentQuery},
+        dynamics::{PropagationDynamics, providers::ProviderWorldQuery},
     },
     mission::attitude::MassProperties,
     runtime::{
@@ -74,6 +74,7 @@ impl RigidBodySpec {
     /// - a present reference orbit validates.
     pub fn validate(&self) -> LeibnizResult<()> {
         self.mass_properties.validate()?;
+        validate_torque_model_count(self.torques.len())?;
         for torque in &self.torques {
             torque.validate()?;
         }
@@ -114,7 +115,7 @@ impl RigidBodySpec {
 /// invariant, also enforced by the `RigidBodyDynamics` constructors).
 fn build_actuator_suite(
     spec: &RigidBodySpec,
-    environment: Option<&dyn EnvironmentQuery>,
+    environment: Option<&dyn ProviderWorldQuery>,
     commands: Option<&Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Option<ActuatorSuite>> {
     match spec.actuators.as_ref() {
@@ -135,14 +136,17 @@ fn build_actuator_suite(
 /// Ordering is frozen: translational perturbations compose INSIDE (on
 /// `base`), the rigid-body decorator wraps OUTSIDE.
 ///
-/// `environment` is required only when the spec carries an `Srp` torque
-/// config (sun ephemeris); every other torque model builds with `None`.
+/// `environment` is the resolved provider-world facet. Unified propagation
+/// supplies it whenever aero, magnetic, SRP, or magnetic-field actuator
+/// configuration demands runtime body facts; SRP cannot build without its
+/// ephemeris providers. Direct internal construction may omit it only for a
+/// provider-free spec or an explicitly supported local-model fallback.
 /// `commands` is the right-continuous ZOH actuator command source (M3);
 /// it requires `spec.actuators` to be `Some`.
 pub(crate) fn compose_rigid_body(
     base: Box<dyn PropagationDynamics>,
     spec: &RigidBodySpec,
-    environment: Option<&dyn EnvironmentQuery>,
+    environment: Option<&dyn ProviderWorldQuery>,
     commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     Ok(Box::new(build_coupled_rigid_body(
@@ -160,7 +164,7 @@ pub(crate) fn compose_rigid_body(
 pub(crate) fn build_coupled_rigid_body(
     spec: &RigidBodySpec,
     base: Box<dyn PropagationDynamics>,
-    environment: Option<&dyn EnvironmentQuery>,
+    environment: Option<&dyn ProviderWorldQuery>,
     commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<RigidBodyDynamics> {
     spec.validate()?;
@@ -185,13 +189,16 @@ pub(crate) fn build_coupled_rigid_body(
 /// Build attitude-only rigid-body dynamics (no translational base; the
 /// reference orbit supplies r, v to torque models).
 ///
-/// `environment` is required only when the spec carries an `Srp` torque
-/// config (sun ephemeris); every other torque model builds with `None`.
+/// `environment` is the resolved provider-world facet. Unified propagation
+/// supplies it whenever aero, magnetic, SRP, or magnetic-field actuator
+/// configuration demands runtime body facts; SRP cannot build without its
+/// ephemeris providers. Direct internal construction may omit it only for a
+/// provider-free spec or an explicitly supported local-model fallback.
 /// `commands` is the right-continuous ZOH actuator command source (M3);
 /// it requires `spec.actuators` to be `Some`.
 pub(crate) fn build_attitude_only(
     spec: &RigidBodySpec,
-    environment: Option<&dyn EnvironmentQuery>,
+    environment: Option<&dyn ProviderWorldQuery>,
     commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     Ok(Box::new(build_attitude_only_rigid_body(
@@ -207,7 +214,7 @@ pub(crate) fn build_attitude_only(
 /// entry.
 pub(crate) fn build_attitude_only_rigid_body(
     spec: &RigidBodySpec,
-    environment: Option<&dyn EnvironmentQuery>,
+    environment: Option<&dyn ProviderWorldQuery>,
     commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<RigidBodyDynamics> {
     spec.validate()?;
@@ -245,10 +252,30 @@ mod tests {
             dynamics::{ModelFactory, ModelSpec},
         },
         mission::attitude::ReactionWheelSpec,
-        runtime::units::GravParam,
+        runtime::units::GravitationalParameterKm3S2,
     };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
+
+    fn earth_mu() -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(MU_EARTH_KM3_S2)
+            .expect("Earth gravitational parameter should be valid")
+    }
+
+    #[test]
+    fn rigid_body_spec_rejects_excessive_torque_models_before_building() {
+        let mut spec = spec(layout(true, 0, 0), None);
+        spec.torques = vec![
+            TorqueModelConfig::GravityGradient {
+                mu_km3_s2: MU_EARTH_KM3_S2,
+            };
+            crate::dynamics::attitude::MAX_TORQUE_MODELS + 1
+        ];
+        let error = spec
+            .validate()
+            .expect_err("unbounded torque model lists must be rejected");
+        assert!(error.to_string().contains("torque models"), "{error}");
+    }
 
     fn diag(a: f64, b: f64, c: f64) -> [[f64; 3]; 3] {
         [[a, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, c]]
@@ -476,10 +503,8 @@ mod tests {
 
     #[test]
     fn compose_entry_points_enforce_layout_mode() {
-        let base = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(MU_EARTH_KM3_S2),
-        })
-        .expect("two-body base should build");
+        let base = ModelFactory::build(&ModelSpec::TwoBody { mu: earth_mu() })
+            .expect("two-body base should build");
 
         // Happy path: coupled composition yields the 13-dim decorator.
         let composed = compose_rigid_body(base, &spec(layout(true, 0, 0), None), None, None)
@@ -487,10 +512,8 @@ mod tests {
         assert_eq!(composed.dim(), 13);
 
         // compose_rigid_body demands a coupled layout.
-        let base = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(MU_EARTH_KM3_S2),
-        })
-        .expect("two-body base should build");
+        let base = ModelFactory::build(&ModelSpec::TwoBody { mu: earth_mu() })
+            .expect("two-body base should build");
         let err = unwrap_err(
             compose_rigid_body(base, &spec(layout(false, 0, 0), Some(kepler())), None, None),
             "attitude-only spec through compose_rigid_body",
@@ -527,10 +550,8 @@ mod tests {
 
         let mut actuated_coupled = spec(layout(true, 1, 0), None);
         actuated_coupled.actuators = Some(wheel_suite_spec(1));
-        let base = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(MU_EARTH_KM3_S2),
-        })
-        .expect("two-body base should build");
+        let base = ModelFactory::build(&ModelSpec::TwoBody { mu: earth_mu() })
+            .expect("two-body base should build");
         let model = compose_rigid_body(
             base,
             &actuated_coupled,
@@ -554,10 +575,8 @@ mod tests {
             err.to_string().contains("require an actuator suite"),
             "unexpected error: {err}",
         );
-        let base = ModelFactory::build(&ModelSpec::TwoBody {
-            mu: GravParam::new(MU_EARTH_KM3_S2),
-        })
-        .expect("two-body base should build");
+        let base = ModelFactory::build(&ModelSpec::TwoBody { mu: earth_mu() })
+            .expect("two-body base should build");
         let err = unwrap_err(
             compose_rigid_body(
                 base,

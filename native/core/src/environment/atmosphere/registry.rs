@@ -1,13 +1,13 @@
 use super::{
     exponential,
-    models::{AtmosphereConfig, AtmosphereModel},
+    models::{AtmosphereConfig, AtmosphereError, AtmosphereModel},
     nrlmsis21_model,
 };
 
 pub(crate) struct AtmosphereDescriptor {
     pub id: &'static str,
     pub matches: fn(&AtmosphereConfig) -> bool,
-    pub build: fn(AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String>,
+    pub build: fn(AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, AtmosphereError>,
 }
 
 const ATMOSPHERE_DESCRIPTORS: [AtmosphereDescriptor; 2] =
@@ -26,12 +26,14 @@ pub(crate) fn descriptor_for(config: &AtmosphereConfig) -> Option<&'static Atmos
         .find(|descriptor| (descriptor.matches)(config))
 }
 
-pub fn build_atmosphere(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
+pub fn build_atmosphere(
+    config: AtmosphereConfig,
+) -> Result<Box<dyn AtmosphereModel>, AtmosphereError> {
     let descriptor = descriptor_for(&config).ok_or_else(|| {
-        format!(
+        AtmosphereError::InvalidConfiguration(format!(
             "no registered atmosphere descriptor matched config: {config:?}; registered ids: {}",
             supported_ids().join(", ")
-        )
+        ))
     })?;
     (descriptor.build)(config)
 }

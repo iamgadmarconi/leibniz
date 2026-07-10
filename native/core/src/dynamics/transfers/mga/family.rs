@@ -1,6 +1,10 @@
 use crate::{
-    dynamics::transfers::lambert::types::{MultiRevBranch, TransferPath},
+    dynamics::transfers::{
+        budget::TransferWorkBudget,
+        lambert::types::{MultiRevBranch, TransferPath},
+    },
     math::numerics::math::{cross3, dot3},
+    runtime::errors::LeibnizResult,
 };
 
 /// Discrete Lambert-family choice for a leg.
@@ -98,8 +102,19 @@ pub fn geometry_derived_family(
     }
 }
 
-pub fn enumerate_leg_families(search: &MgaFamilySearchOptions) -> Vec<LambertFamily> {
-    let mut families = Vec::new();
+pub fn enumerate_leg_families(
+    search: &MgaFamilySearchOptions,
+) -> LeibnizResult<Vec<LambertFamily>> {
+    let enabled_path_count =
+        usize::from(search.allow_short_way) + usize::from(search.allow_long_way);
+    let enabled_branch_count =
+        usize::from(search.allow_right_branch) + usize::from(search.allow_left_branch);
+    let family_count = TransferWorkBudget::default().checked_lambert_family_count(
+        search.max_revolutions,
+        enabled_path_count,
+        enabled_branch_count,
+    )?;
+    let mut families = Vec::with_capacity(family_count);
 
     if search.allow_short_way {
         families.push(LambertFamily {
@@ -141,15 +156,23 @@ pub fn enumerate_leg_families(search: &MgaFamilySearchOptions) -> Vec<LambertFam
         }
     }
 
-    families
+    Ok(families)
 }
 
 pub fn enumerate_family_assignments(
     n_legs: usize,
     leg_families: &[LambertFamily],
     max_assignments: usize,
-) -> Vec<Vec<LambertFamily>> {
-    let limit = max_assignments.max(1);
+) -> LeibnizResult<Vec<Vec<LambertFamily>>> {
+    TransferWorkBudget::default().checked_family_assignment_work(
+        n_legs,
+        leg_families.len(),
+        max_assignments,
+    )?;
+    if max_assignments == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = max_assignments;
     let mut assignments = Vec::new();
     let mut current = Vec::with_capacity(n_legs);
     enumerate_family_assignments_recursive(
@@ -159,7 +182,7 @@ pub fn enumerate_family_assignments(
         &mut current,
         &mut assignments,
     );
-    assignments
+    Ok(assignments)
 }
 
 fn enumerate_family_assignments_recursive(
@@ -195,9 +218,21 @@ fn enumerate_family_assignments_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::transfers::MAX_TRANSFER_REVOLUTIONS;
 
     const R1: [f64; 3] = [1.0, 0.0, 0.0];
     const R2: [f64; 3] = [0.0, 1.0, 0.1];
+
+    #[test]
+    fn rejects_limit_plus_one_before_family_recursion() {
+        let error = enumerate_leg_families(&MgaFamilySearchOptions {
+            max_revolutions: MAX_TRANSFER_REVOLUTIONS + 1,
+            ..MgaFamilySearchOptions::default()
+        })
+        .expect_err("unbounded family search must fail before enumeration");
+
+        assert!(error.to_string().contains("supported limit"));
+    }
 
     #[test]
     fn prograde_orbit_normal_matches_frame_z_convention() {

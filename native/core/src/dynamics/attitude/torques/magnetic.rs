@@ -19,7 +19,7 @@
 //! central body other than Earth, the Magnetic config is rejected with a
 //! validation error instead of silently applying fictitious torques.
 
-use super::{BodyAttitudeSnapshot, TorqueModel};
+use super::{BodyAttitudeSnapshot, TorqueEvaluation, TorqueModel};
 use crate::{
     dynamics::dynamics::perturbations::PerturbationStepContext,
     environment::magnetics::MagneticFieldModel,
@@ -65,20 +65,19 @@ impl TorqueModel for MagneticTorque {
         snapshot: &BodyAttitudeSnapshot,
         // No providers are sampled; the field model is self-contained.
         _step: &mut PerturbationStepContext,
-    ) -> [f64; 3] {
-        let b_i_t = self.field.b_field_i_t(t, snapshot.position_i_km);
-        // Fail-soft contract (mirrors gravity_gradient.rs): degenerate field
-        // -> zero torque, never panic.
-        if !is_finite_vec3(b_i_t) {
-            return [0.0; 3];
-        }
+    ) -> LeibnizResult<TorqueEvaluation> {
+        let b_i_t = self.field.b_field_i_t(t, snapshot.position_i_km)?;
         // Body-to-inertial quaternion, so the inverse rotation maps the
         // inertial field into body axes.
         let b_b_t = quat_rotate_inv(snapshot.q_bi, b_i_t);
         let tau = cross3(self.residual_dipole_b_a_m2, b_b_t);
-        // Final fail-soft guard (mirrors aero.rs / srp.rs): a non-finite
-        // attitude quaternion must yield zeros, not NaN.
-        if is_finite_vec3(tau) { tau } else { [0.0; 3] }
+        // A non-finite attitude quaternion remains an invalid attitude-state
+        // concern, separate from the now-fallible magnetic environment.
+        if is_finite_vec3(tau) {
+            Ok(TorqueEvaluation::new(tau))
+        } else {
+            Ok(TorqueEvaluation::zero())
+        }
     }
 }
 
@@ -113,7 +112,10 @@ mod tests {
 
     fn torque(model: &MagneticTorque, t: f64, snap: &BodyAttitudeSnapshot) -> [f64; 3] {
         let mut step = PerturbationStepContext::default();
-        model.torque_b_nm(t, snap, &mut step)
+        model
+            .torque_b_nm(t, snap, &mut step)
+            .expect("magnetic torque should evaluate")
+            .torque_b_nm
     }
 
     #[test]
@@ -128,7 +130,15 @@ mod tests {
 
         // Hand-computed oracle on an identically constructed field model;
         // tolerance 0 (bit-exact f64 equality).
-        let expected = cross3(m_res, quat_rotate_inv(q, field().b_field_i_t(t, r_i_km)));
+        let expected = cross3(
+            m_res,
+            quat_rotate_inv(
+                q,
+                field()
+                    .b_field_i_t(t, r_i_km)
+                    .expect("valid magnetic-field evaluation"),
+            ),
+        );
         assert_eq!(tau, expected);
     }
 
@@ -165,7 +175,12 @@ mod tests {
             let q = quat_from_axis_angle(axis, angle).unwrap();
             let model = MagneticTorque::new(m_res, Box::new(field())).unwrap();
             let tau = torque(&model, t, &snapshot(r_i_km, q));
-            let b_b_t = quat_rotate_inv(q, field().b_field_i_t(t, r_i_km));
+            let b_b_t = quat_rotate_inv(
+                q,
+                field()
+                    .b_field_i_t(t, r_i_km)
+                    .expect("valid magnetic-field evaluation"),
+            );
 
             assert!(norm3(tau) > 0.0, "case {i}: torque unexpectedly zero");
             let bound_b = 1.0e-15 * norm3(tau) * norm3(b_b_t);
@@ -188,7 +203,12 @@ mod tests {
         let r_i_km = [6800.0, 500.0, -1200.0];
         let t = 42.0;
         // With q identity, B_b equals B_i; choose m_res parallel to it.
-        let b_b_t = quat_rotate_inv(QUAT_IDENTITY, field().b_field_i_t(t, r_i_km));
+        let b_b_t = quat_rotate_inv(
+            QUAT_IDENTITY,
+            field()
+                .b_field_i_t(t, r_i_km)
+                .expect("valid magnetic-field evaluation"),
+        );
         let m_res = scale3(b_b_t, 2.0e4);
 
         let model = MagneticTorque::new(m_res, Box::new(field())).unwrap();
@@ -202,15 +222,19 @@ mod tests {
     }
 
     #[test]
-    fn magnetic_torque_is_fail_soft() {
+    fn magnetic_torque_propagates_invalid_field_geometry() {
         let model = MagneticTorque::new([1.5, -0.4, 0.8], Box::new(field())).unwrap();
         for bad in [
             [f64::NAN, 0.0, 7000.0],
             [f64::INFINITY, 0.0, 0.0],
             [0.0, f64::NEG_INFINITY, 0.0],
         ] {
-            let tau = torque(&model, 0.0, &snapshot(bad, QUAT_IDENTITY));
-            assert_eq!(tau, [0.0; 3]);
+            let mut step = PerturbationStepContext::default();
+            assert!(
+                model
+                    .torque_b_nm(0.0, &snapshot(bad, QUAT_IDENTITY), &mut step)
+                    .is_err()
+            );
         }
         // Non-finite attitude quaternion at a healthy position: the trait
         // contract demands zeros, never NaN.

@@ -56,20 +56,19 @@ use crate::{
             CompositeAllocator, MtqAllocator, RcsAllocator, RcsAllocatorConfig, TorqueAllocator,
             WheelAllocatorConfig, WheelPseudoinverseAllocator,
         },
-        control::{
-            ControllerConfig, ControllerOutput, ControllerRegistry, MomentumManager,
-            MomentumManagerConfig,
-        },
+        control::{ControllerOutput, ControllerRegistry, MomentumManager},
         estimation::{AttitudeEstimator, AttitudeTruth, Mekf, PerfectNav},
+        fsw_control::FswControlSpec,
         guidance::ModeManager,
         pipeline::{FswPipeline, FswTickOutput},
-        sensors::{
-            AocsEnvironmentSpec, SensorSuiteSpec, build_aocs_environment, build_sensor_suite,
-        },
+        sensors::{build_aocs_environment, build_sensor_suite},
     },
     analysis::adcs::AdcsTelemetryView,
-    dynamics::attitude::{
-        ActuatorSuiteSpec, commands::ActuatorCommands, reference_orbit::ReferenceOrbit, state,
+    dynamics::{
+        attitude::{
+            ActuatorSuiteSpec, commands::ActuatorCommands, reference_orbit::ReferenceOrbit, state,
+        },
+        trajectory::Trajectory,
     },
     math::numerics::{
         math::sub3,
@@ -80,7 +79,6 @@ use crate::{
         rigid_body_layout::RigidBodyLayout,
         validation::Validated,
     },
-    simulation::kernel::TrajectoryInterval,
 };
 
 /// 6x6 matrix for the NEES covariance solve (nalgebra stays inside this
@@ -92,6 +90,34 @@ type NavVec6 = SVector<f64, 6>;
 /// Absolute tolerance for matching a kernel-supplied truth sample to the
 /// runtime's expected tick time (frozen `ClockPlan::ENDPOINT_TOL_S`).
 const AUTHORITATIVE_STATE_TIME_TOL_S: f64 = 1.0e-9;
+
+/// Borrowed dense-truth input consumed by ADCS and RPO flight software.
+///
+/// The unified simulation adapter constructs this view from its kernel state;
+/// domain runtimes depend only on the canonical trajectory and interval end,
+/// keeping the kernel dependency one-way (`simulation -> domain`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FswTrajectoryInterval<'a> {
+    end_time_s: f64,
+    trajectory: &'a Trajectory,
+}
+
+impl<'a> FswTrajectoryInterval<'a> {
+    pub(crate) const fn new(end_time_s: f64, trajectory: &'a Trajectory) -> Self {
+        Self {
+            end_time_s,
+            trajectory,
+        }
+    }
+
+    pub(crate) const fn end_time_s(&self) -> f64 {
+        self.end_time_s
+    }
+
+    pub(crate) const fn trajectory(&self) -> &'a Trajectory {
+        self.trajectory
+    }
+}
 
 /// Closed-loop ADCS component-run response.
 #[derive(Debug, Clone)]
@@ -158,6 +184,13 @@ pub struct PreparedAocsComponentRun {
     seed: u64,
 }
 
+impl PreparedAocsComponentRun {
+    /// Interior gyro cadence compiled into this immutable execution plan.
+    pub(crate) const fn interior_multiplicity(&self) -> usize {
+        self.interior_multiplicity
+    }
+}
+
 /// Engine-owned execution state for one prepared AOCS component.
 ///
 /// K3 pure-FSW strategy: the runtime owns the FSW pipeline and telemetry
@@ -170,14 +203,12 @@ pub struct AocsFswRuntime {
     reference_orbit: Option<ReferenceOrbit>,
     t_start_s: f64,
     control_dt_s: f64,
-    tick_count: usize,
     interior_multiplicity: usize,
     seed: u64,
     recorder: AocsTelemetryRecorder,
     nav_recorder: NavTelemetryRecorder,
     sensor_recorder: SensorTelemetryRecorder,
     last_actuator_commands: Option<ActuatorCommands>,
-    next_tick_index: usize,
 }
 
 impl AocsFswRuntime {
@@ -207,14 +238,12 @@ impl AocsFswRuntime {
             reference_orbit,
             t_start_s,
             control_dt_s,
-            tick_count,
             interior_multiplicity,
             seed,
             recorder: AocsTelemetryRecorder::new(wheel_count, has_mtq, tick_count + 1),
             nav_recorder: NavTelemetryRecorder::new(tick_count),
             sensor_recorder,
             last_actuator_commands: None,
-            next_tick_index: 0,
         })
     }
 
@@ -224,20 +253,24 @@ impl AocsFswRuntime {
     /// at the tick boundary `t_k` (committed by the previous tick's integrate
     /// phase, or the kernel seed at tick 0). `latest_interval` is the latest
     /// committed dense trajectory interval, required for tick `k > 0` (it is the
-    /// `[t_{k-1}, t_k]` interval the previous tick integrated). Returns `false`
-    /// when the runtime has already consumed every tick.
-    pub fn advance_next_tick(
+    /// `[t_{k-1}, t_k]` interval the previous tick integrated). Tick identity
+    /// comes from the kernel scheduler; this runtime owns no shadow clock.
+    pub fn advance_tick(
         &mut self,
+        tick_index: usize,
+        tick_time_s: f64,
         object_state_flat: &[f64],
         object_time_s: f64,
-        latest_interval: Option<&TrajectoryInterval>,
-    ) -> LeibnizResult<bool> {
-        if self.next_tick_index >= self.tick_count {
-            return Ok(false);
+        latest_interval: Option<&FswTrajectoryInterval<'_>>,
+    ) -> LeibnizResult<()> {
+        let k = tick_index;
+        let t_k = tick_time_s;
+        let anchored_time_s = self.t_start_s + k as f64 * self.control_dt_s;
+        if (t_k - anchored_time_s).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
+            return Err(LeibnizError::runtime(format!(
+                "aocs runtime received scheduler tick {k} at {t_k} s, expected anchored time {anchored_time_s} s",
+            )));
         }
-
-        let k = self.next_tick_index;
-        let t_k = self.t_start_s + k as f64 * self.control_dt_s;
         if (object_time_s - t_k).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
             return Err(LeibnizError::runtime(format!(
                 "aocs runtime expected authoritative object state at tick {k} time {t_k} s, got {object_time_s} s",
@@ -261,10 +294,12 @@ impl AocsFswRuntime {
                     "aocs runtime requires the latest trajectory interval at tick {k} (t={t_k} s) but none was published",
                 ))
             })?;
-            if (interval.end_time_s - t_k).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
+            if !interval.end_time_s().is_finite()
+                || (interval.end_time_s() - t_k).abs() > AUTHORITATIVE_STATE_TIME_TOL_S
+            {
                 return Err(LeibnizError::runtime(format!(
                     "aocs runtime trajectory interval is stale at tick {k}: interval end time {} s, tick time {t_k} s",
-                    interval.end_time_s,
+                    interval.end_time_s(),
                 )));
             }
             let t_eval = build_segment_t_eval(
@@ -273,7 +308,7 @@ impl AocsFswRuntime {
                 k - 1,
                 self.interior_multiplicity,
             );
-            let sampled = interval.trajectory.sample_at(&t_eval)?;
+            let sampled = interval.trajectory().sample_at(&t_eval)?;
             let dim = self.layout.dim();
             let states_flat = sampled.states_flat();
             let times = sampled.times();
@@ -324,8 +359,7 @@ impl AocsFswRuntime {
             .record_tick(t_k, &tick_output.sensor_samples)?;
 
         self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
-        self.next_tick_index += 1;
-        Ok(true)
+        Ok(())
     }
 
     /// Last actuator command set issued at the most recently completed tick.
@@ -335,10 +369,6 @@ impl AocsFswRuntime {
 
     /// Interior sensor sub-grid multiplicity: the number of interior points the
     /// runtime samples per control tick (1 means no sub-grid).
-    pub(crate) fn interior_multiplicity(&self) -> usize {
-        self.interior_multiplicity
-    }
-
     /// Finish after all ticks and emit the frozen ADCS response.
     ///
     /// `terminal_state_flat` / `terminal_time_s` are the terminal authoritative
@@ -351,19 +381,7 @@ impl AocsFswRuntime {
         terminal_state_flat: &[f64],
         terminal_time_s: f64,
     ) -> LeibnizResult<AocsComponentRunResponse> {
-        if self.next_tick_index != self.tick_count {
-            return Err(LeibnizError::runtime(format!(
-                "aocs runtime finish called after {} of {} ticks",
-                self.next_tick_index, self.tick_count
-            )));
-        }
-
-        let t_final_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
-        if (terminal_time_s - t_final_s).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
-            return Err(LeibnizError::runtime(format!(
-                "aocs runtime expected terminal authoritative object state at {t_final_s} s, got {terminal_time_s} s",
-            )));
-        }
+        let t_final_s = terminal_time_s;
         let terminal_truth = decode_truth(
             self.layout,
             terminal_state_flat,
@@ -412,9 +430,10 @@ impl AocsComponentCompiler {
         validated: Validated<AocsComponentRunRequest>,
     ) -> LeibnizResult<PreparedAocsComponentRun> {
         let request = validated.into_inner();
+        let fsw = request.fsw_control_spec()?;
         let layout = request.rigid_body.layout;
 
-        let mode_manager = ModeManager::new(&request.guidance, request.slew.clone())?;
+        let mode_manager = ModeManager::new(&request.guidance, fsw.slew.clone())?;
         let actuators = request.rigid_body.actuators.as_ref().ok_or_else(|| {
             // Unreachable: request validation enforces an actuator suite.
             LeibnizError::validation(
@@ -431,27 +450,15 @@ impl AocsComponentCompiler {
         let allocator = build_allocator_chain(
             actuators,
             layout,
-            request.cmg_allocator.as_ref(),
-            request.allocator,
-            request
-                .momentum_manager
+            fsw.cmg_allocator.as_ref(),
+            fsw.allocator.clone(),
+            fsw.momentum_manager
                 .as_ref()
                 .and_then(|m| m.rcs.as_ref())
                 .is_some(),
             request.rigid_body.mass_properties.com_offset_b_m(),
         )?;
-        let pipeline = build_fsw_pipeline(
-            &request.estimator,
-            &request.sensors,
-            &request.environment,
-            &request.controller,
-            request.momentum_manager.as_ref(),
-            actuators,
-            mode_manager,
-            allocator,
-            request.control_dt_s,
-            request.seed,
-        )?;
+        let pipeline = build_fsw_pipeline(&fsw, actuators, mode_manager, allocator)?;
 
         // Attitude-only truth decodes position/velocity from the reference orbit
         // (a lane property, threaded onto `rigid_body.reference_orbit` by the
@@ -463,13 +470,7 @@ impl AocsComponentCompiler {
         // control rate (request validation enforced integrality and
         // 1..=100), so the first gyro fixes the sub-grid; no gyros means
         // no interior sub-samples (m = 1, the M4 two-point t_eval).
-        let interior_multiplicity = request
-            .sensors
-            .gyros
-            .first()
-            .map(|gyro| (gyro.sample_rate_hz() * request.control_dt_s).round() as usize)
-            .unwrap_or(1)
-            .max(1);
+        let interior_multiplicity = fsw.cadence().interior_multiplicity();
 
         Ok(PreparedAocsComponentRun {
             pipeline,
@@ -599,8 +600,8 @@ pub(crate) fn build_segment_t_eval(
 /// Estimators without a covariance (`PerfectNav`) record only the base
 /// channels — the covariance-family channels stay EMPTY (the frozen M0
 /// empty-equals-absent convention). Estimators with a covariance (the M5
-/// MEKF) additionally record the covariance diagonal, the bias estimate
-/// (zeros when absent), the true attitude error
+/// MEKF) additionally record the covariance diagonal, the required bias
+/// estimate, the true attitude error
 /// `quat_rotation_vector(quat_error(q_est, q_true))`, and the 6-dof NEES
 /// `e6^T P^-1 e6` with `e6 = [attitude_err, b_true - b_est]`, solved via a
 /// nalgebra Cholesky factorization of the covariance (a factorization
@@ -627,7 +628,11 @@ pub(crate) fn record_nav_tick(
              channel needed for the 6-dof NEES",
         ))
     })?;
-    let bias_est = nav.gyro_bias_rad_s.unwrap_or([0.0; 3]);
+    let bias_est = nav.gyro_bias_rad_s.ok_or_else(|| {
+        LeibnizError::runtime(format!(
+            "aocs simulation: the estimator reports a covariance at t = {t_k} s but no gyro-bias estimate",
+        ))
+    })?;
     let attitude_err_rad = quat_rotation_vector(quat_error(nav.q_bi, q_true_bi));
     let bias_err = sub3(bias_true, bias_est);
 
@@ -782,34 +787,31 @@ pub(crate) fn build_allocator_chain(
 ///
 /// KNOWLEDGE SEAM: `environment` is the FSW-side belief; the truth field is a
 /// lane property consumed by the dynamics component and may deliberately differ.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)]
 pub(crate) fn build_fsw_pipeline(
-    estimator_config: &EstimatorConfig,
-    sensors_spec: &SensorSuiteSpec,
-    environment_spec: &AocsEnvironmentSpec,
-    controller_config: &ControllerConfig,
-    momentum_config: Option<&MomentumManagerConfig>,
+    fsw: &FswControlSpec,
     actuators: &ActuatorSuiteSpec,
     mode_manager: ModeManager,
     allocator: CompositeAllocator,
-    control_dt_s: f64,
-    seed: u64,
 ) -> LeibnizResult<FswPipeline> {
-    let estimator: Box<dyn AttitudeEstimator> = match estimator_config {
+    let estimator: Box<dyn AttitudeEstimator> = match &fsw.estimator {
         EstimatorConfig::PerfectNav => Box::new(PerfectNav::new()),
         EstimatorConfig::Mekf(config) => Box::new(Mekf::new(config.clone())?),
     };
-    let controller = ControllerRegistry::build(controller_config)?;
-    let momentum = match momentum_config {
+    let controller = ControllerRegistry::build(&fsw.controller)?;
+    let momentum = match fsw.momentum_manager.as_ref() {
         Some(config) => Some(MomentumManager::new(
             &actuators.reaction_wheels,
             config.clone(),
         )?),
         None => None,
     };
-    let sensors = build_sensor_suite(sensors_spec, control_dt_s)?;
-    let environment = build_aocs_environment(environment_spec)?;
-    FswPipeline::new(
+    let sensors = build_sensor_suite(&fsw.sensors, fsw.control_dt_s)?;
+    let environment = build_aocs_environment(&fsw.environment)?;
+    FswPipeline::new_with_cadence_plan(
         sensors,
         estimator,
         mode_manager,
@@ -817,8 +819,8 @@ pub(crate) fn build_fsw_pipeline(
         Box::new(allocator),
         momentum,
         environment,
-        control_dt_s,
-        seed,
+        fsw.cadence(),
+        fsw.seed,
     )
 }
 
@@ -945,10 +947,9 @@ mod tests {
             .expect("prepare succeeds");
         let mut runtime = AocsFswRuntime::new(prepared).expect("runtime initializes");
         let state0 = attitude_only_state0();
-        let advanced = runtime
-            .advance_next_tick(&state0, 0.0, None)
+        runtime
+            .advance_tick(0, 0.0, &state0, 0.0, None)
             .expect("tick 0 advances");
-        assert!(advanced, "the first tick advances");
         assert!(
             runtime.last_actuator_commands().is_some(),
             "advancing a tick stages actuator commands",
@@ -977,22 +978,20 @@ mod tests {
     }
 
     #[test]
-    fn finish_before_all_ticks_consumed_is_rejected() {
-        // A two-tick run finished after only the first tick must be rejected.
+    fn scheduler_owns_completion_boundary_for_runtime_finish() {
+        // The runtime materializes the scheduler-provided terminal boundary;
+        // it does not independently count ticks or reject scheduler lifecycle.
         let prepared = AocsComponentCompiler::prepare(request(2).validate().expect("validates"))
             .expect("prepare succeeds");
         let mut runtime = AocsFswRuntime::new(prepared).expect("runtime initializes");
         let state0 = attitude_only_state0();
         runtime
-            .advance_next_tick(&state0, 0.0, None)
+            .advance_tick(0, 0.0, &state0, 0.0, None)
             .expect("tick 0 advances");
-        let err = runtime
+        let response = runtime
             .finish(&state0, 2.0)
-            .expect_err("finish before all ticks are consumed must fail");
-        assert!(
-            err.to_string().contains("finish called after"),
-            "unexpected error: {err}",
-        );
+            .expect("scheduler terminal boundary should finalize exactly once");
+        assert_eq!(response.t_final_s, 2.0);
     }
 
     #[test]
@@ -1004,10 +1003,10 @@ mod tests {
         let mut runtime = AocsFswRuntime::new(prepared).expect("runtime initializes");
         let state0 = attitude_only_state0();
         runtime
-            .advance_next_tick(&state0, 0.0, None)
+            .advance_tick(0, 0.0, &state0, 0.0, None)
             .expect("tick 0 advances");
         let err = runtime
-            .advance_next_tick(&state0, 1.0, None)
+            .advance_tick(1, 1.0, &state0, 1.0, None)
             .expect_err("tick 1 without an interval must fail");
         assert!(
             err.to_string().contains("latest trajectory interval"),

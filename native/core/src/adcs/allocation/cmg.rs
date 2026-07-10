@@ -26,7 +26,10 @@
 //! steering law damping is `lambda0` in (N*m)^2*s^2. Frozen allocator id:
 //! `cmg_sr_steering`.
 
-use super::{AllocationFeedback, AllocationResult, TorqueAllocator};
+use super::{
+    AllocationFeedback, AllocationResult, TorqueAllocator,
+    math::{determinant, determinant_and_inverse, gramian},
+};
 use crate::{
     adcs::control::ControllerOutput,
     dynamics::attitude::{actuators::cmg::CmgRuntime, commands::ActuatorCommands},
@@ -110,13 +113,6 @@ impl CmgSteeringAllocator {
     }
 }
 
-/// 3x3 determinant (cofactor expansion along the first row).
-fn det3(m: &[[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-}
-
 impl TorqueAllocator for CmgSteeringAllocator {
     fn allocator_id(&self) -> &'static str {
         "cmg_sr_steering"
@@ -166,27 +162,21 @@ impl TorqueAllocator for CmgSteeringAllocator {
         // the two gramians: dimensionless Ghat = Ahat Ahat^T from the UNIT
         // transverse directions (singularity measure) and dimensional
         // G = A A^T (steering solve).
+        let mut unit_columns = Vec::with_capacity(n);
         let mut columns = Vec::with_capacity(n);
-        let mut ghat = [[0.0_f64; 3]; 3];
-        let mut g = [[0.0_f64; 3]; 3];
         for (&delta, cmg) in angles.iter().zip(&self.cmgs) {
             let t_unit = cmg.transverse_direction_b(delta);
             let a_col = scale3(t_unit, cmg.rotor_momentum_nms());
-            for (r, (ghat_row, g_row)) in ghat.iter_mut().zip(g.iter_mut()).enumerate() {
-                for (c, (ghat_entry, g_entry)) in
-                    ghat_row.iter_mut().zip(g_row.iter_mut()).enumerate()
-                {
-                    *ghat_entry += t_unit[r] * t_unit[c];
-                    *g_entry += a_col[r] * a_col[c];
-                }
-            }
+            unit_columns.push(t_unit);
             columns.push(a_col);
         }
+        let ghat = gramian(&unit_columns);
+        let mut g = gramian(&columns);
 
         // Dimensionless singularity measure m = sqrt(det(Ahat Ahat^T)); the
         // gramian is positive semidefinite, so a tiny negative determinant
         // is pure rounding and clamps to zero instead of poisoning sqrt.
-        let singularity_measure = det3(&ghat).max(0.0).sqrt();
+        let singularity_measure = determinant(&ghat).max(0.0).sqrt();
 
         // SR damping lambda = lambda0 * exp(-m / scale), (N*m)^2*s^2 — the
         // units of the A A^T entries it regularizes.
@@ -199,10 +189,7 @@ impl TorqueAllocator for CmgSteeringAllocator {
         // Adjugate 3x3 inverse of the regularized gramian, guard style of
         // `invert3` in rigid_body.rs (explicit NaN arm; SPD makes the guard
         // defensive).
-        let c00 = g[1][1] * g[2][2] - g[1][2] * g[2][1];
-        let c01 = g[1][2] * g[2][0] - g[1][0] * g[2][2];
-        let c02 = g[1][0] * g[2][1] - g[1][1] * g[2][0];
-        let det = g[0][0] * c00 + g[0][1] * c01 + g[0][2] * c02;
+        let (det, g_inv) = determinant_and_inverse(&g);
         if det.abs() <= CMG_GRAMIAN_MIN_ABS_DET || det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "cmg steering allocator: the regularized gramian A A^T + \
@@ -212,26 +199,6 @@ impl TorqueAllocator for CmgSteeringAllocator {
                 det.abs()
             )));
         }
-        let inv = 1.0 / det;
-        // inverse = adjugate / det = cofactor-transpose / det.
-        let g_inv = [
-            [
-                c00 * inv,
-                (g[0][2] * g[2][1] - g[0][1] * g[2][2]) * inv,
-                (g[0][1] * g[1][2] - g[0][2] * g[1][1]) * inv,
-            ],
-            [
-                c01 * inv,
-                (g[0][0] * g[2][2] - g[0][2] * g[2][0]) * inv,
-                (g[0][2] * g[1][0] - g[0][0] * g[1][2]) * inv,
-            ],
-            [
-                c02 * inv,
-                (g[0][1] * g[2][0] - g[0][0] * g[2][1]) * inv,
-                (g[0][0] * g[1][1] - g[0][1] * g[1][0]) * inv,
-            ],
-        ];
-
         // v = (A A^T + lambda I)^{-1} tau, then deltadot_j = -(a_j . v)
         // (frozen sign contract: realizing tau solves A deltadot = -tau).
         let mut v = [0.0_f64; 3];

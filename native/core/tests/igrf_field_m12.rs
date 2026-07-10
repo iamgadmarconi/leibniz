@@ -64,7 +64,9 @@ fn spherical_b_to_cartesian(
 /// closed form at ECEF [r, 0, 0]: g11 = Bx/(2C), h11 = -By/C, g10 = -Bz/C,
 /// C = (a/r)^3.
 fn recover_degree1_coeffs(model: &IgrfFieldModel, r_km: f64) -> (f64, f64, f64) {
-    let b = model.b_field_ecef_t(0.0, [r_km, 0.0, 0.0]);
+    let b = model
+        .b_field_ecef_t(0.0, [r_km, 0.0, 0.0])
+        .expect("valid ECEF field");
     let c = (A_KM / r_km).powi(3);
     let g11_nt = b[0] / (2.0 * c) / NT_TO_TESLA;
     let h11_nt = -b[1] / c / NT_TO_TESLA;
@@ -208,7 +210,9 @@ fn igrf_matches_iaga_reference_values_within_0p1_nt() {
             colat_deg,
             lon_deg,
         );
-        let actual_t = model.b_field_ecef_t(0.0, r_ecef_km);
+        let actual_t = model
+            .b_field_ecef_t(0.0, r_ecef_km)
+            .expect("valid ECEF field");
         for i in 0..3 {
             let err = (actual_t[i] - expected_t[i]).abs();
             assert!(
@@ -249,8 +253,12 @@ fn igrf_degree1_matches_dipole_model() {
         let igrf = IgrfFieldModel::new(epoch, gmst0, 1).unwrap();
         let dipole = DipoleFieldModel::new(epoch, gmst0).unwrap();
         for r_km in positions_km {
-            let b_igrf = igrf.b_field_ecef_t(0.0, r_km);
-            let b_dip = dipole.b_field_ecef_t(0.0, r_km);
+            let b_igrf = igrf
+                .b_field_ecef_t(0.0, r_km)
+                .expect("valid IGRF ECEF field");
+            let b_dip = dipole
+                .b_field_ecef_t(0.0, r_km)
+                .expect("valid dipole ECEF field");
             let scale = norm3(b_igrf).max(norm3(b_dip));
             for i in 0..3 {
                 let err = (b_igrf[i] - b_dip[i]).abs();
@@ -263,8 +271,12 @@ fn igrf_degree1_matches_dipole_model() {
                 );
             }
             for t_s in sample_times_s {
-                let b_igrf_i = igrf.b_field_i_t(t_s, r_km);
-                let b_dip_i = dipole.b_field_i_t(t_s, r_km);
+                let b_igrf_i = igrf
+                    .b_field_i_t(t_s, r_km)
+                    .expect("valid IGRF inertial field");
+                let b_dip_i = dipole
+                    .b_field_i_t(t_s, r_km)
+                    .expect("valid dipole inertial field");
                 let scale_i = norm3(b_igrf_i).max(norm3(b_dip_i));
                 for i in 0..3 {
                     let err = (b_igrf_i[i] - b_dip_i[i]).abs();
@@ -313,38 +325,34 @@ fn igrf_sv_extrapolation_is_linear() {
     assert_rel_close(h11, 4545.5 + 5.0 * (-21.5), 1.0e-12, "h11(2030)");
 }
 
-/// Fail-soft evaluation and construction validation.
+/// Fallible evaluation and construction validation.
 #[test]
-fn igrf_fail_soft_and_validation() {
+fn igrf_invalid_evaluation_and_validation() {
     let model = IgrfFieldModel::new(2025.0, 0.3, 13).unwrap();
 
-    // Non-finite positions return exact zeros (ECEF and inertial paths).
+    // Non-finite positions are errors on both evaluation paths.
     for bad in [
         [f64::NAN, 0.0, 7000.0],
         [f64::INFINITY, 0.0, 0.0],
         [0.0, f64::NEG_INFINITY, 0.0],
     ] {
-        assert_eq!(model.b_field_ecef_t(0.0, bad), [0.0; 3]);
-        assert_eq!(model.b_field_i_t(0.0, bad), [0.0; 3]);
+        assert!(model.b_field_ecef_t(0.0, bad).is_err());
+        assert!(model.b_field_i_t(0.0, bad).is_err());
     }
 
-    // Non-finite times return exact zeros on the inertial path.
+    // Non-finite times are errors.
     for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(
-            model.b_field_i_t(bad_t, [7000.0, 0.0, 0.0]),
-            [0.0; 3],
-            "b_field_i_t must fail soft to zeros for t_s = {bad_t}",
-        );
+        assert!(model.b_field_i_t(bad_t, [7000.0, 0.0, 0.0]).is_err());
+        assert!(model.b_field_ecef_t(bad_t, [7000.0, 0.0, 0.0]).is_err());
     }
 
-    // Radii below 1 km return exact zeros.
-    assert_eq!(model.b_field_ecef_t(0.0, [0.0; 3]), [0.0; 3]);
-    assert_eq!(model.b_field_ecef_t(0.0, [0.5, 0.0, 0.0]), [0.0; 3]);
-    assert_eq!(model.b_field_i_t(0.0, [0.0, 0.3, 0.4]), [0.0; 3]);
+    // Radii below 1 km are errors.
+    assert!(model.b_field_ecef_t(0.0, [0.0; 3]).is_err());
+    assert!(model.b_field_ecef_t(0.0, [0.5, 0.0, 0.0]).is_err());
+    assert!(model.b_field_i_t(0.0, [0.0, 0.3, 0.4]).is_err());
 
     // Finite but astronomically large positions (component magnitudes above
-    // ~1.3e154 km overflow the squared norm to infinity) fail soft to exact
-    // zeros instead of NaN, matching DipoleFieldModel on the same inputs.
+    // ~1.3e154 km overflow the squared norm to infinity) are errors.
     let dipole = DipoleFieldModel::new(2025.0, 0.3).unwrap();
     for huge in [
         [1.0e300, 0.0, 0.0],
@@ -352,21 +360,9 @@ fn igrf_fail_soft_and_validation() {
         [f64::MAX, f64::MAX, f64::MAX],
         [2.0e154, 3.0e154, -1.0e154],
     ] {
-        assert_eq!(
-            model.b_field_ecef_t(0.0, huge),
-            [0.0; 3],
-            "ECEF field at huge finite position {huge:?} must fail soft to zeros",
-        );
-        assert_eq!(
-            model.b_field_i_t(0.0, huge),
-            [0.0; 3],
-            "inertial field at huge finite position {huge:?} must fail soft to zeros",
-        );
-        assert_eq!(
-            model.b_field_ecef_t(0.0, huge),
-            dipole.b_field_ecef_t(0.0, huge),
-            "IGRF and dipole fail-soft behavior must agree at {huge:?}",
-        );
+        assert!(model.b_field_ecef_t(0.0, huge).is_err());
+        assert!(model.b_field_i_t(0.0, huge).is_err());
+        assert!(dipole.b_field_ecef_t(0.0, huge).is_err());
     }
 
     // Construction rejects out-of-window epochs, non-finite inputs and
@@ -391,7 +387,9 @@ fn igrf_fail_soft_and_validation() {
 
     // Evaluation at the exact geographic pole stays finite (Bphi is clamped
     // and degrades gracefully; see the module docs).
-    let b_pole = model.b_field_ecef_t(0.0, [0.0, 0.0, 7000.0]);
+    let b_pole = model
+        .b_field_ecef_t(0.0, [0.0, 0.0, 7000.0])
+        .expect("valid pole field");
     assert!(
         b_pole.iter().all(|c| c.is_finite()),
         "exact-pole field must be finite (got {b_pole:?})",
@@ -415,10 +413,18 @@ fn igrf_from_file_matches_embedded() {
         (86400.0, [42164.0, 0.0, 0.0]),
     ];
     for (t_s, r_km) in samples {
-        let a_e = from_embedded.b_field_ecef_t(t_s, r_km);
-        let b_e = from_file.b_field_ecef_t(t_s, r_km);
-        let a_i = from_embedded.b_field_i_t(t_s, r_km);
-        let b_i = from_file.b_field_i_t(t_s, r_km);
+        let a_e = from_embedded
+            .b_field_ecef_t(t_s, r_km)
+            .expect("valid embedded ECEF field");
+        let b_e = from_file
+            .b_field_ecef_t(t_s, r_km)
+            .expect("valid file ECEF field");
+        let a_i = from_embedded
+            .b_field_i_t(t_s, r_km)
+            .expect("valid embedded inertial field");
+        let b_i = from_file
+            .b_field_i_t(t_s, r_km)
+            .expect("valid file inertial field");
         for i in 0..3 {
             assert_eq!(
                 a_e[i].to_bits(),
@@ -503,7 +509,9 @@ fn igrf_build_magnetic_field_constructs_igrf() {
     })
     .unwrap();
     assert_eq!(model.model_id(), "igrf14");
-    let b = model.b_field_i_t(0.0, [7000.0, 0.0, 0.0]);
+    let b = model
+        .b_field_i_t(0.0, [7000.0, 0.0, 0.0])
+        .expect("valid IGRF field");
     assert!(
         norm3(b) > 0.0,
         "IGRF field at a LEO point must be nonzero (got {b:?})",
@@ -523,10 +531,16 @@ fn igrf_is_bit_identical_across_rebuilds() {
         (3.75, [12000.0, -34000.0, 20000.0]),
     ];
     for (t_s, r_km) in samples {
-        let ba_e = a.b_field_ecef_t(t_s, r_km);
-        let bb_e = b.b_field_ecef_t(t_s, r_km);
-        let ba_i = a.b_field_i_t(t_s, r_km);
-        let bb_i = b.b_field_i_t(t_s, r_km);
+        let ba_e = a.b_field_ecef_t(t_s, r_km).expect("valid first ECEF field");
+        let bb_e = b
+            .b_field_ecef_t(t_s, r_km)
+            .expect("valid second ECEF field");
+        let ba_i = a
+            .b_field_i_t(t_s, r_km)
+            .expect("valid first inertial field");
+        let bb_i = b
+            .b_field_i_t(t_s, r_km)
+            .expect("valid second inertial field");
         for i in 0..3 {
             assert_eq!(
                 ba_e[i].to_bits(),

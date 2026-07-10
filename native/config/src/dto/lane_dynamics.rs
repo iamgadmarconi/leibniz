@@ -18,7 +18,7 @@ use native_core::{
     dynamics::maneuvers::types::ManeuverPlan,
     simulation::{LaneDynamicsModel, LaneDynamicsSpec},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::{
     dto::{
@@ -26,11 +26,31 @@ use crate::{
             MagneticFieldDto, ReferenceOrbitDto, TorqueConfigDto,
             optional_magnetic_field_into_core, reference_orbit_into_core, torque_into_core,
         },
+        deserialize_bounded_vec,
         maneuvers::ManeuverPlanDto,
     },
     error::CliError,
     translate::maneuver_plan_into_core,
 };
+
+fn deserialize_torque_configs<'de, D>(deserializer: D) -> Result<Vec<TorqueConfigDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::dynamics::attitude::MAX_TORQUE_MODELS }>(
+        deserializer,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_torque_configs(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        TorqueConfigDto,
+        { native_core::dynamics::attitude::MAX_TORQUE_MODELS },
+    >(generator)
+}
 
 /// Truth-dynamics model mirror
 /// ([`native_core::simulation::LaneDynamicsModel`]).
@@ -64,7 +84,8 @@ pub struct LaneDynamicsDto {
     #[serde(default)]
     pub maneuvers: Option<ManeuverPlanDto>,
     /// Environmental torque models applied by the rigid-body truth dynamics.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_torque_configs")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_torque_configs"))]
     pub torques: Vec<TorqueConfigDto>,
     /// Truth-side magnetic field physically seen by magnetorquers.
     #[serde(default)]
@@ -265,10 +286,24 @@ mod tests {
     }
 
     #[test]
+    fn truth_magnetic_field_igrf_n_max_zero_is_rejected() {
+        let json = r#"{ "model": { "type": "scenario" },
+            "truth_magnetic_field": { "type": "igrf", "epoch_decimal_year": 2025.0,
+            "gmst0_rad": 0.0, "n_max": 0 } }"#;
+        let err = lane_dynamics_from_json(json).expect_err("n_max zero must be rejected");
+        assert_eq!(err.path.as_deref(), Some("/truth_magnetic_field"));
+        assert!(err.message.contains("n_max"), "{}", err.message);
+    }
+
+    #[test]
     fn maneuvers_on_scenario_model_are_accepted() {
         let json = r#"{ "model": { "type": "scenario" },
             "maneuvers": { "commands": [
-                { "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }
+                { "type": "impulsive",
+                  "trigger": { "type": "epoch", "epoch_s": 100.0 },
+                  "delta_v_kms": [0.0, 0.01, 0.0],
+                  "frame": { "basis": "inertial",
+                    "origin": { "type": "integration_origin" } } }
             ] } }"#;
         let spec = lane_dynamics_from_json(json).expect("scenario dynamics accept a maneuver plan");
         assert!(!spec.maneuver_plan.is_empty());
@@ -279,7 +314,11 @@ mod tests {
         let json = format!(
             r#"{{ "model": {{ "type": "two_body", "mu_km3_s2": {MU_EARTH_KM3_S2} }},
                 "maneuvers": {{ "commands": [
-                    {{ "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }}
+                    {{ "type": "impulsive",
+                       "trigger": {{ "type": "epoch", "epoch_s": 100.0 }},
+                       "delta_v_kms": [0.0, 0.01, 0.0],
+                       "frame": {{ "basis": "inertial",
+                         "origin": {{ "type": "integration_origin" }} }} }}
                 ] }} }}"#
         );
         let err = lane_dynamics_from_json(&json)

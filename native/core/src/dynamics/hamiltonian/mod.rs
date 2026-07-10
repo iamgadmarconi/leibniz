@@ -3,7 +3,7 @@
 //! # Module structure
 //!
 //! - `point` - libration point data types (collinear, triangular)
-//! - `recurrences` - reusable T/R/A recurrence facades for assembly consumers
+//! - `recurrences` - T/A recurrence builders consumed by Hamiltonian assembly
 //! - `assembly` - kinetic, potential, rotation, and full Hamiltonian assembly
 //! - `shared` - shared term-selection logic for Lie normalization
 //! - `transforms` - coordinate system changes (complexification, local/modal/synodic)
@@ -12,6 +12,7 @@
 //! - `normal` - full normal-form reduction
 
 /// Coefficient magnitude below which a polynomial term is treated as zero.
+#[cfg(test)]
 pub(crate) const COEFF_ZERO_TOL: f64 = 1e-14;
 
 /// Small-divisor guard: denominators below this threshold are skipped

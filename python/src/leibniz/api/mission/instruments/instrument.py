@@ -48,7 +48,10 @@ class Instrument:
         **kwargs,
     ) -> Instrument:
         return Instrument(
-            name, fov_type="circular", half_angle_deg=half_angle_deg, **kwargs,
+            name,
+            fov_type="circular",
+            half_angle_deg=half_angle_deg,
+            **kwargs,
         )
 
     @staticmethod

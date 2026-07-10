@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use native_core::runtime::errors::LeibnizError;
+use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde_json::{Value, json};
 
 /// Coarse classification of a CLI failure.
@@ -192,6 +193,52 @@ impl From<serde_json::Error> for CliError {
     }
 }
 
+/// Deserialize an operation spec while preserving the exact nested location
+/// reported by serde as a JSON Pointer rooted at `/spec`.
+pub(crate) fn deserialize_spec<T: DeserializeOwned>(spec: Value) -> Result<T, CliError> {
+    serde_path_to_error::deserialize(spec.into_deserializer()).map_err(|error| {
+        let mut pointer = String::from("/spec");
+        let mut last_token = None;
+        for segment in error.path().iter() {
+            use serde_path_to_error::Segment;
+
+            let token = match segment {
+                Segment::Seq { index } => index.to_string(),
+                Segment::Map { key } => escape_json_pointer_token(key),
+                Segment::Enum { variant } => escape_json_pointer_token(variant),
+                Segment::Unknown => continue,
+            };
+            pointer.push('/');
+            pointer.push_str(&token);
+            last_token = Some(token);
+        }
+
+        let message = error.inner().to_string();
+        if let Some(field) = unknown_field_name(&message) {
+            let field = escape_json_pointer_token(field);
+            if last_token.as_deref() != Some(field.as_str()) {
+                pointer.push('/');
+                pointer.push_str(&field);
+            }
+        }
+
+        if message.contains(crate::dto::RETAINED_DATA_LIMIT_ERROR) {
+            CliError::validation(message).at(&pointer)
+        } else {
+            CliError::parse(message).at(&pointer)
+        }
+    })
+}
+
+fn escape_json_pointer_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+fn unknown_field_name(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix("unknown field `")?;
+    rest.split_once('`').map(|(field, _)| field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +298,89 @@ mod tests {
         assert_eq!(v["error"]["message"], "bad mass");
         assert_eq!(v["error"]["path"], "/spec/mass_kg");
         assert_eq!(v["error"]["exit_code"], 2);
+    }
+
+    #[test]
+    fn deserialize_spec_preserves_nested_sequence_path() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Root {
+            #[expect(
+                dead_code,
+                reason = "field exists only to exercise serde path tracking"
+            )]
+            entries: Vec<Entry>,
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        struct Entry {
+            #[expect(
+                dead_code,
+                reason = "field exists only to exercise serde path tracking"
+            )]
+            value: f64,
+        }
+
+        let error = deserialize_spec::<Root>(serde_json::json!({
+            "entries": [{ "value": 1.0 }, { "value": "bad" }]
+        }))
+        .expect_err("nested type mismatch must fail");
+
+        assert_eq!(error.path.as_deref(), Some("/spec/entries/1/value"));
+    }
+
+    #[test]
+    fn deserialize_spec_appends_unknown_field_missing_from_serde_path() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum Tagged {
+            Item {
+                #[expect(
+                    dead_code,
+                    reason = "field exists only to exercise serde path tracking"
+                )]
+                value: f64,
+            },
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        struct Root {
+            #[expect(
+                dead_code,
+                reason = "field exists only to exercise serde path tracking"
+            )]
+            tagged: Tagged,
+        }
+
+        let error = deserialize_spec::<Root>(serde_json::json!({
+            "tagged": { "type": "item", "value": 1.0, "bad/key~": true }
+        }))
+        .expect_err("unknown nested field must fail");
+
+        assert_eq!(error.path.as_deref(), Some("/spec/tagged/bad~1key~0"));
+    }
+
+    #[test]
+    fn retained_data_deserialization_limits_are_validation_errors_with_paths() {
+        fn deserialize_two<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            crate::dto::deserialize_bounded_vec::<_, _, 2>(deserializer)
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        struct Root {
+            #[serde(deserialize_with = "deserialize_two")]
+            #[expect(
+                dead_code,
+                reason = "field exists only to exercise retained-data error mapping"
+            )]
+            entries: Vec<u64>,
+        }
+
+        let error = deserialize_spec::<Root>(serde_json::json!({"entries": [1, 2, 3]}))
+            .expect_err("oversized retained data must fail at deserialization");
+        assert_eq!(error.kind, ErrorKind::Validation);
+        assert_eq!(error.path.as_deref(), Some("/spec/entries"));
     }
 }

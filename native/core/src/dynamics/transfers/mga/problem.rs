@@ -76,10 +76,11 @@ impl MgaEvaluationWorkspace {
 
 #[derive(Clone)]
 pub struct MgaProblemDefinition {
-    pub kernel: MgaKernelProblem,
-    pub variable_bounds: MgaVariableBounds,
-    pub constraints: MgaConstraintDefinition,
-    pub provider: SharedStateProvider,
+    pub(crate) kernel: MgaKernelProblem,
+    pub(crate) variable_bounds: MgaVariableBounds,
+    pub(crate) constraints: MgaConstraintDefinition,
+    pub(crate) provider: SharedStateProvider,
+    variable_layout: MgaVariableLayout,
 }
 
 impl MgaProblemDefinition {
@@ -103,6 +104,7 @@ impl MgaProblemDefinition {
     ) -> LeibnizResult<Self> {
         variable_bounds.validate(&kernel.sequence)?;
         validate_constraints_for_mission(&kernel, &constraints)?;
+        validate_body_gravity_roles(&kernel, provider.as_ref())?;
         if matches!(kernel.trajectory_model, MgaTrajectoryModel::Mgadsm) {
             let expected_turning_events = kernel.required_turning_events();
             if variable_bounds.rp.len() != expected_turning_events
@@ -116,41 +118,110 @@ impl MgaProblemDefinition {
                 )));
             }
         }
+        let variable_layout = variable_bounds.layout(kernel.sequence.n_legs())?;
         Ok(Self {
             kernel,
             variable_bounds,
             constraints,
             provider,
+            variable_layout,
         })
     }
 
     pub fn n_variables(&self) -> usize {
-        MgaVariables::n_variables_with_layout(self.variable_layout())
+        self.variable_layout.n_variables()
+    }
+
+    pub fn kernel(&self) -> &MgaKernelProblem {
+        &self.kernel
+    }
+
+    pub fn variable_bounds(&self) -> &MgaVariableBounds {
+        &self.variable_bounds
+    }
+
+    pub fn constraints(&self) -> &MgaConstraintDefinition {
+        &self.constraints
+    }
+
+    pub fn provider(&self) -> &SharedStateProvider {
+        &self.provider
     }
 
     pub fn variable_layout(&self) -> MgaVariableLayout {
-        self.variable_bounds.layout(self.kernel.sequence.n_legs())
+        self.variable_layout
     }
 
     pub fn flat_bounds(&self) -> Vec<Bounds> {
-        self.variable_bounds.as_flat_bounds()
+        self.variable_bounds.as_flat_bounds(self.variable_layout)
     }
 
     pub fn initial_guess(&self) -> Vec<f64> {
-        self.variable_bounds.build_initial_guess()
+        self.variable_bounds
+            .build_initial_guess(self.variable_layout)
     }
 
-    pub fn evaluate_flat(&self, x: &[f64]) -> MgaResult {
-        let vars = MgaVariables::from_flat_with_layout(x, self.variable_layout());
+    pub fn evaluate_flat(&self, x: &[f64]) -> LeibnizResult<MgaResult> {
+        let vars = MgaVariables::from_flat_with_layout(x, self.variable_layout())?;
+        let bounds = self.flat_bounds();
+        if let Some((index, value)) =
+            x.iter().copied().enumerate().find(|(index, value)| {
+                *value < bounds[*index].lower || *value > bounds[*index].upper
+            })
+        {
+            return Err(LeibnizError::validation(format!(
+                "MGA decision {index}={value} lies outside [{}, {}]",
+                bounds[index].lower, bounds[index].upper
+            )));
+        }
         let mut workspace = MgaEvaluationWorkspace::for_problem(&self.kernel);
-        model::evaluate(
+        Ok(model::evaluate(
             &vars,
             &self.kernel,
             self.provider.as_ref(),
             &mut workspace,
             Some(self.variable_bounds.launch_vinf.upper),
-        )
+        ))
     }
+}
+
+fn validate_body_gravity_roles(
+    kernel: &MgaKernelProblem,
+    provider: &dyn super::provider::MgaStateProvider,
+) -> LeibnizResult<()> {
+    let last_position = kernel
+        .sequence
+        .body_indices
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| {
+            LeibnizError::validation("MGA sequence must contain a departure and arrival body")
+        })?;
+    for (position, body_index) in kernel.sequence.body_indices.iter().copied().enumerate() {
+        let body = provider.body(body_index)?;
+        let role = if position == 0 {
+            "departure"
+        } else if position < last_position {
+            "flyby"
+        } else {
+            "arrival"
+        };
+        let arrival_uses_gravity = matches!(
+            kernel.mission_mode,
+            MgaMissionMode::OrbitInsertion
+                | MgaMissionMode::TotalDvOrbitInsertion
+                | MgaMissionMode::TimeToAus
+        );
+        let requires_positive_mu =
+            position == 0 || position < last_position || arrival_uses_gravity;
+        if requires_positive_mu && (!body.mu().is_finite() || body.mu() <= 0.0) {
+            return Err(LeibnizError::validation(format!(
+                "MGA {role} body '{}' requires a finite positive gravitational parameter",
+                body.body_id()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl OptimizationProblem for MgaProblemDefinition {
@@ -167,9 +238,16 @@ impl OptimizationProblem for MgaProblemDefinition {
     }
 
     fn objective(&self, x: &[f64]) -> f64 {
-        let result = Self::evaluate_flat(self, x);
+        let Ok(result) = Self::evaluate_flat(self, x) else {
+            return f64::INFINITY;
+        };
         if result.is_feasible() {
-            result.total_delta_v() + self.constraints.penalty_cost(&result)
+            let objective = result.total_delta_v() + self.constraints.penalty_cost(&result);
+            if objective.is_finite() {
+                objective
+            } else {
+                f64::INFINITY
+            }
         } else {
             1.0e8
         }
@@ -180,7 +258,10 @@ impl OptimizationProblem for MgaProblemDefinition {
     }
 
     fn inequality_constraints(&self, x: &[f64]) -> Vec<f64> {
-        self.constraints.values(&Self::evaluate_flat(self, x))
+        match Self::evaluate_flat(self, x) {
+            Ok(result) => self.constraints.values(&result),
+            Err(_) => vec![f64::INFINITY; self.n_inequality_constraints()],
+        }
     }
 }
 
@@ -198,5 +279,94 @@ impl From<(SequenceSpec, MgaOptimizeOptions)> for MgaKernelProblem {
             time_to_aus: None,
             lambert_mode: MgaLambertMode::GeometryDerived,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::bodies::BodyRegistryKey;
+
+    fn body(id: &str, mu: f64) -> BodyEphemerisTable {
+        BodyEphemerisTable::new(
+            BodyRegistryKey::new(id).expect("test body key should validate"),
+            mu,
+            1.0,
+            0.0,
+            vec![0.0, 1.0],
+            vec![0.0; 6],
+            vec![0.0; 6],
+        )
+        .expect("test ephemeris should validate")
+    }
+
+    fn problem(
+        bodies: Vec<BodyEphemerisTable>,
+        mission_mode: MgaMissionMode,
+    ) -> LeibnizResult<MgaProblemDefinition> {
+        let sequence = SequenceSpec {
+            body_indices: (0..bodies.len()).collect(),
+        };
+        let bounds = MgaVariableBounds::for_sequence(
+            MgaTrajectoryModel::Mga,
+            &sequence,
+            &bodies,
+            [0.0, 0.0],
+            [0.0, 10.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            [0.1, 1.0],
+            None,
+            None,
+            None,
+            None,
+        )?;
+        MgaProblemDefinition::from_explicit_ephemeris(
+            sequence,
+            MgaOptimizeOptions {
+                trajectory_model: MgaTrajectoryModel::Mga,
+                mission_mode,
+                ..MgaOptimizeOptions::default()
+            },
+            bounds,
+            MgaConstraintDefinition::default(),
+            bodies,
+        )
+    }
+
+    #[test]
+    fn zero_mu_terminal_is_valid_for_rendezvous_and_asteroid_modes() {
+        let rendezvous = problem(
+            vec![body("earth", 398_600.0), body("target", 0.0)],
+            MgaMissionMode::Rendezvous,
+        );
+        let asteroid = problem(
+            vec![body("earth", 398_600.0), body("ast_1", 0.0)],
+            MgaMissionMode::AsteroidTarget,
+        );
+
+        assert!(rendezvous.is_ok() && asteroid.is_ok());
+    }
+
+    #[test]
+    fn zero_mu_is_rejected_for_departure_flyby_and_insertion_roles() {
+        let departure = problem(
+            vec![body("earth", 0.0), body("target", 1.0)],
+            MgaMissionMode::Rendezvous,
+        );
+        let flyby = problem(
+            vec![
+                body("earth", 398_600.0),
+                body("flyby", 0.0),
+                body("target", 1.0),
+            ],
+            MgaMissionMode::Rendezvous,
+        );
+        let insertion = problem(
+            vec![body("earth", 398_600.0), body("target", 0.0)],
+            MgaMissionMode::OrbitInsertion,
+        );
+
+        assert!(departure.is_err() && flyby.is_err() && insertion.is_err());
     }
 }

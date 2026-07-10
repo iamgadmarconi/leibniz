@@ -1,17 +1,21 @@
 //! Shared utilities for coverage grid scans.
 //!
-//! Both the footprint-scan implementation in [`super::grid`] and the
-//! access-primitive implementation in [`crate::analysis::access::grid`] share
-//! cell construction, area-weighted summary statistics, and spatial culling
-//! against the satellite footprint. This module hosts those primitives so the
-//! two paths agree on shape and semantics.
+//! The access-primitive coverage kernel owns visibility and pass construction.
+//! This module owns its reusable cell geometry, the sole pass-to-cell and
+//! summary reducers, and proof-backed spatial culling against the satellite
+//! footprint.
+
+#[cfg(test)]
+use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use crate::{
-    analysis::coverage::{
-        grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
-        sensor::FovGeometry,
+    analysis::{
+        budget::CoverageGridDimensions,
+        coverage::grid::{CoverageCell, CoverageGridSpec, CoverageSummary},
+        interval::EphemerisInterval,
     },
-    math::numerics::math::norm3,
+    math::numerics::math::{dot3, norm3, scale3},
 };
 
 // ---------------------------------------------------------------------------
@@ -32,9 +36,12 @@ pub(crate) fn sub_satellite_point(pos: [f64; 3]) -> (f64, f64, f64) {
 /// Iterate `(lat_deg, lon_deg)` cell centers in row-major order
 /// (latitude outer, longitude inner) — same as
 /// [`CoverageResult::cells`](super::grid::CoverageResult).
-pub(crate) fn cell_centers(spec: &CoverageGridSpec) -> impl Iterator<Item = (f64, f64)> + '_ {
-    let n_lat = spec.n_lat();
-    let n_lon = spec.n_lon();
+pub(crate) fn cell_centers(
+    spec: &CoverageGridSpec,
+    dimensions: CoverageGridDimensions,
+) -> impl Iterator<Item = (f64, f64)> + '_ {
+    let n_lat = dimensions.n_lat();
+    let n_lon = dimensions.n_lon();
     (0..n_lat).flat_map(move |i| {
         let lat_deg = spec.lat_bounds_deg[0] + (i as f64 + 0.5) * spec.resolution_deg;
         (0..n_lon).map(move |j| {
@@ -42,38 +49,6 @@ pub(crate) fn cell_centers(spec: &CoverageGridSpec) -> impl Iterator<Item = (f64
             (lat_deg, lon_deg)
         })
     })
-}
-
-// ---------------------------------------------------------------------------
-// Result builders
-// ---------------------------------------------------------------------------
-
-/// Build a [`CoverageResult`] with no passes — used as the early-exit value
-/// when a grid has zero cells or no usable trajectory data.
-pub(crate) fn empty_result(n_lat: usize, n_lon: usize, spec: &CoverageGridSpec) -> CoverageResult {
-    let cells: Vec<CoverageCell> = cell_centers(spec)
-        .map(|(lat_deg, lon_deg)| CoverageCell {
-            lat_deg,
-            lon_deg,
-            num_passes: 0,
-            total_dwell_s: 0.0,
-            mean_revisit_s: 0.0,
-            max_gap_s: 0.0,
-        })
-        .collect();
-    CoverageResult {
-        cells,
-        n_lat,
-        n_lon,
-        summary: CoverageSummary {
-            coverage_fraction: 0.0,
-            mean_revisit_s: 0.0,
-            max_gap_s: 0.0,
-            total_passes: 0,
-            n_cells: n_lat * n_lon,
-            n_covered_cells: 0,
-        },
-    }
 }
 
 /// Aggregate per-cell metrics into a [`CoverageSummary`].
@@ -131,53 +106,201 @@ pub(crate) fn build_summary(cells: &[CoverageCell]) -> CoverageSummary {
     }
 }
 
+/// Reduce ordered, non-overlapping access intervals into one coverage cell.
+pub(crate) fn cell_from_windows(
+    lat_deg: f64,
+    lon_deg: f64,
+    windows: &[EphemerisInterval],
+) -> CoverageCell {
+    let num_passes = windows.len() as u32;
+    let total_dwell_s = windows.iter().map(|window| window.duration_s()).sum();
+
+    let mut gap_sum_s = 0.0_f64;
+    let mut max_gap_s = 0.0_f64;
+    let mut gap_count = 0_u32;
+    for pair in windows.windows(2) {
+        let gap_s = pair[1].start_epoch_et() - pair[0].end_epoch_et();
+        if gap_s > 0.0 {
+            gap_sum_s += gap_s;
+            max_gap_s = max_gap_s.max(gap_s);
+            gap_count += 1;
+        }
+    }
+
+    CoverageCell {
+        lat_deg,
+        lon_deg,
+        num_passes,
+        total_dwell_s,
+        mean_revisit_s: if gap_count == 0 {
+            0.0
+        } else {
+            gap_sum_s / f64::from(gap_count)
+        },
+        max_gap_s,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Spatial culling
 // ---------------------------------------------------------------------------
 
-/// Cell-index window covering the spherical cap of half-angle `lambda`
-/// centered at sub-satellite `(lat_s, lon_s)` (radians).
+/// A spherical surface cap that has been proven to enclose a sensor footprint.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConservativeSurfaceCap {
+    sin_center_lat: f64,
+    cos_center_lat: f64,
+    sin_center_lon: f64,
+    cos_center_lon: f64,
+    cos_angular_radius: f64,
+}
+
+impl ConservativeSurfaceCap {
+    /// Test a cell center against the conservative cap.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
+    #[inline]
+    pub(crate) fn contains_trig(
+        self,
+        sin_lat: f64,
+        cos_lat: f64,
+        sin_lon: f64,
+        cos_lon: f64,
+    ) -> bool {
+        inside_circular_cap(
+            self.sin_center_lat,
+            self.cos_center_lat,
+            self.sin_center_lon,
+            self.cos_center_lon,
+            sin_lat,
+            cos_lat,
+            sin_lon,
+            cos_lon,
+            // The angular bound is already inflated for roundoff. This final
+            // tolerance prevents the cosine comparison from undoing it.
+            self.cos_angular_radius - 64.0 * f64::EPSILON,
+        )
+    }
+}
+
+/// Derive a conservative surface cap from an actual boresight intercept.
 ///
-/// Returns half-open `(i_min, i_max, j_min, j_max)` in row/col indices.
-/// Latitude bounds are exact; longitude bounds use the secant inflation
-/// `lambda / cos(lat_s)` to bound the longitude range at the satellite
-/// latitude. The actual cosine-distance test is the canonical visibility
-/// check downstream — this is a coarse pre-filter to skip cells that cannot
-/// possibly be inside the cap.
-#[inline]
-pub(crate) fn spatial_window(
-    lat_s: f64,
-    lon_s: f64,
-    lambda: f64,
-    spec: &CoverageGridSpec,
-) -> (usize, usize, usize, usize) {
-    let n_lat = spec.n_lat();
-    let n_lon = spec.n_lon();
-    let res_rad = spec.resolution_deg.to_radians();
-    let lat_min_rad = spec.lat_bounds_deg[0].to_radians();
-    let lon_min_rad = spec.lon_bounds_deg[0].to_radians();
+/// `observer_bf` and `boresight_bf` are body-fixed vectors. The FOV must be
+/// enclosed by the circular cone `fov_half_angle_rad`. The returned cap is
+/// centered on the near-side boresight ray/sphere intersection.
+///
+/// The cap radius follows from a chord bound. Every FOV ray is at most `beta`
+/// from boresight and has a near-side slant range between the extrema produced
+/// by look angles `alpha ± beta`. For intercept slant ranges `rho` and `rho0`,
+/// `|rho*d - rho0*d0|` is bounded by the radial-range difference plus
+/// `2*sqrt(rho*rho0)*sin(beta/2)`. Converting that chord to a central angle
+/// yields a spherical cap that cannot discard a physical near-side intercept.
+///
+/// Returns `None` when the proof prerequisites are unavailable (degenerate
+/// axes, boresight misses the body, surface-level observer, or a bound spanning
+/// the whole sphere). Callers must interpret `None` as "do not cull".
+pub(crate) fn conservative_surface_cap(
+    observer_bf: [f64; 3],
+    boresight_bf: [f64; 3],
+    fov_half_angle_rad: f64,
+    body_radius_km: f64,
+) -> Option<ConservativeSurfaceCap> {
+    if !observer_bf.iter().all(|value| value.is_finite())
+        || !boresight_bf.iter().all(|value| value.is_finite())
+        || !fov_half_angle_rad.is_finite()
+        || !(0.0..FRAC_PI_2).contains(&fov_half_angle_rad)
+        || !body_radius_km.is_finite()
+        || body_radius_km <= 0.0
+    {
+        return None;
+    }
 
-    // Both ends clamped to `[0, n]` so the resulting half-open range is always
-    // well-formed — when the cap lies entirely outside the grid the bounds
-    // collapse to an empty interval rather than `i_min > i_max`.
-    let i_min = ((lat_s - lambda - lat_min_rad) / res_rad)
-        .floor()
-        .clamp(0.0, n_lat as f64) as usize;
-    let i_max = ((lat_s + lambda - lat_min_rad) / res_rad)
-        .ceil()
-        .clamp(0.0, n_lat as f64) as usize;
-    // Clamp at 1e-10 instead of cos(epsilon) so polar satellites still get a
-    // valid (typically full-globe) longitude range rather than NaN.
-    let cos_lat_s_clamped = lat_s.cos().max(1e-10);
-    let lon_half = lambda / cos_lat_s_clamped;
-    let j_min = ((lon_s - lon_half - lon_min_rad) / res_rad)
-        .floor()
-        .clamp(0.0, n_lon as f64) as usize;
-    let j_max = ((lon_s + lon_half - lon_min_rad) / res_rad)
-        .ceil()
-        .clamp(0.0, n_lon as f64) as usize;
+    let observer_radius = norm3(observer_bf);
+    let boresight_norm = norm3(boresight_bf);
+    if !observer_radius.is_finite()
+        || observer_radius <= body_radius_km * (1.0 + 64.0 * f64::EPSILON)
+        || !boresight_norm.is_finite()
+        || boresight_norm <= 1e-15
+    {
+        return None;
+    }
 
-    (i_min, i_max, j_min, j_max)
+    let boresight = scale3(boresight_bf, 1.0 / boresight_norm);
+    let nadir = scale3(observer_bf, -1.0 / observer_radius);
+    let alpha = dot3(boresight, nadir).clamp(-1.0, 1.0).acos();
+    let horizon_alpha = (body_radius_km / observer_radius).asin();
+
+    let projection = dot3(observer_bf, boresight);
+    let discriminant = projection * projection
+        - (observer_radius * observer_radius - body_radius_km * body_radius_km);
+    let discriminant_tolerance = 128.0 * f64::EPSILON * observer_radius * observer_radius;
+    if alpha > horizon_alpha + 64.0 * f64::EPSILON || discriminant < -discriminant_tolerance {
+        return None;
+    }
+
+    let rho0 = -projection - discriminant.max(0.0).sqrt();
+    if !rho0.is_finite() || rho0 < 0.0 {
+        return None;
+    }
+    let intercept = [
+        observer_bf[0] + rho0 * boresight[0],
+        observer_bf[1] + rho0 * boresight[1],
+        observer_bf[2] + rho0 * boresight[2],
+    ];
+    let (center_lat_rad, center_lon_rad, intercept_radius) = sub_satellite_point(intercept);
+    if !center_lat_rad.is_finite()
+        || !center_lon_rad.is_finite()
+        || !intercept_radius.is_finite()
+        || intercept_radius <= 1e-15
+    {
+        return None;
+    }
+
+    let slant_range = |look_angle: f64| {
+        let sin_angle = look_angle.sin();
+        observer_radius * look_angle.cos()
+            - (body_radius_km * body_radius_km
+                - observer_radius * observer_radius * sin_angle * sin_angle)
+                .max(0.0)
+                .sqrt()
+    };
+    let alpha_min = (alpha - fov_half_angle_rad).max(0.0);
+    let alpha_max = (alpha + fov_half_angle_rad).min(horizon_alpha);
+    let rho_min = slant_range(alpha_min);
+    let rho_max = slant_range(alpha_max);
+    if !rho_min.is_finite() || !rho_max.is_finite() || rho_min < 0.0 || rho_max < rho_min {
+        return None;
+    }
+
+    let radial_delta = (rho_min - rho0).abs().max((rho_max - rho0).abs());
+    let angular_chord = 2.0 * (rho_max * rho0).max(0.0).sqrt() * (0.5 * fov_half_angle_rad).sin();
+    let rounding_margin =
+        256.0 * f64::EPSILON * (observer_radius + body_radius_km + rho0 + rho_max).max(1.0);
+    let chord_bound = radial_delta + angular_chord + rounding_margin;
+    if !chord_bound.is_finite() || chord_bound >= 2.0 * body_radius_km {
+        return None;
+    }
+
+    let angular_radius_rad = 2.0
+        * (chord_bound / (2.0 * body_radius_km))
+            .clamp(0.0, 1.0)
+            .asin()
+        + 1e-12;
+    if !angular_radius_rad.is_finite() || angular_radius_rad >= PI {
+        return None;
+    }
+
+    let (sin_center_lat, cos_center_lat) = center_lat_rad.sin_cos();
+    let (sin_center_lon, cos_center_lon) = center_lon_rad.sin_cos();
+    Some(ConservativeSurfaceCap {
+        sin_center_lat,
+        cos_center_lat,
+        sin_center_lon,
+        cos_center_lon,
+        cos_angular_radius: angular_radius_rad.cos(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -211,15 +334,15 @@ impl CellTrigCache {
     /// `lat_rad` / `lon_rad` are not stored — every consumer needs `(lat_deg,
     /// lon_deg)` for output formatting, which is cheaper to derive from
     /// `(cell_idx, spec)` than to keep two extra `Vec<f64>`s alive.
-    pub fn from_spec(spec: &CoverageGridSpec) -> Self {
-        let n_lat = spec.n_lat();
-        let n_lon = spec.n_lon();
-        let n_cells = n_lat * n_lon;
+    pub fn from_spec(spec: &CoverageGridSpec, dimensions: CoverageGridDimensions) -> Self {
+        let n_lat = dimensions.n_lat();
+        let n_lon = dimensions.n_lon();
+        let n_cells = dimensions.n_cells();
         let mut sin_lat = Vec::with_capacity(n_cells);
         let mut cos_lat = Vec::with_capacity(n_cells);
         let mut sin_lon = Vec::with_capacity(n_cells);
         let mut cos_lon = Vec::with_capacity(n_cells);
-        for (lat_deg, lon_deg) in cell_centers(spec) {
+        for (lat_deg, lon_deg) in cell_centers(spec, dimensions) {
             let (sl, cl) = lat_deg.to_radians().sin_cos();
             let (sg, cg) = lon_deg.to_radians().sin_cos();
             sin_lat.push(sl);
@@ -254,53 +377,6 @@ impl CellTrigCache {
 }
 
 // ---------------------------------------------------------------------------
-// FOV membership
-// ---------------------------------------------------------------------------
-
-/// Continuous FOV switching value for a look direction expressed in the
-/// sensor frame (boresight along `[-1, 0, 0]`).
-///
-/// `g < 0`: inside the FOV. `g > 0`: outside. `g = 0`: FOV boundary.
-///
-/// This is the single canonical circular/rectangular FOV membership test:
-/// the access engine's `FovConstraint` returns it directly as a switching
-/// function, and the footprint-scan engine thresholds it (`g <= 0`) for its
-/// boolean per-cell visibility — so the FOV geometry lives in exactly one
-/// place and the two coverage-grid engines cannot drift apart.
-pub(crate) fn fov_boundary_offset(dir_sensor: [f64; 3], fov: FovGeometry) -> f64 {
-    match fov {
-        FovGeometry::Circular { half_angle_rad } => {
-            // Boresight in sensor frame is [-1, 0, 0].
-            let ds = norm3(dir_sensor);
-            if ds < 1e-15 {
-                return f64::INFINITY;
-            }
-            let cos_angle = (-dir_sensor[0] / ds).clamp(-1.0, 1.0);
-            let angle = cos_angle.acos();
-            angle - half_angle_rad
-        }
-        FovGeometry::Rectangular {
-            cross_track_rad,
-            along_track_rad,
-        } => {
-            // Boresight is [-1, 0, 0]. Target must be "in front" of sensor.
-            if -dir_sensor[0] <= 0.0 {
-                return f64::INFINITY;
-            }
-            let fwd = (-dir_sensor[0]).max(1e-15);
-            // Cross-track angle (W-axis / index 2 in RSW-derived sensor frame)
-            let cross_angle = dir_sensor[2].abs().atan2(fwd);
-            // Along-track angle (S-axis / index 1 in RSW-derived sensor frame)
-            let along_angle = dir_sensor[1].abs().atan2(fwd);
-            let g_cross = cross_angle - cross_track_rad;
-            let g_along = along_angle - along_track_rad;
-            // AND logic: both must be inside for access
-            g_cross.max(g_along)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Cell ECEF geometry
 // ---------------------------------------------------------------------------
 
@@ -330,8 +406,8 @@ pub(crate) fn trig_to_ecef(
 // ---------------------------------------------------------------------------
 
 /// Test whether a cell at `(sin_lat_c, cos_lat_c, sin_lon_c, cos_lon_c)` is
-/// inside the spherical cap of half-angle `acos(cos_lambda)` centered at the
-/// sub-satellite point `(sin_lat_s, cos_lat_s, sin_lon_s, cos_lon_s)`.
+/// inside the spherical cap of half-angle `acos(cos_lambda)` centered at
+/// `(sin_lat_s, cos_lat_s, sin_lon_s, cos_lon_s)`.
 ///
 /// `cos(d) = sin_lat_s · sin_lat_c + cos_lat_s · cos_lat_c · cos(lon_c − lon_s)`,
 /// expanded as `cos(lon_c − lon_s) = cos_lon_c · cos_lon_s + sin_lon_c · sin_lon_s`
@@ -342,7 +418,10 @@ pub(crate) fn trig_to_ecef(
 // friendly loop — wrapping into `Cell { ... }` defeats the optimisation
 // (LLVM has to prove each load is non-aliasing, which it can't through a
 // borrow). Long arg list is the price.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)]
 #[inline]
 pub(crate) fn inside_circular_cap(
     sin_lat_s: f64,
@@ -367,21 +446,12 @@ mod tests {
     #[test]
     fn cell_centers_match_spec_bounds() {
         let spec = CoverageGridSpec::region(-10.0, 10.0, -20.0, 20.0, 5.0);
-        let centers: Vec<_> = cell_centers(&spec).collect();
-        assert_eq!(centers.len(), spec.n_lat() * spec.n_lon());
+        let dimensions = spec.dimensions().unwrap();
+        let centers: Vec<_> = cell_centers(&spec, dimensions).collect();
+        assert_eq!(centers.len(), dimensions.n_cells());
         // First cell is at lat=-7.5, lon=-17.5
         assert!((centers[0].0 - (-7.5)).abs() < 1e-10);
         assert!((centers[0].1 - (-17.5)).abs() < 1e-10);
-    }
-
-    #[test]
-    fn empty_result_has_zero_summary() {
-        let spec = CoverageGridSpec::default();
-        let r = empty_result(spec.n_lat(), spec.n_lon(), &spec);
-        assert_eq!(r.summary.total_passes, 0);
-        assert_eq!(r.summary.n_covered_cells, 0);
-        assert!((r.summary.coverage_fraction).abs() < 1e-15);
-        assert_eq!(r.cells.len(), spec.n_lat() * spec.n_lon());
     }
 
     #[test]
@@ -414,22 +484,107 @@ mod tests {
     }
 
     #[test]
-    fn spatial_window_clamps_to_grid_bounds() {
-        let spec = CoverageGridSpec::region(-10.0, 10.0, -20.0, 20.0, 5.0);
-        // Sub-satellite well outside the grid — window should clamp to bounds.
-        let (i_min, i_max, j_min, j_max) =
-            spatial_window(45.0_f64.to_radians(), 90.0_f64.to_radians(), 0.1, &spec);
-        assert!(i_max <= spec.n_lat());
-        assert!(j_max <= spec.n_lon());
-        assert!(i_min <= i_max);
-        assert!(j_min <= j_max);
+    fn conservative_cap_centers_on_off_nadir_boresight_intercept() {
+        let body_radius = 6378.137;
+        let observer = [body_radius + 500.0, 0.0, 0.0];
+        let tilt = 20.0_f64.to_radians();
+        let cap = conservative_surface_cap(
+            observer,
+            [-tilt.cos(), tilt.sin(), 0.0],
+            5.0_f64.to_radians(),
+            body_radius,
+        )
+        .expect("off-nadir boresight intersects the body");
+        let direction = [-tilt.cos(), tilt.sin(), 0.0];
+        let projection = dot3(observer, direction);
+        let discriminant =
+            projection * projection - (norm3(observer).powi(2) - body_radius * body_radius);
+        let range = -projection - discriminant.sqrt();
+        let intercept = [
+            observer[0] + range * direction[0],
+            observer[1] + range * direction[1],
+            observer[2] + range * direction[2],
+        ];
+        let (lat, lon, _) = sub_satellite_point(intercept);
+        assert!(lon > 0.0);
+        let (sin_lat, cos_lat) = lat.sin_cos();
+        let (sin_lon, cos_lon) = lon.sin_cos();
+        assert!(cap.contains_trig(sin_lat, cos_lat, sin_lon, cos_lon));
+    }
+
+    #[test]
+    fn conservative_cap_falls_back_when_boresight_misses_body() {
+        let body_radius = 6378.137;
+        let observer = [body_radius + 500.0, 0.0, 0.0];
+        assert!(
+            conservative_surface_cap(observer, [0.0, 1.0, 0.0], 5.0_f64.to_radians(), body_radius,)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn conservative_cap_encloses_sampled_cone_intercepts_across_altitudes_and_tilts() {
+        let body_radius = 1.0_f64;
+        for observer_radius in [1.02_f64, 1.1, 1.5, 3.0] {
+            let horizon = (body_radius / observer_radius).asin();
+            for alpha in [0.0, 0.35 * horizon, 0.75 * horizon] {
+                let beta = (0.2 * horizon).min(12.0_f64.to_radians());
+                let observer = [observer_radius, 0.0, 0.0];
+                let boresight = [-alpha.cos(), alpha.sin(), 0.0];
+                let tangent = [alpha.sin(), alpha.cos(), 0.0];
+                let cross = [0.0, 0.0, 1.0];
+                let cap = conservative_surface_cap(observer, boresight, beta, body_radius)
+                    .expect("sampled boresight must intersect");
+
+                for radial_step in 0..=8 {
+                    let delta = beta * radial_step as f64 / 8.0;
+                    for azimuth_step in 0..72 {
+                        let azimuth = TAU * azimuth_step as f64 / 72.0;
+                        let direction = [
+                            delta.cos() * boresight[0]
+                                + delta.sin()
+                                    * (azimuth.cos() * tangent[0] + azimuth.sin() * cross[0]),
+                            delta.cos() * boresight[1]
+                                + delta.sin()
+                                    * (azimuth.cos() * tangent[1] + azimuth.sin() * cross[1]),
+                            delta.cos() * boresight[2]
+                                + delta.sin()
+                                    * (azimuth.cos() * tangent[2] + azimuth.sin() * cross[2]),
+                        ];
+                        let projection = dot3(observer, direction);
+                        let discriminant = projection * projection
+                            - (observer_radius * observer_radius - body_radius * body_radius);
+                        if discriminant < 0.0 {
+                            continue;
+                        }
+                        let range = -projection - discriminant.sqrt();
+                        if range < 0.0 {
+                            continue;
+                        }
+                        let intercept = [
+                            observer[0] + range * direction[0],
+                            observer[1] + range * direction[1],
+                            observer[2] + range * direction[2],
+                        ];
+                        let (lat, lon, _) = sub_satellite_point(intercept);
+                        let (sin_lat, cos_lat) = lat.sin_cos();
+                        let (sin_lon, cos_lon) = lon.sin_cos();
+                        assert!(
+                            cap.contains_trig(sin_lat, cos_lat, sin_lon, cos_lon),
+                            "cap missed intercept at r={observer_radius}, alpha={alpha}, delta={delta}, azimuth={azimuth}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn cell_trig_cache_round_trips_to_ecef() {
         let spec = CoverageGridSpec::region(-90.0, 90.0, -180.0, 180.0, 30.0);
-        let cache = CellTrigCache::from_spec(&spec);
-        assert_eq!(cache.n_cells, spec.n_lat() * spec.n_lon());
+        let dimensions = spec.dimensions().unwrap();
+        let cache = CellTrigCache::from_spec(&spec, dimensions);
+        assert_eq!(cache.n_cells, dimensions.n_cells());
         // ECEF magnitude must equal body radius for any cell.
         let r = 6378.137;
         for idx in 0..cache.n_cells {
@@ -440,34 +595,6 @@ mod tests {
                 "cell {idx} ECEF magnitude {mag} != {r}"
             );
         }
-    }
-
-    #[test]
-    fn fov_boundary_offset_circular_signs() {
-        let fov = FovGeometry::Circular {
-            half_angle_rad: 10.0_f64.to_radians(),
-        };
-        // Along boresight: well inside.
-        assert!(fov_boundary_offset([-1.0, 0.0, 0.0], fov) < 0.0);
-        // 90° off boresight: outside.
-        assert!(fov_boundary_offset([0.0, 1.0, 0.0], fov) > 0.0);
-        // Degenerate zero direction: fail-safe outside.
-        assert_eq!(fov_boundary_offset([0.0, 0.0, 0.0], fov), f64::INFINITY);
-    }
-
-    #[test]
-    fn fov_boundary_offset_rectangular_signs() {
-        let fov = FovGeometry::Rectangular {
-            cross_track_rad: 20.0_f64.to_radians(),
-            along_track_rad: 5.0_f64.to_radians(),
-        };
-        // Along boresight: inside both axes.
-        assert!(fov_boundary_offset([-1.0, 0.0, 0.0], fov) < 0.0);
-        // 10° along-track offset exceeds the 5° along-track bound.
-        let a = 10.0_f64.to_radians();
-        assert!(fov_boundary_offset([-a.cos(), a.sin(), 0.0], fov) > 0.0);
-        // Behind the sensor: fail-safe outside.
-        assert_eq!(fov_boundary_offset([1.0, 0.0, 0.0], fov), f64::INFINITY);
     }
 
     #[test]

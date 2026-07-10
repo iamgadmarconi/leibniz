@@ -6,16 +6,23 @@ from .dynamics.cr3bp import CR3BP
 from .dynamics.elements import KeplerianElements
 from .environment.frames import Frames
 from .mission.simulation import (
-    AccelerationDiagnosticsConfig,
+    PropagationDiagnosticsConfig,
     EventConfig,
     IntegratorConfig,
     Simulation,
+    SimulationBudget,
     SimulationRun,
     SpacecraftSimulationResult,
     run_simulation,
 )
 from .mission.scenario import Scenario
-from .mission.spacecraft import FuelTank, PropulsionSpec, Spacecraft, SpacecraftState, ThrusterSpec
+from .mission.spacecraft import (
+    FuelTank,
+    PropulsionSpec,
+    Spacecraft,
+    SpacecraftState,
+    ThrusterSpec,
+)
 from .mission.objectives import circularize, constraints, set_apoapsis, set_periapsis
 from .mission.planner import (
     BurnTrigger,
@@ -28,10 +35,11 @@ from .mission.planner import (
 from .mission.rpo import RpoResult, RpoComponentSpec
 
 __all__ = [
-    "AccelerationDiagnosticsConfig",
+    "PropagationDiagnosticsConfig",
     "EventConfig",
     "IntegratorConfig",
     "Simulation",
+    "SimulationBudget",
     "SimulationRun",
     "SpacecraftSimulationResult",
     "run_simulation",

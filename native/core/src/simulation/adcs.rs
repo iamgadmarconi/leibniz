@@ -17,28 +17,35 @@
 //! `Attitude` payload, and authoritative absolute state lives only on the run
 //! trace.
 
-use std::{any::Any, num::NonZeroU32, sync::Arc};
+use std::num::NonZeroU32;
 
 use super::{
-    ComponentClockRequirement, ComponentCommandOutputs, SpacecraftComponentBlueprint,
-    kernel::{
-        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
-        SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
-        clock::ClockPlan,
+    AdcsOutputResources, ComponentClockRequirement, SimulationComponentOutputResources,
+    SimulationComponentOutputWork,
+    fsw::{
+        FswSpacecraftInputs, FswSpacecraftUse, PhysicalFswStateRole,
+        require_authoritative_sample_at_tick, validate_physical_simulation_time,
     },
+    kernel::{
+        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentStateReader,
+        ComponentTickOutcome, SimulationComponent, SimulationPhase, SimulationTickContext,
+        StatePort, StateReadDependency, StateUnitOfWork, clock::ClockPlan,
+    },
+    trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID,
 };
 use crate::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig,
-        EstimatorConfig, ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, SensorSuiteSpec,
-        SlewConfig, WheelAllocatorConfig,
-        simulation::{AocsComponentCompiler, AocsFswRuntime},
+        EstimatorConfig, ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, SlewConfig,
+        WheelAllocatorConfig,
+        simulation::{
+            AocsComponentCompiler, AocsFswRuntime, FswTrajectoryInterval, PreparedAocsComponentRun,
+        },
     },
-    dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
-    mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
+    dynamics::attitude::ReferenceOrbit,
+    mission::spacecraft::{Spacecraft, SpacecraftState},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        state_layout::StateLayout,
         validation::Validatable,
     },
 };
@@ -120,131 +127,26 @@ impl AdcsSpacecraftConfig {
         reference_orbit: Option<&ReferenceOrbit>,
     ) -> LeibnizResult<AocsComponentRunRequest> {
         self.validate()?;
-        validate_adcs_state_time(initial_state.time(), scenario_epoch_et, simulation_start_s)?;
-        let attitude = spacecraft.attitude().ok_or_else(|| {
-            LeibnizError::validation(
-                "spacecraft-derived ADCS components require spacecraft.attitude",
-            )
-        })?;
-        let layout = match initial_state.state_layout() {
-            StateLayout::RigidBody(layout) => layout,
-            other => {
-                return Err(LeibnizError::validation(format!(
-                    "spacecraft-derived ADCS components require a RigidBody initial_state layout, got {other:?}",
-                )));
-            }
-        };
-
-        // Attitude-only (uncoupled) truth has no translational state block, so the
-        // decode needs a reference orbit for position/velocity. That reference
-        // orbit is a lane property (LaneDynamicsModel::ReferenceOrbit); reject an
-        // attitude-only ADCS lane that lacks one. Coupled layouts decode r, v from
-        // the state block and carry no reference orbit.
-        let reference_orbit = if layout.coupled() {
-            None
-        } else {
-            Some(
-                reference_orbit
-                    .cloned()
-                    .ok_or_else(|| {
-                        LeibnizError::validation(
-                            "ADCS attitude-only lane (uncoupled RigidBody initial state) requires a \
-                             reference-orbit lane dynamics model to supply position/velocity for the \
-                             attitude-only truth decode; attach \
-                             SimulatedSpacecraft::with_dynamics(LaneDynamicsSpec::reference_orbit(..)) \
-                             (or use a coupled RigidBody layout with two-body/scenario dynamics)",
-                        )
-                    })?,
-            )
-        };
-
-        // K5: the FSW request carries no truth seeds — these gates validate the
-        // lane's initial object state shape and are kept as discard-value
-        // statements (the lane dynamics component owns the truth state).
-        initial_state.attitude().ok_or_else(|| {
-            LeibnizError::validation(
-                "spacecraft-derived ADCS components require initial_state.attitude",
-            )
-        })?;
-        initial_state.angular_rate().ok_or_else(|| {
-            LeibnizError::validation(
-                "spacecraft-derived ADCS components require initial_state.angular_rate",
-            )
-        })?;
-        let wheel_count = layout.wheel_count();
-        let gimbal_count = layout.gimbal_count();
-        let additional = initial_state.additional_state();
-        if additional.len() != wheel_count + gimbal_count {
-            return Err(LeibnizError::validation(format!(
-                "spacecraft-derived ADCS state requires {} wheel/gimbal additional values, got {}",
-                wheel_count + gimbal_count,
-                additional.len()
-            )));
-        }
-        if additional[wheel_count..]
-            .iter()
-            .any(|gimbal_angle| gimbal_angle.abs() > 1.0e-12)
-        {
-            return Err(LeibnizError::validation(
-                "spacecraft-derived ADCS components do not yet support non-zero initial CMG gimbal angles",
-            ));
-        }
-        // Initial wheel momenta must respect each wheel's momentum limit:
-        // the truth dynamics zeroes motor torque commanded into a saturated
-        // wheel while the FSW allocator knows only the torque limit, so a
-        // wheel starting beyond its limit would make telemetry silently
-        // diverge from truth (commanded/achieved torque recorded, zero
-        // torque applied) from tick 0. Pre-K5 this gate lived on the
-        // request's deleted `wheel_momenta0_nms` field; the lane's initial
-        // object state now carries the truth momenta, so the gate lives at
-        // the compile seam where the state meets the actuator suite.
-        // Suite/layout wheel-count agreement is enforced downstream by
-        // `RigidBodySpec::validate`, so the zip is over the common prefix.
-        for (index, (momentum, wheel)) in additional[..wheel_count]
-            .iter()
-            .zip(attitude.reaction_wheels())
-            .enumerate()
-        {
-            if momentum.abs() > wheel.max_momentum_nms() {
-                return Err(LeibnizError::validation(format!(
-                    "spacecraft-derived ADCS initial state: wheel momentum [{index}] = \
-                     {momentum} N*m*s exceeds the max_momentum_nms {} of wheel '{}' — \
-                     the wheel would be saturated from tick 0 (truth applies zero \
-                     motor torque while telemetry records the commanded torque)",
-                    wheel.max_momentum_nms(),
-                    wheel.name(),
-                )));
-            }
-        }
-
-        // FSW actuator suite: the ADCS allocator chain reads the actuator
-        // geometry only. The truth-side magnetic field magnetorquers actuate
-        // against is a lane property, so the FSW suite carries no field.
-        let actuators = ActuatorSuiteSpec {
-            reaction_wheels: attitude.reaction_wheels().to_vec(),
-            magnetorquers: attitude.magnetorquers().to_vec(),
-            magnetic_field: None,
-            cmgs: attitude.cmgs().to_vec(),
-            rcs: spacecraft.propulsion().cloned(),
-        };
-        let sensors = SensorSuiteSpec {
-            gyros: attitude.gyros().to_vec(),
-            star_trackers: attitude.star_trackers().to_vec(),
-            magnetometers: attitude.magnetometers().to_vec(),
-            sun_sensors: attitude.sun_sensors().to_vec(),
-            orbit: attitude.orbit_knowledge().cloned(),
-        };
+        validate_physical_simulation_time(
+            PhysicalFswStateRole::Adcs,
+            initial_state.time(),
+            scenario_epoch_et,
+            simulation_start_s,
+        )?;
+        let FswSpacecraftInputs {
+            rigid_body,
+            sensors,
+            ..
+        } = FswSpacecraftInputs::lower(
+            spacecraft,
+            initial_state,
+            FswSpacecraftUse::Adcs {
+                attitude_only_reference_orbit: reference_orbit,
+            },
+        )?;
 
         Ok(AocsComponentRunRequest {
-            rigid_body: RigidBodySpec {
-                mass_properties: attitude.mass_properties().clone(),
-                layout,
-                // Torques are lane properties consumed by the dynamics component
-                // only; the FSW request carries none.
-                torques: Vec::new(),
-                reference_orbit,
-                actuators: Some(actuators),
-            },
+            rigid_body,
             t_start_s: simulation_start_s,
             control_dt_s: self.control_dt_s,
             tick_count: self.tick_count,
@@ -287,6 +189,43 @@ impl AdcsComponentConfig {
         self.config.validate()
     }
 
+    pub(crate) fn output_work(
+        &self,
+        spacecraft: &Spacecraft,
+        component_id_bytes: usize,
+    ) -> LeibnizResult<SimulationComponentOutputWork> {
+        let attitude = spacecraft.attitude().ok_or_else(|| {
+            LeibnizError::validation(
+                "simulation ADCS output descriptor requires spacecraft attitude hardware",
+            )
+        })?;
+        let gyro_count = attitude.gyros().len();
+        let sensor_count = gyro_count
+            .checked_add(attitude.star_trackers().len())
+            .and_then(|value| value.checked_add(attitude.magnetometers().len()))
+            .and_then(|value| value.checked_add(attitude.sun_sensors().len()))
+            .and_then(|value| value.checked_add(usize::from(attitude.orbit_knowledge().is_some())))
+            .ok_or_else(|| {
+                LeibnizError::validation("simulation ADCS output sensor-count arithmetic overflow")
+            })?;
+        let gyro_interior_multiplicity = crate::adcs::validated_gyro_interior_multiplicity(
+            attitude.gyros(),
+            self.config.control_dt_s,
+            "simulation ADCS output descriptor",
+        )? as usize;
+        Ok(SimulationComponentOutputWork::adcs(AdcsOutputResources {
+            component: SimulationComponentOutputResources {
+                tick_count: self.config.tick_count,
+                component_id_bytes,
+                sensor_count,
+                gyro_count,
+                gyro_interior_multiplicity,
+            },
+            guidance_entry_count: self.config.guidance.entries().len(),
+            guidance_profile_point_count: self.config.guidance.profile_point_count()?,
+        }))
+    }
+
     pub(crate) fn compile_request(
         &self,
         spacecraft: &Spacecraft,
@@ -305,31 +244,8 @@ impl AdcsComponentConfig {
     }
 }
 
-impl SpacecraftComponentBlueprint for AdcsComponentConfig {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn kind(&self) -> ComponentKind {
-        ComponentKind::Adcs
-    }
-
-    fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-        Some(AdcsComponentConfig::clock_requirement(
-            self,
-            simulation_start_s,
-        ))
-    }
-
-    fn command_outputs(&self) -> ComponentCommandOutputs {
-        ComponentCommandOutputs::actuator_only()
-    }
-
-    fn rebased_by_s(
-        &self,
-        shift_s: f64,
-        span_s: f64,
-    ) -> LeibnizResult<Option<Arc<dyn SpacecraftComponentBlueprint>>> {
+impl AdcsComponentConfig {
+    pub(crate) fn rebased_by_s(&self, shift_s: f64, span_s: f64) -> LeibnizResult<Option<Self>> {
         // Time-axis normalization: absolute-axis guidance starts
         // (`epoch + offset`) rebase with an absolute `t_eval`; relative-axis
         // starts (the common Python/CLI form: `0`, `100`, …) pass through so
@@ -368,13 +284,7 @@ impl SpacecraftComponentBlueprint for AdcsComponentConfig {
         // increasing starts, guarding against a mixed rebase/pass-through
         // classification inverting the timeline order.
         config.guidance = ModeTimeline::new(entries)?;
-        Ok(Some(
-            Arc::new(Self::from_spacecraft(config)) as Arc<dyn SpacecraftComponentBlueprint>
-        ))
-    }
-
-    fn validate(&self) -> LeibnizResult<()> {
-        AdcsComponentConfig::validate(self)
+        Ok(Some(Self::from_spacecraft(config)))
     }
 }
 
@@ -384,44 +294,17 @@ impl From<AdcsSpacecraftConfig> for AdcsComponentConfig {
     }
 }
 
-/// The lane's initial state must sit AT the simulation start on the kernel's
-/// clock axis. `TimeTag::EphemerisTime` is an ABSOLUTE anchor: with a
-/// scenario epoch it maps to `state_epoch - scenario_epoch` on the clock axis
-/// (the FROZEN input time-axis normalization,
-/// `dynamics/propagation/time_axis.rs`, keeps the clock epoch-relative, so
-/// the clock start no longer coincides with the absolute epoch); without a
-/// scenario epoch the clock rides the request's raw axis and the tag is
-/// compared directly. Relative/nondimensional tags already ride the clock
-/// axis.
-fn validate_adcs_state_time(
-    time: &TimeTag,
-    scenario_epoch_et: Option<f64>,
-    simulation_start_s: f64,
-) -> LeibnizResult<()> {
-    let state_time_s = match (time, scenario_epoch_et) {
-        (TimeTag::EphemerisTime(value), Some(epoch_et)) => value - epoch_et,
-        (
-            TimeTag::EphemerisTime(value)
-            | TimeTag::RelativeSeconds(value)
-            | TimeTag::Nondimensional(value),
-            _,
-        ) => *value,
-    };
-    if (state_time_s - simulation_start_s).abs() > ClockPlan::ENDPOINT_TOL_S {
-        return Err(LeibnizError::validation(format!(
-            "spacecraft-derived ADCS initial_state time {state_time_s} must match simulation start {simulation_start_s}",
-        )));
-    }
-    Ok(())
-}
-
 pub(in crate::simulation) struct AdcsComponent {
     contract: ComponentContract,
+    prepared: Option<PreparedAocsComponentRun>,
     runtime: Option<AocsFswRuntime>,
 }
 
 impl AdcsComponent {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub(in crate::simulation) fn prepare(
         component_id: String,
         config: AdcsComponentConfig,
@@ -444,15 +327,18 @@ impl AdcsComponent {
         let tick_count = requirement.tick_count();
         let validated = request.validate()?;
         let prepared = AocsComponentCompiler::prepare(validated)?;
-        let runtime = AocsFswRuntime::new(prepared)?;
-        let reads = vec![StateChannel::ObjectState, StateChannel::Trajectory];
+        let reads = vec![
+            StateReadDependency::new(StatePort::object_state(SYNTHESIZED_DYNAMICS_COMPONENT_ID)),
+            StateReadDependency::new(StatePort::trajectory_interval(
+                SYNTHESIZED_DYNAMICS_COMPONENT_ID,
+            )),
+        ];
         let writes = vec![
-            StateChannel::Actuation,
-            StateChannel::Attitude,
-            StateChannel::Diagnostics,
+            StatePort::actuator_command(component_id.as_str()),
+            StatePort::adcs_output(component_id.as_str()),
         ];
         let mut contract = ComponentContract::new(
-            component_id,
+            component_id.as_str(),
             ComponentKind::Adcs,
             SimulationPhase::Control,
             ComponentCadence::ControlTick {
@@ -466,7 +352,7 @@ impl AdcsComponent {
         // (multiplicity 1 means no interior sub-grid — declare nothing) so the
         // lane dynamics component folds the matching interior grid into its dense
         // trajectory intervals.
-        let interior_multiplicity = runtime.interior_multiplicity();
+        let interior_multiplicity = prepared.interior_multiplicity();
         if interior_multiplicity > 1 {
             contract = contract.with_sub_cadence(
                 NonZeroU32::new(interior_multiplicity as u32)
@@ -475,7 +361,8 @@ impl AdcsComponent {
         }
         Ok(Self {
             contract,
-            runtime: Some(runtime),
+            prepared: Some(prepared),
+            runtime: None,
         })
     }
 }
@@ -485,74 +372,112 @@ impl SimulationComponent for AdcsComponent {
         &self.contract
     }
 
+    fn initialize(
+        &mut self,
+        _environment: &super::kernel::environment::ResolvedSimulationEnvironment,
+        _writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        let prepared = self.prepared.take().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "ADCS component '{}' lost its prepared runtime before execution initialization",
+                self.contract.id()
+            ))
+        })?;
+        self.runtime = Some(AocsFswRuntime::new(prepared)?);
+        Ok(())
+    }
+
     fn tick(
         &mut self,
         context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
-    ) -> LeibnizResult<bool> {
+    ) -> LeibnizResult<ComponentTickOutcome> {
         let tick = context.tick();
         let snapshot = context.local_state();
-        let object_sample = snapshot.latest_object_state_sample().ok_or_else(|| {
-            LeibnizError::runtime(format!(
-                "ADCS component '{}' requires authoritative object state at tick {} (t={} s)",
-                self.contract.id(),
-                tick.index,
-                tick.time_s
-            ))
-        })?;
-        let object_flat = object_sample.state.to_state_vector();
-        let object_time_s = object_sample.time_s;
-        let latest_interval = snapshot.latest_trajectory_interval();
-
-        let runtime = self.runtime.as_mut().ok_or_else(|| {
-            LeibnizError::runtime("ADCS component was executed after it was finalized")
-        })?;
-        let advanced = runtime.advance_next_tick(&object_flat, object_time_s, latest_interval)?;
-        if advanced {
-            let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
+        snapshot.require_lane_valid_at(tick.time_s)?;
+        let object_sample = snapshot
+            .latest_object_state_sample(SYNTHESIZED_DYNAMICS_COMPONENT_ID)?
+            .ok_or_else(|| {
                 LeibnizError::runtime(format!(
-                    "ADCS component '{}' advanced tick {} without publishing actuator commands",
+                    "ADCS component '{}' requires authoritative object state at tick {} (t={} s)",
                     self.contract.id(),
-                    tick.index
+                    tick.index,
+                    tick.time_s
                 ))
             })?;
-            writes.put_actuator_command_sample(
-                self.contract.id().to_string(),
-                tick.index,
-                tick.time_s,
-                actuator_commands,
-            );
-            // K6 (frozen convention 7): the per-tick echo of the authoritative
-            // object state on `StateChannel::Attitude` is deleted — the run
-            // trace (`object_state_samples` / `trajectory`) is the only
-            // carrier of absolute state. `Attitude` now carries only the
-            // FSW-derived `ComponentOutput` response staged at finalize.
-        }
-        Ok(advanced)
-    }
+        require_authoritative_sample_at_tick(
+            self.contract.id(),
+            object_sample.time_s,
+            tick.index,
+            tick.time_s,
+        )?;
+        let object_flat = object_sample.state.to_state_vector();
+        let object_time_s = object_sample.time_s;
+        let latest_interval =
+            snapshot.latest_trajectory_interval(SYNTHESIZED_DYNAMICS_COMPONENT_ID)?;
+        let fsw_interval = latest_interval.map(|interval| {
+            FswTrajectoryInterval::new(interval.end_time_s, interval.trajectory.as_ref())
+        });
 
-    fn finalize(
-        &mut self,
-        state: &ObjectStateStore,
-        writes: &mut StateUnitOfWork,
-    ) -> LeibnizResult<()> {
-        let runtime = self.runtime.take().ok_or_else(|| {
-            LeibnizError::runtime("ADCS component was executed more than once in one lane")
-        })?;
-        let terminal = state.latest_object_state_sample().ok_or_else(|| {
+        let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime(format!(
-                "ADCS component '{}' requires terminal authoritative object state during finalization",
+                "ADCS component '{}' ticked before execution initialization",
                 self.contract.id()
             ))
         })?;
+        runtime.advance_tick(
+            tick.index,
+            tick.time_s,
+            &object_flat,
+            object_time_s,
+            fsw_interval.as_ref(),
+        )?;
+        let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "ADCS component '{}' advanced tick {} without publishing actuator commands",
+                self.contract.id(),
+                tick.index
+            ))
+        })?;
+        writes.put_actuator_command_sample(
+            self.contract.id().to_string(),
+            tick.index,
+            tick.time_s,
+            actuator_commands,
+        );
+        // K6 (frozen convention 7): the per-tick echo of the authoritative
+        // object state on `StateChannel::Attitude` is deleted — the run
+        // trace (`object_state_samples` / `trajectory`) is the only
+        // carrier of absolute state. `Attitude` now carries only the
+        // FSW-derived `ComponentOutput` response staged at finalize.
+        Ok(ComponentTickOutcome::Continue)
+    }
+
+    fn finalize(
+        self: Box<Self>,
+        state: ComponentStateReader<'_>,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        let Self {
+            contract, runtime, ..
+        } = *self;
+        let runtime = runtime.ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "ADCS component '{}' finalized before execution initialization",
+                contract.id()
+            ))
+        })?;
+        let terminal = state
+            .latest_object_state_sample(SYNTHESIZED_DYNAMICS_COMPONENT_ID)?
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "ADCS component '{}' requires terminal authoritative object state during finalization",
+                    contract.id()
+                ))
+            })?;
         let terminal_flat = terminal.state.to_state_vector();
         let response = runtime.finish(&terminal_flat, terminal.time_s)?;
-        writes.put_component_output(ComponentOutput::new(
-            self.contract.id().to_string(),
-            ComponentKind::Adcs,
-            StateChannel::Attitude,
-            response,
-        ));
+        writes.put_component_output(ComponentOutput::adcs(contract.id().to_string(), response));
         Ok(())
     }
 }
@@ -609,8 +534,12 @@ mod tests {
     }
 
     fn attitude_only_state_with_momenta(wheel_momenta_nms: Vec<f64>) -> SpacecraftState {
+        attitude_only_state_at_time(TimeTag::EphemerisTime(0.0), wheel_momenta_nms)
+    }
+
+    fn attitude_only_state_at_time(time: TimeTag, wheel_momenta_nms: Vec<f64>) -> SpacecraftState {
         SpacecraftState::rigid_body(
-            TimeTag::EphemerisTime(0.0),
+            time,
             FrameSpec::physical("J2000"),
             RigidBodyLayout::new(false, false, 3, 0).expect("layout builds"),
             None,
@@ -664,7 +593,7 @@ mod tests {
     /// axis guidance starts (`epoch + offset`) rebase with an absolute
     /// `t_eval`; relative-axis starts pass through. Cadence is unchanged.
     #[test]
-    fn rebased_adcs_blueprint_shifts_absolute_guidance_starts_only() {
+    fn rebased_adcs_config_shifts_absolute_guidance_starts_only() {
         let epoch = 8.0e8;
         let mut absolute_config = config();
         absolute_config.guidance = ModeTimeline::new(vec![
@@ -688,10 +617,6 @@ mod tests {
             .rebased_by_s(epoch, 600.0)
             .expect("uniform shift preserves timeline validity")
             .expect("absolute-axis ADCS guidance starts must rebase");
-        let rebased = rebased
-            .downcast_ref::<AdcsComponentConfig>()
-            .expect("rebased blueprint keeps its concrete type");
-
         let starts: Vec<f64> = rebased
             .config
             .guidance
@@ -708,7 +633,7 @@ mod tests {
     /// shift when `t_eval` alone was absolute — otherwise a mode switch at
     /// relative `t=5 s` becomes `5 - epoch` and never activates.
     #[test]
-    fn rebased_adcs_blueprint_leaves_relative_guidance_starts_unchanged() {
+    fn rebased_adcs_config_leaves_relative_guidance_starts_unchanged() {
         let epoch = 8.0e8;
         let mut relative_config = config();
         relative_config.guidance = ModeTimeline::new(vec![
@@ -741,7 +666,7 @@ mod tests {
     /// ambiguous under the magnitude heuristic: it must be rejected instead
     /// of silently rebased onto the wrong axis.
     #[test]
-    fn rebased_adcs_blueprint_rejects_an_ambiguous_guidance_start() {
+    fn rebased_adcs_config_rejects_an_ambiguous_guidance_start() {
         let epoch = 86_400.0;
         let span = 86_400.0;
         let mut ambiguous_config = config();
@@ -796,6 +721,22 @@ mod tests {
         request
             .validate()
             .expect("the compiled attitude-only request validates");
+    }
+
+    #[test]
+    fn request_preparation_rejects_nondimensional_adcs_state_time() {
+        let state = attitude_only_state_at_time(TimeTag::Nondimensional(0.0), vec![0.0, 0.0, 0.0]);
+        let error = config()
+            .compile_request(
+                &attitude_only_spacecraft(),
+                &state,
+                None,
+                0.0,
+                Some(&reference_orbit()),
+            )
+            .expect_err("nondimensional state time must fail ADCS preparation");
+
+        assert!(error.to_string().contains("Physical Simulation Time"));
     }
 
     /// K5 surviving-behavior pin: the non-zero-gimbal early gate in
@@ -868,31 +809,13 @@ mod tests {
             .expect("at-limit initial wheel momenta compile");
     }
 
-    /// K5 surviving-behavior pin: the initial-object-state shape gates in
-    /// `compile_request` (attitude present, angular rate present,
-    /// wheel/gimbal additional-length agreement) survive the truth-seed
-    /// deletion as discard-value validations with unchanged messages.
-    /// `SpacecraftState`'s constructors make the malformed states
-    /// unbuildable from a unit test, so the defense-in-depth gates are
-    /// pinned on the production source text (the repo's guardrail idiom).
+    /// Malformed state shapes are unconstructable through `SpacecraftState`;
+    /// keep their defense-in-depth gates in the shared lowerer rather than
+    /// reintroducing an ADCS copy.
     #[test]
-    fn compile_request_state_shape_gate_messages_are_pinned() {
+    fn compile_request_delegates_state_shape_gates_to_shared_fsw_lowerer() {
         let source = include_str!("adcs.rs");
-        for needle in [
-            format!(
-                "spacecraft-derived ADCS components require initial_state.{}",
-                "attitude"
-            ),
-            format!(
-                "spacecraft-derived ADCS components require initial_state.{}",
-                "angular_rate"
-            ),
-            format!("wheel/gimbal {} values", "additional"),
-        ] {
-            assert!(
-                source.contains(&needle),
-                "compile_request must keep the state-shape gate message: {needle}"
-            );
-        }
+        assert!(source.contains("FswSpacecraftInputs::lower"));
+        assert!(!source.contains(&["wheel/gimbal", " additional values"].concat()));
     }
 }

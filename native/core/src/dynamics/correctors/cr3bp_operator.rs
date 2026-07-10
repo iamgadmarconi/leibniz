@@ -42,7 +42,7 @@ enum ExtraJacobianKind {
 pub(crate) fn family_definition(
     family: Cr3bpPeriodicOrbitFamily,
     target_jacobi: Option<f64>,
-) -> FamilyDefinition {
+) -> LeibnizResult<FamilyDefinition> {
     let (
         mut control_indices,
         residual_indices,
@@ -56,11 +56,7 @@ pub(crate) fn family_definition(
             vec![X, VY],
             vec![VX, VZ],
             vec![0.0, 0.0],
-            SurfaceEvent::Plane {
-                component: Y,
-                value: 0.0,
-                direction: None,
-            },
+            SurfaceEvent::plane(6, Y, 0.0)?,
             false,
             Some(ExtraJacobianKind::HaloQuadratic),
             Z,
@@ -69,11 +65,7 @@ pub(crate) fn family_definition(
             vec![VY, VZ],
             vec![VX, Z],
             vec![0.0, 0.0],
-            SurfaceEvent::Plane {
-                component: Y,
-                value: 0.0,
-                direction: None,
-            },
+            SurfaceEvent::plane(6, Y, 0.0)?,
             false,
             None,
             X,
@@ -82,11 +74,7 @@ pub(crate) fn family_definition(
             vec![VZ, VY],
             vec![VX, Y],
             vec![0.0, 0.0],
-            SurfaceEvent::Plane {
-                component: Z,
-                value: 0.0,
-                direction: None,
-            },
+            SurfaceEvent::plane(6, Z, 0.0)?,
             true,
             None,
             Z,
@@ -95,14 +83,14 @@ pub(crate) fn family_definition(
     if target_jacobi.is_some() {
         control_indices.push(continuation_index);
     }
-    FamilyDefinition {
+    Ok(FamilyDefinition {
         control_indices,
         residual_indices,
         target,
         surface,
         finite_difference_jacobian: finite_difference_jacobian || target_jacobi.is_some(),
         extra_jacobian,
-    }
+    })
 }
 
 pub(crate) struct Cr3bpPeriodicOrbitOperator {
@@ -117,17 +105,18 @@ pub(crate) struct Cr3bpPeriodicOrbitOperator {
 }
 
 impl Cr3bpPeriodicOrbitOperator {
-    pub(crate) fn new(request: &Cr3bpPeriodicOrbitCorrectionRequest) -> Self {
-        Self {
+    pub(crate) fn new(request: &Cr3bpPeriodicOrbitCorrectionRequest) -> LeibnizResult<Self> {
+        request.validate_for_dim(6)?;
+        Ok(Self {
             mu: request.spec.mu,
             base_state: request.spec.initial_state,
-            family: family_definition(request.spec.family, request.spec.target_jacobi),
+            family: family_definition(request.spec.family, request.spec.target_jacobi)?,
             target_jacobi: request.spec.target_jacobi,
             half_period_guess: request.spec.half_period_guess,
             half_period_window: request.spec.half_period_window,
             event_search: request.spec.event_search,
             stm_options: request.spec.stm_options,
-        }
+        })
     }
 
     pub(crate) fn family(&self) -> &FamilyDefinition {
@@ -142,16 +131,40 @@ impl Cr3bpPeriodicOrbitOperator {
         &self.base_state
     }
 
-    pub(crate) fn reconstruct_state(&self, params: &[f64], indices: &[usize]) -> Vec<f64> {
+    pub(crate) fn reconstruct_state_checked(
+        &self,
+        params: &[f64],
+        indices: &[usize],
+    ) -> LeibnizResult<Vec<f64>> {
+        if params.len() != indices.len() {
+            return Err(LeibnizError::dimension_mismatch(
+                "CR3BP correction controls",
+                indices.len(),
+                params.len(),
+            ));
+        }
         let mut state = self.base_state.to_vec();
         for (&target_index, value) in indices.iter().zip(params.iter().copied()) {
-            state[target_index] = value;
+            if !value.is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "CR3BP correction control {target_index} must be finite"
+                )));
+            }
+            let component = state.get_mut(target_index).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "CR3BP correction control index {target_index} is out of range"
+                ))
+            })?;
+            *component = value;
         }
-        state
+        Ok(state)
     }
 
     pub(crate) fn event_hit_for_state(&self, state: &[f64]) -> LeibnizResult<SectionHit> {
-        let model = Cr3bp::new(self.mu, Option::<Cr3bpScaling>::None);
+        let model = Cr3bp::new(
+            crate::runtime::units::Cr3bpMassRatio::new(self.mu)?,
+            Option::<Cr3bpScaling>::None,
+        )?;
         let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
         find_crossing_with_guess(
             &mut rhs,
@@ -178,8 +191,16 @@ impl Cr3bpPeriodicOrbitOperator {
             .family
             .residual_indices
             .iter()
-            .map(|&index| hit.state[index])
-            .collect();
+            .map(|&index| {
+                hit.state.get(index).copied().ok_or_else(|| {
+                    LeibnizError::dimension_mismatch(
+                        "CR3BP correction event state",
+                        6,
+                        hit.state.len(),
+                    )
+                })
+            })
+            .collect::<LeibnizResult<Vec<_>>>()?;
         let mut residual: Vec<f64> = values
             .iter()
             .zip(&self.family.target)
@@ -286,7 +307,7 @@ impl Cr3bpPeriodicOrbitOperator {
     }
 
     fn state_transition_matrix(&self, state: &[f64], time: f64) -> LeibnizResult<Vec<f64>> {
-        let dynamics = Cr3bpVariational::new(self.mu);
+        let dynamics = Cr3bpVariational::new(crate::runtime::units::Cr3bpMassRatio::new(self.mu)?);
         Ok(
             crate::dynamics::dynamics::variational::propagate_variational_state42(
                 &dynamics,

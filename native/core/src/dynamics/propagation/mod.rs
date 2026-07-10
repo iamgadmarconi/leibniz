@@ -1,29 +1,27 @@
-pub mod batch;
 pub mod diagnostics;
+mod environment_demand;
 pub(crate) mod event_dispatch;
 pub mod events;
 pub(crate) mod finite_burn;
 pub mod options;
-pub mod request;
+pub(crate) mod request;
 pub(crate) mod response;
-pub mod service;
+pub(crate) mod service;
 mod shared_context;
 pub(crate) mod time_axis;
-pub use batch::{
-    BatchItemResult, BatchPropagationResponse, BatchPropagationService, MAX_BATCH_SIZE,
-};
-pub use diagnostics::{
-    DEFAULT_ACCEL_DIAGNOSTIC_POINTS, DiagnosticsOptions, MAX_ACCEL_DIAGNOSTIC_POINTS,
-};
+pub use diagnostics::{DEFAULT_ACCEL_DIAGNOSTIC_POINTS, DiagnosticsOptions, MAX_DIAGNOSTIC_POINTS};
+pub(crate) use environment_demand::{EnvironmentDemand, ForceWorldDemand};
 pub use events::{EventLocator, EventOptions, validate_direction, validate_event_tolerances};
 pub use options::{OutputSampling, PropagationOptions};
-pub use request::{
-    MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS, NativeEventConfig, PropagationRequest, validate_t_eval,
+pub(crate) use request::PropagationRequest;
+pub use request::{MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS, NativeEventConfig, validate_t_eval};
+pub(crate) use service::{
+    ArmedTickEventSource, PropagationLaneRuntime, PropagationResponse, PropagationService,
+    PropagationTickInterval, PropagationTickSample,
 };
 pub use service::{
-    ArmedTickEventSource, EventOutcome, ManeuverExecutionReport, ManeuverOutcome,
-    ManeuverOutcomeKind, ManeuverOutcomeStatus, PreparedPropagation, PropagationLaneRuntime,
-    PropagationResponse, PropagationService, PropagationTickInterval, PropagationTickSample,
+    EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
+    ManeuverOutcomeStatus,
 };
 pub(crate) use shared_context::SharedPropagationContext;
 
@@ -60,3 +58,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests_actuators_m3;
+
+#[cfg(test)]
+mod tests_rpo_rcs_burns_m10;

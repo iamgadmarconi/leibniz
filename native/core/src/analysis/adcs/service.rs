@@ -286,7 +286,7 @@ impl PayloadAssessmentService {
 mod tests {
     use super::*;
     use crate::{
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{fov::FovGeometry, spacecraft::PointingRequirement},
         runtime::errors::LeibnizError,
@@ -338,6 +338,10 @@ mod tests {
     impl StateProvider for FixedProvider {
         fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Ok([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0])
+        }
+
+        fn frame(&self) -> Frame {
+            Frame::body_j2000("earth")
         }
 
         fn time_bounds(&self) -> (f64, f64) {

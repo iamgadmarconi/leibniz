@@ -1,10 +1,10 @@
 use native_core::{
     math::optimization::types::TerminationReason,
     mission::objectives::types::{
-        BPlaneInfo as CoreBPlaneInfo, ElementTarget as CoreElementTarget, OrbitalElement,
-        PlanningReport as CorePlanningReport, PlanningResult as CorePlanningResult,
-        SolverDiagnostics as CoreSolverDiagnostics, StepResult as CoreStepResult,
-        TransferMetadata as CoreTransferMetadata,
+        BPlaneInfo as CoreBPlaneInfo, CaptureTargetProvenance as CoreCaptureTargetProvenance,
+        ElementTarget as CoreElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
+        PlanningResult as CorePlanningResult, SolverDiagnostics as CoreSolverDiagnostics,
+        StepResult as CoreStepResult, TransferMetadata as CoreTransferMetadata,
     },
 };
 use pyo3::{
@@ -154,6 +154,51 @@ impl PlanningBPlaneInfo {
     }
 }
 
+#[pyclass(name = "PlanningCaptureTargetProvenance", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PlanningCaptureTargetProvenance {
+    pub(crate) body: String,
+    pub(crate) target_elements: Vec<PlanningElementTarget>,
+}
+
+#[pymethods]
+impl PlanningCaptureTargetProvenance {
+    #[getter]
+    fn body(&self) -> &str {
+        &self.body
+    }
+
+    #[getter]
+    fn target_elements(&self) -> Vec<PlanningElementTarget> {
+        self.target_elements.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("body", &self.body)?;
+        let targets = PyList::empty(py);
+        for target in &self.target_elements {
+            targets.append(target.to_dict(py)?)?;
+        }
+        d.set_item("target_elements", targets)?;
+        Ok(d)
+    }
+}
+
+impl PlanningCaptureTargetProvenance {
+    fn from_core(provenance: &CoreCaptureTargetProvenance) -> Self {
+        Self {
+            body: provenance.body.as_str().to_owned(),
+            target_elements: provenance
+                .target_elements
+                .iter()
+                .copied()
+                .map(PlanningElementTarget::from_core)
+                .collect(),
+        }
+    }
+}
+
 #[pyclass(name = "PlanningTransferMetadata", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PlanningTransferMetadata {
@@ -165,6 +210,11 @@ pub struct PlanningTransferMetadata {
     pub(crate) rla: Option<f64>,
     pub(crate) e_departure: Option<f64>,
     pub(crate) b_plane: Option<PlanningBPlaneInfo>,
+    pub(crate) ballistic_handoff_authority: Option<String>,
+    pub(crate) search_method: Option<String>,
+    pub(crate) global_optimality_proven: Option<bool>,
+    pub(crate) physical_infeasibility_proven: Option<bool>,
+    pub(crate) capture_target: Option<PlanningCaptureTargetProvenance>,
 }
 
 #[pymethods]
@@ -209,6 +259,31 @@ impl PlanningTransferMetadata {
         self.b_plane.clone()
     }
 
+    #[getter]
+    fn ballistic_handoff_authority(&self) -> Option<&str> {
+        self.ballistic_handoff_authority.as_deref()
+    }
+
+    #[getter]
+    fn search_method(&self) -> Option<&str> {
+        self.search_method.as_deref()
+    }
+
+    #[getter]
+    fn global_optimality_proven(&self) -> Option<bool> {
+        self.global_optimality_proven
+    }
+
+    #[getter]
+    fn physical_infeasibility_proven(&self) -> Option<bool> {
+        self.physical_infeasibility_proven
+    }
+
+    #[getter]
+    fn capture_target(&self) -> Option<PlanningCaptureTargetProvenance> {
+        self.capture_target.clone()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         if let Some(value) = self.v_inf_departure() {
@@ -235,6 +310,21 @@ impl PlanningTransferMetadata {
         if let Some(value) = &self.b_plane {
             d.set_item("b_plane", value.to_dict(py)?)?;
         }
+        if let Some(value) = &self.ballistic_handoff_authority {
+            d.set_item("ballistic_handoff_authority", value)?;
+        }
+        if let Some(value) = &self.search_method {
+            d.set_item("search_method", value)?;
+        }
+        if let Some(value) = self.global_optimality_proven {
+            d.set_item("global_optimality_proven", value)?;
+        }
+        if let Some(value) = self.physical_infeasibility_proven {
+            d.set_item("physical_infeasibility_proven", value)?;
+        }
+        if let Some(value) = &self.capture_target {
+            d.set_item("capture_target", value.to_dict(py)?)?;
+        }
         Ok(d)
     }
 }
@@ -250,6 +340,22 @@ impl PlanningTransferMetadata {
             rla: metadata.rla,
             e_departure: metadata.e_departure,
             b_plane: metadata.b_plane.as_ref().map(PlanningBPlaneInfo::from_core),
+            ballistic_handoff_authority: metadata
+                .ballistic_handoff_authority
+                .map(|authority| authority.method().to_string()),
+            search_method: metadata
+                .search_assessment
+                .map(|assessment| assessment.method().to_string()),
+            global_optimality_proven: metadata
+                .search_assessment
+                .map(|assessment| assessment.global_optimality_proven()),
+            physical_infeasibility_proven: metadata
+                .search_assessment
+                .map(|assessment| assessment.physical_infeasibility_proven()),
+            capture_target: metadata
+                .capture_target
+                .as_ref()
+                .map(PlanningCaptureTargetProvenance::from_core),
         }
     }
 }
@@ -441,7 +547,10 @@ impl PlanningReport {
                     .map(PlanningElementTarget::from_core)
                     .collect()
             }),
-            capture_body: report.capture_body.clone(),
+            capture_body: report
+                .capture_body
+                .as_ref()
+                .map(|body| body.as_str().to_owned()),
         }
     }
 }
@@ -524,8 +633,10 @@ mod tests {
         dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         math::optimization::types::TerminationReason,
         mission::objectives::types::{
-            BPlaneInfo, ElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
+            BPlaneInfo, BallisticHandoffAuthority, CaptureTargetProvenance, ElementTarget,
+            OrbitalElement, PlanningReport as CorePlanningReport,
             PlanningResult as CorePlanningResult, SolverDiagnostics, StepResult, TransferMetadata,
+            TransferSearchAssessment,
         },
     };
     use pyo3::Python;
@@ -562,6 +673,19 @@ mod tests {
                             b_mag: 3.0,
                             theta: 4.0,
                         }),
+                        search_assessment: Some(
+                            TransferSearchAssessment::BoundedDeterministicBallistic,
+                        ),
+                        ballistic_handoff_authority: Some(
+                            BallisticHandoffAuthority::StepFinalState,
+                        ),
+                        capture_target: Some(CaptureTargetProvenance {
+                            body: "moon".into(),
+                            target_elements: vec![ElementTarget {
+                                element: OrbitalElement::SemiMajorAxis,
+                                value: 7_000.0,
+                            }],
+                        }),
                         ..TransferMetadata::default()
                     }),
                 }],
@@ -586,6 +710,7 @@ mod tests {
         assert!(py_result.report.converged);
         assert_eq!(py_result.report.recipe_used, "unit");
         assert_eq!(py_result.report.steps[0].command_count, 1);
+        Python::initialize();
         Python::attach(|py| {
             let step_payload = py_result.report.steps[0]
                 .to_dict(py)
@@ -613,6 +738,71 @@ mod tests {
                     .contains("metadata")
                     .expect("metadata membership should work"),
                 "step payload should keep transfer metadata when present",
+            );
+            let metadata_payload = py_result.report.steps[0]
+                .metadata
+                .as_ref()
+                .expect("metadata should be present")
+                .to_dict(py)
+                .expect("metadata payload should serialize");
+            assert_eq!(
+                metadata_payload
+                    .get_item("ballistic_handoff_authority")
+                    .expect("dictionary lookup should succeed")
+                    .expect("ballistic handoff authority must be present")
+                    .extract::<String>()
+                    .expect("ballistic handoff authority must be a string"),
+                "step_final_state"
+            );
+            assert_eq!(
+                metadata_payload
+                    .get_item("search_method")
+                    .expect("dictionary lookup should succeed")
+                    .expect("search method must be present")
+                    .extract::<String>()
+                    .expect("search method must be a string"),
+                "bounded_deterministic_ballistic"
+            );
+            assert!(
+                !metadata_payload
+                    .get_item("global_optimality_proven")
+                    .expect("dictionary lookup should succeed")
+                    .expect("global-optimality flag must be present")
+                    .extract::<bool>()
+                    .expect("global-optimality flag must be a bool")
+            );
+            assert!(
+                !metadata_payload
+                    .get_item("physical_infeasibility_proven")
+                    .expect("dictionary lookup should succeed")
+                    .expect("physical-infeasibility flag must be present")
+                    .extract::<bool>()
+                    .expect("physical-infeasibility flag must be a bool")
+            );
+            let capture_target = metadata_payload
+                .get_item("capture_target")
+                .expect("dictionary lookup should succeed")
+                .expect("capture provenance must be present")
+                .cast_into::<PyDict>()
+                .expect("capture provenance must be a dictionary");
+            assert_eq!(
+                capture_target
+                    .get_item("body")
+                    .expect("dictionary lookup should succeed")
+                    .expect("capture body must be present")
+                    .extract::<String>()
+                    .expect("capture body must be a string"),
+                "moon"
+            );
+            assert_eq!(
+                capture_target
+                    .get_item("target_elements")
+                    .expect("dictionary lookup should succeed")
+                    .expect("capture target elements must be present")
+                    .cast_into::<PyList>()
+                    .expect("capture target elements must be a list")
+                    .len(),
+                1
             );
         });
         assert_eq!(

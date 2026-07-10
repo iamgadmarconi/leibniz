@@ -5,6 +5,7 @@ use super::{
     variables::MgaVariableLayout,
 };
 use crate::{
+    dynamics::transfers::budget::TransferWorkBudget,
     math::optimization::Bounds,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -39,6 +40,30 @@ impl MgaVariableBounds {
     ) -> LeibnizResult<Self> {
         let n_legs = sequence.n_legs();
         let n_flybys = sequence.n_flybys();
+        let budget = TransferWorkBudget::default();
+        budget.validate_recursion_depth("MGA sequence leg count", n_legs)?;
+        for (label, bounds_len) in [
+            (
+                "tof_bounds_per_leg",
+                tof_bounds_per_leg.map(|bounds| bounds.len()),
+            ),
+            (
+                "alpha_bounds_per_leg",
+                alpha_bounds_per_leg.map(|bounds| bounds.len()),
+            ),
+            (
+                "rp_bounds_per_flyby",
+                rp_bounds_per_flyby.map(|bounds| bounds.len()),
+            ),
+            (
+                "gamma_bounds_per_flyby",
+                gamma_bounds_per_flyby.map(|bounds| bounds.len()),
+            ),
+        ] {
+            if let Some(bounds_len) = bounds_len {
+                budget.validate_axis_count(label, bounds_len, 0)?;
+            }
+        }
 
         let tof = bounds_from_pairs_or_default(tof_bounds_per_leg, n_legs, tof_bounds)?;
         let alpha = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
@@ -111,8 +136,7 @@ impl MgaVariableBounds {
         Ok(())
     }
 
-    pub fn as_flat_bounds(&self) -> Vec<Bounds> {
-        let layout = self.layout(self.tof.len());
+    pub(crate) fn as_flat_bounds(&self, layout: MgaVariableLayout) -> Vec<Bounds> {
         let mut bounds = Vec::with_capacity(layout.n_variables());
         bounds.push(self.t0);
         if layout.includes_launch() {
@@ -129,8 +153,7 @@ impl MgaVariableBounds {
         bounds
     }
 
-    pub fn build_initial_guess(&self) -> Vec<f64> {
-        let layout = self.layout(self.tof.len());
+    pub(crate) fn build_initial_guess(&self, layout: MgaVariableLayout) -> Vec<f64> {
         let mut x0 = Vec::with_capacity(layout.n_variables());
         x0.push(midpoint(self.t0));
         if layout.includes_launch() {
@@ -147,7 +170,7 @@ impl MgaVariableBounds {
         x0
     }
 
-    pub fn layout(&self, n_legs: usize) -> MgaVariableLayout {
+    pub fn layout(&self, n_legs: usize) -> LeibnizResult<MgaVariableLayout> {
         MgaVariableLayout::new(
             self.trajectory_model,
             n_legs,
@@ -215,7 +238,7 @@ fn default_flyby_periapsis_bounds(
         })?;
         bounds.push(Bounds::new(
             body.minimum_flyby_radius(),
-            body.radius_km * 100.0,
+            body.radius_km() * 100.0,
         ));
     }
     Ok(bounds)

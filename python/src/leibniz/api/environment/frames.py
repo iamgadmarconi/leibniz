@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from operator import index
 from typing import Any, Optional
 
 import numpy as np
@@ -11,11 +12,13 @@ import leibniz._native as _native
 
 from ..runtime.context import Context
 from ..mission.scenario import Scenario
+from ..analysis.coverage import AnalysisBudget
 
 
 @dataclass
 class GroundTrack:
     """Ground track projection of a trajectory onto a body's surface."""
+
     latitudes: list[float] = field(default_factory=list)
     longitudes: list[float] = field(default_factory=list)
     altitudes: Optional[list[float]] = None
@@ -29,6 +32,28 @@ def _extract_epoch_et(trajectory: Any) -> Optional[float]:
     if hasattr(trajectory, "epoch_offset") and trajectory.epoch_offset is not None:
         return trajectory.epoch_offset.value
     return None
+
+
+def _preflight_frame_trajectory(trajectory: Any, operation: str) -> int:
+    """Reject unsupported trajectory cardinality before array properties run."""
+    declared_count = getattr(trajectory, "n_points", None)
+    if declared_count is None:
+        declared_count = len(trajectory.times)
+    try:
+        sample_count = index(declared_count)
+    except TypeError as error:
+        raise ValueError(
+            f"{operation} trajectory sample count must be an integer"
+        ) from error
+    if isinstance(declared_count, bool) or sample_count <= 0:
+        raise ValueError(f"{operation} trajectory must contain at least one sample")
+    maximum = int(_native.MAX_FRAME_TRAJECTORY_STATES)
+    if sample_count > maximum:
+        raise ValueError(
+            f"{operation} trajectory sample count {sample_count} exceeds the "
+            f"supported limit of {maximum}"
+        )
+    return sample_count
 
 
 class Frames:
@@ -111,14 +136,19 @@ class Frames:
         Returns dict with 'basis' key: ndarray (n_times, 3, 3) where
         basis[i, axis, :] is the axis vector (0=x, 1=y, 2=z) in ECLIPJ2000.
         """
-        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        _preflight_frame_trajectory(trajectory, "frame basis")
+        resolved_epoch = (
+            epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        )
         times = self._times_to_et(trajectory.times, resolved_epoch)
         times_array = np.asarray(times, dtype=np.float64)
 
         helio = trajectory.to_frame(_native.Frame.sun_eclipj2000(), ctx.native)
         positions = np.asarray(helio.positions, dtype=np.float64)
         velocities = np.asarray(helio.velocities, dtype=np.float64)
-        trajectory_states = np.concatenate((positions, velocities), axis=1).tolist()
+        trajectory_states = np.ascontiguousarray(
+            np.concatenate((positions, velocities), axis=1), dtype=np.float64
+        )
 
         return _native.compute_frame_xyz_basis(
             frame_type,
@@ -142,11 +172,14 @@ class Frames:
 
         R = radial (along position), W = cross-track (r x v), S = along-track (W x R).
         """
+        _preflight_frame_trajectory(trajectory, "LVLH basis")
         positions = np.ascontiguousarray(trajectory.positions, dtype=np.float64)
         velocities = np.ascontiguousarray(trajectory.velocities, dtype=np.float64)
         states_arr = np.concatenate((positions, velocities), axis=1)
 
-        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        resolved_epoch = (
+            epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        )
         times = self._times_to_et(trajectory.times, resolved_epoch)
 
         return _native.compute_lvlh_basis(
@@ -164,6 +197,7 @@ class Frames:
         ctx: Context,
         epoch_et: Optional[float] = None,
         n_curve_points: int = 181,
+        budget: AnalysisBudget | None = None,
     ) -> GroundTrack:
         """Project a trajectory onto the reference body's surface.
 
@@ -173,22 +207,53 @@ class Frames:
         Returns geodetic latitudes, longitudes, and the terminator line
         (day/night boundary) if sun ephemeris is available.
         """
-        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        if budget is not None and not isinstance(budget, AnalysisBudget):
+            raise TypeError("budget must be an AnalysisBudget or None")
+        sample_count = len(trajectory.times)
+        if sample_count == 0:
+            raise ValueError("ground-track times must contain at least one sample")
+        sample_limit = (
+            int(_native.MAX_TERMINATOR_TIMES) if budget is None else budget.max_samples
+        )
+        if sample_count > sample_limit:
+            raise ValueError(
+                f"ground-track sample count {sample_count} exceeds the supported "
+                f"limit of {sample_limit}"
+            )
+        if not 2 <= n_curve_points <= int(_native.MAX_TERMINATOR_CURVE_POINTS):
+            raise ValueError(
+                f"n_curve_points must be in 2..={_native.MAX_TERMINATOR_CURVE_POINTS}"
+            )
+        total_work = sample_count * n_curve_points
+        work_limit = (
+            int(_native.MAX_ANALYSIS_WORK) if budget is None else budget.max_total_work
+        )
+        if total_work > work_limit:
+            raise ValueError(
+                f"analysis total work {total_work} exceeds the supported limit of "
+                f"{work_limit}"
+            )
+        resolved_epoch = (
+            epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        )
         times = self._times_to_et(trajectory.times, resolved_epoch)
 
         sample_times = np.asarray(times, dtype=np.float64)
+        native_budget = None if budget is None else budget.to_native()
 
         track = _native.compute_scenario_ground_track(
             scenario.to_native_spec(),
             trajectory,
             ctx.native,
             reference_body=self._reference_body,
+            budget=native_budget,
         )
         terminator = _native.compute_terminator(
             reference_body=self._reference_body,
             sample_times=sample_times,
             ctx=ctx.native,
             n_curve_points=n_curve_points,
+            budget=native_budget,
         )
 
         latitudes = track.sc_lat
@@ -200,11 +265,21 @@ class Frames:
 
         terminator_points = None
         if terminator is not None:
-            term_lat = terminator.lat.tolist() if hasattr(terminator.lat, "tolist") else list(terminator.lat)
-            term_lon = terminator.lon.tolist() if hasattr(terminator.lon, "tolist") else list(terminator.lon)
+            term_lat = (
+                terminator.lat.tolist()
+                if hasattr(terminator.lat, "tolist")
+                else list(terminator.lat)
+            )
+            term_lon = (
+                terminator.lon.tolist()
+                if hasattr(terminator.lon, "tolist")
+                else list(terminator.lon)
+            )
             terminator_points = list(zip(term_lat, term_lon, strict=False))
 
-        return GroundTrack(latitudes=latitudes, longitudes=longitudes, terminator=terminator_points)
+        return GroundTrack(
+            latitudes=latitudes, longitudes=longitudes, terminator=terminator_points
+        )
 
     # -- Internal helpers ----------------------------------------------------
 

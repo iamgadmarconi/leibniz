@@ -1,37 +1,121 @@
+use std::collections::HashSet;
+
+pub use crate::environment::bodies::BodyRegistryKey;
 use crate::{
     dynamics::{
         cr3bp,
         dynamics::{Cr3bpScaling, ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
     },
+    environment::gravity::SphericalHarmonicTruncation,
     math::numerics::cmp::eq_option_f64,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        units::GravParam,
         validation::{Validatable, Validated},
     },
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BodyId(String);
+/// Maximum body identities retained by one scenario declaration.
+pub const MAX_SCENARIO_BODY_IDS: usize = crate::environment::bodies::MAX_BODY_STATE_BATCH_BODIES;
+/// Maximum additive perturbation declarations retained by one scenario.
+pub const MAX_SCENARIO_PERTURBATIONS: usize =
+    crate::dynamics::dynamics::perturbations::diagnostics::MAX_VECTOR_DIAGNOSTIC_TERMS;
+/// Maximum aggregate acceleration/torque terms evaluated by one propagation lane.
+pub const MAX_SCENARIO_FORCE_TERMS: usize =
+    crate::dynamics::dynamics::perturbations::diagnostics::MAX_VECTOR_DIAGNOSTIC_TERMS;
+/// Maximum aggregate body-provider sample work admitted by one preflight.
+pub const MAX_SCENARIO_BODY_SAMPLE_WORK: usize =
+    crate::environment::bodies::MAX_BODY_STATE_BATCH_STATES;
+/// Maximum aggregate force-term evaluations admitted by one preflight.
+pub const MAX_SCENARIO_FORCE_STAGE_WORK: usize =
+    crate::dynamics::integrators::budget::MAX_INTEGRATION_STAGE_WORK;
 
-impl BodyId {
-    pub fn new(value: impl Into<String>) -> LeibnizResult<Self> {
-        let value = value.into();
-        let canonical = value
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("_")
-            .to_ascii_lowercase();
-        if canonical.is_empty() {
-            return Err(LeibnizError::validation(
-                "scenario body id must be non-empty",
-            ));
+/// Allocation-free declaration and execution budget for scenario-backed work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScenarioWorkBudget;
+
+impl ScenarioWorkBudget {
+    /// Validate bounded retained declaration counts before inspecting entries.
+    pub fn validate_declaration(
+        self,
+        body_count: usize,
+        perturbation_count: usize,
+        force_term_count: usize,
+    ) -> LeibnizResult<()> {
+        if body_count > MAX_SCENARIO_BODY_IDS {
+            return Err(LeibnizError::validation(format!(
+                "scenario body_ids has {body_count} entries, exceeding ceiling {MAX_SCENARIO_BODY_IDS}"
+            )));
         }
-        Ok(Self(canonical))
+        if perturbation_count > MAX_SCENARIO_PERTURBATIONS {
+            return Err(LeibnizError::validation(format!(
+                "scenario perturbations has {perturbation_count} entries, exceeding ceiling {MAX_SCENARIO_PERTURBATIONS}"
+            )));
+        }
+        if force_term_count > MAX_SCENARIO_FORCE_TERMS {
+            return Err(LeibnizError::validation(format!(
+                "scenario aggregate force/diagnostic term count {force_term_count} exceeds ceiling {MAX_SCENARIO_FORCE_TERMS}"
+            )));
+        }
+        Ok(())
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// Validate the sum of `body count * samples per body * repetitions` work items.
+    pub fn validate_body_sample_work<I>(self, work_items: I) -> LeibnizResult<usize>
+    where
+        I: IntoIterator<Item = (usize, usize, usize)>,
+    {
+        let work = work_items.into_iter().try_fold(
+            0_usize,
+            |aggregate, (body_count, samples_per_body, repetitions)| {
+                let item_work = body_count
+                    .checked_mul(samples_per_body)
+                    .and_then(|value| value.checked_mul(repetitions))
+                    .ok_or_else(|| {
+                        LeibnizError::validation("scenario body-sample work arithmetic overflowed")
+                    })?;
+                aggregate.checked_add(item_work).ok_or_else(|| {
+                    LeibnizError::validation(
+                        "scenario aggregate body-sample work arithmetic overflowed",
+                    )
+                })
+            },
+        )?;
+        if work > MAX_SCENARIO_BODY_SAMPLE_WORK {
+            return Err(LeibnizError::validation(format!(
+                "scenario aggregate body-sample work {work} exceeds ceiling {MAX_SCENARIO_BODY_SAMPLE_WORK}"
+            )));
+        }
+        Ok(work)
+    }
+
+    /// Validate the sum of `terms * maximum steps * stages per step * repetitions`.
+    pub fn validate_force_stage_work<I>(self, work_items: I) -> LeibnizResult<usize>
+    where
+        I: IntoIterator<Item = (usize, usize, usize, usize)>,
+    {
+        let work = work_items.into_iter().try_fold(
+            0_usize,
+            |aggregate, (term_count, maximum_steps, stages_per_step, repetitions)| {
+                let item_work = term_count
+                    .checked_mul(maximum_steps)
+                    .and_then(|value| value.checked_mul(stages_per_step))
+                    .and_then(|value| value.checked_mul(repetitions))
+                    .ok_or_else(|| {
+                        LeibnizError::validation("scenario force-stage work arithmetic overflowed")
+                    })?;
+                aggregate.checked_add(item_work).ok_or_else(|| {
+                    LeibnizError::validation(
+                        "scenario aggregate force-stage work arithmetic overflowed",
+                    )
+                })
+            },
+        )?;
+        if work > MAX_SCENARIO_FORCE_STAGE_WORK {
+            return Err(LeibnizError::validation(format!(
+                "scenario aggregate force-stage work {work} exceeds ceiling {MAX_SCENARIO_FORCE_STAGE_WORK}"
+            )));
+        }
+        Ok(work)
     }
 }
 
@@ -80,7 +164,7 @@ impl DynamicsSpec {
                 "two-body scenario dynamics require Context-backed body resolution",
             )),
             Self::Cr3bp { system } => Ok(ModelSpec::Cr3bp {
-                mu: GravParam::new(system.mu),
+                mu: system.mu,
                 scaling: Some(Cr3bpScaling {
                     l_star: system.distance_scale_km,
                     t_star: system.time_scale_s(),
@@ -98,6 +182,14 @@ impl DynamicsSpec {
     pub fn expected_dim(&self) -> usize {
         match self {
             Self::TwoBody | Self::Cr3bp { .. } | Self::NBody | Self::Hamiltonian { .. } => 6,
+        }
+    }
+
+    fn declared_force_term_count(&self, body_count: usize) -> usize {
+        match self {
+            Self::TwoBody | Self::Hamiltonian { .. } => 1,
+            Self::Cr3bp { .. } => 4,
+            Self::NBody => body_count,
         }
     }
 
@@ -151,7 +243,7 @@ impl AtmosphereModelId {
 
 #[derive(Debug, Clone)]
 pub struct GravityPerturbationDecl {
-    pub body: BodyId,
+    pub body: BodyRegistryKey,
     pub degree: usize,
 }
 
@@ -163,24 +255,38 @@ impl PartialEq for GravityPerturbationDecl {
 
 impl Eq for GravityPerturbationDecl {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SphericalHarmonicsPerturbationDecl {
-    pub body: BodyId,
-    pub degree: usize,
-    pub order: Option<usize>,
+    pub body: BodyRegistryKey,
+    truncation: SphericalHarmonicTruncation,
 }
 
-impl PartialEq for SphericalHarmonicsPerturbationDecl {
-    fn eq(&self, other: &Self) -> bool {
-        self.body == other.body && self.degree == other.degree && self.order == other.order
+impl SphericalHarmonicsPerturbationDecl {
+    pub fn new(body: BodyRegistryKey, degree: usize, order: Option<usize>) -> LeibnizResult<Self> {
+        let truncation = SphericalHarmonicTruncation::from_optional_order(degree, order)?;
+        Ok(Self::from_truncation(body, truncation))
+    }
+
+    pub fn from_truncation(body: BodyRegistryKey, truncation: SphericalHarmonicTruncation) -> Self {
+        Self { body, truncation }
+    }
+
+    pub const fn truncation(&self) -> SphericalHarmonicTruncation {
+        self.truncation
+    }
+
+    pub const fn degree(&self) -> usize {
+        self.truncation.degree()
+    }
+
+    pub const fn order(&self) -> usize {
+        self.truncation.order()
     }
 }
 
-impl Eq for SphericalHarmonicsPerturbationDecl {}
-
 #[derive(Debug, Clone)]
 pub struct DragPerturbationDecl {
-    pub body: BodyId,
+    pub body: BodyRegistryKey,
     pub atmosphere_model: AtmosphereModelId,
 }
 
@@ -194,7 +300,7 @@ impl Eq for DragPerturbationDecl {}
 
 #[derive(Debug, Clone)]
 pub struct SrpPerturbationDecl {
-    pub body: BodyId,
+    pub body: BodyRegistryKey,
     pub eclipse_model: SrpEclipseModel,
 }
 
@@ -229,7 +335,7 @@ impl PartialEq for PerturbationSpec {
 impl Eq for PerturbationSpec {}
 
 impl PerturbationSpec {
-    pub fn body_id(&self) -> &BodyId {
+    pub fn body_id(&self) -> &BodyRegistryKey {
         match self {
             Self::ZonalGravity(spec) => &spec.body,
             Self::SphericalHarmonics(spec) => &spec.body,
@@ -248,21 +354,7 @@ impl PerturbationSpec {
                 }
                 Ok(())
             }
-            Self::SphericalHarmonics(spec) => {
-                if spec.degree < 2 {
-                    return Err(LeibnizError::validation(
-                        "spherical harmonics perturbation degree must be at least 2",
-                    ));
-                }
-                if let Some(order) = spec.order
-                    && order > spec.degree
-                {
-                    return Err(LeibnizError::validation(
-                        "spherical harmonics perturbation order must be less than or equal to degree",
-                    ));
-                }
-                Ok(())
-            }
+            Self::SphericalHarmonics(_) => Ok(()),
             Self::Drag(_) | Self::Srp(_) => Ok(()),
         }
     }
@@ -290,8 +382,8 @@ pub struct ScenarioSpec {
     dynamics: DynamicsSpec,
     frame: String,
     epoch_et: Option<f64>,
-    central_body: Option<BodyId>,
-    body_ids: Vec<BodyId>,
+    central_body: Option<BodyRegistryKey>,
+    body_ids: Vec<BodyRegistryKey>,
     perturbations: Vec<PerturbationSpec>,
 }
 
@@ -310,8 +402,11 @@ impl Eq for ScenarioSpec {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScenarioOrigin {
-    CentralBody(BodyId),
-    SystemBarycenter { primary: BodyId, secondary: BodyId },
+    CentralBody(BodyRegistryKey),
+    SystemBarycenter {
+        primary: BodyRegistryKey,
+        secondary: BodyRegistryKey,
+    },
 }
 
 impl ScenarioSpec {
@@ -319,8 +414,8 @@ impl ScenarioSpec {
         dynamics: DynamicsSpec,
         frame: impl Into<String>,
         epoch_et: Option<f64>,
-        central_body: Option<BodyId>,
-        body_ids: Vec<BodyId>,
+        central_body: Option<BodyRegistryKey>,
+        body_ids: Vec<BodyRegistryKey>,
         perturbations: Vec<PerturbationSpec>,
     ) -> LeibnizResult<Validated<Self>> {
         let spec = Self {
@@ -335,6 +430,23 @@ impl ScenarioSpec {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
+        let declared_force_terms = self.declared_force_term_count()?;
+        ScenarioWorkBudget.validate_declaration(
+            self.body_ids.len(),
+            self.perturbations.len(),
+            declared_force_terms,
+        )?;
+        let mut unique_bodies = HashSet::with_capacity(self.body_ids.len());
+        if let Some(duplicate) = self
+            .body_ids
+            .iter()
+            .find(|body_id| !unique_bodies.insert(body_id.as_str()))
+        {
+            return Err(LeibnizError::validation(format!(
+                "scenario body_ids must contain unique body identities, got duplicate '{}'",
+                duplicate.as_str()
+            )));
+        }
         if self.frame.trim().is_empty() {
             return Err(LeibnizError::validation("scenario frame must be non-empty"));
         }
@@ -417,16 +529,28 @@ impl ScenarioSpec {
         self.epoch_et
     }
 
-    pub fn central_body(&self) -> Option<&BodyId> {
+    pub fn central_body(&self) -> Option<&BodyRegistryKey> {
         self.central_body.as_ref()
     }
 
-    pub fn body_ids(&self) -> &[BodyId] {
+    pub fn body_ids(&self) -> &[BodyRegistryKey] {
         &self.body_ids
     }
 
     pub fn perturbations(&self) -> &[PerturbationSpec] {
         &self.perturbations
+    }
+
+    /// Number of declared acceleration terms produced by the scenario dynamics stack.
+    pub fn declared_force_term_count(&self) -> LeibnizResult<usize> {
+        self.dynamics
+            .declared_force_term_count(self.body_ids.len())
+            .checked_add(self.perturbations.len())
+            .ok_or_else(|| {
+                LeibnizError::validation(
+                    "scenario aggregate force/diagnostic term count overflowed",
+                )
+            })
     }
 
     pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
@@ -436,8 +560,8 @@ impl ScenarioSpec {
     pub fn origin(&self) -> LeibnizResult<ScenarioOrigin> {
         match &self.dynamics {
             DynamicsSpec::Cr3bp { system } => Ok(ScenarioOrigin::SystemBarycenter {
-                primary: BodyId::new(system.primary.clone())?,
-                secondary: BodyId::new(system.secondary.clone())?,
+                primary: system.primary.clone(),
+                secondary: system.secondary.clone(),
             }),
             _ => Ok(ScenarioOrigin::CentralBody(
                 self.central_body
@@ -462,16 +586,27 @@ impl Validatable for ScenarioSpec {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
-        PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
+        AtmosphereModelId, BodyRegistryKey, DragPerturbationDecl, DynamicsSpec,
+        GravityPerturbationDecl, MAX_SCENARIO_BODY_IDS, MAX_SCENARIO_BODY_SAMPLE_WORK,
+        MAX_SCENARIO_FORCE_STAGE_WORK, MAX_SCENARIO_FORCE_TERMS, MAX_SCENARIO_PERTURBATIONS,
+        PerturbationSpec, ScenarioSpec, ScenarioWorkBudget, SphericalHarmonicsPerturbationDecl,
+        SrpPerturbationDecl,
     };
-    use crate::dynamics::{
-        cr3bp::Cr3bpDynamicSystem,
-        dynamics::{ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
+    use crate::{
+        dynamics::{
+            cr3bp::Cr3bpDynamicSystem,
+            dynamics::{ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
+        },
+        runtime::units::GravitationalParameterKm3S2,
     };
 
-    fn body(id: &str) -> BodyId {
-        BodyId::new(id).expect("body id should build")
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
+    fn body(id: &str) -> BodyRegistryKey {
+        BodyRegistryKey::new(id).expect("body id should build")
     }
 
     fn two_body_dynamics() -> DynamicsSpec {
@@ -531,10 +666,10 @@ mod tests {
     }
 
     #[test]
-    fn body_id_normalizes_case_and_whitespace_to_canonical_key() {
-        let earth = BodyId::new("  Earth  ").expect("body id should canonicalize");
+    fn body_registry_key_normalizes_case_and_whitespace() {
+        let earth = BodyRegistryKey::new("  Earth  ").expect("body id should canonicalize");
         let jupiter_barycenter =
-            BodyId::new("Jupiter   Barycenter").expect("body id should canonicalize");
+            BodyRegistryKey::new("Jupiter   Barycenter").expect("body id should canonicalize");
 
         assert_eq!(earth.as_str(), "earth");
         assert_eq!(jupiter_barycenter.as_str(), "jupiter_barycenter");
@@ -593,8 +728,14 @@ mod tests {
 
     #[test]
     fn cr3bp_scenario_uses_typed_dynamic_system_origin() {
-        let system = Cr3bpDynamicSystem::new("mars", "phobos", 42828.375816, 0.0007112, 9376.0)
-            .expect("dynamic system should build");
+        let system = Cr3bpDynamicSystem::new(
+            "mars".into(),
+            "phobos".into(),
+            grav(42828.375816),
+            grav(0.0007112),
+            9376.0,
+        )
+        .expect("dynamic system should build");
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
                 system: system.clone(),
@@ -680,11 +821,28 @@ mod tests {
     }
 
     #[test]
+    fn spherical_harmonic_declaration_rejects_degree_above_execution_ceiling() {
+        let error = SphericalHarmonicsPerturbationDecl::new(body("earth"), 361, Some(8))
+            .expect_err("unsupported execution degree must fail at declaration");
+
+        assert!(error.to_string().contains("execution ceiling of 360"));
+    }
+
+    #[test]
+    fn spherical_harmonic_declaration_rejects_order_above_degree_without_clamping() {
+        let error = SphericalHarmonicsPerturbationDecl::new(body("earth"), 8, Some(9))
+            .expect_err("order above degree must fail rather than clamp");
+
+        assert!(error.to_string().contains("order 9") && error.to_string().contains("degree 8"));
+    }
+
+    #[test]
     fn cr3bp_dynamics_preserves_named_system_scaling_in_model_spec() {
         let earth_moon =
             crate::dynamics::cr3bp::named_system("earth_moon").expect("earth_moon should resolve");
         let dynamics = DynamicsSpec::Cr3bp {
-            system: Cr3bpDynamicSystem::from_static(&earth_moon),
+            system: Cr3bpDynamicSystem::from_static(&earth_moon)
+                .expect("registered CR3BP system should validate"),
         };
 
         match dynamics
@@ -725,9 +883,10 @@ mod tests {
 
         let system = crate::math::polynomial::PolynomialSystem::from_poly(&h, &tables, 1.0e-12)
             .expect("harmonic oscillator polynomial should convert");
+        let (expected_jac_h, expected_clmo) = system.clone_runtime_parts();
         let dynamics = DynamicsSpec::Hamiltonian {
-            jac_h: system.jac_h.clone(),
-            clmo: system.clmo.clone(),
+            jac_h: expected_jac_h.clone(),
+            clmo: expected_clmo.clone(),
         };
 
         match dynamics
@@ -735,8 +894,8 @@ mod tests {
             .expect("hamiltonian dynamics should lower to an internal model spec")
         {
             ModelSpec::Hamiltonian { jac_h, clmo } => {
-                assert_eq!(jac_h, system.jac_h);
-                assert_eq!(clmo, system.clmo);
+                assert_eq!(jac_h, expected_jac_h);
+                assert_eq!(clmo, expected_clmo);
             }
             other => panic!("expected Hamiltonian model spec, got {other:?}"),
         }
@@ -759,5 +918,126 @@ mod tests {
                 "scenario spec should not own service/runtime requirement detail '{legacy_snippet}'",
             );
         }
+    }
+
+    #[test]
+    fn scenario_declaration_caps_accept_exact_limits_and_reject_limit_plus_one() {
+        ScenarioWorkBudget
+            .validate_declaration(
+                MAX_SCENARIO_BODY_IDS,
+                MAX_SCENARIO_PERTURBATIONS,
+                MAX_SCENARIO_FORCE_TERMS,
+            )
+            .expect("exact scenario declaration ceilings should validate");
+
+        for (body_count, perturbation_count, force_term_count, expected) in [
+            (MAX_SCENARIO_BODY_IDS + 1, 0, 0, "scenario body_ids"),
+            (
+                0,
+                MAX_SCENARIO_PERTURBATIONS + 1,
+                0,
+                "scenario perturbations",
+            ),
+            (
+                0,
+                0,
+                MAX_SCENARIO_FORCE_TERMS + 1,
+                "force/diagnostic term count",
+            ),
+        ] {
+            let error = ScenarioWorkBudget
+                .validate_declaration(body_count, perturbation_count, force_term_count)
+                .expect_err("limit + 1 must fail");
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_spec_rejects_duplicate_canonical_body_identity() {
+        let error = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body(" Earth "), body("earth")],
+            Vec::new(),
+        )
+        .expect_err("duplicate canonical body identities must fail");
+
+        assert!(
+            error.to_string().contains("duplicate 'earth'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn scenario_spec_enforces_body_and_perturbation_caps_before_entry_walks() {
+        let excessive_bodies = (0..=MAX_SCENARIO_BODY_IDS)
+            .map(|index| body(&format!("body_{index}")))
+            .collect();
+        let body_error = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(body("body_0")),
+            excessive_bodies,
+            Vec::new(),
+        )
+        .expect_err("body limit + 1 must fail");
+        assert!(body_error.to_string().contains("scenario body_ids"));
+
+        let excessive_perturbations = std::iter::repeat_with(|| gravity("earth"))
+            .take(MAX_SCENARIO_PERTURBATIONS + 1)
+            .collect();
+        let perturbation_error = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body("earth")],
+            excessive_perturbations,
+        )
+        .expect_err("perturbation limit + 1 must fail");
+        assert!(
+            perturbation_error
+                .to_string()
+                .contains("scenario perturbations")
+        );
+    }
+
+    #[test]
+    fn scenario_execution_work_caps_cover_exact_limit_plus_one_and_overflow() {
+        assert_eq!(
+            ScenarioWorkBudget
+                .validate_body_sample_work([(1, MAX_SCENARIO_BODY_SAMPLE_WORK, 1)])
+                .expect("exact body-sample work limit should validate"),
+            MAX_SCENARIO_BODY_SAMPLE_WORK
+        );
+        let body_limit_error = ScenarioWorkBudget
+            .validate_body_sample_work([(1, MAX_SCENARIO_BODY_SAMPLE_WORK + 1, 1)])
+            .expect_err("body-sample limit + 1 must fail");
+        assert!(body_limit_error.to_string().contains("body-sample work"));
+        let body_overflow = ScenarioWorkBudget
+            .validate_body_sample_work([(usize::MAX, 2, 1)])
+            .expect_err("body-sample multiplication overflow must fail");
+        assert!(body_overflow.to_string().contains("overflowed"));
+
+        assert_eq!(
+            ScenarioWorkBudget
+                .validate_force_stage_work([(1, MAX_SCENARIO_FORCE_STAGE_WORK, 1, 1)])
+                .expect("exact force-stage work limit should validate"),
+            MAX_SCENARIO_FORCE_STAGE_WORK
+        );
+        let force_limit_error = ScenarioWorkBudget
+            .validate_force_stage_work([(1, MAX_SCENARIO_FORCE_STAGE_WORK + 1, 1, 1)])
+            .expect_err("force-stage limit + 1 must fail");
+        assert!(force_limit_error.to_string().contains("force-stage work"));
+        let force_overflow = ScenarioWorkBudget
+            .validate_force_stage_work([(usize::MAX, 2, 1, 1)])
+            .expect_err("force-stage multiplication overflow must fail");
+        assert!(force_overflow.to_string().contains("overflowed"));
     }
 }

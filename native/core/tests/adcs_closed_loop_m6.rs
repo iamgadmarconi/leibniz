@@ -29,8 +29,8 @@
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
         MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -49,7 +49,7 @@ use native_core::{
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
     run_adcs_component_attitude_only, run_adcs_component_with_run,
 };
 
@@ -489,8 +489,8 @@ fn coupled_truth_base_is_unperturbed_by_the_attitude_stack() {
 
     // H bookkeeping (the M4 invariant carried into coupled truth): per
     // wheel, the momentum change over the run equals the sum of the
-    // ZOH-held wheel torque commands times dt within 1e-9 N*m*s. The
-    // terminal sample repeats the last command channel and is excluded.
+    // ZOH-held wheel torque commands times dt within 1e-9 N*m*s. The terminal
+    // sample is Ceased and is excluded from the applied-tick sum.
     let samples = view.len();
     for wheel in 0..3 {
         let mut commanded_impulse_nms = 0.0;

@@ -1,15 +1,17 @@
 use native_core::{
     dynamics,
-    dynamics::propagation::{MAX_ACCEL_DIAGNOSTIC_POINTS, MAX_INTEGRATOR_STEPS},
-    math::numerics::interpolation::resample_matrix,
+    dynamics::{
+        propagation::{MAX_DIAGNOSTIC_POINTS, MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS},
+        trajectory::TrajectoryQuantitiesService,
+    },
 };
-use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::PyReadonlyArray2;
 use pyo3::{prelude::*, types::PyModule};
 
 use crate::{
-    support::py_arrays::{
-        flat_to_pyarray2, parse_matrix_2d_flat, parse_matrix_2d_flat_min_cols,
-        validate_finite_array,
+    support::{
+        py_arrays::{matrix_2d_shape, parse_matrix_2d_flat_min_cols},
+        py_errors::to_py_err,
     },
     types::runtime::result::{ModelInfo, TrajectoryQuantities},
 };
@@ -33,53 +35,30 @@ fn list_models() -> PyResult<Vec<ModelInfo>> {
 }
 
 #[pyfunction]
-fn resample_trajectory<'py>(
-    py: Python<'py>,
-    source_times: PyReadonlyArray1<'py, f64>,
-    source_states: PyReadonlyArray2<'py, f64>,
-    target_times: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    use pyo3::exceptions::PyValueError;
-
-    let src_t = validate_finite_array("source_times", source_times)?;
-    let tgt_t = validate_finite_array("target_times", target_times)?;
-    let (src_flat, n_src, dim) = parse_matrix_2d_flat("source_states", &source_states)?;
-    if src_t.len() != n_src {
-        return Err(PyValueError::new_err(
-            "source_times length must match source_states rows",
-        ));
-    }
-    let flat = resample_matrix(&src_t, &src_flat, dim, &tgt_t);
-    flat_to_pyarray2(py, flat, tgt_t.len(), dim)
-}
-
-#[pyfunction]
 #[pyo3(signature = (states, mu = None))]
 fn trajectory_derived_quantities<'py>(
     states: PyReadonlyArray2<'py, f64>,
     mu: Option<f64>,
 ) -> PyResult<TrajectoryQuantities> {
-    let (flat, n, _) = parse_matrix_2d_flat_min_cols("states", &states, 6)?;
-
-    let result = native_core::dynamics::trajectory::compute_trajectory_quantities(&flat, n, mu);
+    let (rows, stride) = matrix_2d_shape(&states);
+    let prepared = TrajectoryQuantitiesService::prepare(rows, stride, mu).map_err(to_py_err)?;
+    let (flat, n, copied_stride) = parse_matrix_2d_flat_min_cols("states", &states, 6)?;
+    debug_assert_eq!((n, copied_stride), (rows, stride));
+    let result = TrajectoryQuantitiesService::compute(prepared, &flat).map_err(to_py_err)?;
     Ok(TrajectoryQuantities::from_core(result, n))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("MAX_ACCEL_DIAGNOSTIC_POINTS", MAX_ACCEL_DIAGNOSTIC_POINTS)?;
+    m.add("MAX_DIAGNOSTIC_POINTS", MAX_DIAGNOSTIC_POINTS)?;
     m.add("MAX_INTEGRATOR_STEPS", MAX_INTEGRATOR_STEPS)?;
-    m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
+    m.add("MAX_T_EVAL_POINTS", MAX_T_EVAL_POINTS)?;
     m.add_function(wrap_pyfunction!(trajectory_derived_quantities, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     Ok(())
 }
 
 #[cfg(test)]
-const EXPECTED_EXPORTS: &[&str] = &[
-    "resample_trajectory",
-    "trajectory_derived_quantities",
-    "list_models",
-];
+const EXPECTED_EXPORTS: &[&str] = &["trajectory_derived_quantities", "list_models"];
 
 #[cfg(test)]
 const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
@@ -103,32 +82,12 @@ const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
 
 #[cfg(test)]
 mod tests {
-    use native_core::mission::spacecraft::{
-        FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag,
-    };
-    use numpy::{PyArray1, PyArray2, PyArrayMethods};
+    use numpy::{PyArray2, PyArrayMethods};
     use pyo3::{prelude::*, types::PyModule};
 
-    use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, register, resample_trajectory};
-    use crate::types::{
-        dynamics::{
-            propagation_options::PyPropagationOptions, propagation_request::PyPropagationRequest,
-        },
-        mission::{
-            scenario_spec::{PyDynamicsSpec, PyScenarioSpec},
-            spacecraft::{PySpacecraftSpec, PySpacecraftState},
-        },
+    use super::{
+        EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, register, trajectory_derived_quantities,
     };
-
-    fn test_spacecraft(name: &str) -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None, None)
-            .expect("spacecraft should build")
-    }
-
-    fn test_options(t_eval: Vec<f64>) -> PyPropagationOptions {
-        PyPropagationOptions::new(t_eval, None, None, None, 0, 0.0, 0, true, 1.0e-12, 1.0e-12)
-            .expect("options should build")
-    }
 
     #[test]
     fn register_exports_all_expected_functions() {
@@ -159,67 +118,48 @@ mod tests {
     }
 
     #[test]
-    fn resample_trajectory_rejects_non_finite_source_state_matrices() {
+    fn standalone_resample_export_remains_deleted() {
         Python::initialize();
         Python::attach(|py| {
-            let source_times = PyArray1::from_vec(py, vec![0.0, 1.0]);
-            let source_states = PyArray2::from_vec2(py, &[vec![1.0, 2.0], vec![3.0, f64::NAN]])
-                .expect("source states should allocate");
-            let target_times = PyArray1::from_vec(py, vec![0.5]);
-
-            let err = resample_trajectory(
-                py,
-                source_times.readonly(),
-                source_states.readonly(),
-                target_times.readonly(),
-            )
-            .expect_err("resample_trajectory should reject non-finite source states");
-
-            assert!(err.to_string().contains("finite"));
+            let module = PyModule::new(py, "_test_no_raw_resample").unwrap();
+            register(&module.as_borrowed()).unwrap();
+            assert!(module.getattr("resample_trajectory").is_err());
         });
     }
 
     #[test]
-    fn propagation_request_rejects_relative_seconds_when_scenario_epoch_is_present() {
+    fn derived_quantities_preserve_row_stride_and_reject_undefined_energy() {
         Python::initialize();
-        Python::attach(|_| {
-            let request = PyPropagationRequest::new(
-                PyScenarioSpec::from_parts(
-                    PyDynamicsSpec::two_body(),
-                    Some(vec!["earth".into()]),
-                    Some(123.0),
-                    Some("earth".into()),
-                    "J2000".into(),
-                    None,
-                )
-                .expect("scenario should build"),
-                test_spacecraft("two-body-relative-seconds"),
-                PySpacecraftState::from_core(
-                    CoreSpacecraftState::translational(
-                        TimeTag::RelativeSeconds(123.0),
-                        CoreFrameSpec::physical("J2000"),
-                        [6678.0, 0.0, 0.0],
-                        [0.0, 7.72585, 0.0],
-                    )
-                    .expect("state should build"),
-                ),
-                test_options(vec![0.0, 120.0, 240.0]),
-                None,
+        Python::attach(|py| {
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    vec![7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 100.0],
+                    vec![8000.0, 0.0, 0.0, 0.0, 7.0, 0.0, 90.0],
+                ],
             )
-            .expect("request should build");
+            .unwrap();
+            let quantities = trajectory_derived_quantities(states.readonly(), None).unwrap();
+            assert_eq!(quantities.radius, vec![7000.0, 8000.0]);
 
-            let err = match request.to_core() {
-                Ok(_) => panic!(
-                    "relative-seconds request state should not compare directly to scenario epoch_et"
-                ),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string().contains("RelativeSeconds"),
-                "unexpected error: {err}"
-            );
+            let zero_radius =
+                PyArray2::from_vec2(py, &[vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0]]).unwrap();
+            let error = trajectory_derived_quantities(zero_radius.readonly(), Some(398600.4418))
+                .expect_err("specific energy at zero radius must fail");
+            assert!(error.to_string().contains("zero radius"));
         });
+    }
+
+    #[test]
+    fn derived_quantities_preflight_precedes_numpy_payload_copy() {
+        let source = include_str!("propagation.rs");
+        let preflight = source
+            .find("TrajectoryQuantitiesService::prepare(rows, stride, mu)")
+            .expect("derived quantities must preflight borrowed shape");
+        let payload_copy = source
+            .find("parse_matrix_2d_flat_min_cols(\"states\", &states, 6)")
+            .expect("derived quantities payload copy must remain visible");
+        assert!(preflight < payload_copy);
     }
 
     #[test]

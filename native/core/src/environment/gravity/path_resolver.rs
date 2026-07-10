@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    environment::bodies::BodyRegistryKey,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 const GRAVITY_COEFF_FILES: &[(&str, &str)] = &[(
     "earth",
@@ -17,10 +20,10 @@ pub struct EnvVarGravityCoeffPathResolver;
 
 impl GravityCoeffPathResolver for EnvVarGravityCoeffPathResolver {
     fn resolve(&self, body_name: &str) -> LeibnizResult<String> {
-        let key = body_name.to_ascii_lowercase();
+        let key = BodyRegistryKey::new(body_name)?;
         let rel = GRAVITY_COEFF_FILES
             .iter()
-            .find(|(candidate, _)| *candidate == key)
+            .find(|(candidate, _)| *candidate == key.as_str())
             .map(|(_, value)| *value)
             .ok_or_else(|| {
                 LeibnizError::validation(format!(

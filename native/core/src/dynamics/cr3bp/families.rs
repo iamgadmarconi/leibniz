@@ -331,19 +331,14 @@ fn estimate_half_period(
 ) -> LeibnizResult<Option<f64>> {
     let surface = match family {
         Cr3bpPeriodicOrbitFamily::Halo | Cr3bpPeriodicOrbitFamily::Lyapunov => {
-            SurfaceEvent::Plane {
-                component: 1,
-                value: 0.0,
-                direction: None,
-            }
+            SurfaceEvent::plane(6, 1, 0.0)?
         }
-        Cr3bpPeriodicOrbitFamily::Vertical => SurfaceEvent::Plane {
-            component: 2,
-            value: 0.0,
-            direction: None,
-        },
+        Cr3bpPeriodicOrbitFamily::Vertical => SurfaceEvent::plane(6, 2, 0.0)?,
     };
-    let model = Cr3bp::new(mu, Option::<Cr3bpScaling>::None);
+    let model = Cr3bp::new(
+        crate::runtime::units::Cr3bpMassRatio::new(mu)?,
+        Option::<Cr3bpScaling>::None,
+    )?;
     let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
     let mut spec = SingleHitSearchSpec::default();
     spec.t0_offset = 1.0e-3;

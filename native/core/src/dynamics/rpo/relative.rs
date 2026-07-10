@@ -1,7 +1,7 @@
 //! Relative-state computation between a target and a chaser — M8.
 //!
 //! Frame convention (frozen, see `rpo/mod.rs`): target-centered RSW/LVLH from
-//! `rsw_basis_from_rv` (rows R radial, S along-track, W cross-track).
+//! `LocalOrbitalBasis::rsw` (rows R radial, S along-track, W cross-track).
 //! Translational quantities are km and km/s; [`PortRelativeState`] quantities
 //! are SI meters — the km-to-meters factor `1e3` inside
 //! [`PortRelativeState::compute`] is a named, documented conversion point.
@@ -10,11 +10,9 @@
 //! (single home `math/numerics/quaternion.rs`).
 
 use crate::{
-    environment::frames::rsw_basis_from_rv,
+    environment::frames::LocalOrbitalBasis,
     math::numerics::{
-        math::{
-            add3, cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, normalize3, scale3, sub3,
-        },
+        math::{add3, cross3, dot3, is_finite_vec3, norm3, normalize3, scale3, sub3},
         quaternion::{
             QUAT_IDENTITY, Quat, quat_canonicalize, quat_conj, quat_mul, quat_normalize,
             quat_rotate, quat_rotate_inv,
@@ -38,7 +36,10 @@ const MIN_ROLL_PROJECTION: f64 = 1e-9;
 /// Validate the translational inputs and return the normalized quaternions.
 ///
 /// Shared by [`RelativeState::compute`] and [`PortRelativeState::compute`].
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)]
 fn validate_inputs(
     target_r_km: [f64; 3],
     target_v_km_s: [f64; 3],
@@ -64,9 +65,8 @@ fn validate_inputs(
         }
     }
 
-    // DEGENERACY: `rsw_basis_from_rv` silently returns identity fallbacks on
-    // degenerate input; relative-state computation must instead error, so
-    // pre-check the target orbit geometry before calling it.
+    // Keep RPO-specific tolerance diagnostics ahead of the fallible shared
+    // basis constructor so callers receive the relevant target-state error.
     if norm3(target_r_km) <= MIN_TARGET_RADIUS_KM {
         return Err(LeibnizError::validation(format!(
             "relative state: target position norm {} km is below {} km; \
@@ -147,7 +147,10 @@ impl RelativeState {
     /// The LVLH velocity uses the exact RSW transport rate for two-body
     /// motion, `omega_I = h / |r|^2` (transport theorem), rather than a
     /// finite-differenced rotation rate.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn compute(
         target_r_km: [f64; 3],
         target_v_km_s: [f64; 3],
@@ -171,7 +174,7 @@ impl RelativeState {
 
         // Rows of C_LI are R, S, W in inertial coordinates, so
         // v_lvlh = C_LI * v_inertial.
-        let c_li = rsw_basis_from_rv(target_r_km, target_v_km_s);
+        let c_li = LocalOrbitalBasis::rsw(target_r_km, target_v_km_s)?;
 
         let dr_i = sub3(chaser_r_km, target_r_km);
         let dv_i = sub3(chaser_v_km_s, target_v_km_s);
@@ -181,8 +184,8 @@ impl RelativeState {
         let r_mag = norm3(target_r_km);
         let omega_i = scale3(cross3(target_r_km, target_v_km_s), 1.0 / (r_mag * r_mag));
 
-        let position_lvlh_km = mul_mat3_vec3(c_li, dr_i);
-        let velocity_lvlh_km_s = mul_mat3_vec3(c_li, sub3(dv_i, cross3(omega_i, dr_i)));
+        let position_lvlh_km = c_li.source_to_local(dr_i);
+        let velocity_lvlh_km_s = c_li.source_to_local(sub3(dv_i, cross3(omega_i, dr_i)));
 
         let range_km = norm3(dr_i);
         let range_rate_km_s = if range_km > MIN_RANGE_KM {
@@ -276,7 +279,10 @@ impl PortRelativeState {
     /// orbital states are km — lever arms are converted to km via `1e-3` for
     /// the geometry, and offsets/rates are reported in METERS via `1e3`.
     /// This is the single documented km-to-meters conversion point for M8.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn compute(
         target_r_km: [f64; 3],
         target_v_km_s: [f64; 3],

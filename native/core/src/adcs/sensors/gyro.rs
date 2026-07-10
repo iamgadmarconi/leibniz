@@ -132,7 +132,7 @@ impl AttitudeSensor for GyroSensor {
         truth: &AttitudeTruth,
         _env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement> {
+    ) -> LeibnizResult<Option<Measurement>> {
         // (a)/(b) Bias draws: initial bias on the first sample (no RRW
         // increment), bias random walk on every subsequent sample.
         if self.first_sample_done {
@@ -157,7 +157,7 @@ impl AttitudeSensor for GyroSensor {
         // Degenerate truth drops out AFTER the draws so replay stream
         // position is independent of truth values.
         if !is_finite_vec3(truth.omega_b_rad_s) {
-            return None;
+            return Ok(None);
         }
 
         let omega_meas_rad_s = add3(
@@ -168,13 +168,13 @@ impl AttitudeSensor for GyroSensor {
             eta_rad_s,
         );
 
-        Some(Measurement {
+        Ok(Some(Measurement {
             t_s: truth.t_s,
             sensor: self.name.clone(),
             kind: MeasurementKind::GyroRate {
                 omega_b_rad_s: omega_meas_rad_s,
             },
-        })
+        }))
     }
 
     /// Diagnostic TRUTH channel for NEES telemetry: the current simulated
@@ -237,6 +237,7 @@ mod tests {
         let before_first = rng.clone();
         let first = sensor
             .sample(&truth_at(0.0, omega), &NullAocsEnvironment, &mut rng)
+            .unwrap()
             .unwrap();
         assert_eq!(first.t_s.to_bits(), 0.0f64.to_bits());
         assert_eq!(first.sensor, "gyro-a");
@@ -254,6 +255,7 @@ mod tests {
         let before_second = rng.clone();
         let second = sensor
             .sample(&truth_at(0.1, omega), &NullAocsEnvironment, &mut rng)
+            .unwrap()
             .unwrap();
         let measured_second = gyro_rate(&second);
         for axis in 0..3 {
@@ -276,6 +278,7 @@ mod tests {
 
         let measurement = sensor
             .sample(&truth_at(0.0, omega), &NullAocsEnvironment, &mut rng)
+            .unwrap()
             .unwrap();
         let measured = gyro_rate(&measurement);
 
@@ -302,9 +305,11 @@ mod tests {
 
         let first = sensor
             .sample(&truth_at(0.0, [0.0; 3]), &NullAocsEnvironment, &mut rng)
+            .unwrap()
             .unwrap();
         let second = sensor
             .sample(&truth_at(0.1, [0.0; 3]), &NullAocsEnvironment, &mut rng)
+            .unwrap()
             .unwrap();
         let measured_first = gyro_rate(&first);
         let measured_second = gyro_rate(&second);
@@ -353,7 +358,10 @@ mod tests {
             &NullAocsEnvironment,
             &mut rng,
         );
-        assert!(dropout.is_none(), "non-finite truth must drop out");
+        assert!(
+            dropout.expect("sampling should succeed").is_none(),
+            "non-finite truth must drop out"
+        );
         assert_stream_advanced_by(&mut rng, &before_first, 6);
 
         // Subsequent valid sample succeeds and consumes 6 more draws (the
@@ -364,7 +372,10 @@ mod tests {
             &NullAocsEnvironment,
             &mut rng,
         );
-        assert!(valid.is_some(), "finite truth must produce a measurement");
+        assert!(
+            valid.expect("sampling should succeed").is_some(),
+            "finite truth must produce a measurement"
+        );
         assert_stream_advanced_by(&mut rng, &before_second, 6);
     }
 }

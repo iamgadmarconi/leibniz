@@ -40,7 +40,7 @@ pub(crate) fn run_manifold_connections(
     result.candidates = response.candidates;
     result.source_points2d = source_points2d;
     result.target_points2d = target_points2d;
-    result.projection_labels = Some(request.spec.section.labels.clone());
+    result.projection_labels = Some(request.spec.section.projection_labels.clone());
     result.diagnostics = response.diagnostics;
     Ok(result)
 }
@@ -51,7 +51,7 @@ mod tests {
     use crate::{
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
-            events::SurfaceEvent,
+            events::{StateProjection2, SurfaceEvent},
             poincare::synodic::SynodicDetectionSpec,
             trajectory::{Trajectory, TrajectoryMetadata},
             transfers::{
@@ -112,16 +112,12 @@ mod tests {
                 time_direction: TrajectoryTimeDirection::Backward,
             },
             section: ManifoldConnectionsSectionSpec {
-                surface: SurfaceEvent::AffinePlane {
-                    normal: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                    offset: 0.0,
-                    direction: Some(1),
-                },
-                labels: ("y".into(), "vy".into()),
-                detection: SynodicDetectionSpec {
-                    projection: [1, 4],
-                    ..Default::default()
-                },
+                surface: SurfaceEvent::affine_plane(6, vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0)
+                    .unwrap()
+                    .with_direction(crate::dynamics::events::CrossingDirection::Ascending),
+                projection_labels: ("y".into(), "vy".into()),
+                detection: SynodicDetectionSpec::new(StateProjection2::new(6, [1, 4]).unwrap())
+                    .unwrap(),
             },
             options: ManifoldConnectionsOptions {
                 delta_v_tol: 1.0e-3,

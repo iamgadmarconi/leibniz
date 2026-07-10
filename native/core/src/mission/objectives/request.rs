@@ -1,4 +1,7 @@
-use super::types::{ManeuverObjective, ObjectiveConstraints, PlanningContext, SolverStrategy};
+use super::types::{
+    ManeuverObjective, ObjectiveConstraints, ObjectiveTreeBudget, PreparedPlanningContext,
+    SolverStrategy,
+};
 use crate::{
     dynamics::maneuvers::types::ManeuverPlan,
     mission::{
@@ -13,11 +16,11 @@ use crate::{
 /// Typed request boundary for objective-based maneuver planning.
 #[derive(Debug, Clone)]
 pub struct PlanningRequest {
-    pub objective: ManeuverObjective,
-    context: PlanningContext,
-    pub constraints: ObjectiveConstraints,
-    pub strategy: SolverStrategy,
-    pub prior_plan: ManeuverPlan,
+    objective: ManeuverObjective,
+    context: PreparedPlanningContext,
+    constraints: ObjectiveConstraints,
+    strategy: SolverStrategy,
+    prior_plan: ManeuverPlan,
     scenario: Validated<ScenarioSpec>,
     spacecraft: Spacecraft,
     initial_state: SpacecraftState,
@@ -26,7 +29,7 @@ pub struct PlanningRequest {
 impl PlanningRequest {
     fn new(
         objective: ManeuverObjective,
-        context: PlanningContext,
+        context: PreparedPlanningContext,
         constraints: ObjectiveConstraints,
         strategy: SolverStrategy,
         prior_plan: ManeuverPlan,
@@ -46,7 +49,10 @@ impl PlanningRequest {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn from_scenario_spec_with_spacecraft_state(
         objective: ManeuverObjective,
         constraints: ObjectiveConstraints,
@@ -57,6 +63,9 @@ impl PlanningRequest {
         prior_plan: ManeuverPlan,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
+        ObjectiveTreeBudget::for_objective_with_strategy(&objective, strategy)?;
+        objective.validate()?;
+        constraints.validate()?;
         spacecraft.validate()?;
         initial_state.validate()?;
 
@@ -89,10 +98,10 @@ impl PlanningRequest {
 
     pub(crate) fn list_available_recipes(&self) -> LeibnizResult<Vec<RecipeInfo>> {
         let context = self.execution_context()?;
-        Ok(ObjectivePlanner::new().list_available(&self.objective, &context))
+        ObjectivePlanner::new().list_available(&self.objective, &context)
     }
 
-    fn execution_context(&self) -> LeibnizResult<PlanningContext> {
+    fn execution_context(&self) -> LeibnizResult<PreparedPlanningContext> {
         PlanningService::execution_context(
             &self.context,
             &self.scenario,
@@ -127,7 +136,7 @@ mod tests {
                 CircularizeLocation, ManeuverObjective, ObjectiveConstraints, PlanningRequest,
                 SolverStrategy, TimeWindow, WaitCondition,
             },
-            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
         runtime::{context::Context, errors::LeibnizResult},
@@ -174,6 +183,12 @@ mod tests {
     }
 
     impl SpiceBackend for StubSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -231,9 +246,17 @@ mod tests {
     #[derive(Clone)]
     struct CountingSpice {
         spkezr_batch_calls: Arc<AtomicUsize>,
+        exact_transfer_grid_calls: Arc<AtomicUsize>,
+        reject_exact_transfer_grid: bool,
     }
 
     impl SpiceBackend for CountingSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -296,6 +319,15 @@ mod tests {
             observer: &str,
         ) -> LeibnizResult<Vec<[f64; 6]>> {
             self.spkezr_batch_calls.fetch_add(1, Ordering::SeqCst);
+            if ets.len() == crate::dynamics::transfers::scan::PLANNING_TRANSFER_GRID_POINTS {
+                self.exact_transfer_grid_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                if self.reject_exact_transfer_grid {
+                    return Err(crate::runtime::errors::LeibnizError::validation(
+                        "exact transfer ephemeris is out of coverage",
+                    ));
+                }
+            }
             ets.iter()
                 .map(|&et| self.spkezr(target, et, frame, abcorr, observer))
                 .collect()
@@ -309,27 +341,48 @@ mod tests {
         Context::new(spice, bodies)
     }
 
-    fn counting_context() -> (Context<'static>, Arc<AtomicUsize>) {
+    fn counting_context() -> (Context<'static>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let spkezr_batch_calls = Arc::new(AtomicUsize::new(0));
+        let exact_transfer_grid_calls = Arc::new(AtomicUsize::new(0));
         let spice: &'static CountingSpice = Box::leak(Box::new(CountingSpice {
             spkezr_batch_calls: spkezr_batch_calls.clone(),
+            exact_transfer_grid_calls: exact_transfer_grid_calls.clone(),
+            reject_exact_transfer_grid: false,
         }));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
-        (Context::new(spice, bodies), spkezr_batch_calls)
+        (
+            Context::new(spice, bodies),
+            spkezr_batch_calls,
+            exact_transfer_grid_calls,
+        )
+    }
+
+    fn rejecting_exact_transfer_grid_context() -> Context<'static> {
+        let spice: &'static CountingSpice = Box::leak(Box::new(CountingSpice {
+            spkezr_batch_calls: Arc::new(AtomicUsize::new(0)),
+            exact_transfer_grid_calls: Arc::new(AtomicUsize::new(0)),
+            reject_exact_transfer_grid: true,
+        }));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
     }
 
     /// Test-side equivalent of the deleted prepared-context forwarder: sample a
     /// prepared body ephemeris at an absolute epoch through the erased
     /// environment, applying the context time-origin conversion.
     fn body_state(
-        ctx: &crate::mission::objectives::types::PlanningContext,
+        ctx: &crate::mission::objectives::types::PreparedPlanningContext,
         name: &str,
         epoch_et: f64,
     ) -> Option<[f64; 6]> {
-        ctx.environment
-            .body_provider_by_name(name)
-            .map(|provider| provider.state_at(epoch_et - ctx.time_origin_epoch))
+        let key = BodyRegistryKey::new(name).ok()?;
+        ctx.environment().body_provider(&key).and_then(|provider| {
+            provider
+                .try_state_at(epoch_et - ctx.time_origin_epoch())
+                .ok()
+        })
     }
 
     fn spacecraft() -> Spacecraft {
@@ -367,8 +420,8 @@ mod tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
+            Some(BodyRegistryKey::new("earth").expect("body id should build")),
+            vec![BodyRegistryKey::new("earth").expect("body id should build")],
             vec![],
         )
         .expect("scenario should build")
@@ -379,11 +432,11 @@ mod tests {
             DynamicsSpec::NBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
+            Some(BodyRegistryKey::new("earth").expect("body id should build")),
             vec![
-                BodyId::new("earth").expect("body id should build"),
-                BodyId::new("moon").expect("body id should build"),
-                BodyId::new("sun").expect("body id should build"),
+                BodyRegistryKey::new("earth").expect("body id should build"),
+                BodyRegistryKey::new("moon").expect("body id should build"),
+                BodyRegistryKey::new("sun").expect("body id should build"),
             ],
             vec![],
         )
@@ -516,7 +569,7 @@ mod tests {
         assert_eq!(request.context.state, [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]);
         assert_eq!(request.context.epoch, 0.0);
         assert!(
-            (request.context.mu
+            (request.context.mu()
                 - context()
                     .bodies()
                     .get("earth")
@@ -754,7 +807,7 @@ mod tests {
 
     #[test]
     fn planning_request_resolves_scenario_once_for_prepared_context() {
-        let (ctx, spkezr_batch_calls) = counting_context();
+        let (ctx, spkezr_batch_calls, exact_transfer_grid_calls) = counting_context();
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Rendezvous {
                 body: "moon".into(),
@@ -779,14 +832,46 @@ mod tests {
         );
         assert_eq!(
             spkezr_batch_calls.load(Ordering::SeqCst),
-            2,
-            "canonical planning preparation should resolve the scenario once",
+            3,
+            "planning preparation should resolve the scenario once and query the transfer target exactly at the arrival grid",
+        );
+        assert_eq!(
+            exact_transfer_grid_calls.load(Ordering::SeqCst),
+            1,
+            "the transfer target must be queried once at all 501 declared arrival epochs",
+        );
+    }
+
+    #[test]
+    fn planning_request_rejects_out_of_coverage_exact_transfer_ephemeris() {
+        let error = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Rendezvous {
+                body: "moon".into(),
+                window: TimeWindow {
+                    earliest: 3_600.0,
+                    latest: 86_400.0,
+                },
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            ManeuverPlan::default(),
+            rejecting_exact_transfer_grid_context(),
+        )
+        .expect_err("an unavailable exact arrival grid must not fall back to interpolation");
+
+        assert!(
+            error
+                .to_string()
+                .contains("exact transfer ephemeris is out of coverage")
         );
     }
 
     #[test]
     fn planning_request_execution_context_reuses_prepared_environment_for_prior_plan_advance() {
-        let (ctx, spkezr_batch_calls) = counting_context();
+        let (ctx, spkezr_batch_calls, exact_transfer_grid_calls) = counting_context();
         let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
             ImpulsiveBurnSpec::with_frame(10.0, [0.05, 0.0, 0.0], BurnFrame::Vnb),
         )])
@@ -814,6 +899,11 @@ mod tests {
             spkezr_batch_calls.load(Ordering::SeqCst),
             2,
             "prior-plan execution should reuse the prepared environment instead of resolving again",
+        );
+        assert_eq!(
+            exact_transfer_grid_calls.load(Ordering::SeqCst),
+            0,
+            "non-transfer objectives must not prepare a transfer ephemeris grid",
         );
     }
 

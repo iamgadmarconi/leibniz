@@ -2,7 +2,73 @@
 
 ## Overview
 
-`ResolvedEnvironment` is the native runtime materialization of a `ScenarioSpec` for prepared execution. It is built in Rust, used internally by native services, and does not cross the Python boundary as a first-class object. Python-visible environment types are result carriers for frame, ground-track, and SPICE queries.
+`ResolvedEnvironment` is the full native force-world query object materialized
+from a runtime `Context`; it carries dynamics, perturbations, body facts, and
+providers. `ResolvedProviderWorld` deliberately carries only the exact body
+facts and providers requested by execution. Its object-safe
+`ProviderWorldQuery` contract has no dynamics or perturbation facet, while
+`EnvironmentQuery` extends that narrow contract for full force worlds. These
+objects are internal Rust state and do not cross the Python boundary as
+first-class values.
+
+### Run-scoped force and provider worlds
+
+Every validated `PropagationRequest` derives one `EnvironmentDemand` before
+runtime resolution. The demand states independently whether translational
+truth comes from the scenario force world or a detached explicit/reference
+model, and which canonical body metadata, vector, and rotation providers are
+needed by maneuvers, rigid-body torques, or magnetic-field actuators. Derivation
+is symbolic and performs no provider calls.
+
+The unified-kernel compiler unions the already-validated lane demands into one
+`SimulationEnvironmentPlan`. Resolution is deferred until `Simulation::run`
+has begun, then completed exactly once before any component runtime is
+initialized. If any lane needs scenario forces, one full scenario environment
+is resolved with the unioned provider requirements. Otherwise a
+`ProviderWorldSpec` resolves only the requested provider facets into a
+`ResolvedProviderWorld` and constructs neither scenario dynamics nor
+perturbations. When a full world supplies providers, `Arc<dyn
+EnvironmentQuery>` is safely upcast to `Arc<dyn ProviderWorldQuery>` without
+copying or resolving state again. All dynamics runtimes initialize
+against that immutable run world before FSW runtimes or seed-time integration.
+Extra provider identities requested alongside an N-body scenario are augmented
+as query handles only; they do not become third-body force members.
+
+Every resolved N-body force member carries aligned authoritative position and
+velocity samples through `NBodyEphemerisData`, `ModelSpec::NBody`, canonical
+replay, and recentering. `EphemerisProvider` and `NBody` evaluate those rows
+with the same cubic-Hermite state interpolation: provider geometry and the
+third-body force center therefore have one off-grid position authority, and
+the reported velocity is the derivative of that same position curve. A
+position-only provider retains its explicitly lower-fidelity linear contract;
+it cannot enter the resolved N-body model.
+
+Executable N-body force evaluation uses the same closed sample interval as its
+body-state providers. Both stored endpoints are valid; a force RHS or
+diagnostic query before or after coverage fails before producing any partial
+derivative, and a one-state third-body table is executable only at that exact
+epoch. Force evaluation never clamps to an endpoint.
+
+Provider-work preflight runs on that same unioned plan. It includes torque and
+actuator requirements and charges each shared body provider once per run; no
+parallel per-lane requirement derivation may undercount a facet or reject a
+valid run by multiplying one shared resolution by the lane count.
+
+The force world and provider world are separate execution facets. A scenario
+lane receives both; a detached base-model or reference-orbit lane receives no
+scenario force environment and may receive a provider world for event geometry,
+finite-burn guidance, aero/SRP torque, magnetic-body validation, or
+magnetorquer validation. Provider access therefore cannot silently replace a
+detached base model, reattach scenario perturbations, or change the selected
+dynamics family.
+
+Provider and gravity-coefficient caches remain bounded runtime optimizations.
+Their hit, miss, and eviction counters depend on shared access order and are
+observability data, not simulation truth. The kernel does not commit those
+counters to state ports or carry them through `SpacecraftRun` or the canonical
+`SimulationRun` transport.
+
+### Environment single homes
 
 M2 adds two new environment single homes, both native-core domain code (no serde, no PyO3): the `environment/magnetics/` module (planetary magnetic-field models, consumed by the magnetic torque and, from M5 on, FSW-facing environment adapters) and the `environment/eclipse/` module (shared eclipse/shadow geometry, consumed by BOTH the SRP force perturbation and the SRP torque model). M12 extends the magnetics home with the full IGRF-14 spherical-harmonic model (`IgrfFieldModel`). See the [Magnetics Module (M2, extended M12)](#magnetics-module-m2-extended-m12) and [Eclipse Module (M2)](#eclipse-module-m2) sections below.
 
@@ -20,68 +86,63 @@ through the `LinkSample` seam). See the
 
 ### Source Files
 
-- `native/core/src/dynamics/dynamics/providers/resolution.rs` — resolution logic, `ResolvedEnvironment`, perturbation specs
-- `native/core/src/dynamics/dynamics/providers/runtime.rs` — `ProviderCacheStats`
+- `native/core/src/dynamics/dynamics/providers/resolution.rs` — resolution logic, `ResolvedEnvironment`, `ResolvedProviderWorld`, perturbation specs
+- `native/core/src/dynamics/dynamics/providers/world.rs` — exact provider requirements and force-model-free `ProviderWorldSpec`
+- `native/core/src/dynamics/dynamics/providers/validation.rs` — full-environment and provider-world completeness gates
 - `native/core/src/dynamics/dynamics/providers/mod.rs` — re-exports
+- `native/core/src/dynamics/propagation/environment_demand.rs` — single derivation authority for lane environment demand
+- `native/core/src/simulation/kernel/environment.rs` — run-level demand union and deferred resolution
 - `native/core/src/runtime/context.rs` — `Context` with `resolve_environment` entry points
 
 ### Public Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `ProviderCacheStats` | `native/core/src/dynamics/dynamics/providers/runtime.rs:4` | Sun, central-body, rotation cache stats bundle |
-| `Context` | `native/core/src/runtime/context.rs:31` | Immutable SPICE + body-registry context, `Send + Sync` |
+| `Context` | `native/core/src/runtime/context.rs` | Immutable SPICE + body-registry capability context, `Send + Sync` |
 
 ### Public API
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `Context::new` | `native/core/src/runtime/context.rs:38` | Construct from SPICE backend and body registry |
-| `Context::spice` | `native/core/src/runtime/context.rs:43` | Access the SPICE ephemeris backend |
-| `Context::bodies` | `native/core/src/runtime/context.rs:48` | Access the celestial body registry |
+| `Context::new` | `native/core/src/runtime/context.rs` | Construct from SPICE backend and body registry |
+| `Context::spice` | `native/core/src/runtime/context.rs` | Access the capability-enforcing SPICE adapter |
+| `Context::bodies` | `native/core/src/runtime/context.rs` | Access the celestial body registry |
 
 ### Internal Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `ResolvedEnvironment` | `native/core/src/dynamics/dynamics/providers/resolution.rs:306` | Arc-backed resolved runtime environment |
-| `ResolvedDynamicsData` | `native/core/src/dynamics/dynamics/providers/resolution.rs:39` | Enum: None, TwoBody, NBody, Cr3bp |
-| `EnvironmentResolutionRequirements` | `native/core/src/dynamics/dynamics/providers/resolution.rs:327` | Extra vector/rotation body handles requested |
+| `EnvironmentDemand` | `native/core/src/dynamics/propagation/environment_demand.rs` | One validated lane's force-world selection plus exact symbolic provider requirements |
+| `ForceWorldDemand` | `native/core/src/dynamics/propagation/environment_demand.rs` | `Scenario` for scenario-owned translational truth or `Detached` for an explicit/reference model |
+| `ProviderRequirements` | `native/core/src/dynamics/dynamics/providers/world.rs` | Deterministically ordered metadata, vector, and rotation body identities |
+| `ProviderWorldSpec` | `native/core/src/dynamics/dynamics/providers/world.rs` | Force-model-free axes, epoch, body catalog, bounded grid, and provider requirements |
+| `SimulationEnvironmentPlan` | `native/core/src/simulation/kernel/environment.rs` | Deferred union of validated lane demands and retained Runtime Context |
+| `ResolvedSimulationEnvironment` | `native/core/src/simulation/kernel/environment.rs` | Immutable run world that supplies each lane only its demanded force/provider facets |
+| `ProviderWorldQuery` | `native/core/src/dynamics/dynamics/providers/mod.rs` | Object-safe body/provider-only contract; cannot inspect force-model state |
+| `EnvironmentQuery` | `native/core/src/dynamics/dynamics/providers/mod.rs` | Full force-world contract extending `ProviderWorldQuery` with dynamics and perturbations |
+| `ResolvedProviderWorld` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Arc-backed provider-only query object with no dynamics or perturbation storage |
+| `ResolvedEnvironment` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Arc-backed full force-world query object |
+| `ResolvedDynamicsData` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Enum: TwoBody, NBody, Cr3bp, Hamiltonian |
+| `EnvironmentResolutionRequirements` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Full-scenario resolution requirements, including the unioned provider facets |
 | `ResolvedPerturbationSpec` | `native/core/src/dynamics/dynamics/providers/resolution.rs:210` | Enum: Gravity, Drag, Srp resolved specs |
 | `GravityModel` | `native/core/src/dynamics/dynamics/providers/resolution.rs:94` | Enum: Zonal or Egm2008 gravity model |
 | `GravityPerturbationSpec` | `native/core/src/dynamics/dynamics/providers/resolution.rs:150` | Resolved gravity perturbation parameters |
 | `DragPerturbationSpec` | `native/core/src/dynamics/dynamics/providers/resolution.rs:169` | Resolved drag perturbation parameters |
 | `SrpPerturbationSpec` | `native/core/src/dynamics/dynamics/providers/resolution.rs:188` | Resolved SRP perturbation parameters |
-| `ResolvedEnvironmentData` | `native/core/src/dynamics/dynamics/providers/resolution.rs:294` | Inner struct behind `Arc` in `ResolvedEnvironment` |
+| `ResolvedEnvironmentData` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Inner struct behind `Arc` in `ResolvedEnvironment` |
 
 ### Internal API
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `resolve_environment` | `native/core/src/dynamics/dynamics/providers/resolution.rs:733` | Resolve environment from scenario and eval times |
-| `resolve_environment_with_requirements` | `native/core/src/dynamics/dynamics/providers/resolution.rs:746` | Resolve with extra vector/rotation requirements |
-| `Context::resolve_environment` | `native/core/src/runtime/context.rs:53` | Delegate to free function |
-| `Context::resolve_environment_with_requirements` | `native/core/src/runtime/context.rs:61` | Delegate with extra requirements |
-| `ResolvedEnvironment::dynamics` | `native/core/src/dynamics/dynamics/providers/resolution.rs:427` | Access resolved dynamics data |
-| `ResolvedEnvironment::nbody_ephemeris` | `native/core/src/dynamics/dynamics/providers/resolution.rs:431` | N-body ephemeris if NBody dynamics |
-| `ResolvedEnvironment::central_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:438` | Central `CelestialBody` reference |
-| `ResolvedEnvironment::central_body_id` | `native/core/src/dynamics/dynamics/providers/resolution.rs:442` | Central body `BodyId` |
-| `ResolvedEnvironment::body_order` | `native/core/src/dynamics/dynamics/providers/resolution.rs:446` | Ordered body IDs that were materialized |
-| `ResolvedEnvironment::resolved_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:450` | Lookup body by `BodyId` |
-| `ResolvedEnvironment::resolved_body_by_name` | `native/core/src/dynamics/dynamics/providers/resolution.rs:457` | Case-insensitive body name lookup |
-| `ResolvedEnvironment::soi_radius_km` | `native/core/src/dynamics/dynamics/providers/resolution.rs:465` | SOI radius by `BodyId` |
-| `ResolvedEnvironment::soi_radius_km_by_name` | `native/core/src/dynamics/dynamics/providers/resolution.rs:472` | SOI radius by name |
-| `ResolvedEnvironment::perturbation_configs` | `native/core/src/dynamics/dynamics/providers/resolution.rs:485` | Build perturbation configs for a spacecraft |
-| `ResolvedEnvironment::body_provider` | `native/core/src/dynamics/dynamics/providers/resolution.rs:496` | Ephemeris provider by `BodyId` |
-| `ResolvedEnvironment::body_provider_by_name` | `native/core/src/dynamics/dynamics/providers/resolution.rs:500` | Ephemeris provider by name |
-| `ResolvedEnvironment::body_id_by_name` | `native/core/src/dynamics/dynamics/providers/resolution.rs:508` | Resolve `BodyId` from name across all maps |
-| `ResolvedEnvironment::rotation_provider` | `native/core/src/dynamics/dynamics/providers/resolution.rs:527` | Rotation provider by `BodyId` |
-| `ResolvedEnvironment::rotation_provider_by_name` | `native/core/src/dynamics/dynamics/providers/resolution.rs:531` | Rotation provider by name |
-| `ResolvedEnvironment::sun_provider` | `native/core/src/dynamics/dynamics/providers/resolution.rs:539` | Sun ephemeris provider |
-| `ResolvedEnvironment::central_body_provider` | `native/core/src/dynamics/dynamics/providers/resolution.rs:543` | Central body ephemeris provider |
-| `ResolvedEnvironment::central_body_rotation` | `native/core/src/dynamics/dynamics/providers/resolution.rs:550` | Central body rotation provider |
-| `ResolvedEnvironment::validate_perturbations` | `native/core/src/dynamics/dynamics/providers/resolution.rs:557` | Validate providers exist for perturbation configs |
-| `ResolvedEnvironment::cache_stats` | `native/core/src/dynamics/dynamics/providers/resolution.rs:600` | Collect sun/central-body/rotation cache stats |
-| `ResolvedDynamicsData::to_model_spec` | `native/core/src/dynamics/dynamics/providers/resolution.rs:708` | Convert to runtime `ModelSpec` |
-| `EnvironmentResolutionRequirements::with_vector_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:333` | Add a vector body requirement |
-| `EnvironmentResolutionRequirements::with_rotation_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:338` | Add a rotation body requirement |
-| `EnvironmentResolutionRequirements::merge_from` | `native/core/src/dynamics/dynamics/providers/resolution.rs:344` | Merge requirements from another instance |
+| `EnvironmentDemand::derive` | `native/core/src/dynamics/propagation/environment_demand.rs` | Derive maneuver, torque, actuator, and force-world needs once from a validated request |
+| `ProviderRequirements::extend` | `native/core/src/dynamics/dynamics/providers/world.rs` | Union lane requirements without provider resolution |
+| `ProviderWorldSpec::from_scenario` | `native/core/src/dynamics/dynamics/providers/world.rs` | Bind provider requirements to axes, epoch, ordered catalog, and bounded grid |
+| `resolve_provider_world` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Resolve exact providers without constructing dynamics or perturbations |
+| `resolve_environment_with_requirements` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Resolve the complete scenario force world plus requested provider facets |
+| `SimulationEnvironmentPlan::resolve` | `native/core/src/simulation/kernel/environment.rs` | Materialize one coherent run world after execution begins and before component initialization |
+| `ResolvedSimulationEnvironment::context_for` | `native/core/src/simulation/kernel/environment.rs` | Project only the force/provider facets declared by one lane's Environment Demand |
+| `ResolvedEnvironment::dynamics` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Access resolved dynamics data on full force worlds only |
+| `ResolvedEnvironment::perturbation_configs` | `native/core/src/dynamics/dynamics/providers/mod.rs` | Build force perturbation configs from a full scenario environment |
+| `ResolvedEnvironment::body_provider` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Access a prepared ephemeris provider by canonical body identity |
+| `ResolvedEnvironment::rotation_provider` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Access a prepared rotation provider by canonical body identity |
+| `ResolvedDynamicsData::to_model_spec` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Convert resolved scenario dynamics to the executable model specification |
 
 ## Magnetics Module (M2, extended M12)
 
@@ -97,7 +158,7 @@ degree-1 tilted dipole; the full IGRF-14 spherical-harmonic model shipped in
 M12 (`igrf.rs`, config variant `MagneticFieldConfig::Igrf`, `model_id
 "igrf14"`), loading its coefficients via the EGM coefficient-file pattern
 (embedded official table plus an optional on-disk `from_file` path with a
-process-global FIFO cache).
+content-identified, successful-only process cache).
 
 ### Source Files
 
@@ -111,6 +172,9 @@ process-global FIFO cache).
   degrees 1..=13, embedded coefficient table + cached file loader)
 - `native/core/src/environment/magnetics/data/igrf14coeffs.txt` — vendored
   official IGRF-14 coefficient table (provenance below)
+- `native/core/src/environment/source_snapshot.rs` — bounded stable-read,
+  SHA-256 content identity, and successful-only FIFO source-cache authority
+  shared with external gravity coefficients
 
 ### Coefficient Provenance (M12)
 
@@ -140,7 +204,7 @@ The vendored coefficient file is the official NOAA/IAGA IGRF-14 table:
 | `DipoleFieldModel::b_field_ecef_t` | `native/core/src/environment/magnetics/dipole.rs:88` | Exact cartesian degree-1 form `B = (a/r)³ (3(m̂·r̂)r̂ − m̂)` on Earth-fixed (ECEF) axes, nT scaled to tesla (named unit-conversion point `NT_TO_TESLA`) |
 | `DipoleFieldModel::b_field_i_t` (trait impl) | `native/core/src/environment/magnetics/dipole.rs:113` | J2000 evaluation via the GMST-only rotation (see caveat below) |
 | `IgrfFieldModel::new` | `native/core/src/environment/magnetics/igrf.rs:348` | Build from the embedded official IGRF-14 table at `epoch_decimal_year` (validates the config, freezes the interpolated/extrapolated Gauss coefficients) |
-| `IgrfFieldModel::from_file` | `native/core/src/environment/magnetics/igrf.rs:360` | Build from an on-disk IGRF coefficient file; loads through a process-global FIFO cache (max 4 entries, keyed by canonicalized path — the EGM/gravity coefficient-service loading pattern, incl. Fortran `D`-exponent support) |
+| `IgrfFieldModel::from_file` | `native/core/src/environment/magnetics/igrf.rs` | Build from an on-disk IGRF coefficient file; every independent construction performs a bounded stable read and content hash, then reuses only a successfully parsed snapshot with the same canonical path and SHA-256 identity |
 | `IgrfFieldModel::b_field_ecef_t` | `native/core/src/environment/magnetics/igrf.rs:416` | Schmidt semi-normalized spherical-harmonic evaluation (`B = −∇V`, diagonal + three-term Legendre recursion, degrees 1..=`n_max`) on Earth-fixed (ECEF) axes; nT scaled to tesla at the same named `NT_TO_TESLA` conversion point |
 | `IgrfFieldModel::b_field_i_t` (trait impl) | `native/core/src/environment/magnetics/igrf.rs:505` | J2000 evaluation via the same GMST-only rotation as the dipole (see caveat below); guards non-finite `t_s` |
 
@@ -180,9 +244,10 @@ The vendored coefficient file is the official NOAA/IAGA IGRF-14 table:
   (`#` comments, header lines, `g|h n m` data rows with 26 main-field
   values + 1 SV value, Fortran `D` exponents rewritten to `E`), enforces
   strict completeness (every `g(n,m)` for n 1..=13, `h(n,m)` for m ≥ 1,
-  duplicates rejected), and caches parsed tables in a process-global FIFO
-  cache (max 4 entries, keyed by canonicalized path)
-  (`native/core/src/environment/magnetics/igrf.rs:145`, `:286`).
+  duplicates and non-finite values rejected), and admits only successful
+  parses to a process-global FIFO cache (max 4 entries). The key contains the
+  canonical path, byte length, and SHA-256 content digest; a same-path rewrite
+  cannot match an older entry. Reads are capped at 1 MiB before allocation.
 - Fail-soft: non-finite positions and radii below 1 km return `[0.0; 3]`
   (never panic) on both the ECEF and inertial paths of BOTH models
   (`native/core/src/environment/magnetics/dipole.rs:88`,
@@ -441,6 +506,302 @@ frozen `LinkSample.atmospheric_db` seam (see [comms.md](comms.md)).
   `validation/VALIDATION_MATRIX.md`, section "Atmospheric RF Propagation
   (C3) Native Cases"; external ITU baselines arrive with C10.
 
+## Element-Backed Body Ephemeris
+
+`KeplerianElementsSource` is a valid-by-construction body ephemeris adapter.
+It owns validated `MeanOrbitalElements`, a finite element epoch, and one exact
+`BodyRegistryKey` for its SPICE-backed center. Its fields are private; CLI and
+Python registration both lower through the same core constructors before a
+prospective registry mutation.
+
+State evaluation requires a finite query epoch and finite positive center
+gravitational parameter. It delegates to the fallible Kepler propagation
+kernel and propagates anomaly nonconvergence, invalid conics, numeric overflow,
+and non-finite Cartesian output as typed errors. It never returns a zero state,
+the input mean anomaly, or a periapsis state as a recovery value.
+
+## Canonical Frame Transformation Authority (F01)
+
+`FrameTransformService` is the single authority for any-to-any state and
+vector transformation. It computes one transform or a batch through the frame
+tree and composes origin translation, axis rotation, and rotation-rate terms in
+one place. The former `BatchFrameService`, `FrameService::execute`, and
+`FrameResult` execution facade are deleted.
+
+`FrameEngineRegistry` has the narrower Strategy role of producing sampled
+frame bases. Its engines select inertial, body-fixed, synodic, CR3BP, and local
+orbital basis algorithms; they do not transform trajectory buffers or return a
+second state-transform result. Frame-vector projections and acceleration
+diagnostic reframing consume the retained basis or canonical transform
+services directly. There is no duplicate request-owned frame-vector compute
+method or single-sample acceleration-reframe context.
+
+### Domain Language
+
+| Term | Meaning |
+| --- | --- |
+| **Canonical frame transformation** | Any-to-any origin and axes conversion owned by `FrameTransformService`, including batch composition. |
+| **Frame basis strategy** | A `FrameEngine` implementation that computes axes expressed in J2000 for one frame family without becoming an alternate state-transform executor. |
+
+## Exact Frame-Series Epoch Authority (D10)
+
+Frame transforms treat epochs and derivative geometry as required domain data.
+`FrameRequest` and batch/frame-vector boundaries validate one explicit finite,
+strictly increasing epoch axis for every nonempty ephemeris, trajectory, and
+reference series, with exact cardinality before any indexed use. A reference
+trajectory is selected as one state-and-epoch pair; a partial reference cannot
+silently borrow the transformed trajectory's epochs.
+
+Frame interpolation is defined only on the closed source interval. The shared
+frame sampler and engine bracket builder reject empty sources, non-finite or
+unordered axes, out-of-range queries, and cardinality mismatches. They never
+stretch values by index, repeat a singleton at another epoch, clamp an
+endpoint, synthesize a time grid, or manufacture a zero reference.
+
+Velocity and rotation-rate consumers preserve the same authority boundary.
+Reference-body velocity samples must be supplied by the ephemeris provider;
+positions are not differentiated as a recovery policy. Finite-difference
+rotation geometry is fallible and requires at least two exactly aligned
+samples. Local-orbital and synodic basis construction rejects missing,
+non-finite, coincident, or collinear defining motion instead of choosing a
+zero rate or fixed axis. Frame-vector and acceleration-diagnostic reframing
+use the same closed-interval rules; ground-track receives already-resolved
+body-fixed states from the analysis service.
+
+### Domain Language
+
+| Term | Meaning |
+| --- | --- |
+| **Frame epoch axis** | The explicit ordered epochs attached to one frame sample series; cardinality is part of the series invariant and is never inferred from another buffer. |
+| **Reference state series** | One inseparable position/velocity-and-epoch series that defines a frame origin or orientation. |
+| **Closed-interval sampling** | Interpolation where both stored endpoints are valid and every query outside them is an error; it excludes clamping and extrapolation. |
+| **Authoritative derivative geometry** | Provider-supplied velocity or a derivative computed from at least two explicit, finite, strictly ordered samples; missing geometry has no zero substitute. |
+
+### Source Files
+
+- `native/core/src/environment/frames/math.rs` — epoch validation,
+  closed-interval vector sampling, and fallible derivative/basis geometry
+- `native/core/src/environment/frames/request.rs` — aligned frame request
+  construction
+- `native/core/src/environment/frames/engines/interpolation.rs` — fallible
+  closed-interval brackets used by rotating engines
+- `native/core/src/analysis/coverage/service.rs` — resolved body-fixed
+  ground-track sampling before geographic projection
+- `native/core/src/environment/frames/accel_reframe.rs` — authoritative
+  position/velocity sampling for diagnostic reframing
+
+## Registry-Resolved CR3BP Mass Authority (D13)
+
+A real-ephemeris CR3BP frame resolves its exact primary and secondary
+`BodyRegistryKey` values through the runtime `BodyRegistry` before computing
+any frame output. The registered gravitational parameters pass the same shared
+canonical mass-pair derivation as `Cr3bpDynamicSystem`: both are finite and
+strictly positive, the primary parameter is strictly greater than the
+secondary, their sum remains finite, and `mu = gm_secondary / (gm_primary +
+gm_secondary)` lies in `(0, 0.5)`.
+
+Unknown bodies, invalid registered parameters, reversed roles, an overflowing
+sum, or an invalid derived ratio return typed validation errors. The
+real-ephemeris engine never substitutes an equal-mass ratio or any other
+numeric default. Named idealized CR3BP systems continue to use their validated
+system descriptors; this rule governs the separate registry-backed
+real-ephemeris path.
+
+### Domain Language
+
+| Term | Meaning |
+| --- | --- |
+| **Registry-resolved CR3BP mass pair** | Exact primary/secondary registry identities and their validated gravitational parameters, reduced to one canonical mass ratio without fallback. |
+| **Canonical CR3BP ordering** | The named primary has strictly greater gravitational parameter than the named secondary, yielding a ratio strictly between zero and one half. |
+
+### Source Files
+
+- `native/core/src/dynamics/cr3bp/systems.rs` — shared canonical mass-pair and
+  ratio derivation
+- `native/core/src/environment/frames/engines/cr3bp_rotating.rs` — exact
+  registry resolution and real-ephemeris frame execution
+
+## Sampled Rotation Authority (D11)
+
+`RotationProvider` is the single prepared orientation authority shared by
+environment analysis and force/torque evaluation. Resolved zonal gravity and
+atmospheric co-rotation deterministically require a SPICE state transform for
+the perturbed body; the same transform supplies both scenario-to-body-fixed
+orientation and angular velocity, with no catalog-pole or catalog-spin
+fallback. A sampled provider validates finite, strictly increasing epochs and
+one proper SO(3) matrix per epoch during construction, converts the matrices to
+a sign-continuous unit-quaternion chain, and evaluates only inside the closed
+prepared interval with shortest-arc `quat_slerp`. The returned
+inertial-to-fixed matrix and its transpose are derived from the same
+interpolated quaternion, preserving exact inverse consistency.
+
+Constant providers also validate a proper SO(3) matrix and are valid at every
+finite epoch. Every transform is fallible: non-finite vectors or times,
+out-of-coverage sampled queries, and invalid sample matrices are typed errors.
+Failed samples do not enter either the provider cache or the propagation-step
+memo. Gravity, atmospheric relative flow, drag, aerodynamic torque, coverage,
+and terminator callers propagate those errors instead of clamping an endpoint
+or substituting an identity axis.
+
+SPICE-backed sample grids retain every midpoint of a coarser grid, limit
+adjacent spacing to 7,200 seconds, and reject either an endpoint-rate phase or
+an actual SO(3) orientation step above pi/2. This catches interior winding that
+endpoint angular rates alone cannot observe. Legacy orientation-only sampled
+providers remain usable for transforms, but angular-velocity queries fail
+closed rather than manufacturing zero spin. Provider-free scenarios do not
+consume rotation-sampling work, regardless of propagation span.
+
+### Source Files
+
+- `native/core/src/dynamics/dynamics/perturbations/rotation.rs` — validated
+  sampled/constant rotation provider and SO(3) evaluation
+- `native/core/src/dynamics/dynamics/perturbations/atmospheric_flow.rs` —
+  shared fallible atmosphere-body flow consumed by drag and aerodynamic torque
+- `native/core/src/dynamics/dynamics/perturbations/gravity.rs` — fallible
+  inertial/body-fixed zonal-gravity transforms
+- `native/core/src/dynamics/dynamics/providers/resolution.rs` — bounded SPICE
+  state-transform sampling, angular-velocity extraction, and anti-alias gates
+- `native/core/src/dynamics/dynamics/providers/validation.rs` — deterministic
+  rotation-capability requirements for resolved force models
+- `native/core/src/dynamics/dynamics/cache.rs` — exact-time fallible cache that
+  stores successful samples only
+
+### Validation Rules
+
+- Sample epochs are finite, nonempty, strictly increasing, and aligned exactly
+  with the flattened matrix series.
+- Every input matrix must be a finite proper SO(3) rotation; scaling,
+  reflection, and degenerate matrices are rejected at construction.
+- Sampled queries accept both endpoints and reject every non-finite or
+  out-of-interval epoch. They never clamp or extrapolate.
+- Interpolation occurs in quaternion rotation space with shortest-arc slerp;
+  executable paths contain no component-wise matrix interpolation,
+  Gram-Schmidt repair, or fixed-axis recovery.
+- Resolved zonal gravity and atmospheric co-rotation require SPICE
+  frame-transform capability and a finite resolution epoch; catalog metadata
+  never changes the resolved force model.
+- Orientation-only sampled providers reject angular-velocity requests, while
+  constant providers explicitly supply their physically zero angular velocity.
+- SPICE grids retain coarse-interval midpoints and enforce both angular-rate
+  and actual SO(3) step limits before interpolation.
+- Scenarios with no rotation requirement do not allocate or validate a
+  rotation grid, even for spans longer than the rotation work ceiling.
+- Force, torque, and analysis callers preserve the provider failure and do not
+  emit partial acceleration or torque output.
+
+## Space Weather Authority (D12)
+
+`SpaceWeather` is the sole NRLMSIS2.1 weather value. Its representation is
+private and is constructed either as one finite constant sample or as a
+nonempty, bounded, strictly time-ordered series with exactly aligned `f107`,
+`f107a`, and seven-value `ap` histories. `Nrlmsis21Config` stores that value
+privately, so callers cannot assemble partially validated parallel arrays or
+mutate one projection independently.
+
+Time-series evaluation accepts both endpoints and interpolates only inside its
+declared closed interval. Non-finite and out-of-coverage epochs are typed
+errors through density evaluation; malformed storage never becomes generic
+`(150, 150, [4; 7])` weather and endpoint clamping never extends coverage.
+
+### Source Files
+
+- `native/core/src/environment/atmosphere/nrlmsis21/api.rs` — invariant-bearing
+  weather constructors, closed-interval sampling, and fallible model evaluation
+- `native/core/src/environment/atmosphere/models.rs` — private NRLMSIS config
+  that owns one constructed `SpaceWeather` value
+- `native/core/src/environment/atmosphere/nrlmsis21_ffi.rs` — backend adapter
+  consuming the validated config without reconstructing raw weather arrays
+
+### Validation Rules
+
+- Constant flux and geomagnetic values are finite.
+- A series is nonempty, bounded, strictly increasing, fully finite, and has
+  exactly one `f107`, one `f107a`, and seven `ap` values per epoch.
+- The NRLMSIS model epoch is finite and lies in its supported day/seconds
+  domains before parameter initialization.
+- Time-series queries outside the closed source interval fail without an
+  endpoint or generic-weather substitute.
+
+## Bounded Spherical-Harmonic Gravity Authority (G01)
+
+`SphericalHarmonicTruncation` is the single degree/order authority from
+scenario construction through config and Python lowering, coefficient loading,
+model construction, and force evaluation. EGM2008 source data may contain
+degree 2190 and order 2159, while the current propagation kernel deliberately
+admits degree and order only through 360. The latter bounds each rectangular
+associated-Legendre workspace to 361 by 361 values; requests above it fail at
+the shared domain boundary and are never reduced silently.
+
+The coefficient service parses the complete source stream without a
+degree-based early exit. Apart from blank lines and explicit `#`/`%` comments,
+every row must contain parseable degree, order, C, and S fields. Degrees and
+orders must lie in the EGM2008 source domain, rows must be unique and ordered,
+and both coefficients must be finite. The private compact coefficient table is
+constructed only after every `(n, m)` required by the requested truncation is
+present exactly once, so absence cannot become a zero coefficient.
+
+### Source Files
+
+- `native/core/src/environment/gravity/coefficients.rs` — validated truncation,
+  checked work dimensions, and private complete compact table
+- `native/core/src/environment/gravity/coefficient_service.rs` — strict
+  line-numbered full-stream parsing, immutable source snapshots, truncation
+  projection, and successful-table cache admission
+- `native/core/src/environment/source_snapshot.rs` — shared stable-read,
+  content-identity, byte-limit, and successful-only source cache
+- `native/core/src/dynamics/dynamics/perturbations/gravity_spherical_harmonic.rs`
+  — bounded evaluator consuming only the validated table
+- `native/core/src/mission/scenario.rs`, `native/config/src/translate.rs`, and
+  `native/bindings/src/types/mission/scenario_spec.rs` — shared core/config/
+  Python construction boundary
+
+### Validation Rules
+
+- Degree is at least 2 and at most the kernel execution ceiling of 360; order
+  is at most degree. EGM2008 source capability remains a distinct 2190 limit.
+- Row counts, workspace dimensions, and compact coefficient counts use checked
+  arithmetic before allocation.
+- Malformed, non-finite, duplicate, out-of-order, source-out-of-range, or
+  incomplete coefficient data returns a path-aware error before model
+  construction or cache insertion; errors tied to a source row also carry its
+  exact line number.
+- External gravity source reads are capped at 512 MiB before allocation and
+  while reading; an oversized or growing file is rejected without cache
+  admission.
+- Omitted order means full order. An explicit order above degree is an error;
+  no builder or adapter clamps it.
+
+## Content-Identified Coefficient Source Authority (E01)
+
+External EGM and IGRF files resolve to a `Coefficient Source Snapshot`: one
+stable, byte-bounded read, canonical source path, SHA-256 digest, byte length,
+and successfully parsed immutable table. File metadata is used only to reject a
+torn read; it is never accepted as source identity. Every independent path load
+therefore observes and hashes current bytes, so an in-place same-length rewrite
+cannot return physics from an older cache entry. Parse, size, allocation, and
+stable-read failures publish no cache entry.
+
+Gravity keeps source acquisition separate from truncation projection. A caller
+retaining one explicit source snapshot may request multiple degree/order tables
+without reopening or reparsing the complete EGM stream or rebuilding
+source-maximum duplicate tracking. Projection cache keys combine that immutable
+content identity with the validated `SphericalHarmonicTruncation`, preserving
+the existing bounded gravity cache diagnostics while preventing cross-content
+hits. Concurrent consumers of one snapshot receive the same published
+projection `Arc`.
+
+### Validation Rules
+
+- Gravity and IGRF source caches admit only successful finite complete parses,
+  use FIFO bounds of four source identities, and never cache an error.
+- Independent path loads always re-read and hash; no canonical-path, file-size,
+  timestamp, inode, or other metadata-only hit can select physics.
+- Gravity source reads are capped at 512 MiB and IGRF reads at 1 MiB. Metadata
+  over the cap or growth past the cap during a read fails before parsing or
+  cache publication.
+- A retained gravity source snapshot is the only no-I/O reuse boundary across
+  truncation projections, making one run's coefficient source explicit.
+
 ## Bindings (PyO3)
 
 ### Source Files
@@ -515,9 +876,14 @@ frozen `LinkSample.atmospheric_db` seam (see [comms.md](comms.md)).
 
 - Epoch must be present when perturbation requirements need one (`validate_resolution_epoch`)
 - `validate_complete_for_scenario` checks every body_order entry, scenario body, requirement body, and perturbation body has resolved metadata and providers
-- Drag/EGM2008 perturbations require both ephemeris and rotation providers for their body
+- Zonal gravity, drag, and EGM2008 perturbations require both ephemeris and
+  rotation providers for their body; resolved orientation is always SPICE-backed
 - SRP perturbations require a resolved sun provider and occulting-body provider
 - `EnvironmentResolutionRequirements.with_rotation_body` also inserts into `vector_bodies`
+- Element-backed registration accepts only validated elliptic or hyperbolic
+  mean elements and a finite element epoch; the parabolic singularity and
+  inconsistent semimajor-axis/eccentricity sign regimes fail before registry
+  mutation.
 
 ## Cross-References
 

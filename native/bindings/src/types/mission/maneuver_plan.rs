@@ -1,5 +1,10 @@
-use native_core::dynamics::maneuvers::types::ManeuverPlan as CoreManeuverPlan;
-use pyo3::prelude::*;
+use native_core::dynamics::maneuvers::types::{
+    ManeuverPlan as CoreManeuverPlan, ManeuverPlanWorkBudget,
+};
+use pyo3::{
+    prelude::*,
+    types::{PyList, PyListMethods},
+};
 
 use crate::{support::py_errors::to_py_err, types::mission::maneuver_command::PyManeuverCommand};
 
@@ -13,12 +18,24 @@ pub struct PyManeuverPlan {
 impl PyManeuverPlan {
     #[new]
     #[pyo3(signature = (commands = None))]
-    fn new(commands: Option<Vec<PyManeuverCommand>>) -> PyResult<Self> {
+    fn new(commands: Option<&Bound<'_, PyList>>) -> PyResult<Self> {
+        let command_count = commands.map_or(0, PyListMethods::len);
+        ManeuverPlanWorkBudget
+            .validate_command_count(command_count)
+            .map_err(to_py_err)?;
         let commands = commands
-            .unwrap_or_default()
-            .into_iter()
-            .map(|command| command.inner)
-            .collect();
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.extract::<PyRef<'_, PyManeuverCommand>>()
+                            .map(|command| command.inner.clone())
+                            .map_err(PyErr::from)
+                    })
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             plan: CoreManeuverPlan::new(commands)
                 .map(|validated| validated.into_inner())
@@ -82,11 +99,16 @@ mod tests {
         .expect("burn should build");
         let command = PyManeuverCommand::impulsive(burn).expect("command should build");
 
-        let plan = PyManeuverPlan::new(Some(vec![command])).expect("plan should build");
+        Python::initialize();
+        Python::attach(|py| {
+            let command = Py::new(py, command).expect("command should enter Python");
+            let commands = PyList::new(py, [command]).expect("command list should build");
+            let plan = PyManeuverPlan::new(Some(&commands)).expect("plan should build");
 
-        assert_eq!(plan.command_count(), 1);
-        assert!(!plan.is_empty());
-        assert_eq!(plan.core_plan().len(), 1);
+            assert_eq!(plan.command_count(), 1);
+            assert!(!plan.is_empty());
+            assert_eq!(plan.core_plan().len(), 1);
+        });
     }
 
     #[test]

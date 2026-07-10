@@ -64,38 +64,185 @@ impl LinkEnd {
         matches!(self, LinkEnd::SpacecraftAntenna { .. })
     }
 
-    /// Validate this end's own spec (station geometry plus the full RF
-    /// chain for a ground end; the RF chain for a spacecraft end — the
-    /// trajectory was already validated at construction).
-    fn validate(&self) -> LeibnizResult<()> {
+    fn hardware(&self) -> LinkHardwareEnd<'_> {
         match self {
-            LinkEnd::SpacecraftAntenna { comms, .. } => comms.validate(),
-            LinkEnd::GroundTerminal { terminal } => terminal.validate(),
+            LinkEnd::SpacecraftAntenna { comms, .. } => LinkHardwareEnd::Spacecraft(comms),
+            LinkEnd::GroundTerminal { terminal } => LinkHardwareEnd::Ground(terminal),
+        }
+    }
+}
+
+/// Trajectory-free RF hardware at one end of a link.
+///
+/// This borrowed domain view lets structural lowering validate endpoint,
+/// element, antenna, and carrier rules before any trajectory provider runs.
+/// Executable [`LinkSpec`] validation delegates to the same view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LinkHardwareEnd<'a> {
+    /// Spacecraft RF chain without its runtime trajectory.
+    Spacecraft(&'a CommsSubsystem),
+    /// Ground-terminal geometry and RF chain.
+    Ground(&'a GroundTerminalSpec),
+}
+
+impl<'a> LinkHardwareEnd<'a> {
+    /// Validate this end's own hardware specification.
+    fn validate(self) -> LeibnizResult<()> {
+        match self {
+            Self::Spacecraft(comms) => comms.validate(),
+            Self::Ground(terminal) => terminal.validate(),
         }
     }
 
     /// Resolve a named transmitter in this end's RF chain.
-    fn transmitter(&self, name: &str) -> Option<&TransmitterSpec> {
+    fn transmitter(self, name: &str) -> Option<&'a TransmitterSpec> {
         match self {
-            LinkEnd::SpacecraftAntenna { comms, .. } => comms.transmitter(name),
-            LinkEnd::GroundTerminal { terminal } => terminal.transmitter(name),
+            Self::Spacecraft(comms) => comms.transmitter(name),
+            Self::Ground(terminal) => terminal.transmitter(name),
         }
     }
 
     /// Resolve a named receiver in this end's RF chain.
-    fn receiver(&self, name: &str) -> Option<&ReceiverSpec> {
+    fn receiver(self, name: &str) -> Option<&'a ReceiverSpec> {
         match self {
-            LinkEnd::SpacecraftAntenna { comms, .. } => comms.receiver(name),
-            LinkEnd::GroundTerminal { terminal } => terminal.receiver(name),
+            Self::Spacecraft(comms) => comms.receiver(name),
+            Self::Ground(terminal) => terminal.receiver(name),
         }
     }
 
     /// Resolve a named antenna in this end's RF chain.
-    fn antenna(&self, name: &str) -> Option<&AntennaSpec> {
+    fn antenna(self, name: &str) -> Option<&'a AntennaSpec> {
         match self {
-            LinkEnd::SpacecraftAntenna { comms, .. } => comms.antenna(name),
-            LinkEnd::GroundTerminal { terminal } => terminal.antenna(name),
+            Self::Spacecraft(comms) => comms.antenna(name),
+            Self::Ground(terminal) => terminal.antenna(name),
         }
+    }
+}
+
+/// Trajectory-free, borrowed definition of one unidirectional link.
+///
+/// It is the single domain validation surface for both structural lowering
+/// and executable [`LinkSpec`] requests. Runtime-only trajectory data is
+/// intentionally absent.
+#[derive(Debug, Clone)]
+pub struct LinkHardwareSpec<'a> {
+    /// Transmitting hardware end.
+    pub tx: LinkHardwareEnd<'a>,
+    /// Transmitter name resolved on `tx`.
+    pub transmitter: &'a str,
+    /// Receiving hardware end.
+    pub rx: LinkHardwareEnd<'a>,
+    /// Receiver name resolved on `rx`.
+    pub receiver: &'a str,
+    /// Information bit rate, bit/s.
+    pub bit_rate_bps: f64,
+    /// Required Eb/N0, dB.
+    pub required_ebn0_db: f64,
+    /// RF propagation model configuration.
+    pub rf_propagation: RfPropagationConfig,
+    /// Optional modem layer.
+    pub modem: Option<&'a ModemConfig>,
+}
+
+impl<'a> LinkHardwareSpec<'a> {
+    /// Direction implied by the two hardware ends.
+    pub fn direction(&self) -> LeibnizResult<LinkDirection> {
+        match (self.tx, self.rx) {
+            (LinkHardwareEnd::Ground(_), LinkHardwareEnd::Spacecraft(_)) => {
+                Ok(LinkDirection::Uplink)
+            }
+            (LinkHardwareEnd::Spacecraft(_), LinkHardwareEnd::Ground(_)) => {
+                Ok(LinkDirection::Downlink)
+            }
+            (LinkHardwareEnd::Spacecraft(_), LinkHardwareEnd::Spacecraft(_)) => {
+                Ok(LinkDirection::Crosslink)
+            }
+            (LinkHardwareEnd::Ground(_), LinkHardwareEnd::Ground(_)) => {
+                Err(LeibnizError::validation(
+                    "link spec has a ground terminal at both the transmit end and the receive \
+                     end: ground-to-ground links are not supported",
+                ))
+            }
+        }
+    }
+
+    /// Validate both RF ends, element resolution, link-budget numbers,
+    /// propagation compatibility, and the optional modem.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        self.tx.validate()?;
+        self.rx.validate()?;
+        let direction = self.direction()?;
+        let budget = self.budget()?;
+        self.rf_propagation.validate()?;
+        self.rf_propagation
+            .validate_carrier_frequency_hz(budget.frequency_hz())?;
+        if direction == LinkDirection::Crosslink {
+            match &self.rf_propagation {
+                RfPropagationConfig::FreeSpaceOnly => {}
+                RfPropagationConfig::ItuAnalytic { .. } => {
+                    return Err(LeibnizError::validation(
+                        "crosslink link spec rf_propagation must be FreeSpaceOnly: atmospheric \
+                         models require a ground-anchored end to derive a station-local \
+                         elevation (no local-up direction exists between two space ends)",
+                    ));
+                }
+            }
+        }
+        if let Some(modem) = self.modem {
+            modem.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the transmitting and receiving RF chains.
+    pub fn resolve(
+        &self,
+    ) -> LeibnizResult<(
+        &'a TransmitterSpec,
+        &'a AntennaSpec,
+        &'a ReceiverSpec,
+        &'a AntennaSpec,
+    )> {
+        let phrase = direction_phrase(self.direction()?);
+        let transmitter = self.tx.transmitter(self.transmitter).ok_or_else(|| {
+            missing_element_error("transmitter", self.transmitter, TX_END, phrase)
+        })?;
+        let tx_antenna = self.tx.antenna(transmitter.antenna()).ok_or_else(|| {
+            missing_antenna_error(
+                "transmitter",
+                transmitter.name(),
+                transmitter.antenna(),
+                TX_END,
+                phrase,
+            )
+        })?;
+        let receiver = self
+            .rx
+            .receiver(self.receiver)
+            .ok_or_else(|| missing_element_error("receiver", self.receiver, RX_END, phrase))?;
+        let rx_antenna = self.rx.antenna(receiver.antenna()).ok_or_else(|| {
+            missing_antenna_error(
+                "receiver",
+                receiver.name(),
+                receiver.antenna(),
+                RX_END,
+                phrase,
+            )
+        })?;
+        Ok((transmitter, tx_antenna, receiver, rx_antenna))
+    }
+
+    /// Build the direction-agnostic static link budget.
+    pub fn budget(&self) -> LeibnizResult<LinkBudget> {
+        let (transmitter, tx_antenna, receiver, rx_antenna) = self.resolve()?;
+        LinkBudget::from_ends(
+            transmitter,
+            tx_antenna,
+            receiver,
+            rx_antenna,
+            self.bit_rate_bps,
+            self.required_ebn0_db,
+        )
     }
 }
 
@@ -127,27 +274,26 @@ pub struct LinkSpec {
 }
 
 impl LinkSpec {
+    /// Borrow the deterministic hardware-only portion of this executable
+    /// link. The returned view contains no trajectory state.
+    pub fn hardware(&self) -> LinkHardwareSpec<'_> {
+        LinkHardwareSpec {
+            tx: self.tx.hardware(),
+            transmitter: &self.transmitter,
+            rx: self.rx.hardware(),
+            receiver: &self.receiver,
+            bit_rate_bps: self.bit_rate_bps,
+            required_ebn0_db: self.required_ebn0_db,
+            rf_propagation: self.rf_propagation,
+            modem: self.modem.as_ref(),
+        }
+    }
+
     /// Direction implied by the two ends (FROZEN): ground-to-space =
     /// `Uplink`, space-to-ground = `Downlink`, space-to-space =
     /// `Crosslink`; ground-to-ground is a validation error.
     pub fn direction(&self) -> LeibnizResult<LinkDirection> {
-        match (&self.tx, &self.rx) {
-            (LinkEnd::GroundTerminal { .. }, LinkEnd::SpacecraftAntenna { .. }) => {
-                Ok(LinkDirection::Uplink)
-            }
-            (LinkEnd::SpacecraftAntenna { .. }, LinkEnd::GroundTerminal { .. }) => {
-                Ok(LinkDirection::Downlink)
-            }
-            (LinkEnd::SpacecraftAntenna { .. }, LinkEnd::SpacecraftAntenna { .. }) => {
-                Ok(LinkDirection::Crosslink)
-            }
-            (LinkEnd::GroundTerminal { .. }, LinkEnd::GroundTerminal { .. }) => {
-                Err(LeibnizError::validation(
-                    "link spec has a ground terminal at both the transmit end and the receive \
-                     end: ground-to-ground links are not supported",
-                ))
-            }
-        }
+        self.hardware().direction()
     }
 
     /// Validate the spec: both ends valid, named elements resolvable on
@@ -160,38 +306,7 @@ impl LinkSpec {
     /// `TARGET_UP_DEGENERATE_KM` rationale in
     /// `comms/constraints/link_closure.rs`).
     pub fn validate(&self) -> LeibnizResult<()> {
-        // (1) Each end validates itself.
-        self.tx.validate()?;
-        self.rx.validate()?;
-        // (2) The end pair implies a supported direction.
-        let direction = self.direction()?;
-        // (3-4) Named elements resolve on their ends and the resolved
-        //       chain builds a LinkBudget (the single numeric source of
-        //       truth for frequency/power/rate bounds).
-        let budget = self.budget()?;
-        // (5) RF propagation config plus the carrier-frequency validity
-        //     windows (the carrier is known here).
-        self.rf_propagation.validate()?;
-        self.rf_propagation
-            .validate_carrier_frequency_hz(budget.frequency_hz())?;
-        // (6) FROZEN v1 crosslink rule (closed-enum match, no wildcard).
-        if direction == LinkDirection::Crosslink {
-            match &self.rf_propagation {
-                RfPropagationConfig::FreeSpaceOnly => {}
-                RfPropagationConfig::ItuAnalytic { .. } => {
-                    return Err(LeibnizError::validation(
-                        "crosslink link spec rf_propagation must be FreeSpaceOnly: atmospheric \
-                         models require a ground-anchored end to derive a station-local \
-                         elevation (no local-up direction exists between two space ends)",
-                    ));
-                }
-            }
-        }
-        // (7) Optional C4 modem layer.
-        if let Some(modem) = &self.modem {
-            modem.validate()?;
-        }
-        Ok(())
+        self.hardware().validate()
     }
 
     /// Resolve the transmit and receive chains from the two ends:
@@ -202,48 +317,14 @@ impl LinkSpec {
     pub fn resolve(
         &self,
     ) -> LeibnizResult<(&TransmitterSpec, &AntennaSpec, &ReceiverSpec, &AntennaSpec)> {
-        let phrase = direction_phrase(self.direction()?);
-        let transmitter = self.tx.transmitter(&self.transmitter).ok_or_else(|| {
-            missing_element_error("transmitter", &self.transmitter, TX_END, phrase)
-        })?;
-        let tx_antenna = self.tx.antenna(transmitter.antenna()).ok_or_else(|| {
-            missing_antenna_error(
-                "transmitter",
-                transmitter.name(),
-                transmitter.antenna(),
-                TX_END,
-                phrase,
-            )
-        })?;
-        let receiver = self
-            .rx
-            .receiver(&self.receiver)
-            .ok_or_else(|| missing_element_error("receiver", &self.receiver, RX_END, phrase))?;
-        let rx_antenna = self.rx.antenna(receiver.antenna()).ok_or_else(|| {
-            missing_antenna_error(
-                "receiver",
-                receiver.name(),
-                receiver.antenna(),
-                RX_END,
-                phrase,
-            )
-        })?;
-        Ok((transmitter, tx_antenna, receiver, rx_antenna))
+        self.hardware().resolve()
     }
 
     /// Build the direction-agnostic static [`LinkBudget`] from the
     /// resolved ends (FROZEN chain order, dB single home
     /// `comms/link/units.rs`).
     pub fn budget(&self) -> LeibnizResult<LinkBudget> {
-        let (transmitter, tx_antenna, receiver, rx_antenna) = self.resolve()?;
-        LinkBudget::from_ends(
-            transmitter,
-            tx_antenna,
-            receiver,
-            rx_antenna,
-            self.bit_rate_bps,
-            self.required_ebn0_db,
-        )
+        self.hardware().budget()
     }
 
     /// Lower this spec to a ground-anchored [`LinkBudgetRequest`]
@@ -342,7 +423,8 @@ mod tests {
     }
 
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -742,7 +824,7 @@ mod tests {
                 StateProvider::time_bounds(&request.trajectory),
                 StateProvider::time_bounds(&overhead_trajectory())
             );
-            assert_eq!(request.terminal.station().id, "gs");
+            assert_eq!(request.terminal.station().id(), "gs");
             assert!(request.spacecraft_comms.transmitter("sc-tx").is_some());
             assert!(request.spacecraft_comms.receiver("sc-rx").is_some());
             // The bridge output passes the full C1 request validation.

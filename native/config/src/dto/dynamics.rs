@@ -248,7 +248,7 @@ fn default_event_gtol() -> f64 {
 }
 
 fn default_event_t0_offset() -> f64 {
-    0.15
+    SingleHitSearchSpec::default().t0_offset
 }
 
 /// Mirror of [`SingleHitSearchSpec`] (the periodic-orbit half-period event
@@ -284,8 +284,8 @@ pub struct SingleHitSearchSpecDto {
     /// Event-refinement g-tolerance.
     #[serde(default = "default_event_gtol")]
     pub gtol: f64,
-    /// Initial-time offset (fraction of the guessed half-period) that skips the
-    /// trivial crossing at t0.
+    /// Absolute nondimensional time skipped before the fallback search begins,
+    /// avoiding the trivial crossing at t0.
     #[serde(default = "default_event_t0_offset")]
     pub t0_offset: f64,
 }
@@ -370,7 +370,7 @@ impl CorrectionDto {
     pub(crate) fn into_core_spec(self) -> Result<Cr3bpPeriodicOrbitCorrectionSpec, CliError> {
         let system = self.system.into_core()?;
         Ok(Cr3bpPeriodicOrbitCorrectionSpec {
-            mu: system.mu,
+            mu: system.mu.raw(),
             initial_state: self.initial_state,
             family: self.family.into_core(),
             target_jacobi: self.target_jacobi,

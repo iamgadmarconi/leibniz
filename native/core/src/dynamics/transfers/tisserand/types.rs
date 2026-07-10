@@ -1,11 +1,14 @@
 /// Types for Tisserand graph computation.
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    environment::bodies::BodyRegistryKey,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// Request for Tisserand graph contour data for a single body.
 #[derive(Debug, Clone)]
 pub struct TisserandBodySpec {
     /// Body name/identifier.
-    pub body_id: String,
+    pub body_id: BodyRegistryKey,
     /// Heliocentric semi-major axis of the body (km).
     pub semi_major_axis_km: f64,
     /// Gravitational parameter of the body (km^3/s^2).
@@ -52,7 +55,7 @@ impl TisserandBodySpec {
 #[derive(Debug, Clone)]
 pub struct TisserandGrid {
     /// Body identifier.
-    pub body_id: String,
+    pub body_id: BodyRegistryKey,
     /// v-infinity values (km/s) along one axis.
     pub v_inf_values: Vec<f64>,
     /// Periapsis radius values (km) along the other axis for each v-inf.

@@ -12,8 +12,8 @@
 //! - Chaser: `r0 = [7000.1, -0.5, 0.02] km`,
 //!   `v0 = [0.0002, vc, 0.00005] km/s` (LVLH offsets at t0: radial +0.1 km,
 //!   along-track -0.5 km, cross-track +0.02 km, plus small velocity offsets).
-//! - Both spacecraft propagated independently through the public
-//!   `PropagationService` on the shared grid `t = 0, 60, ..., 11640 s`
+//! - Both spacecraft simulated independently through the public
+//!   `Simulation::run` boundary on the shared grid `t = 0, 60, ..., 11640 s`
 //!   (195 points, just under two orbital periods), DOP853 rtol 1e-12
 //!   atol 1e-14.
 //! - At every grid time the relative state is
@@ -30,11 +30,7 @@ use std::path::PathBuf;
 use native_core::{
     dynamics::{
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::ManeuverPlan,
-        propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
-        },
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{CwModel, RelativeMotionModel, RelativeState},
     },
     environment::{
@@ -42,10 +38,13 @@ use native_core::{
         spice::SpiceBackend,
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{context::Context, errors::LeibnizResult, validation::Validated},
+    simulation::{
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationSpec,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -145,15 +144,20 @@ impl SpiceBackend for AuditSpice {
 /// config bit-for-bit.
 fn baseline_registry() -> BodyRegistry {
     let mut registry = BodyRegistry::new();
-    registry.register(CelestialBody {
-        key: "earth".to_string(),
-        name: "Earth".to_string(),
-        naif_id: 399,
-        mu_km3_s2: MU_KM3_S2,
-        radius_km: 6378.1366,
-        physical: BodyPhysicalData::default(),
-        ephemeris: EphemerisSource::Spice,
-    });
+    registry
+        .register(
+            CelestialBody {
+                key: BodyRegistryKey::from_static("earth"),
+                name: "Earth".to_string(),
+                naif_id: 399,
+                mu_km3_s2: MU_KM3_S2,
+                radius_km: 6378.1366,
+                physical: BodyPhysicalData::default(),
+                ephemeris: EphemerisSource::Spice,
+            },
+            native_core::environment::bodies::RegistrationPolicy::RejectExisting,
+        )
+        .expect("baseline Earth should register");
     registry
 }
 
@@ -171,8 +175,8 @@ fn earth_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth body id should build")),
-        vec![BodyId::new("earth").expect("earth body id should build")],
+        Some(BodyRegistryKey::new("earth").expect("earth body id should build")),
+        vec![BodyRegistryKey::new("earth").expect("earth body id should build")],
         Vec::new(),
     )
     .expect("two-body earth scenario should build")
@@ -201,9 +205,9 @@ fn options(t_eval: Vec<f64>) -> PropagationOptions {
     .expect("propagation options should build")
 }
 
-fn translational_request(r0_km: [f64; 3], v0_km_s: [f64; 3]) -> PropagationRequest {
-    PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        earth_scenario(),
+fn translational_spec(r0_km: [f64; 3], v0_km_s: [f64; 3]) -> Validated<SimulationSpec> {
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("baseline-spacecraft").expect("object id should build"),
         spacecraft(),
         SpacecraftState::translational(
             TimeTag::EphemerisTime(0.0),
@@ -212,22 +216,26 @@ fn translational_request(r0_km: [f64; 3], v0_km_s: [f64; 3]) -> PropagationReque
             v0_km_s,
         )
         .expect("translational initial state should build"),
-        options(grid_times()),
-        ManeuverPlan::default(),
+        LaneDynamicsSpec::scenario(),
     )
-    .expect("translational propagation request should build")
+    .expect("translational simulation lane should build");
+    SimulationSpec::new(earth_scenario(), vec![object], options(grid_times()))
+        .expect("translational simulation spec should build")
 }
 
-/// Propagate one spacecraft through the public `PropagationService` and
+/// Simulate one spacecraft through the public `Simulation::run` boundary and
 /// return `(r_km, v_km_s)` at every grid time.
 fn propagate_on_grid(
     ctx: Context<'_>,
     r0_km: [f64; 3],
     v0_km_s: [f64; 3],
 ) -> Vec<([f64; 3], [f64; 3])> {
-    let response = PropagationService::propagate(translational_request(r0_km, v0_km_s), ctx)
-        .expect("two-body baseline propagation should succeed");
-    let trajectory = &response.trajectory;
+    let run = Simulation::run(translational_spec(r0_km, v0_km_s), ctx, None)
+        .expect("two-body baseline simulation should succeed");
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory("baseline-spacecraft")
+        .expect("baseline trajectory should exist");
     let dim = trajectory.dim();
     assert!(dim >= 6, "trajectory dim {dim} must carry [r, v]");
     let times = trajectory.times();
@@ -270,7 +278,7 @@ struct BaselineRow {
 fn compute_baseline_rows(ctx: Context<'_>) -> Vec<BaselineRow> {
     let (target_r0, target_v0) = target_initial_state();
     let (chaser_r0, chaser_v0) = chaser_initial_state();
-    let target = propagate_on_grid(ctx, target_r0, target_v0);
+    let target = propagate_on_grid(ctx.clone(), target_r0, target_v0);
     let chaser = propagate_on_grid(ctx, chaser_r0, chaser_v0);
     let times = grid_times();
     times
@@ -624,7 +632,7 @@ fn stumpff(psi: f64) -> (f64, f64) {
 
 /// Independent two-body propagation via the universal-variable Kepler
 /// solution and Lagrange f-and-g coefficients (Vallado, Algorithm 8) —
-/// deliberately NOT the production `PropagationService` path, so the stored
+/// deliberately NOT the production `Simulation::run` path, so the stored
 /// artifact is validated against closed-form two-body physics instead of the
 /// implementation's own numerics.
 fn kepler_fg_propagate(

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use super::{BodyAttitudeSnapshot, TorqueModel};
+use super::{BodyAttitudeSnapshot, TorqueEvaluation, TorqueModel};
 use crate::{
     dynamics::dynamics::perturbations::{
         PerturbationProviders, PerturbationStepContext, ephemeris::EphemerisProvider, srp::AU_KM,
@@ -64,6 +64,17 @@ impl SrpTorque {
         eclipse_model: EclipseModel,
         providers: &PerturbationProviders,
     ) -> LeibnizResult<Self> {
+        if !sun_radius_km.is_finite() || sun_radius_km <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SRP torque Sun radius must be positive finite, got {sun_radius_km}",
+            )));
+        }
+        if !occulting_body_radius_km.is_finite() || occulting_body_radius_km <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SRP torque occulting-body radius must be positive finite, got \
+                 {occulting_body_radius_km}",
+            )));
+        }
         let sun_provider: Arc<EphemerisProvider> = providers
             .sun
             .as_ref()
@@ -96,23 +107,25 @@ impl TorqueModel for SrpTorque {
         t: f64,
         snapshot: &BodyAttitudeSnapshot,
         step: &mut PerturbationStepContext,
-    ) -> [f64; 3] {
+    ) -> LeibnizResult<TorqueEvaluation> {
         // Mirrors the force path (perturbations/srp.rs
-        // acceleration_for_state_impl) but in SI force units. Fail-soft
-        // contract: any degenerate/non-finite intermediate returns zero
-        // torque, never panics.
-        let sun = self.sun_provider.position_at_in_step(t, step);
+        // acceleration_for_state_impl) but in SI force units. Invalid
+        // environment geometry propagates as an error rather than a physical
+        // zero torque.
+        let sun = self.sun_provider.try_position_at_in_step(t, step)?;
         let r = snapshot.position_i_km;
         // Points from the Sun to the spacecraft, so a positive `factor`
         // pushes anti-sunward, matching the force path.
         let to_sun = sub3(r, sun);
         let r_sun = norm3(to_sun);
         if !r_sun.is_finite() || r_sun < 1.0 {
-            return [0.0; 3];
+            return Err(LeibnizError::runtime(format!(
+                "SRP torque Sun-spacecraft geometry is singular at distance {r_sun} km",
+            )));
         }
 
         let body_pos = if let Some(ref prov) = self.shadow_body_provider {
-            prov.position_at_in_step(t, step)
+            prov.try_position_at_in_step(t, step)?
         } else {
             // Central-body origin, exactly like the force path.
             [0.0, 0.0, 0.0]
@@ -124,9 +137,9 @@ impl TorqueModel for SrpTorque {
             body_pos,
             self.sun_radius_km,
             self.occulting_body_radius_km,
-        );
-        if !nu.is_finite() || nu < 1.0e-10 {
-            return [0.0; 3];
+        )?;
+        if nu < 1.0e-10 {
+            return Ok(TorqueEvaluation::zero());
         }
 
         // Newtons on inertial axes: to_sun / r_sun is the unit anti-sunward
@@ -134,7 +147,9 @@ impl TorqueModel for SrpTorque {
         let factor =
             nu * P_SR_N_M2 * self.cr * self.area_m2 * (AU_KM * AU_KM) / (r_sun * r_sun) / r_sun;
         if !factor.is_finite() {
-            return [0.0; 3];
+            return Err(LeibnizError::runtime(
+                "SRP torque evaluation produced a non-finite force scale",
+            ));
         }
         let f_i_n = scale3(to_sun, factor);
         // Body-frame force (frozen convention: v_B = C_BI(q)^T v_I), then
@@ -142,9 +157,11 @@ impl TorqueModel for SrpTorque {
         let f_b_n = quat_rotate_inv(snapshot.q_bi, f_i_n);
         let tau = cross3(self.cp_offset_b_m, f_b_n);
         if tau.iter().all(|c| c.is_finite()) {
-            tau
+            Ok(TorqueEvaluation::new(tau))
         } else {
-            [0.0; 3]
+            Err(LeibnizError::runtime(
+                "SRP torque evaluation produced a non-finite torque",
+            ))
         }
     }
 }
@@ -196,9 +213,20 @@ mod tests {
         )
     }
 
-    fn sun_only_providers() -> PerturbationProviders {
+    fn distant_body_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![0.0, AU_KM, 0.0]),
+                Arc::<[f64]>::from(vec![0.0]),
+            )
+            .expect("distant occulting-body provider should build"),
+        )
+    }
+
+    fn unshadowed_providers() -> PerturbationProviders {
         PerturbationProviders {
             sun: Some(fixed_sun_provider()),
+            ephemeris: Some(distant_body_provider()),
             ..PerturbationProviders::default()
         }
     }
@@ -222,7 +250,10 @@ mod tests {
 
     fn torque(model: &SrpTorque, snap: &BodyAttitudeSnapshot) -> [f64; 3] {
         let mut step = PerturbationStepContext::default();
-        model.torque_b_nm(0.0, snap, &mut step)
+        model
+            .torque_b_nm(0.0, snap, &mut step)
+            .expect("SRP torque should evaluate")
+            .torque_b_nm
     }
 
     fn unshadowed_torque(cp_offset_b_m: [f64; 3]) -> SrpTorque {
@@ -230,10 +261,10 @@ mod tests {
             CR,
             AREA_M2,
             cp_offset_b_m,
-            0.0,
-            0.0,
+            EARTH_RADIUS_KM,
+            SUN_RADIUS_KM,
             EclipseModel::Cylindrical,
-            &sun_only_providers(),
+            &unshadowed_providers(),
         )
         .expect("sun provider should satisfy SRP torque construction")
     }
@@ -249,15 +280,15 @@ mod tests {
 
         let force_path = SolarRadiationPressure::new(
             SrpConfig {
-                occulting_body: crate::mission::scenario::BodyId::new("earth")
+                occulting_body: crate::mission::scenario::BodyRegistryKey::new("earth")
                     .expect("body id should build"),
                 cr: CR,
                 area_m2: crate::runtime::units::AreaM2::new(AREA_M2),
-                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(EARTH_RADIUS_KM),
+                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(SUN_RADIUS_KM),
                 eclipse_model: EclipseModel::Cylindrical,
             },
-            &sun_only_providers(),
+            &unshadowed_providers(),
         )
         .expect("sun provider should satisfy SRP construction");
         let torque_path = unshadowed_torque(cp_offset_b_m);
@@ -271,7 +302,9 @@ mod tests {
                 mass_kg,
             };
             let mut accel_km_s2 = [0.0; 3];
-            force_path.acceleration_for_state(0.0, &state.encode(), &mut accel_km_s2);
+            force_path
+                .acceleration_for_state(0.0, &state.encode(), &mut accel_km_s2)
+                .expect("SRP force should evaluate");
             assert!(
                 accel_km_s2.iter().any(|&c| c != 0.0),
                 "test geometry must produce a nonzero SRP acceleration",
@@ -354,19 +387,62 @@ mod tests {
     }
 
     #[test]
-    fn srp_torque_fail_soft() {
+    fn srp_torque_rejects_invalid_environment_and_attitude_geometry() {
         let model = unshadowed_torque([0.3, -0.2, 0.5]);
 
-        // Spacecraft closer than 1 km to the Sun: guarded early return.
-        let at_sun = torque(&model, &snapshot([AU_KM, 0.0, 0.0], QUAT_IDENTITY));
-        assert_eq!(at_sun, [0.0; 3], "sun-distance guard must return zeros");
+        // Spacecraft closer than 1 km to the Sun is invalid geometry.
+        let mut step = PerturbationStepContext::default();
+        assert!(
+            model
+                .torque_b_nm(0.0, &snapshot([AU_KM, 0.0, 0.0], QUAT_IDENTITY), &mut step,)
+                .is_err()
+        );
 
-        // Non-finite position: r_sun is NaN.
-        let nan_pos = torque(&model, &snapshot([f64::NAN, 0.0, 0.0], QUAT_IDENTITY));
-        assert_eq!(nan_pos, [0.0; 3], "non-finite position must return zeros");
+        // Non-finite position propagates as an error.
+        assert!(
+            model
+                .torque_b_nm(
+                    0.0,
+                    &snapshot([f64::NAN, 0.0, 0.0], QUAT_IDENTITY),
+                    &mut step,
+                )
+                .is_err()
+        );
 
-        // Non-finite attitude: body-frame force is NaN.
-        let nan_q = torque(&model, &snapshot([7000.0, 100.0, -200.0], [f64::NAN; 4]));
-        assert_eq!(nan_q, [0.0; 3], "non-finite quaternion must return zeros");
+        // Non-finite attitude cannot be published as zero torque either.
+        assert!(
+            model
+                .torque_b_nm(
+                    0.0,
+                    &snapshot([7000.0, 100.0, -200.0], [f64::NAN; 4]),
+                    &mut step,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn srp_torque_propagates_degenerate_eclipse_geometry() {
+        let providers = PerturbationProviders {
+            sun: Some(origin_body_provider()),
+            ephemeris: Some(origin_body_provider()),
+            ..PerturbationProviders::default()
+        };
+        let model = SrpTorque::new(
+            CR,
+            AREA_M2,
+            [0.3, -0.2, 0.5],
+            EARTH_RADIUS_KM,
+            SUN_RADIUS_KM,
+            EclipseModel::Conical,
+            &providers,
+        )
+        .expect("SRP torque model builds");
+        let mut step = PerturbationStepContext::default();
+
+        let error = model
+            .torque_b_nm(0.0, &snapshot([7000.0, 0.0, 0.0], QUAT_IDENTITY), &mut step)
+            .expect_err("coincident Sun/body geometry must remain an error");
+        assert!(error.to_string().contains("body-to-Sun"), "{error}");
     }
 }

@@ -348,7 +348,7 @@ impl CommsContactsResult {
         &self.station_id
     }
 
-    /// RF-feasible contact windows (list of the existing `AccessWindow`
+    /// RF-feasible contact windows (list of the existing `AccessPass`
     /// class; absolute TDB `et` seconds).
     #[getter]
     fn windows(&self) -> Vec<PyAccessWindow> {
@@ -901,12 +901,8 @@ mod tests {
         let samples = inputs
             .iter()
             .map(|&(t, az, el, range_km, rr, atm, tx_off, rx_off, above)| {
-                let link_sample = LinkSample {
-                    range_km,
-                    tx_off_boresight_rad: tx_off,
-                    rx_off_boresight_rad: rx_off,
-                    atmospheric_db: atm,
-                };
+                let link_sample = LinkSample::new(range_km, tx_off, rx_off, atm)
+                    .expect("valid synthetic link sample");
                 LinkBudgetSamplePoint {
                     t_et_s: t,
                     azimuth_rad: az,
@@ -918,7 +914,9 @@ mod tests {
                     selected_modcod: None,
                     achieved_info_rate_bps: None,
                     above_min_elevation: above,
-                    breakdown: budget.evaluate(&link_sample),
+                    breakdown: budget
+                        .evaluate(&link_sample)
+                        .expect("valid synthetic budget evaluation"),
                 }
             })
             .collect();

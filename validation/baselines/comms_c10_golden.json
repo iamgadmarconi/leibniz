@@ -5,14 +5,14 @@
         {
           "index": 0,
           "row": {
-            "duration_s": 297.18709083825803,
-            "end_epoch_et_s": 451.1238040863464,
+            "duration_s": 297.18709083825865,
+            "end_epoch_et_s": 451.1238040863441,
             "kind": "contact",
-            "max_elevation_rad": 1.5057019152079536,
-            "start_epoch_et_s": 153.93671324808838,
+            "max_elevation_rad": 1.5057019152079458,
+            "start_epoch_et_s": 153.9367132480854,
             "station_id": "gs",
-            "tca_epoch_et_s": 302.5302586672174,
-            "tca_range_km": 299.86409855478485
+            "tca_epoch_et_s": 302.53025866721475,
+            "tca_range_km": 299.86409855476575
           }
         },
         {
@@ -43,15 +43,15 @@
             "achieved_info_rate_bps": 14833639.99281933,
             "atmospheric_db": 1.3698568662944903,
             "azimuth_rad": 1.5707963267948966,
-            "doppler_hz": -176333.5594333705,
-            "doppler_rate_hz_s": 67.82166358025215,
-            "elevation_rad": -0.5541619957520328,
+            "doppler_hz": -176333.55943337068,
+            "doppler_rate_hz_s": 67.82166358025248,
+            "elevation_rad": -0.554161995752035,
             "kind": "sample",
-            "margin_db": 63.160264031447646,
+            "margin_db": 63.16026403144762,
             "off_boresight_rad": null,
             "pointing_loss_db": null,
-            "range_km": 7252.5919423686155,
-            "range_rate_km_s": 6.274595989367268,
+            "range_km": 7252.591942368627,
+            "range_rate_km_s": 6.274595989367273,
             "selected_modcod": "dvbs2-16apsk-3/4",
             "station_id": "gs",
             "t_et_s": 1320.0
@@ -64,15 +64,15 @@
             "achieved_info_rate_bps": 14833639.99281933,
             "atmospheric_db": 1.3698568662944903,
             "azimuth_rad": 1.5707963267948966,
-            "doppler_hz": -38806.461828662075,
-            "doppler_rate_hz_s": 120.63263250077092,
-            "elevation_rad": -1.3825467979783905,
+            "doppler_hz": -38806.4618286616,
+            "doppler_rate_hz_s": 120.63263250077095,
+            "elevation_rad": -1.3825467979783912,
             "kind": "sample",
             "margin_db": 58.20156332729963,
             "off_boresight_rad": null,
             "pointing_loss_db": null,
-            "range_km": 12835.957732655394,
-            "range_rate_km_s": 1.3808765077623477,
+            "range_km": 12835.957732655395,
+            "range_rate_km_s": 1.3808765077623306,
             "selected_modcod": "dvbs2-16apsk-3/4",
             "station_id": "gs",
             "t_et_s": 2700.0
@@ -85,15 +85,15 @@
             "achieved_info_rate_bps": 14833639.99281933,
             "atmospheric_db": 1.3698568662944903,
             "azimuth_rad": 4.71238898038469,
-            "doppler_hz": 206770.9582832325,
-            "doppler_rate_hz_s": 14.706643973239293,
-            "elevation_rad": -0.07593729509937913,
+            "doppler_hz": 206770.95828323433,
+            "doppler_rate_hz_s": 14.706643973240581,
+            "elevation_rad": -0.07593729509937958,
             "kind": "sample",
-            "margin_db": 72.33926412897438,
+            "margin_db": 72.33926412897472,
             "off_boresight_rad": null,
             "pointing_loss_db": null,
-            "range_km": 2520.8281402227185,
-            "range_rate_km_s": -7.357670483886734,
+            "range_km": 2520.82814022262,
+            "range_rate_km_s": -7.357670483886799,
             "selected_modcod": "dvbs2-16apsk-3/4",
             "station_id": "gs",
             "t_et_s": 5400.0
@@ -114,7 +114,7 @@
           {
             "contact_count": 1,
             "station_id": "gs",
-            "total_contact_duration_s": 297.18709083825803
+            "total_contact_duration_s": 297.18709083825865
           }
         ],
         "tracking_limits_enabled": false
@@ -126,17 +126,17 @@
           "index": 0,
           "row": {
             "antenna_index": 0,
-            "busy_end_et_s": 511.1238040863464,
-            "busy_start_et_s": 93.93671324808838,
-            "duration_s": 297.18709083825803,
-            "end_et_s": 451.1238040863464,
+            "busy_end_et_s": 511.1238040863441,
+            "busy_start_et_s": 93.9367132480854,
+            "duration_s": 297.18709083825865,
+            "end_et_s": 451.1238040863441,
             "kind": "scheduled_contact",
             "mean_rate_bps": 14833639.99281933,
             "peak_rate_bps": 14833639.99281933,
             "priority": 2.0,
-            "scheduled_volume_bits": 4408366316.008016,
+            "scheduled_volume_bits": 4408366316.008024,
             "spacecraft_id": "sat-a",
-            "start_et_s": 153.93671324808838,
+            "start_et_s": 153.9367132480854,
             "station_id": "gs",
             "trimmed": false
           }
@@ -144,15 +144,15 @@
         {
           "index": 1,
           "row": {
-            "duration_s": 297.18774194211466,
-            "end_et_s": 554.8487560974891,
+            "duration_s": 297.1877419421205,
+            "end_et_s": 554.8487560974907,
             "kind": "rejected_opportunity",
             "mean_rate_bps": 14833639.99281933,
             "peak_rate_bps": 14833639.99281933,
             "priority": 1.0,
             "reason": "no_free_antenna",
             "spacecraft_id": "sat-b",
-            "start_et_s": 257.6610141553744,
+            "start_et_s": 257.66101415537014,
             "station_id": "gs"
           }
         }
@@ -170,7 +170,7 @@
         "spacecraft_volume": [
           {
             "scheduled_contacts": 1,
-            "scheduled_volume_bits": 4408366316.008016,
+            "scheduled_volume_bits": 4408366316.008024,
             "spacecraft_id": "sat-a"
           },
           {
@@ -182,17 +182,17 @@
         "station_count": 1,
         "station_utilization": [
           {
-            "busy_s": 417.18709083825803,
+            "busy_s": 417.18709083825865,
             "scheduled_contacts": 1,
             "station_id": "gs",
-            "utilization": 0.07725686867375149
+            "utilization": 0.0772568686737516
           }
         ],
         "time_span_et_s": [
           0.0,
           5400.0
         ],
-        "total_scheduled_volume_bits": 4408366316.008016
+        "total_scheduled_volume_bits": 4408366316.008024
       }
     },
     "simulate_comms": {

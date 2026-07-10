@@ -15,12 +15,15 @@
 //! machinery (unified on merge): `achieved_access` imports the
 //! [`AttitudeSource`] trait, [`TelemetryAttitudeSource`], and
 //! [`AttitudeChannel`] from here rather than defining its own. The payload
-//! tier maps `attitude_at`'s `Err` (out-of-span) onto its fail-safe "no
-//! access" (`f64::INFINITY`) switching value. Do not fork a second
-//! attitude-sampling trait.
+//! tier propagates `attitude_at` errors (including out-of-span queries)
+//! through the shared fallible switching-function boundary. Do not fork a
+//! second attitude-sampling trait.
 
 use crate::{
-    analysis::adcs::AdcsTelemetryView,
+    analysis::{
+        adcs::AdcsTelemetryView,
+        budget::{AnalysisBudget, MAX_ANALYSIS_SAMPLES},
+    },
     math::numerics::quaternion::{Quat, quat_norm, quat_slerp},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -42,6 +45,42 @@ const UNIT_QUAT_TOL: f64 = 1.0e-9;
 /// here because `analysis` must never import `comms` (layering:
 /// comms depends on analysis, never the reverse).
 const ATTITUDE_CONTAINMENT_TOL_S: f64 = 1.0e-6;
+
+/// Maximum samples retained by one telemetry-backed attitude source.
+pub const MAX_ATTITUDE_SOURCE_SAMPLES: usize = MAX_ANALYSIS_SAMPLES;
+
+fn validate_attitude_sample_shape(time_count: usize, quaternion_count: usize) -> LeibnizResult<()> {
+    if time_count == 0 || quaternion_count == 0 {
+        return Err(LeibnizError::validation(format!(
+            "TelemetryAttitudeSource::from_samples: times_s and q_bi must be non-empty \
+             (got {time_count} times and {quaternion_count} quaternions)"
+        )));
+    }
+    let budget = AnalysisBudget::default();
+    budget.validate_sample_count(time_count).map_err(|error| {
+        LeibnizError::validation(format!(
+            "TelemetryAttitudeSource::from_samples: times_s: {error}"
+        ))
+    })?;
+    budget
+        .validate_sample_count(quaternion_count)
+        .map_err(|error| {
+            LeibnizError::validation(format!(
+                "TelemetryAttitudeSource::from_samples: q_bi: {error}"
+            ))
+        })?;
+    if time_count != quaternion_count {
+        return Err(LeibnizError::validation(format!(
+            "TelemetryAttitudeSource::from_samples: times_s has {time_count} entries but q_bi has \
+             {quaternion_count}; the channels must be parallel"
+        )));
+    }
+    budget.checked_total_work(&[
+        ("attitude sample count", time_count),
+        ("retained time/quaternion scalars", 5),
+    ])?;
+    Ok(())
+}
 
 /// Post-hoc attitude sampling seam: the body-to-inertial attitude of the
 /// spacecraft as a function of absolute epoch.
@@ -90,9 +129,16 @@ pub struct TelemetryAttitudeSource {
     times_et_s: Vec<f64>,
     /// Body-to-inertial quaternion per sample, scalar-first Hamilton.
     q_bi: Vec<[f64; 4]>,
+    time_bounds: (f64, f64),
 }
 
 impl TelemetryAttitudeSource {
+    /// Validate retained channel lengths before an adapter copies either
+    /// sample vector across a transport boundary.
+    pub fn validate_sample_shape(time_count: usize, quaternion_count: usize) -> LeibnizResult<()> {
+        validate_attitude_sample_shape(time_count, quaternion_count)
+    }
+
     /// Build from raw attitude samples: `times_s` relative to
     /// `epoch_et_s`, quaternions scalar-first Hamilton body-to-inertial.
     ///
@@ -106,25 +152,10 @@ impl TelemetryAttitudeSource {
         q_bi: Vec<[f64; 4]>,
         epoch_et_s: f64,
     ) -> LeibnizResult<Self> {
+        Self::validate_sample_shape(times_s.len(), q_bi.len())?;
         if !epoch_et_s.is_finite() {
             return Err(LeibnizError::validation(format!(
                 "TelemetryAttitudeSource::from_samples: epoch_et_s = {epoch_et_s} must be finite",
-            )));
-        }
-        if times_s.is_empty() || q_bi.is_empty() {
-            return Err(LeibnizError::validation(format!(
-                "TelemetryAttitudeSource::from_samples: times_s and q_bi must be non-empty \
-                 (got {} times and {} quaternions)",
-                times_s.len(),
-                q_bi.len(),
-            )));
-        }
-        if times_s.len() != q_bi.len() {
-            return Err(LeibnizError::validation(format!(
-                "TelemetryAttitudeSource::from_samples: times_s has {} entries but q_bi has {}; \
-                 the channels must be parallel",
-                times_s.len(),
-                q_bi.len(),
             )));
         }
         // `require_strictly_increasing` checks pairwise finiteness, which
@@ -156,7 +187,12 @@ impl TelemetryAttitudeSource {
             "TelemetryAttitudeSource::from_samples: times_et_s (epoch_et_s + times_s)",
         )?;
 
-        Ok(Self { times_et_s, q_bi })
+        let time_bounds = (times_et_s[0], times_et_s[times_et_s.len() - 1]);
+        Ok(Self {
+            times_et_s,
+            q_bi,
+            time_bounds,
+        })
     }
 
     /// Build from the true-attitude channel (`times_s`, `q_true_bi`) of a
@@ -172,7 +208,8 @@ impl TelemetryAttitudeSource {
     /// at `epoch_et_s` (the ADCS M11 payload tier samples both the flown
     /// `True` and the `Commanded` channels).
     ///
-    /// Calls [`AdcsTelemetryView::validate`] first, then delegates to
+    /// Preflights the retained sample shape, calls
+    /// [`AdcsTelemetryView::validate`], then delegates to
     /// [`Self::from_samples`]. The view is read-only here — the frozen M0
     /// telemetry contract is consumed, never extended.
     pub fn from_view_channel(
@@ -180,11 +217,12 @@ impl TelemetryAttitudeSource {
         channel: AttitudeChannel,
         epoch_et_s: f64,
     ) -> LeibnizResult<Self> {
-        view.validate()?;
         let quats = match channel {
             AttitudeChannel::True => &view.q_true_bi,
             AttitudeChannel::Commanded => &view.q_ref_bi,
         };
+        Self::validate_sample_shape(view.times_s.len(), quats.len())?;
+        view.validate()?;
         Self::from_samples(view.times_s.clone(), quats.clone(), epoch_et_s)
     }
 }
@@ -235,10 +273,7 @@ impl AttitudeSource for TelemetryAttitudeSource {
     }
 
     fn time_bounds(&self) -> (f64, f64) {
-        (
-            self.times_et_s.first().copied().unwrap_or(0.0),
-            self.times_et_s.last().copied().unwrap_or(0.0),
-        )
+        self.time_bounds
     }
 }
 
@@ -317,6 +352,20 @@ mod tests {
             let got = source.attitude_at(t).expect("node epoch is in bounds");
             assert_quat_bits_equal(got, q, &format!("node {i} (t = {t} s)"));
         }
+    }
+
+    #[test]
+    fn attitude_sample_shape_is_bounded_before_channel_scans_or_clones() {
+        validate_attitude_sample_shape(MAX_ATTITUDE_SOURCE_SAMPLES, MAX_ATTITUDE_SOURCE_SAMPLES)
+            .expect("attitude sample limit should validate");
+
+        let error = validate_attitude_sample_shape(
+            MAX_ATTITUDE_SOURCE_SAMPLES + 1,
+            MAX_ATTITUDE_SOURCE_SAMPLES + 1,
+        )
+        .expect_err("attitude sample limit + 1 must fail");
+        assert!(error.to_string().contains("sample count"));
+        assert!(validate_attitude_sample_shape(2, 1).is_err());
     }
 
     #[test]

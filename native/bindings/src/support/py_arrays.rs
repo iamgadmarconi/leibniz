@@ -42,6 +42,32 @@ pub(crate) fn validate_strictly_increasing(name: &str, values: &[f64]) -> PyResu
     Ok(())
 }
 
+/// Validate a borrowed NumPy time grid without first materializing a Rust
+/// vector. Returns its accepted cardinality for allocation preflight.
+pub(crate) fn validate_finite_strictly_increasing_array_view(
+    name: &str,
+    values: &PyReadonlyArray1<'_, f64>,
+) -> PyResult<usize> {
+    let view = values.as_array();
+    let mut previous = None;
+    for (index, value) in view.iter().copied().enumerate() {
+        if !value.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "{name}[{index}] must be finite, got {value}"
+            )));
+        }
+        if let Some(previous) = previous
+            && value <= previous
+        {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be strictly increasing"
+            )));
+        }
+        previous = Some(value);
+    }
+    Ok(view.len())
+}
+
 pub(crate) fn read_vec1_bounded(
     name: &str,
     arr: PyReadonlyArray1<'_, f64>,
@@ -144,6 +170,13 @@ fn parse_matrix_2d_impl(
     Ok((slice.to_vec(), rows, cols))
 }
 
+/// Borrow the row/column shape of a two-dimensional NumPy array without
+/// scanning or copying its payload.
+pub(crate) fn matrix_2d_shape(values: &PyReadonlyArray2<'_, f64>) -> (usize, usize) {
+    let view = values.as_array();
+    (view.nrows(), view.ncols())
+}
+
 pub(crate) fn parse_matrix_2d_flat(
     label: &str,
     values: &PyReadonlyArray2<'_, f64>,
@@ -166,45 +199,6 @@ pub(crate) fn parse_matrix_2d_flat_min_cols(
     min_dim: usize,
 ) -> PyResult<(Vec<f64>, usize, usize)> {
     parse_matrix_2d_impl(label, values, None, Some(min_dim), false)
-}
-
-pub(crate) fn parse_matrix_rows_2d(
-    label: &str,
-    values: &PyReadonlyArray2<'_, f64>,
-) -> PyResult<Vec<Vec<f64>>> {
-    let (flat, rows, cols) = parse_matrix_2d_impl(label, values, None, None, false)?;
-    if cols == 0 {
-        return Ok(vec![Vec::new(); rows]);
-    }
-    Ok(flat
-        .chunks_exact(cols)
-        .take(rows)
-        .map(|row| row.to_vec())
-        .collect())
-}
-
-pub(crate) fn validate_state_row_list(
-    name: &str,
-    rows: Vec<Vec<f64>>,
-    max_rows: usize,
-) -> PyResult<Vec<Vec<f64>>> {
-    validate_len_limit(name, rows.len(), max_rows)?;
-    for row in &rows {
-        validate_finite_slice(name, row)?;
-    }
-    Ok(rows)
-}
-
-pub(crate) fn parse_state_row_list(
-    name: &str,
-    values: Option<&Bound<'_, pyo3::types::PyList>>,
-    max_rows: usize,
-) -> PyResult<Option<Vec<Vec<f64>>>> {
-    let Some(list) = values else {
-        return Ok(None);
-    };
-    let rows: Vec<Vec<f64>> = list.extract()?;
-    Ok(Some(validate_state_row_list(name, rows, max_rows)?))
 }
 
 /// Parse a 2D ``(N, 3)`` array into a `Vec<[f64; 3]>`.
@@ -303,51 +297,43 @@ pub(crate) fn validate_finite_array(
     Ok(vec)
 }
 
-/// Parse a 1D NumPy array into a `[f64; N]` fixed array.
-///
-/// Requires at least `min_components` elements. Values beyond N are ignored;
-/// missing trailing components are zero-filled.
+/// Parse a 1D NumPy array into an exact `[f64; N]` fixed array.
 pub(crate) fn parse_fixed_array<const N: usize>(
     label: &str,
     arr: PyReadonlyArray1<'_, f64>,
-    min_components: usize,
 ) -> PyResult<[f64; N]> {
     let slice = arr.as_slice()?;
-    if slice.len() < min_components {
+    if slice.len() != N {
         return Err(PyValueError::new_err(format!(
-            "{label} must contain at least {min_components} components, got {}",
+            "{label} must contain exactly {N} components, got {}",
             slice.len()
         )));
     }
     validate_finite_slice(label, slice)?;
-    let mut full = [0.0; N];
-    for (idx, value) in slice.iter().take(N).enumerate() {
-        full[idx] = *value;
-    }
-    Ok(full)
+    slice.try_into().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label} must contain exactly {N} components, got {}",
+            slice.len()
+        ))
+    })
 }
 
-/// Parse a 1D NumPy array into a `[f64; 6]` state vector.
-///
-/// Requires at least `min_components` elements (typically 3 for position).
-/// Values beyond 6 are ignored; missing trailing components are zero-filled.
+/// Parse either an exact three-component position or an exact six-component
+/// state into a `[f64; 6]`, zero-filling velocity only for the position form.
 pub(crate) fn parse_state_vector_6(
     label: &str,
     arr: PyReadonlyArray1<'_, f64>,
-    min_components: usize,
 ) -> PyResult<[f64; 6]> {
     let slice = arr.as_slice()?;
-    if slice.len() < min_components {
+    if !matches!(slice.len(), 3 | 6) {
         return Err(PyValueError::new_err(format!(
-            "{label} must contain at least {min_components} components, got {}",
+            "{label} must contain exactly 3 position components or exactly 6 state components, got {}",
             slice.len()
         )));
     }
     validate_finite_slice(label, slice)?;
     let mut full = [0.0; 6];
-    for (idx, value) in slice.iter().take(6).enumerate() {
-        full[idx] = *value;
-    }
+    full[..slice.len()].copy_from_slice(slice);
     Ok(full)
 }
 
@@ -356,9 +342,7 @@ mod tests {
     use numpy::{IntoPyArray, PyArray2, PyArrayMethods, ndarray::Array3};
     use pyo3::Python;
 
-    use super::{
-        parse_basis_matrices_3d, parse_matrix_rows_2d, parse_positions_2d, validate_state_row_list,
-    };
+    use super::{parse_basis_matrices_3d, parse_positions_2d};
 
     #[test]
     fn parse_positions_2d_rejects_non_finite_values() {
@@ -387,32 +371,5 @@ mod tests {
 
             assert!(err.to_string().contains("(n, 3, 3)"));
         });
-    }
-
-    #[test]
-    fn parse_matrix_rows_2d_preserves_rows_for_variable_width_samples() {
-        Python::initialize();
-        Python::attach(|py| {
-            let states =
-                PyArray2::from_vec2(py, &[vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]])
-                    .expect("state matrix should allocate");
-
-            let rows = parse_matrix_rows_2d("trajectory_states", &states.readonly())
-                .expect("generic row parsing should succeed");
-
-            assert_eq!(
-                rows,
-                vec![vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]]
-            );
-        });
-    }
-
-    #[test]
-    fn validate_state_row_list_rejects_non_finite_rows() {
-        let err =
-            validate_state_row_list("trajectory_states", vec![vec![1.0, f64::INFINITY, 3.0]], 8)
-                .expect_err("non-finite state rows should be rejected");
-
-        assert!(err.to_string().contains("finite"));
     }
 }

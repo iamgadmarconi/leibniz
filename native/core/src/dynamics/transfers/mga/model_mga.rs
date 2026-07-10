@@ -79,9 +79,9 @@ pub(super) fn evaluate_mga_trajectory(
         Ok(body) => body,
         Err(_) => return infeasible_result(vars, problem),
     };
-    let departure_orbit_radius = dep_body.radius_km + *problem.departure_altitude_km;
+    let departure_orbit_radius = dep_body.radius_km() + *problem.departure_altitude_km;
     let departure_dv =
-        match flyby::departure_delta_v(launch_vinf, departure_orbit_radius, dep_body.mu) {
+        match flyby::departure_delta_v(launch_vinf, departure_orbit_radius, dep_body.mu()) {
             Ok(result) => result.delta_v,
             Err(_) => return infeasible_result(vars, problem),
         };
@@ -104,20 +104,30 @@ pub(super) fn evaluate_mga_trajectory(
             return infeasible_result(vars, problem);
         }
         let turning_angle = turning_angle(v_inf_in, v_inf_out, vin, vout);
-        let inverse = match flyby::powered_swingby_inverse(vin, vout, turning_angle, flyby_body.mu)
-        {
-            Ok(result) => result,
-            Err(_) => return infeasible_result(vars, problem),
-        };
+        let inverse =
+            match flyby::powered_swingby_inverse(vin, vout, turning_angle, flyby_body.mu()) {
+                Ok(result) => result,
+                Err(_) => return infeasible_result(vars, problem),
+            };
         let min_periapsis_radius = flyby_body.minimum_flyby_radius();
         if inverse.periapsis_radius < min_periapsis_radius {
-            flyby_penalty += flyby_penalty_coefficient(&flyby_body.body_id)
+            flyby_penalty += flyby_penalty_coefficient(flyby_body.body_id())
                 * (min_periapsis_radius - inverse.periapsis_radius).abs();
         }
         if i < workspace.vrelin_vec.len() {
             workspace.vrelin_vec[i] = vin * vin;
         }
         total_flyby_dv += inverse.delta_v_periapsis;
+        let (eccentricity, semi_major_axis, impact_parameter) = match (
+            flyby::flyby_eccentricity(vin, inverse.periapsis_radius, flyby_body.mu()),
+            flyby::flyby_semi_major_axis(vin, flyby_body.mu()),
+            flyby::impact_parameter(vin, inverse.periapsis_radius, flyby_body.mu()),
+        ) {
+            (Ok(eccentricity), Ok(semi_major_axis), Ok(impact_parameter)) => {
+                (eccentricity, semi_major_axis, impact_parameter)
+            }
+            _ => return infeasible_result(vars, problem),
+        };
         flyby_results.push(MgaFlybyResult {
             epoch: encounter_epochs[i + 1],
             body_index: flyby_body_idx,
@@ -128,9 +138,9 @@ pub(super) fn evaluate_mga_trajectory(
             gamma: 0.0,
             delta_v: inverse.delta_v_periapsis,
             turning_angle,
-            eccentricity: flyby::flyby_eccentricity(vin, inverse.periapsis_radius, flyby_body.mu),
-            semi_major_axis: flyby::flyby_semi_major_axis(vin, flyby_body.mu),
-            impact_parameter: flyby::impact_parameter(vin, inverse.periapsis_radius, flyby_body.mu),
+            eccentricity,
+            semi_major_axis,
+            impact_parameter,
             feasible: true,
         });
     }
@@ -143,7 +153,7 @@ pub(super) fn evaluate_mga_trajectory(
         return infeasible_result(vars, problem);
     };
     let (arrival_body_id, arrival_mu, arrival_radius_km) = match provider.body(*last_body_idx) {
-        Ok(body) => (body.body_id.as_str(), body.mu, body.radius_km),
+        Ok(body) => (body.body_id(), body.mu(), body.radius_km()),
         Err(_) => return infeasible_result(vars, problem),
     };
     if problem.mission_mode == MgaMissionMode::AsteroidTarget

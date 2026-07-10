@@ -51,7 +51,7 @@ print("    ISS-like orbit: 400 km alt, e=0.001, i=51.6 deg\n")
 
 from leibniz.api import Context
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 
 a_iss = earth.radius_km + 400.0

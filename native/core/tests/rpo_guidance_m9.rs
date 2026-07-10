@@ -10,8 +10,8 @@
 
 use native_core::{
     dynamics::rpo::{
-        ApproachProfile, CwModel, PhaseActivation, RelativeMotionModel, RelativeState,
-        TranslationalCommand, TranslationalGuidance, TranslationalGuidanceConfig,
+        ApproachProfile, CwModel, GlideslopeImpulseCount, PhaseActivation, RelativeMotionModel,
+        RelativeState, TranslationalCommand, TranslationalGuidance, TranslationalGuidanceConfig,
         TranslationalGuidanceContext, TranslationalGuidanceRegistry,
         glideslope::{GlideslopeContinuousGuidance, GlideslopeImpulsiveGuidance},
         glideslope_duration, glideslope_range_at,
@@ -157,7 +157,7 @@ struct HablaniCase {
     target: [f64; 3],
     rho_dot_0: f64,
     rho_dot_t: f64,
-    impulse_count: usize,
+    impulse_count: GlideslopeImpulseCount,
     dt_s: f64,
 }
 
@@ -167,7 +167,7 @@ fn hablani_case() -> HablaniCase {
         target: [0.0, -0.1, 0.0],
         rho_dot_0: -2e-3,
         rho_dot_t: -1e-4,
-        impulse_count: 8,
+        impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         dt_s: 1.0,
     }
 }
@@ -208,7 +208,7 @@ fn hablani_glideslope_matches_exponential_profile_and_stays_on_line() {
     );
 
     let run = run_hablani(&case);
-    let n = case.impulse_count;
+    let n = case.impulse_count.get();
     assert_eq!(
         run.impulses.len(),
         n + 1,
@@ -729,7 +729,7 @@ fn registry_builds_every_config_variant() {
                 target_lvlh_km: [0.0, -0.1, 0.0],
                 rho_dot_0_km_s: -2e-3,
                 rho_dot_t_km_s: -1e-4,
-                impulse_count: 8,
+                impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
             },
             "glideslope_impulsive",
         ),
@@ -805,36 +805,33 @@ fn validation_rejects_degenerate_configurations() {
     let start = [0.0, -2.0, 0.0, 0.0, 0.0, 0.0];
     let activation = activation_at(start);
 
-    // Glideslope rate-pair and impulse-count rejections (both through
-    // config validation and the registry).
+    // Glideslope rate-pair rejections through config validation and the
+    // registry. Invalid impulse counts cannot cross the typed constructor.
+    assert!(matches!(
+        GlideslopeImpulseCount::new(1),
+        Err(LeibnizError::Validation(_))
+    ));
     let bad_glideslopes = [
         // Arrival rate not slower than initial rate (a >= 0).
         TranslationalGuidanceConfig::GlideslopeImpulsive {
             target_lvlh_km: [0.0, -0.1, 0.0],
             rho_dot_0_km_s: -1e-4,
             rho_dot_t_km_s: -2e-3,
-            impulse_count: 8,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
         // Non-closing (zero) arrival rate.
         TranslationalGuidanceConfig::GlideslopeImpulsive {
             target_lvlh_km: [0.0, -0.1, 0.0],
             rho_dot_0_km_s: -2e-3,
             rho_dot_t_km_s: 0.0,
-            impulse_count: 8,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
         // Positive (opening) rates.
         TranslationalGuidanceConfig::GlideslopeImpulsive {
             target_lvlh_km: [0.0, -0.1, 0.0],
             rho_dot_0_km_s: 2e-3,
             rho_dot_t_km_s: 1e-4,
-            impulse_count: 8,
-        },
-        // Too few impulses.
-        TranslationalGuidanceConfig::GlideslopeImpulsive {
-            target_lvlh_km: [0.0, -0.1, 0.0],
-            rho_dot_0_km_s: -2e-3,
-            rho_dot_t_km_s: -1e-4,
-            impulse_count: 1,
+            impulse_count: GlideslopeImpulseCount::new(8).expect("valid impulse count"),
         },
     ];
     for config in &bad_glideslopes {
@@ -861,7 +858,7 @@ fn validation_rejects_degenerate_configurations() {
         target_lvlh_km: [0.0, -0.1, 0.0],
         rho_dot_0_km_s: rho_dot_0,
         rho_dot_t_km_s: rho_dot_t,
-        impulse_count: 2,
+        impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
     };
     assert!(singular_leg.validate().is_ok());
     assert!(matches!(
@@ -972,7 +969,7 @@ fn validation_rejects_degenerate_configurations() {
             [0.0, -0.1, 0.0],
             -2e-3,
             -1e-4,
-            8,
+            GlideslopeImpulseCount::new(8).expect("valid impulse count"),
             1.0,
         ),
         Err(LeibnizError::Validation(_))
@@ -1085,7 +1082,7 @@ fn glideslope_impulsive_probes_tick_quantized_leg_tofs() {
         target_lvlh_km: [0.0, -0.1, 0.0],
         rho_dot_0_km_s: rho_dot_0,
         rho_dot_t_km_s: rho_dot_t,
-        impulse_count: 2,
+        impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
     };
     config.validate().expect("structurally valid glideslope");
 

@@ -204,9 +204,8 @@ mod tests {
     };
 
     fn station() -> GroundStationSpec {
-        GroundStationSpec::new("DSS-14", 35.4260, -116.8899)
-            .with_altitude(1.002)
-            .with_min_elevation_deg(6.0)
+        GroundStationSpec::new("DSS-14", 35.4260, -116.8899, 1.002, 6.0, "earth", 6378.137)
+            .expect("test ground station should be valid")
     }
 
     fn dish() -> AntennaSpec {
@@ -250,7 +249,7 @@ mod tests {
             .expect("transmitters should validate")
             .with_receivers(vec![downlink_rx("x-down", "dss14-70m")])
             .expect("receivers should validate");
-        assert_eq!(terminal.station().id, "DSS-14");
+        assert_eq!(terminal.station().id(), "DSS-14");
         assert!(terminal.antenna("dss14-70m").is_some());
         assert!(terminal.transmitter("x-up").is_some());
         assert!(terminal.receiver("x-down").is_some());

@@ -3,7 +3,7 @@ use std::ops::Deref;
 use crate::{
     math::numerics::{
         math::{is_finite_vec3, norm3, normalize3},
-        quaternion::quat_norm,
+        quaternion::{quat_norm, quat_normalize},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -71,6 +71,17 @@ pub fn require_positive_finite(v: f64, label: &str) -> LeibnizResult<()> {
     if !v.is_finite() || v <= 0.0 {
         return Err(LeibnizError::validation(format!(
             "{label} must be finite and > 0"
+        )));
+    }
+    Ok(())
+}
+
+/// Require that a scalar value is finite and non-negative (>= 0).
+#[inline]
+pub fn require_non_negative_finite(v: f64, label: &str) -> LeibnizResult<()> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be finite and >= 0"
         )));
     }
     Ok(())
@@ -174,11 +185,18 @@ pub fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<[f64; 3]> {
 /// quaternion-parameter validation.
 #[inline]
 pub fn require_unit_quat(q: [f64; 4], label: &str) -> LeibnizResult<()> {
+    normalized_unit_quat(q, label).map(drop)
+}
+
+/// Require a finite, near-unit quaternion and return its exactly normalized value.
+#[inline]
+pub fn normalized_unit_quat(q: [f64; 4], label: &str) -> LeibnizResult<[f64; 4]> {
     let norm = quat_norm(q);
     if !norm.is_finite() || (norm - 1.0).abs() > UNIT_NORM_TOL {
         return Err(LeibnizError::validation(format!(
             "{label} must be a unit quaternion within {UNIT_NORM_TOL:e} (got {q:?}, norm {norm})"
         )));
     }
-    Ok(())
+    quat_normalize(q)
+        .ok_or_else(|| LeibnizError::validation(format!("{label} norm {norm} is degenerate")))
 }

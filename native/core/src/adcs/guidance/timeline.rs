@@ -17,6 +17,10 @@ use crate::{
     },
 };
 
+/// Maximum number of declarative guidance entries compiled for one ADCS
+/// component.
+pub const MAX_ADCS_GUIDANCE_ENTRIES: usize = 256;
+
 /// One timeline entry: a guidance mode active from `start_s` onward.
 #[derive(Debug, Clone)]
 pub struct ModeTimelineEntry {
@@ -43,6 +47,12 @@ impl ModeTimeline {
                 "mode timeline requires at least one entry",
             ));
         }
+        if entries.len() > MAX_ADCS_GUIDANCE_ENTRIES {
+            return Err(LeibnizError::validation(format!(
+                "mode timeline declares {} entries, exceeding the supported limit of {MAX_ADCS_GUIDANCE_ENTRIES}",
+                entries.len()
+            )));
+        }
         for entry in &entries {
             require_finite(entry.start_s, "mode timeline entry start_s")?;
             entry.mode.validate()?;
@@ -55,6 +65,20 @@ impl ModeTimeline {
     /// The validated timeline entries.
     pub fn entries(&self) -> &[ModeTimelineEntry] {
         &self.entries
+    }
+
+    /// Aggregate variable-size quaternion-profile points retained by this
+    /// timeline.
+    pub fn profile_point_count(&self) -> LeibnizResult<usize> {
+        self.entries.iter().try_fold(0usize, |total, entry| {
+            total
+                .checked_add(entry.mode.profile_point_count())
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "mode timeline profile-point count arithmetic overflow",
+                    )
+                })
+        })
     }
 
     /// Activation time of the first entry, seconds.

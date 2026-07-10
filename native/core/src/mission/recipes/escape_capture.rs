@@ -1,10 +1,8 @@
 /// Recipes for Tier 4 objectives: escape and capture maneuvers.
 use super::registry::RecipeRegistry;
-use super::types::{
-    Recipe, RecipeStep, StepConstraints, StepKind, define_recipe, recipe_meta_methods,
-};
+use super::types::{Recipe, RecipeStep, StepKind, define_recipe, recipe_meta_methods};
 use crate::{
-    mission::objectives::types::{ManeuverObjective, PlanningContext},
+    mission::objectives::types::{EncounterTarget, ManeuverObjective, PreparedPlanningContext},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -30,13 +28,13 @@ define_recipe!(
 
 impl Recipe for EscapeRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Escape { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        _ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Escape { energy, direction } = obj else {
             return Err(LeibnizError::validation(
@@ -44,14 +42,10 @@ impl Recipe for EscapeRecipe {
             ));
         };
 
-        let c3 = energy.to_c3();
-        let dir = direction.map(|d| {
-            // Convert departure direction to a unit vector hint.
-            // This is approximate; the optimizer will refine.
-            let dec = d.declination_deg.unwrap_or(0.0).to_radians();
-            let ra = d.raan_deg.unwrap_or(0.0).to_radians();
-            [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()]
-        });
+        let c3 = energy.to_c3()?;
+        let dir = direction
+            .map(|direction| direction.to_unit_vector())
+            .transpose()?;
 
         Ok(vec![RecipeStep {
             kind: StepKind::Escape {
@@ -59,8 +53,6 @@ impl Recipe for EscapeRecipe {
                 direction: dir,
                 body: None, // set by planner from context if body is known
             },
-            label: format!("Escape burn (C3 = {c3:.2} km²/s²)"),
-            constraints: StepConstraints::default(),
         }])
     }
 }
@@ -78,28 +70,39 @@ define_recipe!(
 
 impl Recipe for CaptureRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Capture { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
-        let ManeuverObjective::Capture { target_orbit } = obj else {
+        let ManeuverObjective::Capture { body, target_orbit } = obj else {
             return Err(LeibnizError::validation(
                 "CaptureRecipe received a non-capture objective",
             ));
         };
+        let encounter_body = ctx.find_body(body).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "capture body '{body}' is missing prepared state or physical metadata"
+            ))
+        })?;
+        let body_state = encounter_body.state_at(ctx.epoch)?;
+        let encounter = EncounterTarget::from_hyperbolic_handoff(
+            body.clone(),
+            ctx.epoch,
+            body_state,
+            ctx.state,
+            encounter_body.mu(),
+            encounter_body.radius_km(),
+        )?;
 
         Ok(vec![RecipeStep {
             kind: StepKind::Capture {
-                v_inf: None, // Will be computed from current state
+                encounter,
                 target_elements: target_orbit.clone(),
-                body: None,
             },
-            label: "Capture into target orbit".into(),
-            constraints: StepConstraints::default(),
         }])
     }
 }

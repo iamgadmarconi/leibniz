@@ -4,7 +4,13 @@ use super::{
     perturbations::AccelTermSample,
     state::{TranslationalState6, TypedDynamics},
 };
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    environment::frames::InertialAxes,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        units::GravitationalParameterKm3S2,
+    },
+};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -25,12 +31,7 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<TwoBody> {
             "two-body descriptor received non-two-body spec",
         ));
     };
-    if !mu.is_finite() || mu.raw() <= 0.0 {
-        return Err(LeibnizError::ValueError(
-            "mu must be finite and positive".into(),
-        ));
-    }
-    Ok(TwoBody::new(mu.raw()))
+    Ok(TwoBody::new(*mu))
 }
 
 /// Keplerian two-body dynamics.
@@ -42,18 +43,17 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<TwoBody> {
 ///   - mu: gravitational parameter (km^3/s^2)
 #[derive(Debug, Clone)]
 pub struct TwoBody {
-    mu: f64,
+    mu: GravitationalParameterKm3S2,
 }
 
 impl TwoBody {
-    pub fn new(mu: f64) -> Self {
+    /// Constructs two-body dynamics from a validated gravitational parameter.
+    pub fn new(mu: GravitationalParameterKm3S2) -> Self {
         Self { mu }
     }
 
     pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
-        ModelSpec::TwoBody {
-            mu: crate::runtime::units::GravParam::new(self.mu),
-        }
+        ModelSpec::TwoBody { mu: self.mu }
     }
 
     #[inline]
@@ -64,7 +64,7 @@ impl TwoBody {
             return [0.0, 0.0, 0.0];
         }
         let r = r2.sqrt();
-        let factor = -self.mu / (r * r2);
+        let factor = -self.mu.raw() / (r * r2);
         [factor * x, factor * y_pos, factor * z]
     }
 
@@ -92,7 +92,7 @@ impl TypedDynamics for TwoBody {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext::inertial_translational()
+        DynamicsContext::inertial_translational(InertialAxes::J2000)
     }
 }
 
@@ -114,7 +114,7 @@ impl DynamicsModel for TwoBody {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext::inertial_translational()
+        DynamicsContext::inertial_translational(InertialAxes::J2000)
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
@@ -135,17 +135,57 @@ impl DynamicsModel for TwoBody {
 }
 
 impl AccelDiagnosticsProvider for TwoBody {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        out.push("base.two_body_gravity".to_string());
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        Ok(vec!["base.two_body_gravity".to_string()])
     }
 
-    fn accel_terms(&self, _t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
-        if y.len() < 6 {
-            return;
+    fn accel_terms(&self, t: f64, y: &[f64]) -> LeibnizResult<Vec<AccelTermSample>> {
+        super::perturbations::diagnostics::validate_diagnostic_query(
+            "two-body acceleration",
+            t,
+            y,
+            6,
+        )?;
+        let position = [y[0], y[1], y[2]];
+        let r2 = position.iter().map(|value| value * value).sum::<f64>();
+        if r2 <= 0.0 {
+            return Err(LeibnizError::runtime(format!(
+                "two-body acceleration diagnostic term 'base.two_body_gravity' is singular at time {t}"
+            )));
         }
-        out.push(AccelTermSample::new(
+        let accel = self.gravity_accel(position);
+        super::perturbations::diagnostics::validate_diagnostic_vector(
+            "acceleration",
             "base.two_body_gravity",
-            self.gravity_accel([y[0], y[1], y[2]]),
-        ));
+            t,
+            accel,
+        )?;
+        Ok(vec![AccelTermSample::new("base.two_body_gravity", accel)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TwoBody;
+    use crate::runtime::units::GravitationalParameterKm3S2;
+
+    #[test]
+    fn constructor_requires_a_validated_gravitational_parameter() {
+        assert!(GravitationalParameterKm3S2::new(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn production_surface_has_no_public_raw_gravitational_constructor() {
+        let production = include_str!("two_body.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source should precede tests");
+
+        assert!(!production.contains("pub fn new(mu: f64)"));
+        assert!(production.contains("pub fn new(mu: GravitationalParameterKm3S2)"));
+        let _ = TwoBody::new(
+            GravitationalParameterKm3S2::new(398_600.441_8)
+                .expect("Earth gravitational parameter should be valid"),
+        );
     }
 }

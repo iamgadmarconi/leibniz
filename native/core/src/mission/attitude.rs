@@ -17,60 +17,28 @@
 use std::f64::consts::PI;
 
 use crate::{
-    math::numerics::math::{dot3, is_finite_vec3, norm3, normalize3},
-    mission::spacecraft::has_duplicate_names,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    math::numerics::math::{dot3, is_finite_vec3},
+    mission::spacecraft::{
+        MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY, has_duplicate_names, validate_item_name,
+    },
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{
+            normalized_unit_quat, require_non_negative_finite, require_positive_finite,
+            require_unit_quat, require_unit_vec3,
+        },
+    },
 };
 
-const UNIT_VECTOR_TOLERANCE: f64 = 1.0e-9;
 const INERTIA_SYMMETRY_RELATIVE_TOLERANCE: f64 = 1.0e-9;
 const INERTIA_TRIANGLE_RELATIVE_TOLERANCE: f64 = 1.0e-9;
 const AXIS_ORTHOGONALITY_TOLERANCE: f64 = 1.0e-9;
-const QUATERNION_NORM_TOLERANCE: f64 = 1.0e-9;
 const MISALIGNMENT_MIN_ABS_DET: f64 = 1.0e-12;
+/// Maximum aggregate attitude-sensor channels retained by one spacecraft.
+pub const MAX_ATTITUDE_SENSOR_CHANNELS: usize = 256;
 
 pub(crate) fn validate_name(name: &str, what: &str) -> LeibnizResult<()> {
-    if name.trim().is_empty() {
-        return Err(LeibnizError::validation(format!(
-            "{what} name must be non-empty"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_unit_vector(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(vector) {
-        return Err(LeibnizError::validation(format!(
-            "{what} components must be finite"
-        )));
-    }
-    normalize3(vector).ok_or_else(|| {
-        LeibnizError::validation(format!("{what} must be a non-zero finite vector"))
-    })?;
-    if (norm3(vector) - 1.0).abs() > UNIT_VECTOR_TOLERANCE {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a unit vector"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_finite_positive(value: f64, what: &str) -> LeibnizResult<()> {
-    if !value.is_finite() || value <= 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a finite positive number"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_finite_non_negative(value: f64, what: &str) -> LeibnizResult<()> {
-    if !value.is_finite() || value < 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a finite non-negative number"
-        )));
-    }
-    Ok(())
+    validate_item_name(name, what)
 }
 
 fn validate_finite_vec3(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
@@ -119,6 +87,12 @@ fn validate_category<T>(
     validate: impl Fn(&T) -> LeibnizResult<()>,
     what: &str,
 ) -> LeibnizResult<()> {
+    if items.len() > MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY {
+        return Err(LeibnizError::validation(format!(
+            "attitude subsystem has {} {what} entries, exceeding ceiling {MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY}",
+            items.len()
+        )));
+    }
     for item in items {
         validate(item)?;
     }
@@ -240,6 +214,7 @@ impl ReactionWheelSpec {
         max_momentum_nms: f64,
         rotor_inertia_kg_m2: f64,
     ) -> LeibnizResult<Self> {
+        let spin_axis_b = require_unit_vec3(spin_axis_b, "reaction wheel spin_axis_b")?;
         let spec = Self {
             name: name.into(),
             spin_axis_b,
@@ -253,10 +228,10 @@ impl ReactionWheelSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "reaction wheel")?;
-        validate_unit_vector(self.spin_axis_b, "reaction wheel spin_axis_b")?;
-        validate_finite_positive(self.max_torque_nm, "reaction wheel max_torque_nm")?;
-        validate_finite_positive(self.max_momentum_nms, "reaction wheel max_momentum_nms")?;
-        validate_finite_positive(
+        require_unit_vec3(self.spin_axis_b, "reaction wheel spin_axis_b")?;
+        require_positive_finite(self.max_torque_nm, "reaction wheel max_torque_nm")?;
+        require_positive_finite(self.max_momentum_nms, "reaction wheel max_momentum_nms")?;
+        require_positive_finite(
             self.rotor_inertia_kg_m2,
             "reaction wheel rotor_inertia_kg_m2",
         )?;
@@ -308,6 +283,9 @@ impl CmgSpec {
         max_gimbal_rate_rad_s: f64,
         gimbal_limits_rad: Option<(f64, f64)>,
     ) -> LeibnizResult<Self> {
+        let gimbal_axis_b = require_unit_vec3(gimbal_axis_b, "cmg gimbal_axis_b")?;
+        let wheel_axis_b_at_zero =
+            require_unit_vec3(wheel_axis_b_at_zero, "cmg wheel_axis_b_at_zero")?;
         let spec = Self {
             name: name.into(),
             gimbal_axis_b,
@@ -322,16 +300,16 @@ impl CmgSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "cmg")?;
-        validate_unit_vector(self.gimbal_axis_b, "cmg gimbal_axis_b")?;
-        validate_unit_vector(self.wheel_axis_b_at_zero, "cmg wheel_axis_b_at_zero")?;
+        require_unit_vec3(self.gimbal_axis_b, "cmg gimbal_axis_b")?;
+        require_unit_vec3(self.wheel_axis_b_at_zero, "cmg wheel_axis_b_at_zero")?;
         if dot3(self.gimbal_axis_b, self.wheel_axis_b_at_zero).abs() > AXIS_ORTHOGONALITY_TOLERANCE
         {
             return Err(LeibnizError::validation(
                 "cmg gimbal_axis_b must be orthogonal to wheel_axis_b_at_zero",
             ));
         }
-        validate_finite_positive(self.rotor_momentum_nms, "cmg rotor_momentum_nms")?;
-        validate_finite_positive(self.max_gimbal_rate_rad_s, "cmg max_gimbal_rate_rad_s")?;
+        require_positive_finite(self.rotor_momentum_nms, "cmg rotor_momentum_nms")?;
+        require_positive_finite(self.max_gimbal_rate_rad_s, "cmg max_gimbal_rate_rad_s")?;
         if let Some((min_rad, max_rad)) = self.gimbal_limits_rad {
             if !min_rad.is_finite() || !max_rad.is_finite() {
                 return Err(LeibnizError::validation(
@@ -389,6 +367,7 @@ impl MagnetorquerSpec {
         axis_b: [f64; 3],
         max_dipole_a_m2: f64,
     ) -> LeibnizResult<Self> {
+        let axis_b = require_unit_vec3(axis_b, "magnetorquer axis_b")?;
         let spec = Self {
             name: name.into(),
             axis_b,
@@ -400,8 +379,8 @@ impl MagnetorquerSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "magnetorquer")?;
-        validate_unit_vector(self.axis_b, "magnetorquer axis_b")?;
-        validate_finite_positive(self.max_dipole_a_m2, "magnetorquer max_dipole_a_m2")?;
+        require_unit_vec3(self.axis_b, "magnetorquer axis_b")?;
+        require_positive_finite(self.max_dipole_a_m2, "magnetorquer max_dipole_a_m2")?;
         Ok(())
     }
 
@@ -457,13 +436,13 @@ impl GyroSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "gyro")?;
-        validate_finite_positive(self.sample_rate_hz, "gyro sample_rate_hz")?;
-        validate_finite_non_negative(self.arw_rad_per_sqrt_s, "gyro arw_rad_per_sqrt_s")?;
-        validate_finite_non_negative(
+        require_positive_finite(self.sample_rate_hz, "gyro sample_rate_hz")?;
+        require_non_negative_finite(self.arw_rad_per_sqrt_s, "gyro arw_rad_per_sqrt_s")?;
+        require_non_negative_finite(
             self.rrw_rad_per_s_per_sqrt_s,
             "gyro rrw_rad_per_s_per_sqrt_s",
         )?;
-        validate_finite_non_negative(
+        require_non_negative_finite(
             self.initial_bias_sigma_rad_s,
             "gyro initial_bias_sigma_rad_s",
         )?;
@@ -519,7 +498,10 @@ pub struct StarTrackerSpec {
 }
 
 impl StarTrackerSpec {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn new(
         name: impl Into<String>,
         sample_rate_hz: f64,
@@ -530,6 +512,7 @@ impl StarTrackerSpec {
         earth_exclusion_rad: f64,
         max_rate_rad_s: f64,
     ) -> LeibnizResult<Self> {
+        let q_bs = normalized_unit_quat(q_bs, "star tracker q_bs")?;
         let spec = Self {
             name: name.into(),
             sample_rate_hz,
@@ -546,28 +529,13 @@ impl StarTrackerSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "star tracker")?;
-        validate_finite_positive(self.sample_rate_hz, "star tracker sample_rate_hz")?;
-        if self.q_bs.iter().any(|component| !component.is_finite()) {
-            return Err(LeibnizError::validation(
-                "star tracker q_bs components must be finite",
-            ));
-        }
-        let q_norm = self
-            .q_bs
-            .iter()
-            .map(|component| component * component)
-            .sum::<f64>()
-            .sqrt();
-        if (q_norm - 1.0).abs() > QUATERNION_NORM_TOLERANCE {
-            return Err(LeibnizError::validation(
-                "star tracker q_bs must be a unit quaternion",
-            ));
-        }
-        validate_finite_non_negative(self.sigma_cross_rad, "star tracker sigma_cross_rad")?;
-        validate_finite_non_negative(self.sigma_roll_rad, "star tracker sigma_roll_rad")?;
+        require_positive_finite(self.sample_rate_hz, "star tracker sample_rate_hz")?;
+        require_unit_quat(self.q_bs, "star tracker q_bs")?;
+        require_non_negative_finite(self.sigma_cross_rad, "star tracker sigma_cross_rad")?;
+        require_non_negative_finite(self.sigma_roll_rad, "star tracker sigma_roll_rad")?;
         validate_exclusion_angle(self.sun_exclusion_rad, "star tracker sun_exclusion_rad")?;
         validate_exclusion_angle(self.earth_exclusion_rad, "star tracker earth_exclusion_rad")?;
-        validate_finite_positive(self.max_rate_rad_s, "star tracker max_rate_rad_s")?;
+        require_positive_finite(self.max_rate_rad_s, "star tracker max_rate_rad_s")?;
         Ok(())
     }
 
@@ -637,8 +605,8 @@ impl MagnetometerSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "magnetometer")?;
-        validate_finite_positive(self.sample_rate_hz, "magnetometer sample_rate_hz")?;
-        validate_finite_non_negative(self.sigma_t, "magnetometer sigma_t")?;
+        require_positive_finite(self.sample_rate_hz, "magnetometer sample_rate_hz")?;
+        require_non_negative_finite(self.sigma_t, "magnetometer sigma_t")?;
         validate_finite_vec3(self.bias_b_t, "magnetometer bias_b_t")?;
         if let Some(misalignment) = &self.misalignment {
             validate_misalignment(misalignment, "magnetometer")?;
@@ -688,6 +656,7 @@ impl SunSensorSpec {
         fov_half_angle_rad: f64,
         sigma_rad: f64,
     ) -> LeibnizResult<Self> {
+        let boresight_b = require_unit_vec3(boresight_b, "sun sensor boresight_b")?;
         let spec = Self {
             name: name.into(),
             sample_rate_hz,
@@ -701,8 +670,8 @@ impl SunSensorSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "sun sensor")?;
-        validate_finite_positive(self.sample_rate_hz, "sun sensor sample_rate_hz")?;
-        validate_unit_vector(self.boresight_b, "sun sensor boresight_b")?;
+        require_positive_finite(self.sample_rate_hz, "sun sensor sample_rate_hz")?;
+        require_unit_vec3(self.boresight_b, "sun sensor boresight_b")?;
         if !self.fov_half_angle_rad.is_finite()
             || self.fov_half_angle_rad <= 0.0
             || self.fov_half_angle_rad > PI
@@ -711,7 +680,7 @@ impl SunSensorSpec {
                 "sun sensor fov_half_angle_rad must be a finite angle in (0, pi] rad",
             ));
         }
-        validate_finite_non_negative(self.sigma_rad, "sun sensor sigma_rad")?;
+        require_non_negative_finite(self.sigma_rad, "sun sensor sigma_rad")?;
         Ok(())
     }
 
@@ -759,11 +728,11 @@ impl OrbitKnowledgeSpec {
                 position_sigma_km,
                 velocity_sigma_km_s,
             } => {
-                validate_finite_non_negative(
+                require_non_negative_finite(
                     *position_sigma_km,
                     "orbit knowledge position_sigma_km",
                 )?;
-                validate_finite_non_negative(
+                require_non_negative_finite(
                     *velocity_sigma_km_s,
                     "orbit knowledge velocity_sigma_km_s",
                 )?;
@@ -889,6 +858,21 @@ impl AttitudeSubsystem {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         self.mass_properties.validate()?;
+        let sensor_count = self
+            .gyros
+            .len()
+            .checked_add(self.star_trackers.len())
+            .and_then(|value| value.checked_add(self.magnetometers.len()))
+            .and_then(|value| value.checked_add(self.sun_sensors.len()))
+            .and_then(|value| value.checked_add(usize::from(self.orbit_knowledge.is_some())))
+            .ok_or_else(|| {
+                LeibnizError::validation("attitude sensor-count arithmetic overflowed")
+            })?;
+        if sensor_count > MAX_ATTITUDE_SENSOR_CHANNELS {
+            return Err(LeibnizError::validation(format!(
+                "attitude subsystem has {sensor_count} sensor channels, exceeding ceiling {MAX_ATTITUDE_SENSOR_CHANNELS}"
+            )));
+        }
         validate_category(
             &self.reaction_wheels,
             ReactionWheelSpec::name,
@@ -994,7 +978,10 @@ impl AttitudeSubsystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mission::spacecraft::{PhysicalProperties, Spacecraft};
+    use crate::{
+        math::numerics::math::normalize3,
+        mission::spacecraft::{PhysicalProperties, Spacecraft},
+    };
 
     const IDENTITY_3X3: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
@@ -1049,6 +1036,45 @@ mod tests {
             .expect("valid cmg should build")
     }
 
+    #[test]
+    fn attitude_hardware_and_sensor_caps_accept_exact_and_reject_plus_one() {
+        let wheels = (0..MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY)
+            .map(|index| wheel(&format!("rw-{index}"), [1.0, 0.0, 0.0]))
+            .collect::<Vec<_>>();
+        AttitudeSubsystem::new(mass_properties())
+            .with_reaction_wheels(wheels.clone())
+            .expect("the exact reaction-wheel category ceiling should validate");
+        let mut too_many_wheels = wheels;
+        too_many_wheels.push(wheel("rw-over", [1.0, 0.0, 0.0]));
+        assert!(
+            AttitudeSubsystem::new(mass_properties())
+                .with_reaction_wheels(too_many_wheels)
+                .is_err()
+        );
+
+        let gyros = (0..MAX_ATTITUDE_SENSOR_CHANNELS)
+            .map(|index| gyro(&format!("gyro-{index}")))
+            .collect::<Vec<_>>();
+        AttitudeSubsystem::new(mass_properties())
+            .with_gyros(gyros.clone())
+            .expect("the exact aggregate sensor ceiling should validate");
+        let mut too_many_gyros = gyros;
+        too_many_gyros.push(gyro("gyro-over"));
+        assert!(
+            AttitudeSubsystem::new(mass_properties())
+                .with_gyros(too_many_gyros)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn attitude_item_names_are_byte_bounded() {
+        let exact = "x".repeat(crate::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES);
+        assert!(ReactionWheelSpec::new(exact, [1.0, 0.0, 0.0], 0.2, 15.0, 0.05).is_ok());
+        let oversized = "x".repeat(crate::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES + 1);
+        assert!(ReactionWheelSpec::new(oversized, [1.0, 0.0, 0.0], 0.2, 15.0, 0.05).is_err());
+    }
+
     fn full_subsystem() -> AttitudeSubsystem {
         AttitudeSubsystem::new(mass_properties())
             .with_reaction_wheels(vec![
@@ -1063,6 +1089,41 @@ mod tests {
             .expect("gyro should be accepted")
             .with_star_trackers(vec![star_tracker("st1")])
             .expect("star tracker should be accepted")
+    }
+
+    #[test]
+    fn constructors_store_canonical_unit_axes_and_quaternions() {
+        let scale = 1.0 + 5.0e-10;
+
+        let wheel = ReactionWheelSpec::new("rw", [scale, 0.0, 0.0], 0.2, 15.0, 0.05)
+            .expect("near-unit wheel axis should be canonicalized");
+        assert_eq!(wheel.spin_axis_b(), [1.0, 0.0, 0.0]);
+
+        let cmg = CmgSpec::new("cmg", [0.0, 0.0, scale], [scale, 0.0, 0.0], 50.0, 1.5, None)
+            .expect("near-unit orthogonal CMG axes should be canonicalized");
+        assert_eq!(cmg.gimbal_axis_b(), [0.0, 0.0, 1.0]);
+        assert_eq!(cmg.wheel_axis_b_at_zero(), [1.0, 0.0, 0.0]);
+
+        let magnetorquer = MagnetorquerSpec::new("mtq", [0.0, scale, 0.0], 10.0)
+            .expect("near-unit magnetorquer axis should be canonicalized");
+        assert_eq!(magnetorquer.axis_b(), [0.0, 1.0, 0.0]);
+
+        let tracker = StarTrackerSpec::new(
+            "tracker",
+            4.0,
+            [0.5 * scale; 4],
+            1.0e-5,
+            5.0e-5,
+            0.5,
+            0.3,
+            0.05,
+        )
+        .expect("near-unit tracker quaternion should be canonicalized");
+        assert_eq!(tracker.q_bs(), [0.5; 4]);
+
+        let sensor = SunSensorSpec::new("sun", 5.0, [0.0, scale, 0.0], 0.8, 1.0e-3)
+            .expect("near-unit sun-sensor boresight should be canonicalized");
+        assert_eq!(sensor.boresight_b(), [0.0, 1.0, 0.0]);
     }
 
     #[test]

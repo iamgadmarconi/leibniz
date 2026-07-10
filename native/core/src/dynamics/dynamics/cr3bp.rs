@@ -11,7 +11,7 @@ use super::{
 use crate::runtime::{
     errors::{LeibnizError, LeibnizResult},
     state_layout::StateLayout,
-    units::GravParam,
+    units::Cr3bpMassRatio,
     validation::Validatable,
 };
 
@@ -34,13 +34,7 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
             "cr3bp descriptor received non-cr3bp spec",
         ));
     };
-    if !mu.is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0 {
-        return Err(LeibnizError::ValueError(
-            "mu must be in the open interval (0, 1)".into(),
-        ));
-    }
-    let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
-    Ok(Cr3bp::new(mu.raw(), scaling))
+    Cr3bp::new(*mu, *scaling)
 }
 
 pub(crate) fn variational_from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bpVariational> {
@@ -50,40 +44,34 @@ pub(crate) fn variational_from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bpVari
             "cr3bp variational descriptor received non-variational spec",
         ));
     };
-    if !mu.is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0 {
-        return Err(LeibnizError::ValueError(
-            "mu must be in the open interval (0, 1)".into(),
-        ));
-    }
-    Ok(Cr3bpVariational::new(mu.raw()))
+    Ok(Cr3bpVariational::new(*mu))
 }
 
 pub(crate) fn prepare_runtime(
     mu: f64,
     scaling: Option<Cr3bpScaling>,
 ) -> LeibnizResult<PreparedDynamics<'static>> {
+    let mu = Cr3bpMassRatio::new(mu)?;
     let validated = Validatable::validate(DynamicsRequest::new(
-        ModelSpec::Cr3bp {
-            mu: GravParam::new(mu),
-            scaling,
-        },
+        ModelSpec::Cr3bp { mu, scaling },
         None,
         Vec::new(),
         Vec::new(),
         StateLayout::Translational6,
+        None,
     ))?;
     prepare_dynamics(validated)
 }
 
 pub(crate) fn prepare_variational_runtime(mu: f64) -> LeibnizResult<PreparedDynamics<'static>> {
+    let mu = Cr3bpMassRatio::new(mu)?;
     let validated = Validatable::validate(DynamicsRequest::new(
-        ModelSpec::Cr3bpVariational {
-            mu: GravParam::new(mu),
-        },
+        ModelSpec::Cr3bpVariational { mu },
         None,
         Vec::new(),
         Vec::new(),
         StateLayout::Variational42,
+        None,
     ))?;
     prepare_dynamics(validated)
 }
@@ -184,42 +172,6 @@ pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
     f
 }
 
-// ---------------------------------------------------------------------------
-// Variational equations  (translation of _var_equations)
-// ---------------------------------------------------------------------------
-
-/// Evaluate the 42-dimensional variational RHS in-place.
-///
-/// Layout of `phi_vec` (and `out`):
-///   - `[0..36]`  flattened 6×6 STM Φ (row-major)
-///   - `[36..42]` physical state [x, y, z, vx, vy, vz]
-///
-/// The STM evolves as dΦ/dt = F(x) · Φ where F is the Jacobian.
-///
-/// # Panics
-///
-/// Panics if `phi_vec.len() < 42` or `out.len() < 42`: the function reads
-/// `phi_vec[..42]` and writes `out[..42]` via unchecked slicing. In debug
-/// builds this is caught by a `debug_assert!`; in release builds a short slice
-/// panics on the out-of-bounds slice/index. Callers must pass buffers of length
-/// at least 42 (the CR3BP variational state dimension).
-pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
-    debug_assert!(
-        phi_vec.len() >= 42 && out.len() >= 42,
-        "variational_rhs requires phi_vec and out of length >= 42"
-    );
-    let mut stm_flat = [0.0; 36];
-    stm_flat.copy_from_slice(&phi_vec[..36]);
-    let state = VariationalState42 {
-        base: TranslationalState6 {
-            position: [phi_vec[36], phi_vec[37], phi_vec[38]],
-            velocity: [phi_vec[39], phi_vec[40], phi_vec[41]],
-        },
-        stm_flat,
-    };
-    write_variational_rhs(&state, mu, out);
-}
-
 fn write_variational_rhs(state: &VariationalState42, mu: f64, out: &mut [f64]) {
     let (base, stm_flat) = state.split();
     let (x, y, z) = (base.position[0], base.position[1], base.position[2]);
@@ -255,18 +207,17 @@ fn write_variational_rhs(state: &VariationalState42, mu: f64, out: &mut [f64]) {
 /// propagation.
 #[derive(Debug, Clone)]
 pub struct Cr3bpVariational {
-    pub mu: f64,
+    pub mu: Cr3bpMassRatio,
 }
 
 impl Cr3bpVariational {
-    pub fn new(mu: f64) -> Self {
+    /// Constructs variational dynamics from a validated CR3BP mass ratio.
+    pub fn new(mu: Cr3bpMassRatio) -> Self {
         Self { mu }
     }
 
     pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
-        ModelSpec::Cr3bpVariational {
-            mu: crate::runtime::units::GravParam::new(self.mu),
-        }
+        ModelSpec::Cr3bpVariational { mu: self.mu }
     }
 
     /// Build the 42-dimensional initial state with Φ(0) = I₆ and the
@@ -291,7 +242,7 @@ impl TypedDynamics for Cr3bpVariational {
     }
 
     fn rhs_typed(&self, _t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
-        write_variational_rhs(state, self.mu, dy);
+        write_variational_rhs(state, self.mu.raw(), dy);
         Ok(())
     }
 
@@ -339,7 +290,7 @@ impl AccelDiagnosticsProvider for Cr3bpVariational {}
 /// Compute the monodromy matrix M = Φ(T) for a periodic orbit with the given
 /// initial state and period T. Uses 2 000 RK4 steps by default.
 pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> LeibnizResult<[f64; 36]> {
-    let variational = Cr3bpVariational::new(mu);
+    let variational = Cr3bpVariational::new(Cr3bpMassRatio::new(mu)?);
     let state = super::variational::propagate_variational_state42(
         &variational,
         y0,
@@ -365,18 +316,20 @@ pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> LeibnizResult<[
 ///     The larger body sits at (-mu, 0, 0) and the smaller at (1-mu, 0, 0).
 #[derive(Debug, Clone)]
 pub struct Cr3bp {
-    mu: f64,
+    mu: Cr3bpMassRatio,
     scaling: Option<Cr3bpScaling>,
 }
 
 impl Cr3bp {
-    pub fn new(mu: f64, scaling: Option<Cr3bpScaling>) -> Self {
-        Self { mu, scaling }
+    /// Constructs CR3BP dynamics from a validated mass ratio and scaling.
+    pub fn new(mu: Cr3bpMassRatio, scaling: Option<Cr3bpScaling>) -> LeibnizResult<Self> {
+        let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
+        Ok(Self { mu, scaling })
     }
 
     pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
         ModelSpec::Cr3bp {
-            mu: crate::runtime::units::GravParam::new(self.mu),
+            mu: self.mu,
             scaling: self.scaling,
         }
     }
@@ -385,7 +338,7 @@ impl Cr3bp {
         if y.len() < 6 {
             return None;
         }
-        let mu = self.mu;
+        let mu = self.mu.raw();
         let mu1 = 1.0 - mu;
 
         let (x, yp, z) = (y[0], y[1], y[2]);
@@ -443,7 +396,7 @@ impl TypedDynamics for Cr3bp {
             state.velocity[0],
             state.velocity[1],
             state.velocity[2],
-            self.mu,
+            self.mu.raw(),
         );
         dy[..6].copy_from_slice(&rhs);
         Ok(())
@@ -483,7 +436,7 @@ impl DynamicsModel for Cr3bp {
                 dy.len()
             )));
         }
-        let a = cr3bp_accel(y[0], y[1], y[2], y[3], y[4], y[5], self.mu);
+        let a = cr3bp_accel(y[0], y[1], y[2], y[3], y[4], y[5], self.mu.raw());
         dy[..6].copy_from_slice(&a);
         Ok(())
     }
@@ -494,34 +447,68 @@ impl DynamicsModel for Cr3bp {
 }
 
 impl AccelDiagnosticsProvider for Cr3bp {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        out.push("base.cr3bp.primary_gravity".to_string());
-        out.push("base.cr3bp.secondary_gravity".to_string());
-        out.push("base.cr3bp.centrifugal".to_string());
-        out.push("base.cr3bp.coriolis".to_string());
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        Ok(vec![
+            "base.cr3bp.primary_gravity".to_string(),
+            "base.cr3bp.secondary_gravity".to_string(),
+            "base.cr3bp.centrifugal".to_string(),
+            "base.cr3bp.coriolis".to_string(),
+        ])
     }
 
-    fn accel_terms(&self, _t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
-        if let Some(samples) = self.accel_term_samples(y) {
-            out.extend(samples);
+    fn accel_terms(&self, t: f64, y: &[f64]) -> LeibnizResult<Vec<AccelTermSample>> {
+        super::perturbations::diagnostics::validate_diagnostic_query(
+            "CR3BP acceleration",
+            t,
+            y,
+            6,
+        )?;
+        let mu = self.mu.raw();
+        let primary_r2 = (y[0] + mu).powi(2) + y[1].powi(2) + y[2].powi(2);
+        let secondary_r2 = (y[0] - (1.0 - mu)).powi(2) + y[1].powi(2) + y[2].powi(2);
+        if primary_r2 <= 0.0 || secondary_r2 <= 0.0 {
+            return Err(LeibnizError::runtime(format!(
+                "CR3BP acceleration diagnostics are singular at time {t}"
+            )));
         }
+        let samples = self.accel_term_samples(y).ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "CR3BP acceleration diagnostics could not decode the state at time {t}"
+            ))
+        })?;
+        for term in &samples {
+            super::perturbations::diagnostics::validate_diagnostic_vector(
+                "acceleration",
+                &term.term_id,
+                t,
+                term.accel,
+            )?;
+        }
+        Ok(samples.into_iter().collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cr3bpVariational, StmPropagationOptions};
-    use crate::dynamics::{
+    use super::{Cr3bp, Cr3bpScaling, Cr3bpVariational, StmPropagationOptions};
+    use crate::{
         dynamics::{
-            DynamicsModel, DynamicsState, StmPropagationResult, TypedDynamicsAdapter,
-            state::VariationalState42,
+            dynamics::{
+                DynamicsModel, DynamicsState, StmPropagationResult, TypedDynamicsAdapter,
+                state::VariationalState42,
+            },
+            integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
         },
-        integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
+        runtime::units::Cr3bpMassRatio,
     };
+
+    fn ratio(value: f64) -> Cr3bpMassRatio {
+        Cr3bpMassRatio::new(value).expect("test CR3BP mass ratio should be valid")
+    }
 
     #[test]
     fn typed_variational_path_matches_variational_propagation() {
-        let dynamics = Cr3bpVariational::new(0.012150585609624);
+        let dynamics = Cr3bpVariational::new(ratio(0.012150585609624));
         let y0 = [0.82, 0.01, -0.04, -0.015, 0.21, 0.005];
         let tf = 0.2;
         let steps = 48;
@@ -558,5 +545,30 @@ mod tests {
         assert_eq!(typed_result.state_dim, bridge_result.state_dim);
         assert_eq!(typed_result.state, bridge_result.state);
         assert_eq!(typed_result.stm, bridge_result.stm);
+    }
+
+    #[test]
+    fn cr3bp_constructor_rejects_invalid_scaling() {
+        let err = Cr3bp::new(
+            ratio(0.012150585609624),
+            Some(Cr3bpScaling {
+                l_star: f64::NAN,
+                t_star: 1.0,
+            }),
+        )
+        .expect_err("nonfinite scaling should fail at construction");
+
+        assert!(err.to_string().contains("finite l_star"));
+    }
+
+    #[test]
+    fn production_surface_has_no_public_raw_mass_ratio_constructor() {
+        let production = include_str!("cr3bp.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source should precede tests");
+
+        assert!(!production.contains("pub fn new(mu: f64"));
+        assert!(production.contains("pub fn new(mu: Cr3bpMassRatio)"));
     }
 }

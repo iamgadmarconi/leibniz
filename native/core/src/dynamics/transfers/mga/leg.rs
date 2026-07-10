@@ -4,9 +4,30 @@ use super::{
     results::MgaLegResult,
 };
 use crate::{
-    dynamics::transfers::{LambertService, lambert::request::LambertRequest},
+    dynamics::transfers::{
+        LambertService,
+        flyby::{self, FlybyResult},
+        lambert::request::LambertRequest,
+    },
     math::numerics::math::{cross3, norm3, sub3},
+    runtime::errors::LeibnizResult,
 };
+
+/// Evaluate the body-velocity-tied flyby used at an MGADSM encounter.
+///
+/// # Errors
+///
+/// Returns the GTOP geometry error unchanged when the incoming excess velocity
+/// and body velocity do not define a finite transverse turn plane.
+pub(super) fn evaluate_mgadsm_flyby(
+    v_inf_in: [f64; 3],
+    body_velocity: [f64; 3],
+    periapsis_radius: f64,
+    gamma: f64,
+    body_mu: f64,
+) -> LeibnizResult<FlybyResult> {
+    flyby::unpowered_flyby_gtop(v_inf_in, body_velocity, periapsis_radius, gamma, body_mu)
+}
 
 /// Evaluate a GTOP-style leg:
 /// 1. Propagate from the encounter patch point to the DSM point.
@@ -81,8 +102,10 @@ pub fn evaluate_mgadsm_leg(
         Err(_) => return infeasible_leg_result(departure_epoch, arrival_epoch, family),
     };
 
-    let dsm_state_post = state_from_parts(dsm_position, solution.v1);
-    let arrival_state = state_from_parts(arrival_position, solution.v2);
+    let transfer_departure_velocity = solution.v1();
+    let transfer_arrival_velocity = solution.v2();
+    let dsm_state_post = state_from_parts(dsm_position, transfer_departure_velocity);
+    let arrival_state = state_from_parts(arrival_position, transfer_arrival_velocity);
     let departure_body_velocity = [
         departure_body_state[3],
         departure_body_state[4],
@@ -93,7 +116,7 @@ pub fn evaluate_mgadsm_leg(
         arrival_body_state[4],
         arrival_body_state[5],
     ];
-    let dsm_delta_v = sub3(solution.v1, dsm_velocity_pre);
+    let dsm_delta_v = sub3(transfer_departure_velocity, dsm_velocity_pre);
 
     MgaLegResult {
         departure_epoch,
@@ -107,7 +130,7 @@ pub fn evaluate_mgadsm_leg(
         dsm_state_post,
         arrival_state,
         v_inf_dep: sub3(velocity_of(departure_state), departure_body_velocity),
-        v_inf_arr: sub3(solution.v2, arrival_body_velocity),
+        v_inf_arr: sub3(transfer_arrival_velocity, arrival_body_velocity),
         dsm_delta_v,
         dsm_dv_mag: norm3(dsm_delta_v),
         feasible: true,
@@ -172,8 +195,10 @@ pub fn evaluate_mga_leg(
         Err(_) => return infeasible_leg_result(departure_epoch, arrival_epoch, family),
     };
 
-    let departure_state = state_from_parts(departure_position, solution.v1);
-    let arrival_state = state_from_parts(arrival_position, solution.v2);
+    let transfer_departure_velocity = solution.v1();
+    let transfer_arrival_velocity = solution.v2();
+    let departure_state = state_from_parts(departure_position, transfer_departure_velocity);
+    let arrival_state = state_from_parts(arrival_position, transfer_arrival_velocity);
     let departure_body_velocity = [
         departure_body_state[3],
         departure_body_state[4],
@@ -196,8 +221,8 @@ pub fn evaluate_mga_leg(
         dsm_state_pre: [0.0; 6],
         dsm_state_post: [0.0; 6],
         arrival_state,
-        v_inf_dep: sub3(solution.v1, departure_body_velocity),
-        v_inf_arr: sub3(solution.v2, arrival_body_velocity),
+        v_inf_dep: sub3(transfer_departure_velocity, departure_body_velocity),
+        v_inf_arr: sub3(transfer_arrival_velocity, arrival_body_velocity),
         dsm_delta_v: [0.0; 3],
         dsm_dv_mag: 0.0,
         feasible: true,
@@ -234,6 +259,20 @@ mod tests {
     use crate::dynamics::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
     const MU_SUN: f64 = 132_712_440_041.94;
+
+    #[test]
+    fn mga_flyby_rejects_undefined_turn_plane_without_alternate_frame() {
+        let error = evaluate_mgadsm_flyby(
+            [4.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            7_000.0,
+            0.25,
+            398_600.435507,
+        )
+        .expect_err("collinear MGADSM encounter geometry must be undefined");
+
+        assert!(error.to_string().contains("GTOP flyby transverse axis"));
+    }
 
     #[test]
     fn leg_evaluation_produces_finite_quantities() {

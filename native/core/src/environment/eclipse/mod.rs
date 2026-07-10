@@ -6,21 +6,16 @@
 //! returned shadow fraction `nu` is the visible-Sun fraction in [0, 1]
 //! (1.0 fully sunlit, 0.0 full umbra, (0, 1) penumbra).
 //!
-//! The geometry below was extracted VERBATIM (identical floating-point
-//! operation order) from the SRP force perturbation; external Orekit SRP
-//! validation baselines depend on it staying bit-identical. The only addition
-//! is a fail-soft guard on non-finite inputs (see below), which cannot alter
-//! any finite-input result.
-//!
-//! # Fail-soft contract
-//!
-//! Both shadow functions return exactly `1.0` (fully lit) for any non-finite
-//! position or radius input: degenerate occultation geometry never blocks
-//! sunlight and never produces NaN, and the two models agree with each other
-//! on degenerate inputs. Consumers remain responsible for guarding their own
-//! non-finite states before applying the solar flux.
+//! The geometry below preserves the floating-point operation order extracted
+//! from the SRP force perturbation for valid inputs; external Orekit SRP
+//! validation baselines depend on those results staying bit-identical.
+//! Invalid or degenerate geometry is fallible so it cannot be published as a
+//! physically meaningful fully-sunlit or eclipsed sample.
 
-use crate::math::numerics::math::{dot3, is_finite_vec3, norm3, scale3, sub3};
+use crate::{
+    math::numerics::math::{dot3, is_finite_vec3, norm3, scale3, sub3},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// Selector for the shared eclipse/shadow-geometry functions in this module
 /// (the single eclipse home; consumed by the SRP force perturbation, the SRP
@@ -60,52 +55,87 @@ impl EclipseModel {
 }
 
 /// Cylindrical shadow test: binary lit/eclipsed. Returns 1.0 (sunlit) or 0.0
-/// (eclipsed). All positions inertial J2000 km. Fail-soft: non-finite inputs
-/// return exactly 1.0 (see the module-level fail-soft contract).
+/// (eclipsed). All positions are inertial J2000 km. Invalid or degenerate
+/// geometry returns an error.
 pub fn cylindrical_shadow_fraction(
     sc_pos_km: [f64; 3],
     sun_pos_km: [f64; 3],
     occulting_body_pos_km: [f64; 3],
     occulting_body_radius_km: f64,
-) -> f64 {
+) -> LeibnizResult<f64> {
     if !is_finite_vec3(sc_pos_km)
         || !is_finite_vec3(sun_pos_km)
         || !is_finite_vec3(occulting_body_pos_km)
-        || !occulting_body_radius_km.is_finite()
     {
-        return 1.0;
+        return Err(LeibnizError::validation(format!(
+            "cylindrical eclipse positions must be finite (spacecraft={sc_pos_km:?}, \
+             sun={sun_pos_km:?}, occulting_body={occulting_body_pos_km:?})",
+        )));
     }
-    if occulting_body_radius_km <= 0.0 {
-        return 1.0;
+    if !occulting_body_radius_km.is_finite() || occulting_body_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "cylindrical eclipse occulting-body radius must be positive finite, got \
+             {occulting_body_radius_km}",
+        )));
     }
 
     // Vector from body to Sun
     let bs = sub3(sun_pos_km, occulting_body_pos_km);
+    if !is_finite_vec3(bs) {
+        return Err(LeibnizError::validation(
+            "cylindrical eclipse body-to-Sun vector overflowed",
+        ));
+    }
     let bs_mag = norm3(bs);
-    if bs_mag < 1.0 {
-        return 1.0;
+    if !bs_mag.is_finite() || bs_mag < 1.0 {
+        return Err(LeibnizError::validation(format!(
+            "cylindrical eclipse body-to-Sun distance must be finite and at least 1 km, got \
+             {bs_mag}",
+        )));
     }
     let bs_hat = scale3(bs, 1.0 / bs_mag);
 
     // Vector from body to spacecraft
     let bp = sub3(sc_pos_km, occulting_body_pos_km);
+    if !is_finite_vec3(bp) {
+        return Err(LeibnizError::validation(
+            "cylindrical eclipse body-to-spacecraft vector overflowed",
+        ));
+    }
+    let bp_mag = norm3(bp);
+    if !bp_mag.is_finite() || bp_mag <= occulting_body_radius_km {
+        return Err(LeibnizError::validation(format!(
+            "cylindrical eclipse spacecraft must be outside the occulting body; distance \
+             {bp_mag} km, radius {occulting_body_radius_km} km",
+        )));
+    }
 
     // Projection of bp onto the body->Sun direction
     let proj = dot3(bp, bs_hat);
+    if !proj.is_finite() {
+        return Err(LeibnizError::validation(
+            "cylindrical eclipse shadow-axis projection is non-finite",
+        ));
+    }
 
     // Spacecraft is on the Sun side of the body -> lit
     if proj >= 0.0 {
-        return 1.0;
+        return Ok(1.0);
     }
 
     // Perpendicular distance from the shadow axis
     let perp = sub3(bp, scale3(bs_hat, proj));
     let perp_dist = norm3(perp);
+    if !perp_dist.is_finite() {
+        return Err(LeibnizError::validation(
+            "cylindrical eclipse perpendicular distance is non-finite",
+        ));
+    }
 
     if perp_dist < occulting_body_radius_km {
-        0.0
+        Ok(0.0)
     } else {
-        1.0
+        Ok(1.0)
     }
 }
 
@@ -138,75 +168,125 @@ fn overlap_area(r1: f64, r2: f64, d: f64) -> f64 {
 
 /// Conical eclipse using finite Sun/body apparent radii. Returns the visible
 /// Sun fraction `nu` in [0, 1]: 1.0 full sun, 0.0 full umbra, (0, 1)
-/// penumbra. All positions inertial J2000 km. Fail-soft: non-finite inputs
-/// return exactly 1.0 (see the module-level fail-soft contract).
+/// penumbra. All positions are inertial J2000 km. Invalid or degenerate
+/// geometry returns an error.
 pub fn conical_shadow_fraction(
     sc_pos_km: [f64; 3],
     sun_pos_km: [f64; 3],
     occulting_body_pos_km: [f64; 3],
     sun_radius_km: f64,
     occulting_body_radius_km: f64,
-) -> f64 {
+) -> LeibnizResult<f64> {
     use std::f64::consts::PI;
 
     if !is_finite_vec3(sc_pos_km)
         || !is_finite_vec3(sun_pos_km)
         || !is_finite_vec3(occulting_body_pos_km)
-        || !sun_radius_km.is_finite()
-        || !occulting_body_radius_km.is_finite()
     {
-        return 1.0;
+        return Err(LeibnizError::validation(format!(
+            "conical eclipse positions must be finite (spacecraft={sc_pos_km:?}, \
+             sun={sun_pos_km:?}, occulting_body={occulting_body_pos_km:?})",
+        )));
     }
-    if sun_radius_km <= 0.0 || occulting_body_radius_km <= 0.0 {
-        return 1.0;
+    if !sun_radius_km.is_finite() || sun_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "conical eclipse Sun radius must be positive finite, got {sun_radius_km}",
+        )));
+    }
+    if !occulting_body_radius_km.is_finite() || occulting_body_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "conical eclipse occulting-body radius must be positive finite, got \
+             {occulting_body_radius_km}",
+        )));
     }
 
     let to_sun = sub3(sun_pos_km, sc_pos_km);
     let to_body = sub3(occulting_body_pos_km, sc_pos_km);
+    let body_to_sun = sub3(sun_pos_km, occulting_body_pos_km);
+    if !is_finite_vec3(to_sun) || !is_finite_vec3(to_body) || !is_finite_vec3(body_to_sun) {
+        return Err(LeibnizError::validation(
+            "conical eclipse relative-position vector overflowed",
+        ));
+    }
     let d_sun = norm3(to_sun);
     let d_body = norm3(to_body);
+    let d_body_sun = norm3(body_to_sun);
 
-    if d_sun <= 1.0 {
-        return 1.0;
+    if !d_body_sun.is_finite() || d_body_sun < 1.0 {
+        return Err(LeibnizError::validation(format!(
+            "conical eclipse body-to-Sun distance must be finite and at least 1 km, got \
+             {d_body_sun}",
+        )));
     }
-    if d_body <= occulting_body_radius_km {
-        return 0.0;
+
+    if !d_sun.is_finite() || d_sun <= sun_radius_km {
+        return Err(LeibnizError::validation(format!(
+            "conical eclipse spacecraft must be outside the Sun; distance {d_sun} km, \
+             radius {sun_radius_km} km",
+        )));
+    }
+    if !d_body.is_finite() || d_body <= occulting_body_radius_km {
+        return Err(LeibnizError::validation(format!(
+            "conical eclipse spacecraft must be outside the occulting body; distance \
+             {d_body} km, radius {occulting_body_radius_km} km",
+        )));
     }
 
     let alpha_sun = (sun_radius_km / d_sun).clamp(0.0, 1.0).asin();
     let alpha_body = (occulting_body_radius_km / d_body).clamp(0.0, 1.0).asin();
 
     if alpha_sun <= 0.0 {
-        return 1.0;
+        return Err(LeibnizError::validation(
+            "conical eclipse apparent Sun radius underflowed to zero",
+        ));
     }
 
-    let cos_sep = (dot3(to_sun, to_body) / (d_sun * d_body)).clamp(-1.0, 1.0);
+    let distance_product = d_sun * d_body;
+    if !distance_product.is_finite() {
+        return Err(LeibnizError::validation(
+            "conical eclipse angular-separation denominator overflowed",
+        ));
+    }
+    let cos_sep = (dot3(to_sun, to_body) / distance_product).clamp(-1.0, 1.0);
+    if !cos_sep.is_finite() {
+        return Err(LeibnizError::validation(
+            "conical eclipse angular separation is non-finite",
+        ));
+    }
     let sep = cos_sep.acos();
 
     // No apparent overlap.
     if sep >= alpha_sun + alpha_body {
-        return 1.0;
+        return Ok(1.0);
     }
 
     // Full occultation of the solar disk (umbra).
     if alpha_body >= alpha_sun && sep <= alpha_body - alpha_sun {
-        return 0.0;
+        return Ok(0.0);
     }
 
     let sun_disk_area = PI * alpha_sun * alpha_sun;
     if sun_disk_area <= 0.0 {
-        return 1.0;
+        return Err(LeibnizError::validation(
+            "conical eclipse apparent Sun disk area underflowed to zero",
+        ));
     }
 
     // Annular case: occulting body fully inside the solar disk.
     if alpha_sun > alpha_body && sep <= alpha_sun - alpha_body {
         let blocked = PI * alpha_body * alpha_body;
-        return (1.0 - blocked / sun_disk_area).clamp(0.0, 1.0);
+        return Ok((1.0 - blocked / sun_disk_area).clamp(0.0, 1.0));
     }
 
     // Penumbra: partial overlap.
     let blocked = overlap_area(alpha_sun, alpha_body, sep);
-    (1.0 - blocked / sun_disk_area).clamp(0.0, 1.0)
+    let fraction = (1.0 - blocked / sun_disk_area).clamp(0.0, 1.0);
+    if !fraction.is_finite() {
+        return Err(LeibnizError::runtime(
+            "conical eclipse overlap calculation produced a non-finite visible fraction",
+        ));
+    }
+    Ok(fraction)
 }
 
 /// Dispatch to the shadow model selected by `model`. Returns the visible Sun
@@ -218,7 +298,18 @@ pub fn shadow_fraction(
     occulting_body_pos_km: [f64; 3],
     sun_radius_km: f64,
     occulting_body_radius_km: f64,
-) -> f64 {
+) -> LeibnizResult<f64> {
+    if !sun_radius_km.is_finite() || sun_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "eclipse Sun radius must be positive finite, got {sun_radius_km}",
+        )));
+    }
+    if !occulting_body_radius_km.is_finite() || occulting_body_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "eclipse occulting-body radius must be positive finite, got \
+             {occulting_body_radius_km}",
+        )));
+    }
     match model {
         EclipseModel::Cylindrical => cylindrical_shadow_fraction(
             sc_pos_km,
@@ -252,15 +343,18 @@ mod tests {
     #[test]
     fn cylindrical_full_sun_umbra_and_cylinder_edge() {
         // Sunlit: spacecraft on the Sun side of the body.
-        let lit = cylindrical_shadow_fraction([7000.0, 0.0, 0.0], SUN, BODY, EARTH_RADIUS_KM);
+        let lit = cylindrical_shadow_fraction([7000.0, 0.0, 0.0], SUN, BODY, EARTH_RADIUS_KM)
+            .expect("valid sun-side geometry");
         assert_eq!(lit, 1.0, "sun-side point must be exactly fully lit");
 
         // Umbra: behind the body, inside the shadow cylinder.
-        let umbra = cylindrical_shadow_fraction([-7000.0, 0.0, 0.0], SUN, BODY, EARTH_RADIUS_KM);
+        let umbra = cylindrical_shadow_fraction([-7000.0, 0.0, 0.0], SUN, BODY, EARTH_RADIUS_KM)
+            .expect("valid umbra geometry");
         assert_eq!(umbra, 0.0, "anti-sun axis point must be exactly eclipsed");
 
         // Just outside the cylinder radius: lit again.
-        let edge = cylindrical_shadow_fraction([-7000.0, 6379.0, 0.0], SUN, BODY, EARTH_RADIUS_KM);
+        let edge = cylindrical_shadow_fraction([-7000.0, 6379.0, 0.0], SUN, BODY, EARTH_RADIUS_KM)
+            .expect("valid cylinder-edge geometry");
         assert_eq!(
             edge, 1.0,
             "point outside cylinder radius must be exactly lit"
@@ -276,7 +370,8 @@ mod tests {
             BODY,
             SUN_RADIUS_KM,
             EARTH_RADIUS_KM,
-        );
+        )
+        .expect("valid conical umbra geometry");
         assert_eq!(umbra, 0.0, "deep-umbra point must return exactly 0.0");
 
         // Unobstructed: sun side of the body.
@@ -286,7 +381,8 @@ mod tests {
             BODY,
             SUN_RADIUS_KM,
             EARTH_RADIUS_KM,
-        );
+        )
+        .expect("valid unobstructed geometry");
         assert_eq!(lit, 1.0, "unobstructed point must return exactly 1.0");
 
         // Annular: small occulter fully inside the solar disk. Spacecraft at
@@ -300,7 +396,8 @@ mod tests {
             occulter_pos,
             SUN_RADIUS_KM,
             occulter_radius_km,
-        );
+        )
+        .expect("valid annular geometry");
         let alpha_sun = (SUN_RADIUS_KM / AU_KM).asin();
         let alpha_body = (occulter_radius_km / 1.0e6).asin();
         assert!(
@@ -327,7 +424,8 @@ mod tests {
                 BODY,
                 SUN_RADIUS_KM,
                 EARTH_RADIUS_KM,
-            );
+            )
+            .expect("valid transect geometry");
             assert!(
                 nu <= previous,
                 "transect must be monotonically non-increasing: nu({y_km}) = {nu:e} \
@@ -364,8 +462,10 @@ mod tests {
                 BODY,
                 SUN_RADIUS_KM,
                 EARTH_RADIUS_KM,
-            );
-            let direct_cyl = cylindrical_shadow_fraction(sc, SUN, BODY, EARTH_RADIUS_KM);
+            )
+            .expect("valid cylindrical dispatch geometry");
+            let direct_cyl = cylindrical_shadow_fraction(sc, SUN, BODY, EARTH_RADIUS_KM)
+                .expect("valid direct cylindrical geometry");
             assert_eq!(
                 via_dispatch_cyl.to_bits(),
                 direct_cyl.to_bits(),
@@ -379,8 +479,10 @@ mod tests {
                 BODY,
                 SUN_RADIUS_KM,
                 EARTH_RADIUS_KM,
-            );
-            let direct_con = conical_shadow_fraction(sc, SUN, BODY, SUN_RADIUS_KM, EARTH_RADIUS_KM);
+            )
+            .expect("valid conical dispatch geometry");
+            let direct_con = conical_shadow_fraction(sc, SUN, BODY, SUN_RADIUS_KM, EARTH_RADIUS_KM)
+                .expect("valid direct conical geometry");
             assert_eq!(
                 via_dispatch_con.to_bits(),
                 direct_con.to_bits(),
@@ -390,9 +492,9 @@ mod tests {
     }
 
     #[test]
-    fn shadow_fractions_fail_soft_to_fully_lit_on_non_finite_inputs() {
-        // Umbra geometry poisoned one input at a time: both models must
-        // return exactly 1.0 (never NaN, never disagree with each other).
+    fn shadow_fractions_reject_non_finite_inputs() {
+        // Umbra geometry poisoned one input at a time must remain an error,
+        // never a fabricated fully-lit result.
         let sc = [-7000.0, 0.0, 0.0];
         let nan_vec = [f64::NAN, 0.0, 0.0];
         let inf_vec = [0.0, f64::INFINITY, 0.0];
@@ -411,35 +513,47 @@ mod tests {
             // cylindrical assertion is skipped there.
             if i != 4 {
                 let cyl = cylindrical_shadow_fraction(sc_pos, sun_pos, body_pos, body_r);
-                assert_eq!(
-                    cyl.to_bits(),
-                    1.0_f64.to_bits(),
-                    "case {i}: cylindrical must fail soft to exactly 1.0, got {cyl:e}",
+                assert!(
+                    cyl.is_err(),
+                    "case {i}: cylindrical must reject invalid geometry"
                 );
             }
             let con = conical_shadow_fraction(sc_pos, sun_pos, body_pos, sun_r, body_r);
-            assert_eq!(
-                con.to_bits(),
-                1.0_f64.to_bits(),
-                "case {i}: conical must fail soft to exactly 1.0, got {con:e}",
+            assert!(
+                con.is_err(),
+                "case {i}: conical must reject invalid geometry"
             );
         }
     }
 
     #[test]
-    fn zero_radii_disable_shadowing() {
-        // Umbra geometry, but the relevant radius is zero: exact full sun.
+    fn shadow_fractions_reject_nonpositive_radii_and_degenerate_geometry() {
         let sc = [-7000.0, 0.0, 0.0];
-        assert_eq!(cylindrical_shadow_fraction(sc, SUN, BODY, 0.0), 1.0);
-        assert_eq!(
-            conical_shadow_fraction(sc, SUN, BODY, 0.0, EARTH_RADIUS_KM),
-            1.0,
-            "zero sun radius must disable conical shadowing",
+        assert!(cylindrical_shadow_fraction(sc, SUN, BODY, 0.0).is_err());
+        assert!(conical_shadow_fraction(sc, SUN, BODY, 0.0, EARTH_RADIUS_KM).is_err());
+        assert!(conical_shadow_fraction(sc, SUN, BODY, SUN_RADIUS_KM, 0.0).is_err());
+        assert!(
+            shadow_fraction(
+                EclipseModel::Cylindrical,
+                sc,
+                SUN,
+                BODY,
+                0.0,
+                EARTH_RADIUS_KM,
+            )
+            .is_err()
         );
-        assert_eq!(
-            conical_shadow_fraction(sc, SUN, BODY, SUN_RADIUS_KM, 0.0),
-            1.0,
-            "zero occulting-body radius must disable conical shadowing",
+        assert!(cylindrical_shadow_fraction(sc, BODY, BODY, EARTH_RADIUS_KM).is_err());
+        assert!(conical_shadow_fraction(sc, BODY, BODY, SUN_RADIUS_KM, EARTH_RADIUS_KM).is_err());
+        assert!(
+            conical_shadow_fraction(
+                [f64::MAX, 0.0, 0.0],
+                [-f64::MAX, 0.0, 0.0],
+                BODY,
+                SUN_RADIUS_KM,
+                EARTH_RADIUS_KM,
+            )
+            .is_err()
         );
     }
 }

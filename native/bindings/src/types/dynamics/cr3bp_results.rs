@@ -384,6 +384,8 @@ pub struct Cr3bpOrbitFamilyResult {
     pub(crate) rejected_count: usize,
     pub(crate) success_rate: f64,
     pub(crate) iterations: usize,
+    pub(crate) termination: String,
+    pub(crate) member_convergence: Vec<String>,
     pub(crate) trajectories: Vec<Trajectory>,
 }
 
@@ -426,6 +428,14 @@ impl Cr3bpOrbitFamilyResult {
         self.iterations
     }
     #[getter]
+    fn termination(&self) -> &str {
+        &self.termination
+    }
+    #[getter]
+    fn member_convergence(&self) -> Vec<String> {
+        self.member_convergence.clone()
+    }
+    #[getter]
     fn trajectories(&self) -> Vec<Trajectory> {
         self.trajectories.clone()
     }
@@ -439,6 +449,8 @@ impl Cr3bpOrbitFamilyResult {
         d.set_item("rejected_count", self.rejected_count)?;
         d.set_item("success_rate", self.success_rate)?;
         d.set_item("iterations", self.iterations)?;
+        d.set_item("termination", &self.termination)?;
+        d.set_item("member_convergence", self.member_convergence.clone())?;
         d.set_item("trajectories", self.serialized_trajectories(py)?)?;
         Ok(d)
     }
@@ -465,6 +477,7 @@ pub struct Cr3bpManifoldResult {
     pub(crate) libration_point: usize,
     pub(crate) stable: bool,
     pub(crate) direction: String,
+    pub(crate) integrator: String,
     pub(crate) success_rate: f64,
     pub(crate) trajectories: Vec<Trajectory>,
 }
@@ -500,6 +513,10 @@ impl Cr3bpManifoldResult {
         &self.direction
     }
     #[getter]
+    fn integrator(&self) -> &str {
+        &self.integrator
+    }
+    #[getter]
     fn success_rate(&self) -> f64 {
         self.success_rate
     }
@@ -515,6 +532,7 @@ impl Cr3bpManifoldResult {
         d.set_item("libration_point", self.libration_point)?;
         d.set_item("stable", self.stable)?;
         d.set_item("direction", &self.direction)?;
+        d.set_item("integrator", &self.integrator)?;
         d.set_item("success_rate", self.success_rate)?;
         d.set_item("trajectories", self.serialized_trajectories(py)?)?;
         Ok(d)

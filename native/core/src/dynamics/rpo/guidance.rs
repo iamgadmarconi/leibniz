@@ -4,7 +4,7 @@
 //!
 //! # FROZEN Conventions
 //!
-//! - Target-centered RSW/LVLH frame from `rsw_basis_from_rv` (rows R
+//! - Target-centered RSW/LVLH frame from `LocalOrbitalBasis::rsw` (rows R
 //!   radial, S along-track, W cross-track); relative order
 //!   `[x, y, z, vx, vy, vz]` in km and km/s.
 //! - Impulses are applied at tick boundaries, right-continuously: a
@@ -17,7 +17,8 @@
 use super::{
     cw::CwModel,
     glideslope::{
-        GlideslopeContinuousGuidance, GlideslopeImpulsiveGuidance, validate_glideslope_rates,
+        GlideslopeContinuousGuidance, GlideslopeImpulseCount, GlideslopeImpulsiveGuidance,
+        validate_glideslope_rates,
     },
     profiles::ApproachProfile,
     relative::RelativeState,
@@ -41,7 +42,7 @@ pub enum TranslationalCommand {
     Coast,
     /// Instantaneous delta-v in target-LVLH axes, km/s — applied at the
     /// tick boundary, right-continuously (FROZEN); rotated LVLH-to-inertial
-    /// via the transpose of the `rsw_basis_from_rv` rows.
+    /// via the inverse of `LocalOrbitalBasis::rsw`.
     Impulse {
         /// Delta-v in target LVLH axes, km/s.
         dv_lvlh_km_s: [f64; 3],
@@ -134,7 +135,7 @@ pub enum TranslationalGuidanceConfig {
         /// Arrival range rate, km/s (negative closes).
         rho_dot_t_km_s: f64,
         /// Number of impulses along the glideslope (at least 2).
-        impulse_count: usize,
+        impulse_count: GlideslopeImpulseCount,
     },
     /// Continuous (velocity-setpoint) glideslope approach.
     GlideslopeContinuous {
@@ -189,6 +190,14 @@ fn require_positive(label: &str, value: f64) -> LeibnizResult<()> {
 }
 
 impl TranslationalGuidanceConfig {
+    /// Number of variable-size profile knots retained by this guidance mode.
+    pub const fn profile_point_count(&self) -> usize {
+        match self {
+            Self::ProfiledApproach { knots, .. } => knots.len(),
+            _ => 0,
+        }
+    }
+
     /// Structural validation of the mode configuration.
     ///
     /// Checks everything that does not require the CW model or the
@@ -218,16 +227,10 @@ impl TranslationalGuidanceConfig {
                 target_lvlh_km,
                 rho_dot_0_km_s,
                 rho_dot_t_km_s,
-                impulse_count,
+                impulse_count: _,
             } => {
                 require_finite_vec3("glideslope arrival point", *target_lvlh_km)?;
                 validate_glideslope_rates(*rho_dot_0_km_s, *rho_dot_t_km_s)?;
-                if *impulse_count < 2 {
-                    return Err(LeibnizError::validation(format!(
-                        "impulsive glideslope requires at least 2 impulses; got \
-                         impulse_count = {impulse_count}"
-                    )));
-                }
                 Ok(())
             }
             TranslationalGuidanceConfig::GlideslopeContinuous {

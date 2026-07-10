@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use native_core::{
     analysis::adcs::{AttitudeSource, TelemetryAttitudeSource},
-    comms::{GainPattern as CoreGainPattern, GroundTerminalSpec, LinkDirection},
+    comms::{
+        CommsInputBudget, GainPattern as CoreGainPattern, GroundTerminalSpec, LinkDirection,
+        MAX_GAIN_PATTERN_POINTS, MAX_RF_COMPONENTS_PER_KIND,
+    },
     dynamics::trajectory::Trajectory as CoreTrajectory,
     environment::rf::{RainPolarization, RfPropagationConfig},
     mission::comms::{
@@ -25,9 +28,95 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
-    support::py_errors::to_py_err,
+    support::{deferred_sequence::DeferredSequence, py_errors::to_py_err},
     types::{analysis::coverage::GroundStation, dynamics::trajectory::Trajectory},
 };
+
+/// Extract an owned vector only after the caller has applied every relevant
+/// core budget to the deferred Python sequence.
+fn extract_deferred_items<'py, T>(items: Vec<Py<PyAny>>, py: Python<'py>) -> PyResult<Vec<T>>
+where
+    T: pyo3::conversion::FromPyObjectOwned<'py>,
+{
+    items
+        .into_iter()
+        .map(|item| item.bind(py).extract::<T>().map_err(Into::into))
+        .collect()
+}
+
+/// Borrow antenna pyclasses to count nested interpolation knots without
+/// cloning their retained core specs.
+fn deferred_gain_point_counts(antennas: &[Py<PyAny>], py: Python<'_>) -> PyResult<Vec<usize>> {
+    antennas
+        .iter()
+        .map(|item| {
+            let antenna = item.bind(py).extract::<PyRef<'_, Antenna>>()?;
+            Ok(antenna.spec.pattern().retained_point_count())
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct DeferredRfChain {
+    antennas: Vec<Py<PyAny>>,
+    transmitters: Vec<Py<PyAny>>,
+    receivers: Vec<Py<PyAny>>,
+    transponders: Vec<Py<PyAny>>,
+}
+
+/// Validate outer and nested RF-chain shapes before any pyclass is cloned.
+fn preflight_deferred_rf_chain(
+    antennas: &DeferredSequence,
+    transmitters: &DeferredSequence,
+    receivers: &DeferredSequence,
+    transponders: &DeferredSequence,
+    py: Python<'_>,
+) -> PyResult<DeferredRfChain> {
+    let counts = (
+        antennas.len(py)?,
+        transmitters.len(py)?,
+        receivers.len(py)?,
+        transponders.len(py)?,
+    );
+    let budget = CommsInputBudget;
+    // First reject per-kind and aggregate component counts without touching
+    // any child object. Only a count-valid antenna list is inspected next.
+    budget
+        .validate_rf_chain_shape(counts.0, counts.1, counts.2, counts.3, [])
+        .map_err(to_py_err)?;
+    let items = DeferredRfChain {
+        antennas: antennas.collect_prefix(py, MAX_RF_COMPONENTS_PER_KIND + 1)?,
+        transmitters: transmitters.collect_prefix(py, MAX_RF_COMPONENTS_PER_KIND + 1)?,
+        receivers: receivers.collect_prefix(py, MAX_RF_COMPONENTS_PER_KIND + 1)?,
+        transponders: transponders.collect_prefix(py, MAX_RF_COMPONENTS_PER_KIND + 1)?,
+    };
+    let actual_counts = (
+        items.antennas.len(),
+        items.transmitters.len(),
+        items.receivers.len(),
+        items.transponders.len(),
+    );
+    budget
+        .validate_rf_chain_shape(
+            actual_counts.0,
+            actual_counts.1,
+            actual_counts.2,
+            actual_counts.3,
+            [],
+        )
+        .map_err(to_py_err)?;
+    let gain_point_counts = deferred_gain_point_counts(&items.antennas, py)?;
+    budget
+        .validate_rf_chain_shape(
+            actual_counts.0,
+            actual_counts.1,
+            actual_counts.2,
+            actual_counts.3,
+            gain_point_counts,
+        )
+        .map_err(to_py_err)?;
+    Ok(items)
+}
 
 /// Parse a python polarization string into the closed core enum.
 fn parse_polarization(s: &str) -> PyResult<Polarization> {
@@ -82,6 +171,15 @@ impl GainPattern {
         inner.validate().map_err(to_py_err)?;
         Ok(Self { inner })
     }
+
+    fn tabulated_from_points(points: Vec<(f64, f64)>) -> PyResult<Self> {
+        Self::validated(CoreGainPattern::Tabulated {
+            points: points
+                .into_iter()
+                .map(|(off_boresight_deg, gain_dbi)| (off_boresight_deg.to_radians(), gain_dbi))
+                .collect(),
+        })
+    }
 }
 
 #[pymethods]
@@ -116,13 +214,15 @@ impl GainPattern {
     /// requires the table to start at 0 deg, be strictly increasing, and
     /// cover to at least 180 deg).
     #[staticmethod]
-    fn tabulated(points: Vec<(f64, f64)>) -> PyResult<Self> {
-        Self::validated(CoreGainPattern::Tabulated {
-            points: points
-                .into_iter()
-                .map(|(off_boresight_deg, gain_dbi)| (off_boresight_deg.to_radians(), gain_dbi))
-                .collect(),
-        })
+    fn tabulated(py: Python<'_>, points: DeferredSequence) -> PyResult<Self> {
+        CommsInputBudget
+            .validate_gain_pattern_points(points.len(py)?)
+            .map_err(to_py_err)?;
+        let points = points.collect_prefix(py, MAX_GAIN_PATTERN_POINTS + 1)?;
+        CommsInputBudget
+            .validate_gain_pattern_points(points.len())
+            .map_err(to_py_err)?;
+        Self::tabulated_from_points(extract_deferred_items(points, py)?)
     }
 
     fn __repr__(&self) -> String {
@@ -291,13 +391,20 @@ pub struct CommsSubsystem {
 #[pymethods]
 impl CommsSubsystem {
     #[new]
-    #[pyo3(signature = (antennas = Vec::new(), transmitters = Vec::new(), receivers = Vec::new(), transponders = Vec::new()))]
+    #[pyo3(signature = (antennas = DeferredSequence::default(), transmitters = DeferredSequence::default(), receivers = DeferredSequence::default(), transponders = DeferredSequence::default()))]
     fn new(
-        antennas: Vec<Antenna>,
-        transmitters: Vec<Transmitter>,
-        receivers: Vec<Receiver>,
-        transponders: Vec<Transponder>,
+        py: Python<'_>,
+        antennas: DeferredSequence,
+        transmitters: DeferredSequence,
+        receivers: DeferredSequence,
+        transponders: DeferredSequence,
     ) -> PyResult<Self> {
+        let items =
+            preflight_deferred_rf_chain(&antennas, &transmitters, &receivers, &transponders, py)?;
+        let antennas = extract_deferred_items::<Antenna>(items.antennas, py)?;
+        let transmitters = extract_deferred_items::<Transmitter>(items.transmitters, py)?;
+        let receivers = extract_deferred_items::<Receiver>(items.receivers, py)?;
+        let transponders = extract_deferred_items::<Transponder>(items.transponders, py)?;
         CoreCommsSubsystem::new()
             .with_antennas(antennas.into_iter().map(|a| a.spec).collect())
             .and_then(|s| s.with_transmitters(transmitters.into_iter().map(|t| t.spec).collect()))
@@ -330,16 +437,23 @@ pub struct GroundTerminal {
 #[pymethods]
 impl GroundTerminal {
     #[new]
-    #[pyo3(signature = (station, antennas = Vec::new(), transmitters = Vec::new(), receivers = Vec::new(), antenna_count = 1, setup_s = 0.0, teardown_s = 0.0))]
+    #[pyo3(signature = (station, antennas = DeferredSequence::default(), transmitters = DeferredSequence::default(), receivers = DeferredSequence::default(), antenna_count = 1, setup_s = 0.0, teardown_s = 0.0))]
     fn new(
+        py: Python<'_>,
         station: GroundStation,
-        antennas: Vec<Antenna>,
-        transmitters: Vec<Transmitter>,
-        receivers: Vec<Receiver>,
+        antennas: DeferredSequence,
+        transmitters: DeferredSequence,
+        receivers: DeferredSequence,
         antenna_count: usize,
         setup_s: f64,
         teardown_s: f64,
     ) -> PyResult<Self> {
+        let transponders = DeferredSequence::default();
+        let items =
+            preflight_deferred_rf_chain(&antennas, &transmitters, &receivers, &transponders, py)?;
+        let antennas = extract_deferred_items::<Antenna>(items.antennas, py)?;
+        let transmitters = extract_deferred_items::<Transmitter>(items.transmitters, py)?;
+        let receivers = extract_deferred_items::<Receiver>(items.receivers, py)?;
         GroundTerminalSpec::new(station.spec)
             .with_antennas(antennas.into_iter().map(|a| a.spec).collect())
             .and_then(|t| t.with_transmitters(transmitters.into_iter().map(|t| t.spec).collect()))
@@ -351,7 +465,7 @@ impl GroundTerminal {
     }
 
     fn __repr__(&self) -> String {
-        format!("GroundTerminal('{}')", self.spec.station().id)
+        format!("GroundTerminal('{}')", self.spec.station().id())
     }
 }
 
@@ -473,7 +587,6 @@ impl AttitudeTelemetry {
         q_bi: PyReadonlyArray2<'_, f64>,
         epoch_et_s: f64,
     ) -> PyResult<Self> {
-        let times: Vec<f64> = times_s.as_array().to_vec();
         let quats = q_bi.as_array();
         if quats.ncols() != 4 {
             return Err(PyValueError::new_err(format!(
@@ -481,6 +594,9 @@ impl AttitudeTelemetry {
                 quats.ncols()
             )));
         }
+        TelemetryAttitudeSource::validate_sample_shape(times_s.as_array().len(), quats.nrows())
+            .map_err(to_py_err)?;
+        let times: Vec<f64> = times_s.as_array().to_vec();
         let q_bi: Vec<[f64; 4]> = quats
             .outer_iter()
             .map(|row| [row[0], row[1], row[2], row[3]])
@@ -536,13 +652,35 @@ impl ScheduleSpacecraft {
 
 #[cfg(test)]
 mod tests {
+    use native_core::comms::{
+        MAX_GAIN_PATTERN_POINTS, MAX_RF_COMPONENTS_PER_KIND, MAX_RF_COMPONENTS_TOTAL,
+    };
     use numpy::{PyArray1, PyArray2};
     use pyo3::prelude::*;
 
     use super::{
         Antenna, GainPattern, Receiver, RfPropagation, parse_direction, parse_polarization,
-        parse_rain_polarization,
+        parse_rain_polarization, preflight_deferred_rf_chain,
     };
+
+    fn never_iterate_sequence(
+        py: Python<'_>,
+        count: usize,
+    ) -> crate::support::deferred_sequence::DeferredSequence {
+        py.eval(
+            &std::ffi::CString::new(format!(
+                "type('NeverIterate', (), {{'__len__': lambda self: {count}, \
+                 '__iter__': lambda self: (_ for _ in ()).throw(AssertionError('iterated')), \
+                 '__getitem__': lambda self, index: (_ for _ in ()).throw(AssertionError('iterated'))}})()"
+            ))
+            .expect("source must not contain nul"),
+            None,
+            None,
+        )
+        .expect("test sequence should build")
+        .extract()
+        .expect("sequence should defer extraction")
+    }
 
     /// Render a `PyErr` message (requires an attached interpreter).
     fn err_message(py: Python<'_>, err: PyErr) -> String {
@@ -556,7 +694,10 @@ mod tests {
     #[test]
     fn gaussian_lowering_hits_minus_3db_at_half_hpbw() {
         let pattern = GainPattern::gaussian(20.0, 4.0).expect("gaussian pattern should validate");
-        let gain = pattern.inner.gain_dbi(2.0_f64.to_radians(), 8.4e9);
+        let gain = pattern
+            .inner
+            .gain_dbi(2.0_f64.to_radians(), 8.4e9)
+            .expect("valid gain evaluation");
         assert!(
             (gain - 17.0).abs() <= 1e-12,
             "gain at half HPBW should be peak - 3.0 dB, got {gain}"
@@ -568,8 +709,8 @@ mod tests {
     #[test]
     fn tabulated_lowering_converts_degrees_to_radians() {
         let points_deg = [(0.0, 5.0), (90.0, 0.0), (180.0, -10.0)];
-        let pattern =
-            GainPattern::tabulated(points_deg.to_vec()).expect("tabulated pattern should validate");
+        let pattern = GainPattern::tabulated_from_points(points_deg.to_vec())
+            .expect("tabulated pattern should validate");
         let native_core::comms::GainPattern::Tabulated { points } = &pattern.inner else {
             panic!("tabulated staticmethod should lower to the Tabulated variant");
         };
@@ -582,6 +723,54 @@ mod tests {
             );
             assert_eq!(gain.to_bits(), gain_src.to_bits(), "gain must be untouched");
         }
+    }
+
+    #[test]
+    fn tabulated_gain_budget_preflights_before_iteration() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error =
+                GainPattern::tabulated(py, never_iterate_sequence(py, MAX_GAIN_PATTERN_POINTS + 1))
+                    .expect_err("limit + 1 must fail before extraction");
+            assert!(error.to_string().contains("supported limit"));
+            assert!(!error.to_string().contains("iterated"));
+
+            let error =
+                GainPattern::tabulated(py, never_iterate_sequence(py, MAX_GAIN_PATTERN_POINTS))
+                    .expect_err("the exact limit should proceed to extraction");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyAssertionError>(py));
+            assert!(error.to_string().contains("iterated"));
+        });
+    }
+
+    #[test]
+    fn rf_aggregate_budget_preflights_before_child_iteration() {
+        Python::initialize();
+        Python::attach(|py| {
+            let over = (
+                never_iterate_sequence(py, 65),
+                never_iterate_sequence(py, 64),
+                never_iterate_sequence(py, 64),
+                never_iterate_sequence(py, 64),
+            );
+            let error = preflight_deferred_rf_chain(&over.0, &over.1, &over.2, &over.3, py)
+                .expect_err("aggregate limit + 1 must fail before child iteration");
+            assert!(error.to_string().contains("total component count"));
+            assert!(!error.to_string().contains("iterated"));
+
+            let exact_each = MAX_RF_COMPONENTS_TOTAL / 4;
+            assert!(exact_each <= MAX_RF_COMPONENTS_PER_KIND);
+            let exact = (
+                never_iterate_sequence(py, exact_each),
+                never_iterate_sequence(py, exact_each),
+                never_iterate_sequence(py, exact_each),
+                never_iterate_sequence(py, exact_each),
+            );
+            let error = preflight_deferred_rf_chain(&exact.0, &exact.1, &exact.2, &exact.3, py)
+                .expect_err("the exact aggregate limit should proceed to child inspection");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyAssertionError>(py));
+            assert!(error.to_string().contains("iterated"));
+        });
     }
 
     /// MILESTONE KEY TEST (string-enum rejection): polarization,

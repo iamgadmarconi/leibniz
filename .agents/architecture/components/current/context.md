@@ -2,53 +2,58 @@
 
 ## Overview
 
-`Context` is the explicit runtime dependency carrier for domain operations that need SPICE ephemeris queries and body registry lookups. It is constructed once and passed by shared reference through native computations, wrapped by PyO3 for Python access.
+`Context` is the explicit capability-bearing dependency carrier for domain
+operations that need SPICE ephemeris queries and body-registry lookups. It can
+borrow or own shared handles, preserves one registry snapshot across clones,
+and is retained by the unified kernel until execution-time environment
+resolution. The SPICE accessor enforces declared capabilities before invoking
+the backend.
 
 ## Native Core
 
 ### Source Files
 
 - `native/core/src/runtime/context.rs` — core `Context<'a>` struct and methods
-- `native/core/src/dynamics/propagation/shared_context.rs` — `SharedPropagationContext` enum consuming `Context`
+- `native/core/src/dynamics/propagation/shared_context.rs` — full scenario force-world aggregate
 - `native/core/src/dynamics/dynamics/providers/resolution.rs` — environment resolution functions delegated to by `Context`
+- `native/core/src/dynamics/dynamics/providers/world.rs` — force-model-free Provider World input
+- `native/core/src/simulation/kernel/environment.rs` — retained Context and run-scoped resolution plan
 
 ### Public Types
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `Context<'a>` | `native/core/src/runtime/context.rs:31` | Shared immutable context; holds `&dyn SpiceBackend` + `&BodyRegistry` |
+| `Context<'a>` | `native/core/src/runtime/context.rs` | Cloneable immutable context over borrowed or `Arc`-owned SPICE and body-registry handles |
 
 ### Public API
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `Context::new(spice, bodies)` | `native/core/src/runtime/context.rs:38` | Construct from SPICE backend and body registry refs |
-| `Context::spice(&self)` | `native/core/src/runtime/context.rs:43` | Returns the SPICE ephemeris backend |
-| `Context::bodies(&self)` | `native/core/src/runtime/context.rs:48` | Returns the celestial body registry |
+| `Context::new(spice, bodies)` | `native/core/src/runtime/context.rs` | Construct from borrowed SPICE backend and body registry refs |
+| `Context::spice(&self)` | `native/core/src/runtime/context.rs` | Returns the capability-enforcing SPICE adapter |
+| `Context::bodies(&self)` | `native/core/src/runtime/context.rs` | Returns the celestial body registry snapshot |
 
 ### Internal Types
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `SharedPropagationContext` | `native/core/src/dynamics/propagation/shared_context.rs:15` | Enum: `ScenarioResolved` or `ModelOnly` propagation seam |
-| `ResolvedEnvironment` | `native/core/src/dynamics/dynamics/providers/resolution.rs:306` | Arc-wrapped resolved runtime world state |
-| `EnvironmentResolutionRequirements` | `native/core/src/dynamics/dynamics/providers/resolution.rs:327` | Extra body/rotation demands for resolution |
+| `SharedPropagationContext` | `native/core/src/dynamics/propagation/shared_context.rs` | Invariant-bearing scenario model specification plus non-optional full force environment |
+| `ProviderWorldSpec` | `native/core/src/dynamics/dynamics/providers/world.rs` | Force-model-free provider-resolution input derived from exact demand |
+| `ResolvedEnvironment` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Arc-backed runtime query object for a full force environment or narrow Provider World |
+| `EnvironmentResolutionRequirements` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Full-scenario resolution requirements, including exact provider facets |
+| `SimulationEnvironmentPlan` | `native/core/src/simulation/kernel/environment.rs` | Deferred run-level demand union that retains Context until execution begins |
 
 ### Internal API
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `Context::resolve_environment(scenario, t_eval)` | `native/core/src/runtime/context.rs:53` | Delegates to `resolve_environment` with default requirements |
-| `Context::resolve_environment_with_requirements(...)` | `native/core/src/runtime/context.rs:61` | Delegates to `resolve_environment_with_requirements` |
-| `resolve_environment(scenario, t_eval, ctx)` | `native/core/src/dynamics/dynamics/providers/resolution.rs:733` | Resolve environment with default requirements |
-| `resolve_environment_with_requirements(...)` | `native/core/src/dynamics/dynamics/providers/resolution.rs:746` | Full environment resolution from scenario + context |
-| `SharedPropagationContext::from_scenario(...)` | `native/core/src/dynamics/propagation/shared_context.rs:42` | Build scenario-resolved variant from context |
-| `SharedPropagationContext::from_scenario_with_requirements(...)` | `native/core/src/dynamics/propagation/shared_context.rs:55` | Build scenario-resolved variant with extra requirements |
-| `SharedPropagationContext::from_resolved(env, spec)` | `native/core/src/dynamics/propagation/shared_context.rs:26` | Wrap pre-resolved environment |
-| `SharedPropagationContext::from_registered_model(model)` | `native/core/src/dynamics/propagation/shared_context.rs:33` | Build model-only variant (no environment) |
-| `SharedPropagationContext::environment(&self)` | `native/core/src/dynamics/propagation/shared_context.rs:81` | Optional access to resolved environment |
-| `SharedPropagationContext::require_environment(reason)` | `native/core/src/dynamics/propagation/shared_context.rs:88` | Gated environment access; errors on `ModelOnly` |
-| `SharedPropagationContext::model_spec(&self)` | `native/core/src/dynamics/propagation/shared_context.rs:73` | Returns the `ModelSpec` for either variant |
+| `Context::resolve_environment(scenario, t_eval)` | `native/core/src/runtime/context.rs` | Delegates to full scenario resolution with default requirements |
+| `Context::resolve_environment_with_requirements(...)` | `native/core/src/runtime/context.rs` | Delegates to full scenario resolution with exact additional requirements |
+| `resolve_provider_world(spec, context)` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | Resolve body facts and providers without dynamics or perturbations |
+| `SharedPropagationContext::from_scenario_with_requirements(...)` | `native/core/src/dynamics/propagation/shared_context.rs` | Build the full scenario force-world aggregate |
+| `SharedPropagationContext::from_resolved(environment, model_spec)` | `native/core/src/dynamics/propagation/shared_context.rs` | Bind an already-resolved full environment to its model specification |
+| `SharedPropagationContext::environment_arc(&self)` | `native/core/src/dynamics/propagation/shared_context.rs` | Non-optional shared access to the full environment query object |
+| `SharedPropagationContext::model_spec(&self)` | `native/core/src/dynamics/propagation/shared_context.rs` | Returns the force world's `ModelSpec` |
 
 ## Bindings (PyO3)
 
@@ -61,45 +66,54 @@
 
 | Binding Type | Location | Maps To |
 |--------------|----------|---------|
-| `PyContext` | `native/bindings/src/types/runtime/context.rs:20` | `Context<'static>` (line 21) |
+| `PyContext` | `native/bindings/src/types/runtime/context.rs` | `RwLock<Context<'static>>`; registry mutations replace one immutable `Arc` snapshot while in-flight operations retain the old snapshot |
 
 ### Exports
 
 | Function | Location | Description |
 |----------|----------|-------------|
-| `PyContext::new()` | `native/bindings/src/types/runtime/context.rs:27` | Constructs from global SPICE + global body registry |
-| `PyContext::load_kernel(path)` | `native/bindings/src/types/runtime/context.rs:36` | Load a SPICE kernel file |
-| `PyContext::epoch_to_et(utc)` | `native/bindings/src/types/runtime/context.rs:41` | UTC string to ephemeris time (ET) |
-| `PyContext::et_to_utc(et, fmt, prec)` | `native/bindings/src/types/runtime/context.rs:47` | ET to UTC string |
-| `PyContext::body_state(name, epoch_et, ...)` | `native/bindings/src/types/runtime/context.rs:54` | Single body state `[x,y,z,vx,vy,vz]` at one epoch |
-| `PyContext::body_states_batch(names, times, ...)` | `native/bindings/src/types/runtime/context.rs:77` | Batch body states; returns `SpiceBodyStates` dict |
-| `PyContext::spk_coverage(body_name, kernel_paths)` | `native/bindings/src/types/runtime/context.rs:115` | SPK coverage intervals for a body |
-| `PyContext::pxform_batch(from, to, times)` | `native/bindings/src/types/runtime/context.rs:132` | Batch frame rotation matrices |
-| `PyContext::bodies()` | `native/bindings/src/types/runtime/context.rs:145` | Returns `PyBodyRegistry` |
-| `register (add_class PyContext)` | `native/bindings/src/types/mod.rs:10` | Registers `PyContext` as Python class `Context` |
+| `PyContext::new()` / `analytic()` | `native/bindings/src/types/runtime/context.rs` | Build the safe SPICE-free default with zero advertised backend capabilities |
+| `PyContext::spice(dll_path)` | `native/bindings/src/types/runtime/context.rs` | Explicitly select the native-SPICE backend, optionally initializing it from a library path |
+| `PyContext::capabilities()` | `native/bindings/src/types/runtime/context.rs` | Return only operations genuinely advertised by the selected backend |
+| `PyContext::load_kernel(path)` | `native/bindings/src/types/runtime/context.rs` | Load a kernel after the Context capability gate accepts kernel loading |
+| `PyContext::body_state(...)` / `body_states_batch(...)` | `native/bindings/src/types/runtime/context.rs` | Capability-gated single or batch body states |
+| `PyContext::bodies()` | `native/bindings/src/types/runtime/context.rs` | Return the current body-registry snapshot wrapper |
+| `register (add_class PyContext)` | `native/bindings/src/types/mod.rs` | Register `PyContext` as Python class `Context` |
 
 ## Python API
 
 ### Source Files
 
-- `python/src/leibniz/api/runtime/context.py` — public `Context` wrapper and `_catalog_context` singleton
+- `python/src/leibniz/api/runtime/context.py` — public explicit-capability `Context` wrapper
 - `python/src/leibniz/api/__init__.py` — re-exports `Context` (line 1)
 
 ### Classes & Methods
 
 | Class.method | Location | Description |
 |--------------|----------|-------------|
-| `Context.__init__` | `python/src/leibniz/api/runtime/context.py:11` | Delegates to `_native.Context()` |
-| `Context.native` | `python/src/leibniz/api/runtime/context.py:14` | Property returning the underlying `_native.Context` |
-| `Context.bodies` | `python/src/leibniz/api/runtime/context.py:18` | Delegates to native `bodies()` |
-| `_catalog_context()` | `python/src/leibniz/api/runtime/context.py:26` | LRU-cached singleton Context for catalog lookups |
+| `Context.__init__` | `python/src/leibniz/api/runtime/context.py` | Defaults to an analytic, SPICE-free native Context unless an explicit native Context is supplied |
+| `Context.analytic` | `python/src/leibniz/api/runtime/context.py` | Explicit analytic Context constructor |
+| `Context.spice` / `from_environment` | `python/src/leibniz/api/runtime/context.py` | Explicit native-SPICE constructors |
+| `Context.capabilities` | `python/src/leibniz/api/runtime/context.py` | Frozen set of genuinely available runtime operations |
+| `Context.native` | `python/src/leibniz/api/runtime/context.py` | Underlying `_native.Context` |
+| `Context.bodies` | `python/src/leibniz/api/runtime/context.py` | Current body-registry snapshot wrapper |
 
 ## Validation Rules
 
-- `Context<'a>` is `Clone + Copy + Send + Sync`; both fields are shared references to `Sync` types.
-- `PyContext` wraps `Context<'static>` obtained from global singletons; it is `#[pyclass(frozen)]` (immutable from Python).
-- `ResolvedEnvironment` validates: central body must be resolvable, epoch is required for perturbation-bearing scenarios, non-central perturbation bodies must fully resolve.
-- `SharedPropagationContext::require_environment` returns `LeibnizError::validation` when called on the `ModelOnly` variant.
+- `Context<'a>` is cloneable but not `Copy`; borrowed and owned handles preserve
+  the same SPICE backend and body-registry snapshot and are `Send + Sync` when
+  those resources are.
+- `PyContext` is `#[pyclass(frozen)]`, while its registry snapshot is replaced
+  internally under an `RwLock` only after a registration operation validates
+  completely.
+- Full scenario resolution validates the dynamics family, perturbations,
+  required body metadata, provider coverage, and rotation handles before
+  returning a `SharedPropagationContext`.
+- Provider World resolution validates only its declared metadata, vector, and
+  rotation facets; it constructs no scenario dynamics or perturbations.
+- `SharedPropagationContext` always contains a full resolved environment.
+  Detached execution is represented by the absence of this force-world
+  aggregate, not an environmentless variant inside it.
 - `Cr3bpScaling` validates `l_star > 0` and `t_star > 0` (both finite).
 
 ## Cross-References

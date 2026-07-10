@@ -1,17 +1,53 @@
 use crate::{
-    dynamics::trajectory::Trajectory, mission::scenario::BodyId, runtime::validation::Validated,
+    dynamics::trajectory::Trajectory,
+    environment::frames::{Frame, FrameAxes, FrameOrigin},
+    mission::scenario::{BodyRegistryKey, ScenarioOrigin, ScenarioSpec},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::Validated,
+    },
 };
 
 #[derive(Debug, Clone)]
 pub enum AccessEndpointSpec {
-    Body(BodyId),
+    Body(BodyRegistryKey),
     Trajectory(Trajectory),
     SurfacePoint {
-        body: BodyId,
+        body: BodyRegistryKey,
         lat_deg: f64,
         lon_deg: f64,
         alt_km: f64,
     },
+}
+
+impl AccessEndpointSpec {
+    /// Exact coordinate system returned by the provider this endpoint resolves
+    /// to under `scenario`.
+    pub fn output_frame(&self, scenario: &ScenarioSpec) -> LeibnizResult<Frame> {
+        match self {
+            Self::Body(_) => scenario_provider_frame(scenario),
+            Self::Trajectory(trajectory) => Ok(super::provider::StateProvider::frame(trajectory)),
+            Self::SurfacePoint { body, .. } => Ok(Frame::body_j2000(body)),
+        }
+    }
+}
+
+fn scenario_provider_frame(scenario: &ScenarioSpec) -> LeibnizResult<Frame> {
+    let axes = match FrameAxes::from_spice_name(scenario.frame())? {
+        axes @ FrameAxes::Inertial(_) => axes,
+        axes => {
+            return Err(LeibnizError::validation(format!(
+                "scenario access body providers require inertial axes, got '{axes}'"
+            )));
+        }
+    };
+    let origin = match scenario.origin()? {
+        ScenarioOrigin::CentralBody(body) => FrameOrigin::CentralBody(body),
+        ScenarioOrigin::SystemBarycenter { primary, secondary } => {
+            FrameOrigin::SystemBarycenter { primary, secondary }
+        }
+    };
+    Ok(Frame::new(origin, axes))
 }
 
 #[derive(Debug, Clone)]

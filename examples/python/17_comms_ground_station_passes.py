@@ -37,7 +37,7 @@ from leibniz.api.mission.ground_stations import get_ground_station
 # ---------------------------------------------------------------------------
 print("=== Ground Station Passes ===")
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 

@@ -10,7 +10,7 @@ pub trait MgaStateProvider: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct TableStateProvider {
-    pub bodies: Vec<BodyEphemerisTable>,
+    bodies: Vec<BodyEphemerisTable>,
 }
 
 impl TableStateProvider {
@@ -27,7 +27,7 @@ impl MgaStateProvider for TableStateProvider {
     }
 
     fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]> {
-        Ok(self.body(idx)?.state_at(et))
+        self.body(idx)?.state_at(et)
     }
 }
 

@@ -5,7 +5,7 @@
 /// `register()` function that registers its recipes. Adding a new recipe
 /// to an existing domain requires zero edits to this file.
 use super::types::{Recipe, RecipeInfo};
-use crate::mission::objectives::types::{ManeuverObjective, PlanningContext};
+use crate::mission::objectives::types::{ManeuverObjective, PreparedPlanningContext};
 
 /// Internal registry of built-in mission-planning recipes.
 pub(crate) struct RecipeRegistry {
@@ -40,7 +40,7 @@ impl RecipeRegistry {
     pub(crate) fn resolve<'a>(
         &'a self,
         objective: &ManeuverObjective,
-        context: &PlanningContext,
+        context: &PreparedPlanningContext,
     ) -> Option<(&'a dyn Recipe, f64)> {
         self.recipes
             .iter()
@@ -53,7 +53,7 @@ impl RecipeRegistry {
     pub(crate) fn list_applicable(
         &self,
         objective: &ManeuverObjective,
-        context: &PlanningContext,
+        context: &PreparedPlanningContext,
     ) -> Vec<RecipeInfo> {
         let mut infos: Vec<RecipeInfo> = self
             .recipes

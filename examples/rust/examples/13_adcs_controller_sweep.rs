@@ -3,7 +3,7 @@
 //! Demonstrates:
 //!   - Building repeated `AocsComponentRunRequest` values for a gain sweep
 //!   - Comparing three quaternion-feedback PD gain scales plus one LQR design
-//!   - Running each case through the unified spacecraft `SimulationKernel`
+//!   - Running each case through the unified spacecraft `Simulation` service
 //!   - Assessing pointing with `analysis::adcs`
 //!   - Writing a pure-std SVG plot overlaying pointing error histories
 //!
@@ -21,12 +21,13 @@
 
 use std::{error::Error, fmt::Write as _, fs};
 
-use leibniz_examples::{AdcsExampleTruth, example_truth_integrator, run_adcs_request};
+use leibniz_examples::{
+    AdcsExampleTruth, AocsComponentRunRequest, example_truth_integrator, run_adcs_request,
+};
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, LqrConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig, LqrConfig,
+        ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     analysis::adcs::{
         PointingConfig, PointingReference, PointingSample, assess_pointing, pointing_error_series,

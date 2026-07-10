@@ -1,5 +1,6 @@
 use super::types::{LambertSpec, MultiRevBranch, TransferPath};
 use crate::{
+    dynamics::transfers::budget::TransferWorkBudget,
     math::numerics::math::norm3,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -36,6 +37,7 @@ impl LambertRequest {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
+        TransferWorkBudget::default().validate_revolutions(self.revolutions)?;
         require_all_finite(&self.r1, "r1")?;
         require_all_finite(&self.r2, "r2")?;
         require_positive_finite(self.tof_seconds, "Lambert time of flight")?;

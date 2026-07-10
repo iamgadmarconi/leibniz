@@ -11,12 +11,74 @@
 //! plus an optional prior maneuver plan (reusing the shared
 //! [`ManeuverPlanDto`](crate::dto::maneuvers::ManeuverPlanDto)).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::dto::{
-    maneuvers::ManeuverPlanDto, scenario::ScenarioSpecDto, spacecraft::SpacecraftDto,
+    deserialize_bounded_vec,
+    maneuvers::{EventConditionDto, ManeuverPlanDto},
+    scenario::ScenarioSpecDto,
+    spacecraft::SpacecraftDto,
     state::SpacecraftStateDto,
 };
+
+fn deserialize_element_targets<'de, D>(deserializer: D) -> Result<Vec<ElementTargetDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<
+        _,
+        _,
+        { native_core::mission::objectives::MAX_OBJECTIVE_ELEMENT_TARGETS },
+    >(deserializer)
+}
+
+fn deserialize_objective_children<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ManeuverObjectiveDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::mission::objectives::MAX_OBJECTIVE_TREE_NODES }>(
+        deserializer,
+    )
+}
+
+fn deserialize_tour_legs<'de, D>(deserializer: D) -> Result<Vec<TourLegDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::mission::objectives::MAX_OBJECTIVE_TREE_LEAVES }>(
+        deserializer,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_element_targets(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        ElementTargetDto,
+        { native_core::mission::objectives::MAX_OBJECTIVE_ELEMENT_TARGETS },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_objective_children(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        ManeuverObjectiveDto,
+        { native_core::mission::objectives::MAX_OBJECTIVE_TREE_NODES },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_tour_legs(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        TourLegDto,
+        { native_core::mission::objectives::MAX_OBJECTIVE_TREE_LEAVES },
+    >(generator)
+}
 
 // ── Top-level request ─────────────────────────────────────────────────────────
 
@@ -46,7 +108,7 @@ pub struct PlanningDto {
     /// Dynamics scenario (model, frame, bodies, perturbations).
     pub scenario: ScenarioSpecDto,
     /// Optional prior maneuver plan, executed to advance the planning state
-    /// before the new objective is solved. Impulsive burns only.
+    /// before the new objective is solved.
     #[serde(default)]
     pub prior_plan: Option<ManeuverPlanDto>,
 }
@@ -68,11 +130,9 @@ pub enum SolverStrategyDto {
     Auto,
     /// Force analytical solution only (error if unavailable).
     Analytical,
-    /// Local NLP (SQP). Alias: `local`.
-    #[serde(alias = "local")]
+    /// Local NLP (SQP).
     Optimize,
-    /// Global search (DE) → local refinement (SQP). Alias: `global`.
-    #[serde(alias = "global")]
+    /// Global search (DE) → local refinement (SQP).
     Sample,
     /// Basin hopping (MBH) → local refinement (SQP).
     Hybrid,
@@ -227,9 +287,15 @@ pub struct DepartureDirectionDto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ArrivalTypeDto {
-    Flyby { periapsis_km: f64 },
+    Flyby {
+        periapsis_km: f64,
+    },
     Rendezvous,
-    OrbitInsertion { orbit: Vec<ElementTargetDto> },
+    OrbitInsertion {
+        #[serde(deserialize_with = "deserialize_element_targets")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_element_targets"))]
+        orbit: Vec<ElementTargetDto>,
+    },
 }
 
 /// Mirror of [`native_core::mission::objectives::TourLeg`].
@@ -240,69 +306,6 @@ pub struct TourLegDto {
     pub body: String,
     pub arrival: ArrivalTypeDto,
     pub window: TimeWindowDto,
-}
-
-// ── Event conditions (referenced by WaitFor / burn timing) ────────────────────
-
-/// Mirror of [`native_core::dynamics::maneuvers::types::EventBodyRef`].
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum EventBodyRefDto {
-    /// Body identified by its index in the scenario body order.
-    Index { index: usize },
-    /// Body identified by name.
-    Name { name: String },
-}
-
-/// Mirror of [`native_core::dynamics::maneuvers::types::CrossingDirection`].
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum CrossingDirectionDto {
-    /// Detect crossings in either direction.
-    #[default]
-    Either,
-    /// Value increasing through threshold.
-    Ascending,
-    /// Value decreasing through threshold.
-    Descending,
-}
-
-/// Mirror of [`native_core::dynamics::maneuvers::types::EventCondition`].
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum EventConditionDto {
-    Periapsis,
-    Apoapsis,
-    AscendingNode,
-    DescendingNode,
-    TrueAnomaly {
-        angle_deg: f64,
-    },
-    Radius {
-        radius_km: f64,
-        #[serde(default)]
-        direction: CrossingDirectionDto,
-    },
-    ClosestApproach {
-        body: EventBodyRefDto,
-    },
-    SoiEntry {
-        body: EventBodyRefDto,
-    },
-    SoiExit {
-        body: EventBodyRefDto,
-    },
-    EclipseEntry {
-        occulting_body: EventBodyRefDto,
-        sun: EventBodyRefDto,
-    },
-    EclipseExit {
-        occulting_body: EventBodyRefDto,
-        sun: EventBodyRefDto,
-    },
 }
 
 /// Mirror of [`native_core::mission::objectives::WaitCondition`].
@@ -363,6 +366,8 @@ pub enum ManeuverObjectiveDto {
         at: CircularizeLocationDto,
     },
     TargetOrbit {
+        #[serde(deserialize_with = "deserialize_element_targets")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_element_targets"))]
         targets: Vec<ElementTargetDto>,
         repr: ElementReprDto,
     },
@@ -381,6 +386,8 @@ pub enum ManeuverObjectiveDto {
         n_revs: Option<u32>,
     },
     GeneralTransfer {
+        #[serde(deserialize_with = "deserialize_element_targets")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_element_targets"))]
         target_orbit: Vec<ElementTargetDto>,
     },
 
@@ -409,6 +416,8 @@ pub enum ManeuverObjectiveDto {
     },
     OrbitInsertion {
         body: String,
+        #[serde(deserialize_with = "deserialize_element_targets")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_element_targets"))]
         target_orbit: Vec<ElementTargetDto>,
         window: TimeWindowDto,
     },
@@ -420,6 +429,9 @@ pub enum ManeuverObjectiveDto {
         direction: Option<DepartureDirectionDto>,
     },
     Capture {
+        body: String,
+        #[serde(deserialize_with = "deserialize_element_targets")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_element_targets"))]
         target_orbit: Vec<ElementTargetDto>,
     },
 
@@ -430,9 +442,16 @@ pub enum ManeuverObjectiveDto {
 
     // --- Composite ---
     Sequence {
+        #[serde(deserialize_with = "deserialize_objective_children")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema_objective_children")
+        )]
         objectives: Vec<ManeuverObjectiveDto>,
     },
     MultiBodyTour {
+        #[serde(deserialize_with = "deserialize_tour_legs")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_tour_legs"))]
         legs: Vec<TourLegDto>,
     },
 }

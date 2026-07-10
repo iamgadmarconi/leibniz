@@ -54,7 +54,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -73,7 +73,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     math::rng::SeededRng,
     mission::comms::{
@@ -111,6 +111,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -210,7 +214,8 @@ fn flyby_trajectory(y0_km: f64) -> Trajectory {
 /// receive chain; C8 capacity left at the defaults (1 antenna, zero
 /// setup/teardown), so the single terminal is the contention bottleneck.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(30.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 30.0, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -465,21 +470,29 @@ fn assert_responses_bit_identical(a: &CommsDataFlowResponse, b: &CommsDataFlowRe
     assert_eq!(a.windows.len(), b.windows.len());
     for (i, (wa, wb)) in a.windows.iter().zip(&b.windows).enumerate() {
         for (u, v) in [
-            (wa.start_epoch_et, wb.start_epoch_et),
-            (wa.end_epoch_et, wb.end_epoch_et),
-            (wa.duration_s, wb.duration_s),
-            (wa.tca_epoch_et, wb.tca_epoch_et),
-            (wa.tca_range_km, wb.tca_range_km),
+            (wa.start_epoch_et(), wb.start_epoch_et()),
+            (wa.end_epoch_et(), wb.end_epoch_et()),
+            (wa.duration_s(), wb.duration_s()),
         ] {
             assert_eq!(u.to_bits(), v.to_bits(), "window {i}");
         }
         assert_eq!(
-            wa.max_elevation_rad.map(f64::to_bits),
-            wb.max_elevation_rad.map(f64::to_bits),
+            wa.tca_epoch_et().map(f64::to_bits),
+            wb.tca_epoch_et().map(f64::to_bits),
+            "window {i} tca epoch"
+        );
+        assert_eq!(
+            wa.tca_range_km().map(f64::to_bits),
+            wb.tca_range_km().map(f64::to_bits),
+            "window {i} tca range"
+        );
+        assert_eq!(
+            wa.max_elevation_rad().map(f64::to_bits),
+            wb.max_elevation_rad().map(f64::to_bits),
             "window {i} max elevation"
         );
-        assert_eq!(wa.observer_id, wb.observer_id, "window {i}");
-        assert_eq!(wa.target_id, wb.target_id, "window {i}");
+        assert_eq!(wa.observer_id(), wb.observer_id(), "window {i}");
+        assert_eq!(wa.target_id(), wb.target_id(), "window {i}");
     }
 
     for (u, v) in [
@@ -503,10 +516,10 @@ fn assert_responses_bit_identical(a: &CommsDataFlowResponse, b: &CommsDataFlowRe
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN gate membership rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +858,7 @@ fn no_overlap_per_antenna_invariant_property() {
 /// One full engine-backed C8 pipeline pass over the contention fixture.
 struct EnginePipelineRun {
     /// Per-pair direct `ContactService::compute` windows.
-    windows: Vec<Vec<AccessWindow>>,
+    windows: Vec<Vec<AccessPass>>,
     /// Batch opportunities flattened in row-major item order.
     opportunities: Vec<ContactOpportunity>,
     schedule: Schedule,
@@ -859,7 +872,8 @@ fn engine_pipeline() -> EnginePipelineRun {
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
 
-    let response = ContactBatchService::run(contention_items(), ctx).expect("batch should succeed");
+    let response =
+        ContactBatchService::run(contention_items(), ctx.clone()).expect("batch should succeed");
     assert_eq!(response.success_count(), 2);
     let mut opportunities = Vec::new();
     for result in response.results {
@@ -873,7 +887,7 @@ fn engine_pipeline() -> EnginePipelineRun {
         .iter()
         .zip([true, false])
         .map(|(&y0, with_modem)| {
-            ContactService::compute(contact_request(y0, with_modem), &[], ctx)
+            ContactService::compute(contact_request(y0, with_modem), &[], ctx.clone())
                 .expect("direct contact compute should succeed")
                 .windows
         })
@@ -951,14 +965,22 @@ fn deterministic_replay_and_permutation_stability() {
         assert!(!wa.is_empty(), "pair {pair_index} must produce windows");
         for (i, (x, y)) in wa.iter().zip(wb).enumerate() {
             for (u, v) in [
-                (x.start_epoch_et, y.start_epoch_et),
-                (x.end_epoch_et, y.end_epoch_et),
-                (x.duration_s, y.duration_s),
-                (x.tca_epoch_et, y.tca_epoch_et),
-                (x.tca_range_km, y.tca_range_km),
+                (x.start_epoch_et(), y.start_epoch_et()),
+                (x.end_epoch_et(), y.end_epoch_et()),
+                (x.duration_s(), y.duration_s()),
             ] {
                 assert_eq!(u.to_bits(), v.to_bits(), "pair {pair_index} window {i}");
             }
+            assert_eq!(
+                x.tca_epoch_et().map(f64::to_bits),
+                y.tca_epoch_et().map(f64::to_bits),
+                "pair {pair_index} window {i} tca epoch"
+            );
+            assert_eq!(
+                x.tca_range_km().map(f64::to_bits),
+                y.tca_range_km().map(f64::to_bits),
+                "pair {pair_index} window {i} tca range"
+            );
         }
     }
     assert!(!opportunities_a.is_empty());
@@ -1140,7 +1162,8 @@ fn end_to_end_batch_schedule_and_gated_simulation() {
 
     // Batch over the contention items (row-major: sat-a then sat-b over
     // the single terminal).
-    let response = ContactBatchService::run(contention_items(), ctx).expect("batch should succeed");
+    let response =
+        ContactBatchService::run(contention_items(), ctx.clone()).expect("batch should succeed");
     assert_eq!(response.results.len(), 2);
     assert_eq!(response.success_count(), 2);
     assert_eq!(response.failure_count(), 0);
@@ -1164,23 +1187,25 @@ fn end_to_end_batch_schedule_and_gated_simulation() {
         // Direct per-pair oracle: identical request through the C2
         // contact service; epochs bit-equal, mean/peak recomputed
         // through the FROZEN derivation rule.
-        let direct = ContactService::compute(contact_request(y0, with_modem), &[], ctx)
+        let direct = ContactService::compute(contact_request(y0, with_modem), &[], ctx.clone())
             .expect("direct compute should succeed");
         assert_eq!(direct.windows.len(), 1, "item {index}: one flyby pass");
         assert_eq!(item.opportunities.len(), direct.windows.len());
         for (opportunity, window) in item.opportunities.iter().zip(&direct.windows) {
             assert_eq!(
                 opportunity.start_et_s.to_bits(),
-                window.start_epoch_et.to_bits()
+                window.start_epoch_et().to_bits()
             );
             assert_eq!(
                 opportunity.end_et_s.to_bits(),
-                window.end_epoch_et.to_bits()
+                window.end_epoch_et().to_bits()
             );
             let rates: Vec<f64> = direct
                 .series
                 .iter()
-                .filter(|s| s.t_et_s >= window.start_epoch_et && s.t_et_s <= window.end_epoch_et)
+                .filter(|s| {
+                    s.t_et_s >= window.start_epoch_et() && s.t_et_s <= window.end_epoch_et()
+                })
                 .map(|s| s.achieved_info_rate_bps.unwrap_or(BIT_RATE_BPS))
                 .collect();
             assert!(!rates.is_empty(), "item {index}: in-window samples");
@@ -1234,11 +1259,11 @@ fn end_to_end_batch_schedule_and_gated_simulation() {
     // freeze: windows are modem-independent).
     assert_eq!(
         winner.start_et_s.to_bits(),
-        baseline.windows[0].start_epoch_et.to_bits()
+        baseline.windows[0].start_epoch_et().to_bits()
     );
     assert_eq!(
         winner.end_et_s.to_bits(),
-        baseline.windows[0].end_epoch_et.to_bits()
+        baseline.windows[0].end_epoch_et().to_bits()
     );
     let winner_gated = simulate(Some(vec![(winner.start_et_s, winner.end_et_s)]));
     assert_responses_bit_identical(&baseline, &winner_gated);
@@ -1252,22 +1277,22 @@ fn end_to_end_batch_schedule_and_gated_simulation() {
     const SCHED: (f64, f64) = (384.0, 640.0);
     let window = &baseline.windows[0];
     assert!(
-        window.start_epoch_et < SCHED.0 && SCHED.1 < window.end_epoch_et,
+        window.start_epoch_et() < SCHED.0 && SCHED.1 < window.end_epoch_et(),
         "the sub-interval must sit strictly inside the RF window [{}, {}]",
-        window.start_epoch_et,
-        window.end_epoch_et
+        window.start_epoch_et(),
+        window.end_epoch_et()
     );
     let gated = simulate(Some(vec![SCHED]));
 
     // The response windows stay the RAW RF-feasible windows.
     assert_eq!(gated.windows.len(), 1);
     assert_eq!(
-        gated.windows[0].start_epoch_et.to_bits(),
-        window.start_epoch_et.to_bits()
+        gated.windows[0].start_epoch_et().to_bits(),
+        window.start_epoch_et().to_bits()
     );
     assert_eq!(
-        gated.windows[0].end_epoch_et.to_bits(),
-        window.end_epoch_et.to_bits()
+        gated.windows[0].end_epoch_et().to_bits(),
+        window.end_epoch_et().to_bits()
     );
     assert_eq!(gated.summary.pass_count, 1);
 
@@ -1354,7 +1379,7 @@ fn batch_isolation_and_order_public() {
             request: contact_request(SAT_B_Y0_KM, false),
         },
     ];
-    let response = ContactBatchService::run(items, ctx).expect("batch should succeed");
+    let response = ContactBatchService::run(items, ctx.clone()).expect("batch should succeed");
 
     assert_eq!(response.results.len(), 3);
     assert_eq!(response.success_count(), 2);
@@ -1457,7 +1482,7 @@ fn c8_reexports_reachable() {
         &str,
         &str,
         f64,
-        &[AccessWindow],
+        &[AccessPass],
         &[native_core::comms::ContactSamplePoint],
         f64,
     ) -> Vec<comms::ContactOpportunity>;
@@ -1496,15 +1521,21 @@ fn c8_reexports_reachable() {
 
     // GroundTerminalSpec capacity builders/getters (defaults 1 / 0 / 0;
     // explicit values echo; StationCapacity::from_terminal reads them).
-    let plain = GroundTerminalSpec::new(GroundStationSpec::new("d0", 0.0, 0.0));
+    let plain = GroundTerminalSpec::new(
+        GroundStationSpec::new("d0", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid"),
+    );
     assert_eq!(plain.antenna_count(), 1);
     assert_eq!(plain.setup_s().to_bits(), 0.0f64.to_bits());
     assert_eq!(plain.teardown_s().to_bits(), 0.0f64.to_bits());
-    let terminal = GroundTerminalSpec::new(GroundStationSpec::new("d1", 10.0, 20.0))
-        .with_antenna_count(2)
-        .expect("antenna count 2")
-        .with_setup_teardown_s(30.0, 45.0)
-        .expect("setup/teardown");
+    let terminal = GroundTerminalSpec::new(
+        GroundStationSpec::new("d1", 10.0, 20.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid"),
+    )
+    .with_antenna_count(2)
+    .expect("antenna count 2")
+    .with_setup_teardown_s(30.0, 45.0)
+    .expect("setup/teardown");
     assert_eq!(terminal.antenna_count(), 2);
     assert_eq!(terminal.setup_s().to_bits(), 30.0f64.to_bits());
     assert_eq!(terminal.teardown_s().to_bits(), 45.0f64.to_bits());

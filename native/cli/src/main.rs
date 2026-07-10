@@ -10,8 +10,11 @@ mod io;
 mod output;
 mod runtime;
 
-use clap::{Parser, Subcommand};
-use leibniz_config::{CliError, OperationEnvelope, dispatch, operations};
+use clap::{Parser, Subcommand, ValueEnum};
+use leibniz_config::{
+    CliError, OperationEnvelope, SchemaVersion, ValidationLevel, dispatch_with_projection,
+    operations,
+};
 use output::Format;
 use runtime::SpiceOptions;
 use serde_json::Value;
@@ -137,7 +140,26 @@ enum Command {
     Validate {
         /// Envelope JSON path, or `-` for stdin.
         file: String,
+        /// Validation depth. Executable runs deterministic preparation with
+        /// the active runtime but never integrates, solves, or optimizes.
+        #[arg(long, value_enum, default_value_t = ValidationLevelArg::Executable)]
+        level: ValidationLevelArg,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ValidationLevelArg {
+    Structural,
+    Executable,
+}
+
+impl From<ValidationLevelArg> for ValidationLevel {
+    fn from(value: ValidationLevelArg) -> Self {
+        match value {
+            ValidationLevelArg::Structural => Self::Structural,
+            ValidationLevelArg::Executable => Self::Executable,
+        }
+    }
 }
 
 impl Cli {
@@ -162,7 +184,7 @@ fn envelope_from_spec(operation: String, file: &str) -> Result<OperationEnvelope
     let mut spec: Value = serde_json::from_str(&text)?;
     let environment = extract_environment(&mut spec)?;
     Ok(OperationEnvelope {
-        schema_version: "1".to_string(),
+        schema_version: SchemaVersion::V1,
         operation,
         spec,
         output: Default::default(),
@@ -221,12 +243,13 @@ fn run_envelope(cli: &Cli, envelope: OperationEnvelope, format: Format) -> Resul
     rt.apply_environment(&envelope.environment)?;
     let backend = rt.backend();
     let ctx = rt.context();
-    let out = dispatch(
+    let out = dispatch_with_projection(
         &envelope.operation,
         envelope.spec,
         ctx,
         backend,
         &envelope.output,
+        format.projection(),
     )?;
     let meta = output::EmitMeta {
         operation: &envelope.operation,
@@ -242,12 +265,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     match &cli.command {
         Command::Operations => {
             let json = serde_json::to_value(operations())?;
-            // `operations` is a pure catalog dump: a JSON array straight to stdout.
-            let rendered = match format {
-                Format::JsonPretty => serde_json::to_string_pretty(&json)?,
-                _ => serde_json::to_string(&json)?,
-            };
-            println!("{rendered}");
+            output::emit_value(&json, format, cli.out.as_deref())?;
             if !cli.quiet {
                 eprintln!("leibniz: {} operations", operations().len());
             }
@@ -274,7 +292,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let environment = extract_environment(&mut spec)?;
             let operation = transfer_operation_from_spec(&spec)?;
             let env = OperationEnvelope {
-                schema_version: "1".to_string(),
+                schema_version: SchemaVersion::V1,
                 operation,
                 spec,
                 output: Default::default(),
@@ -324,11 +342,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Schema { operation } => {
             let schema = leibniz_config::schema_for(operation.as_deref())?;
-            let rendered = match format {
-                Format::JsonPretty => serde_json::to_string_pretty(&schema)?,
-                _ => serde_json::to_string(&schema)?,
-            };
-            println!("{rendered}");
+            output::emit_value(&schema, format, cli.out.as_deref())?;
             if !cli.quiet {
                 match operation {
                     Some(op) => eprintln!("leibniz: JSON Schema for operation '{op}'"),
@@ -339,11 +353,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Example { operation } => match leibniz_config::registry::example(operation) {
             Some(env) => {
-                let rendered = match format {
-                    Format::JsonPretty => serde_json::to_string_pretty(&env)?,
-                    _ => serde_json::to_string(&env)?,
-                };
-                println!("{rendered}");
+                output::emit_value(&env, format, cli.out.as_deref())?;
                 if !cli.quiet {
                     eprintln!("leibniz: example envelope for '{operation}'");
                 }
@@ -353,21 +363,44 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 "no example envelope is available for operation '{operation}'"
             ))),
         },
-        Command::Validate { file } => {
+        Command::Validate { file, level } => {
             let text = io::read_input(file)?;
             let envelope: OperationEnvelope = serde_json::from_str(&text)?;
-            // Run the full into_core constructor chain WITHOUT invoking the
-            // (expensive) service. On success emit a tiny success envelope; on
-            // failure the structured CliError propagates to `main` and exits 2.
-            leibniz_config::registry::validate(&envelope.operation, envelope.spec)?;
-            let json = serde_json::json!({ "ok": true, "valid": true });
-            let rendered = match format {
-                Format::JsonPretty => serde_json::to_string_pretty(&json)?,
-                _ => serde_json::to_string(&json)?,
-            };
-            println!("{rendered}");
+            let level = ValidationLevel::from(*level);
+            match level {
+                ValidationLevel::Structural => {
+                    leibniz_config::registry::validate_structural(
+                        &envelope.operation,
+                        envelope.spec,
+                        &envelope.output,
+                    )?;
+                }
+                ValidationLevel::Executable => {
+                    let mut rt = runtime::build_runtime(&cli.spice_options())?;
+                    rt.apply_environment(&envelope.environment)?;
+                    let backend = rt.backend();
+                    leibniz_config::registry::validate(
+                        &envelope.operation,
+                        envelope.spec,
+                        rt.context(),
+                        backend,
+                        &envelope.output,
+                    )?;
+                }
+            }
+            let json = serde_json::json!({
+                "ok": true,
+                "valid": true,
+                "validation_level": level.as_str(),
+                "schema_version": envelope.schema_version.to_string(),
+            });
+            output::emit_value(&json, format, cli.out.as_deref())?;
             if !cli.quiet {
-                eprintln!("leibniz: '{}' spec is valid", envelope.operation);
+                eprintln!(
+                    "leibniz: '{}' spec is valid at {} level",
+                    envelope.operation,
+                    level.as_str(),
+                );
             }
             Ok(())
         }
@@ -381,12 +414,7 @@ fn main() {
         Err(err) => {
             // Error envelope to stdout (machine), human line to stderr.
             let json = err.to_json();
-            match serde_json::to_string(&json) {
-                Ok(s) => println!("{s}"),
-                Err(_) => println!(
-                    "{{\"ok\":false,\"error\":{{\"kind\":\"runtime\",\"message\":\"failed to serialize error\",\"exit_code\":1}}}}"
-                ),
-            }
+            output::emit_error_envelope(&json);
             if !cli.quiet {
                 eprintln!("leibniz: {err}");
             }
@@ -463,5 +491,28 @@ mod tests {
     fn format_parse_rejects_unknown_format() {
         let err = Format::parse("yaml").expect_err("unknown format must error");
         assert_eq!(err.kind, ErrorKind::Config);
+    }
+
+    #[test]
+    fn validate_defaults_to_executable_and_allows_explicit_structural_level() {
+        let executable = Cli::try_parse_from(["leibniz", "validate", "request.json"])
+            .expect("default validate command should parse");
+        let Command::Validate { level, .. } = executable.command else {
+            panic!("expected validate command");
+        };
+        assert_eq!(level, ValidationLevelArg::Executable);
+
+        let structural = Cli::try_parse_from([
+            "leibniz",
+            "validate",
+            "request.json",
+            "--level",
+            "structural",
+        ])
+        .expect("structural validate command should parse");
+        let Command::Validate { level, .. } = structural.command else {
+            panic!("expected validate command");
+        };
+        assert_eq!(level, ValidationLevelArg::Structural);
     }
 }

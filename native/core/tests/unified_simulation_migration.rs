@@ -8,21 +8,19 @@
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
+        ModeTimelineEntry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
     math::numerics::quaternion::QUAT_IDENTITY,
     mission::{
         attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -31,10 +29,13 @@ use native_core::{
         rigid_body_layout::RigidBodyLayout,
     },
     simulation::{
-        AdcsSpacecraftConfig, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel,
+        AdcsSpacecraftConfig, LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation,
         SimulationSpec, SpacecraftComponentSpec,
     },
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::AocsComponentRunRequest;
 
 #[derive(Clone, Copy)]
 struct NoOpSpice;
@@ -83,8 +84,8 @@ fn earth_two_body_scenario()
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )
 }
@@ -120,10 +121,8 @@ fn simulated_spacecraft(id: &str) -> LeibnizResult<SimulatedSpacecraft> {
         SimulatedObjectId::new(id)?,
         spacecraft,
         state,
-        vec![SpacecraftComponentSpec::trajectory(
-            "trajectory",
-            ManeuverPlan::default(),
-        )?],
+        Vec::new(),
+        LaneDynamicsSpec::scenario(),
     )
 }
 
@@ -231,7 +230,39 @@ fn run_unified_spec(
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    SimulationKernel::run(spec, ctx, None)
+    Simulation::run(spec, ctx, None)
+}
+
+#[test]
+fn public_simulation_prepare_exposes_only_schedule_metadata() -> LeibnizResult<()> {
+    let spec = SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![simulated_spacecraft("sat-a")?],
+        propagation_options()?,
+    )?;
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+
+    let prepared = Simulation::prepare(spec, Context::new(&spice, &bodies))?;
+
+    assert_eq!(
+        (prepared.time_grid_s(), prepared.spacecraft_count()),
+        (&[0.0, 60.0][..], 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn public_simulation_validate_uses_executable_preparation() -> LeibnizResult<()> {
+    let spec = SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![simulated_spacecraft("sat-a")?],
+        propagation_options()?,
+    )?;
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+
+    Simulation::validate(spec, Context::new(&spice, &bodies))
 }
 
 #[test]
@@ -282,10 +313,11 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
                 vec![0.0; 3],
                 Vec::new(),
             )?,
-            vec![
-                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())?,
-                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(60)?.into())?,
-            ],
+            vec![SpacecraftComponentSpec::adcs(
+                "adcs",
+                adcs_spacecraft_config(60)?.into(),
+            )?],
+            LaneDynamicsSpec::scenario(),
         )?],
         propagation_options()?,
     )?;
@@ -303,7 +335,7 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
         2
     );
     let adcs = spacecraft_run
-        .component_payload::<AocsComponentRunResponse>("adcs")
+        .adcs_component("adcs")
         .expect("mixed propagation+ADCS run should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);

@@ -10,13 +10,13 @@ use crate::{dynamics::events::SectionHit, runtime::errors::LeibnizResult};
 pub(crate) fn correct_periodic_orbit(
     request: &Cr3bpPeriodicOrbitCorrectionRequest,
 ) -> LeibnizResult<CorrectionResult> {
-    let operator = Cr3bpSingleShootingOperator::new(request);
+    let operator = Cr3bpSingleShootingOperator::new(request)?;
     let solved = newton::solve(
         &operator,
         request.spec.convergence,
         request.spec.line_search,
     )?;
-    let corrected_state = operator.reconstruct_state(&solved.params);
+    let corrected_state = operator.reconstruct_state(&solved.params)?;
     let hit = operator.event_hit(&solved.params)?;
     Ok(CorrectionResult {
         corrected_state,
@@ -34,41 +34,53 @@ struct Cr3bpSingleShootingOperator {
 }
 
 impl Cr3bpSingleShootingOperator {
-    fn new(request: &Cr3bpPeriodicOrbitCorrectionRequest) -> Self {
-        Self {
-            shared: Cr3bpPeriodicOrbitOperator::new(request),
-        }
+    fn new(request: &Cr3bpPeriodicOrbitCorrectionRequest) -> LeibnizResult<Self> {
+        Ok(Self {
+            shared: Cr3bpPeriodicOrbitOperator::new(request)?,
+        })
     }
 }
 
 impl CorrectionOperator for Cr3bpSingleShootingOperator {
-    fn initial_guess(&self) -> Vec<f64> {
+    fn initial_guess(&self) -> LeibnizResult<Vec<f64>> {
         self.shared
             .family()
             .control_indices
             .iter()
-            .map(|&index| self.shared.base_state()[index])
+            .map(|&index| {
+                self.shared.base_state().get(index).copied().ok_or_else(|| {
+                    crate::runtime::errors::LeibnizError::validation(format!(
+                        "CR3BP correction control index {index} is out of range"
+                    ))
+                })
+            })
             .collect()
     }
 
     fn residual(&self, params: &[f64]) -> LeibnizResult<Vec<f64>> {
-        let state = self.reconstruct_state(params);
+        let state = self
+            .shared
+            .reconstruct_state_checked(params, &self.shared.family().control_indices)?;
         self.shared
             .residual_for_state(&state, self.shared.target_jacobi())
     }
 
     fn analytic_jacobian(&self, params: &[f64]) -> LeibnizResult<Option<DenseJacobian>> {
-        let state = self.reconstruct_state(params);
+        let state = self
+            .shared
+            .reconstruct_state_checked(params, &self.shared.family().control_indices)?;
         self.shared.square_jacobian_for_state(&state)
     }
 
-    fn reconstruct_state(&self, params: &[f64]) -> Vec<f64> {
+    fn reconstruct_state(&self, params: &[f64]) -> LeibnizResult<Vec<f64>> {
         self.shared
-            .reconstruct_state(params, &self.shared.family().control_indices)
+            .reconstruct_state_checked(params, &self.shared.family().control_indices)
     }
 
     fn event_hit(&self, params: &[f64]) -> LeibnizResult<SectionHit> {
-        let state = self.reconstruct_state(params);
+        let state = self
+            .shared
+            .reconstruct_state_checked(params, &self.shared.family().control_indices)?;
         self.shared.event_hit_for_state(&state)
     }
 }
@@ -102,7 +114,7 @@ mod tests {
 
     #[test]
     fn vertical_family_uses_finite_difference_jacobian() {
-        let family = family_definition(Cr3bpPeriodicOrbitFamily::Vertical, None);
+        let family = family_definition(Cr3bpPeriodicOrbitFamily::Vertical, None).unwrap();
         assert!(family.finite_difference_jacobian);
     }
 

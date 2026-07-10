@@ -19,16 +19,19 @@ pub enum FovGeometry {
 }
 
 impl FovGeometry {
-    /// Maximum half-angle across all dimensions.
+    /// Half-angle of the smallest circular cone that encloses this FOV.
     ///
-    /// Useful as a bounding-circle radius for spatial culling in coverage grids.
+    /// For a rectangular FOV, the limiting ray passes through a corner of the
+    /// tangent plane. Its angular offset is therefore
+    /// `atan(hypot(tan(cross_track), tan(along_track)))`, not the larger of the
+    /// two axis half-angles.
     pub fn max_half_angle_rad(&self) -> f64 {
         match self {
             Self::Circular { half_angle_rad } => *half_angle_rad,
             Self::Rectangular {
                 cross_track_rad,
                 along_track_rad,
-            } => cross_track_rad.max(*along_track_rad),
+            } => cross_track_rad.tan().hypot(along_track_rad.tan()).atan(),
         }
     }
 }
@@ -46,17 +49,13 @@ mod tests {
     }
 
     #[test]
-    fn max_half_angle_for_rectangular_returns_max_of_the_two_exactly() {
+    fn rectangular_enclosing_cone_reaches_the_corner_ray() {
         let fov = FovGeometry::Rectangular {
             cross_track_rad: 0.3,
             along_track_rad: 0.1,
         };
-        assert_eq!(fov.max_half_angle_rad(), 0.3);
-
-        let fov = FovGeometry::Rectangular {
-            cross_track_rad: 0.1,
-            along_track_rad: 0.4,
-        };
-        assert_eq!(fov.max_half_angle_rad(), 0.4);
+        let expected = 0.3_f64.tan().hypot(0.1_f64.tan()).atan();
+        assert!((fov.max_half_angle_rad() - expected).abs() < 1e-15);
+        assert!(fov.max_half_angle_rad() > 0.3);
     }
 }

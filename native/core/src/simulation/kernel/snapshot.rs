@@ -7,28 +7,10 @@
 //! unchanged per-lane snapshots across barriers via `Arc` sharing keyed on
 //! [`ObjectStateStore::store_version`](super::state::ObjectStateStore::store_version).
 //!
-//! K7 (FROZEN): contract read declarations are LOAD-BEARING at runtime. A
-//! channel no contract declares (locally via `ComponentContract::reads` /
-//! same-tick reads, or cross-object via `cross_object_reads`) is invisible at
-//! the phase barrier — snapshot readers get `None` — while remaining fully
-//! present in the lane's own [`ObjectStateStore`](super::state::ObjectStateStore),
-//! its history, and the final `SpacecraftRun`. Visibility is enforced per
-//! OBJECT, never per reader: each object gets ONE scope — the union of every
-//! co-resident component's declared reads plus every cross-object read
-//! targeting it — shared by all readers at all phases. Consequently an
-//! UNDECLARED read still succeeds while any other contract declares that
-//! channel for the object, and silently returns `None` (indistinguishable
-//! from data not yet written) once the lane is reconfigured without the
-//! declarer. Components MUST declare every channel they read even when a
-//! co-resident already declares it (both halves pinned in scheduler.rs:
-//! `undeclared_channel_invisible_at_barrier_but_kept_in_store` and
-//! `undeclared_read_visible_while_co_resident_contract_declares_channel`).
-//! The only implicit read is
-//! `StateChannel::ObjectState`: every lane's scope always contains it because
-//! the lane dynamics component reads its own latest object-state sample
-//! without declaring it, and the compile-time dependency gates already treat
-//! `ObjectState` as universally readable (seeded-read exemptions in
-//! `compile.rs`).
+//! Channel unions remain only a copy-on-write snapshot optimization. Runtime
+//! visibility is enforced per component by exact contract-scoped readers;
+//! sibling declarations cannot authorize a read. Every read names producer,
+//! quantity, payload type, and timing, including authoritative object state.
 //!
 //! Cache soundness: per-object snapshots are immutable once built, and
 //! [`ObjectStateStore::store_version`](super::state::ObjectStateStore::store_version)
@@ -39,7 +21,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
-    component::StateChannel,
     lane::SpacecraftLane,
     state::{ChannelReadScope, ObjectStateSnapshot, SimulationStateSnapshot},
 };
@@ -48,12 +29,9 @@ use crate::runtime::errors::{LeibnizError, LeibnizResult};
 /// K7: derive the per-lane channel read scope a barrier snapshot must cover.
 ///
 /// Rules (fixed by the K7 plan):
-/// - every lane id gets an entry, and every scope always contains
-///   [`StateChannel::ObjectState`] (undeclared dynamics self-read, see the
-///   module header);
-/// - each channel in a lane component's `contract.reads()` joins that lane's
-///   own scope (`with_same_tick_reads` already folds same-tick channels into
-///   `reads()`);
+/// - every lane id gets an entry;
+/// - each exact local read dependency contributes its channel to that lane's
+///   copy-on-write scope;
 /// - each `contract.cross_object_reads()` entry adds its channel to the scope
 ///   of the TARGET object id; unknown targets are silently skipped (the
 ///   compiler already rejects reads against missing objects).
@@ -61,16 +39,15 @@ use crate::runtime::errors::{LeibnizError, LeibnizResult};
 /// The scope is the union across ALL phases — coarser than a per-phase scope
 /// but correct, and cheap because a snapshot is per-channel `Arc` clones.
 pub(in crate::simulation::kernel) fn derive_snapshot_scopes(
-    lanes: &[SpacecraftLane],
+    lanes: &[SpacecraftLane<'_>],
 ) -> BTreeMap<String, ChannelReadScope> {
     let mut scopes = lanes
         .iter()
         .map(|lane| {
             let mut scope = ChannelReadScope::new();
-            scope.insert(StateChannel::ObjectState);
             for contract in lane.component_contracts() {
-                for &channel in contract.reads() {
-                    scope.insert(channel);
+                for dependency in contract.read_dependencies() {
+                    scope.insert(dependency.channel());
                 }
             }
             (lane.id.as_str().to_string(), scope)
@@ -101,7 +78,7 @@ pub(in crate::simulation::kernel) struct SnapshotBuilder {
 
 impl SnapshotBuilder {
     /// Derive read scopes and size the per-lane cache (all entries empty).
-    pub(in crate::simulation::kernel) fn new(lanes: &[SpacecraftLane]) -> Self {
+    pub(in crate::simulation::kernel) fn new(lanes: &[SpacecraftLane<'_>]) -> Self {
         Self {
             scopes: derive_snapshot_scopes(lanes),
             cache: (0..lanes.len()).map(|_| None).collect(),
@@ -118,7 +95,7 @@ impl SnapshotBuilder {
     /// missing local object — preserved).
     pub(in crate::simulation::kernel) fn barrier_snapshot(
         &mut self,
-        lanes: &[SpacecraftLane],
+        lanes: &[SpacecraftLane<'_>],
     ) -> LeibnizResult<SimulationStateSnapshot> {
         let mut objects = Vec::with_capacity(lanes.len());
         for (index, lane) in lanes.iter().enumerate() {
@@ -150,15 +127,17 @@ mod tests {
     use super::{
         super::{
             component::{
-                ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead,
-                SimulationComponent, SimulationPhase,
+                ComponentCadence, ComponentContract, ComponentKind, ComponentStateReader,
+                CrossObjectStateRead, SimulationComponent, SimulationPhase, SimulationTick,
+                StateChannel, StateReadDependency,
             },
-            state::ObjectStateStore,
+            state::{ObjectStateStore, StatePort},
             unit_of_work::StateUnitOfWork,
         },
         *,
     };
     use crate::{
+        dynamics::attitude::ActuatorCommands,
         mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
         simulation::SimulatedObjectId,
     };
@@ -180,22 +159,19 @@ mod tests {
         }
 
         fn finalize(
-            &mut self,
-            _state: &ObjectStateStore,
+            self: Box<Self>,
+            _state: ComponentStateReader<'_>,
             _writes: &mut StateUnitOfWork,
         ) -> LeibnizResult<()> {
             Ok(())
         }
     }
 
-    fn contract(
-        id: &str,
-        reads: Vec<StateChannel>,
-        writes: Vec<StateChannel>,
-    ) -> ComponentContract {
+    fn contract(id: &str, reads: Vec<StatePort>, writes: Vec<StatePort>) -> ComponentContract {
+        let reads = reads.into_iter().map(StateReadDependency::new).collect();
         ComponentContract::new(
             id,
-            ComponentKind::Extension,
+            ComponentKind::CommsTerminal,
             SimulationPhase::Guidance,
             ComponentCadence::ControlTick {
                 dt_s: 1.0,
@@ -210,13 +186,14 @@ mod tests {
         index: usize,
         id: &str,
         components: Vec<Box<dyn SimulationComponent>>,
-    ) -> LeibnizResult<SpacecraftLane> {
-        Ok(SpacecraftLane {
+    ) -> LeibnizResult<SpacecraftLane<'static>> {
+        Ok(SpacecraftLane::from_components(
             index,
-            id: SimulatedObjectId::new(id)?,
+            SimulatedObjectId::new(id)?,
             components,
-            state: ObjectStateStore::default(),
-        })
+            ObjectStateStore::default(),
+            Arc::from([0.0, 1.0]),
+        ))
     }
 
     #[test]
@@ -227,22 +204,32 @@ mod tests {
                 "a",
                 vec![ContractOnly::boxed(contract(
                     "a-fsw",
-                    vec![StateChannel::ObjectState, StateChannel::Trajectory],
-                    vec![StateChannel::Diagnostics],
+                    vec![
+                        StatePort::object_state("trajectory"),
+                        StatePort::trajectory_interval("trajectory"),
+                    ],
+                    vec![StatePort::accel_diagnostics("a-fsw")],
                 ))],
             )?,
             test_lane(
                 1,
                 "b",
                 vec![ContractOnly::boxed(
-                    contract("b-fsw", Vec::new(), vec![StateChannel::Diagnostics])
-                        .with_cross_object_reads(vec![
-                            CrossObjectStateRead::new("a", StateChannel::Diagnostics),
-                            // Unknown target: silently skipped (compiler rejects
-                            // missing objects; scope derivation must not invent
-                            // entries for them).
-                            CrossObjectStateRead::new("ghost", StateChannel::Power),
-                        ]),
+                    contract(
+                        "b-fsw",
+                        Vec::new(),
+                        vec![StatePort::accel_diagnostics("b-fsw")],
+                    )
+                    .with_cross_object_reads(vec![
+                        CrossObjectStateRead::new("a", StatePort::accel_diagnostics("source")),
+                        // Unknown target: silently skipped (compiler rejects
+                        // missing objects; scope derivation must not invent
+                        // entries for them).
+                        CrossObjectStateRead::new(
+                            "ghost",
+                            StatePort::torque_diagnostics("ghost-writer"),
+                        ),
+                    ]),
                 )],
             )?,
         ];
@@ -260,7 +247,7 @@ mod tests {
         );
         assert_eq!(
             scopes["b"].channels().collect::<Vec<_>>(),
-            vec![StateChannel::ObjectState]
+            Vec::<StateChannel>::new()
         );
         assert!(!scopes["a"].contains(StateChannel::Power));
         assert!(!scopes["b"].contains(StateChannel::Power));
@@ -275,8 +262,8 @@ mod tests {
                 "a",
                 vec![ContractOnly::boxed(contract(
                     "a-fsw",
-                    vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Diagnostics],
+                    vec![StatePort::actuator_command("a-fsw")],
+                    vec![StatePort::actuator_command("a-fsw")],
                 ))],
             )?,
             test_lane(
@@ -284,8 +271,8 @@ mod tests {
                 "b",
                 vec![ContractOnly::boxed(contract(
                     "b-fsw",
-                    vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Diagnostics],
+                    vec![StatePort::actuator_command("b-fsw")],
+                    vec![StatePort::actuator_command("b-fsw")],
                 ))],
             )?,
         ];
@@ -306,14 +293,16 @@ mod tests {
 
         // Commit one write to lane "a" only.
         let mut writes = StateUnitOfWork::new();
-        writes.put_component_state_sample(
-            StateChannel::Diagnostics,
-            "a-fsw".to_string(),
-            0,
-            0.0,
-            vec![1.0],
-        );
-        writes.commit(&mut lanes[0].state)?;
+        writes.put_actuator_command_sample("a-fsw", 0, 0.0, ActuatorCommands::default());
+        let writer_contract = lanes[0].components[0].contract().clone();
+        writes.commit_tick(
+            &mut lanes[0].state,
+            &writer_contract,
+            SimulationTick {
+                index: 0,
+                time_s: 0.0,
+            },
+        )?;
 
         let third = builder.barrier_snapshot(&lanes)?;
         assert!(
@@ -341,7 +330,7 @@ mod tests {
             vec![ContractOnly::boxed(contract(
                 "noop",
                 Vec::new(),
-                vec![StateChannel::Diagnostics],
+                vec![StatePort::accel_diagnostics("noop")],
             ))],
         )?];
 
@@ -353,18 +342,28 @@ mod tests {
         )?;
         let mut writes = StateUnitOfWork::new();
         writes.put_object_state_sample(0, 0.0, state);
-        writes.commit(&mut lanes[0].state)?;
+        let dynamics_contract = ComponentContract::new(
+            "trajectory",
+            ComponentKind::Trajectory,
+            SimulationPhase::Integrate,
+            ComponentCadence::ControlTick {
+                dt_s: 1.0,
+                tick_count: 2,
+            },
+            Vec::new(),
+            vec![StatePort::object_state("trajectory")],
+        );
+        writes.commit_kernel_seed(&mut lanes[0].state, &dynamics_contract, 0.0)?;
 
         let mut builder = SnapshotBuilder::new(&lanes);
         let snapshot = builder.barrier_snapshot(&lanes)?;
         let object = snapshot
             .object_state("solo")
             .expect("every lane must appear in every barrier snapshot");
-        let sample = object
-            .latest_object_state_sample()
-            .expect("ObjectState is always in scope, even with no declared reads");
-        assert_eq!(sample.sample_index, 0);
-        assert_eq!(sample.time_s, 0.0);
+        assert!(
+            object.latest_object_state_sample().is_none(),
+            "an object with no declared reads remains present but exposes no state channels"
+        );
         Ok(())
     }
 }

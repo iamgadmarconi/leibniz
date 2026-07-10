@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationProviders, PerturbationStepContext,
+    Perturbation, PerturbationEvaluation, PerturbationProviders, PerturbationStateRequirement,
+    PerturbationStepContext,
     config::{PerturbationKind, SrpConfig},
     ephemeris::EphemerisProvider,
     registry::PerturbationDescriptor,
@@ -12,7 +13,7 @@ use super::{
 pub use crate::environment::eclipse::EclipseModel;
 use crate::{
     dynamics::dynamics::DynamicsState,
-    math::numerics::math::{norm3, sub3},
+    math::numerics::math::{is_finite_vec3, norm3, sub3},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -55,6 +56,30 @@ impl SolarRadiationPressure {
         let sun_provider = providers.sun.as_ref().ok_or_else(|| {
             LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
         })?;
+        if !config.cr.is_finite() || config.cr <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SRP reflectivity coefficient must be finite and positive, got {}",
+                config.cr
+            )));
+        }
+        if !config.area_m2.raw().is_finite() || config.area_m2.raw() <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SRP area must be finite and positive, got {} m^2",
+                config.area_m2.raw()
+            )));
+        }
+        if !config.sun_radius_km.raw().is_finite() || config.sun_radius_km.raw() <= 0.0 {
+            return Err(LeibnizError::validation(
+                "SRP Sun radius must be finite and positive",
+            ));
+        }
+        if !config.occulting_body_radius_km.raw().is_finite()
+            || config.occulting_body_radius_km.raw() <= 0.0
+        {
+            return Err(LeibnizError::validation(
+                "SRP occulting-body radius must be finite and positive",
+            ));
+        }
         Ok(Self {
             cr: config.cr,
             area_m2: config.area_m2.raw(),
@@ -68,11 +93,21 @@ impl SolarRadiationPressure {
         })
     }
 
-    fn dynamic_mass_kg(&self, state: &[f64]) -> Option<f64> {
-        match crate::dynamics::dynamics::TranslationalMassState7::decode(state) {
-            Ok(state) if state.mass_kg.is_finite() && state.mass_kg > 0.0 => Some(state.mass_kg),
-            _ => None,
+    fn dynamic_mass_kg(&self, state: &[f64]) -> LeibnizResult<f64> {
+        let decoded =
+            crate::dynamics::dynamics::TranslationalMassState7::decode(state).map_err(|_| {
+                LeibnizError::validation(format!(
+                    "SRP requires a translational-mass 7-state, got {} values",
+                    state.len()
+                ))
+            })?;
+        if !decoded.mass_kg.is_finite() || decoded.mass_kg <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "SRP requires finite runtime mass > 0 kg, got {}",
+                decoded.mass_kg
+            )));
         }
+        Ok(decoded.mass_kg)
     }
 
     fn area_over_mass_m2_per_kg(&self, current_mass_kg: f64) -> f64 {
@@ -85,41 +120,71 @@ impl SolarRadiationPressure {
         state: &[f64],
         mut step: Option<&mut PerturbationStepContext>,
         a_out: &mut [f64; 3],
-    ) {
-        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
-            return;
-        };
-        let Some(position) = state.get(0..3) else {
-            return;
-        };
+    ) -> LeibnizResult<()> {
+        if !t.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "SRP evaluation time must be finite, got {t}"
+            )));
+        }
+        let current_mass_kg = self.dynamic_mass_kg(state)?;
+        if let Some((index, value)) = state
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return Err(LeibnizError::validation(format!(
+                "SRP state[{index}] must be finite, got {value}"
+            )));
+        }
+        let position = &state[0..3];
 
         let sun = match step.as_mut() {
-            Some(s) => self.sun_provider.position_at_in_step(t, s),
-            None => self.sun_provider.position_at(t),
+            Some(s) => self.sun_provider.try_position_at_in_step(t, s)?,
+            None => self.sun_provider.try_position_at(t)?,
         };
+        if !is_finite_vec3(sun) {
+            return Err(LeibnizError::runtime(
+                "SRP Sun ephemeris provider returned a non-finite position",
+            ));
+        }
         let r = [position[0], position[1], position[2]];
         let to_sun = sub3(r, sun);
         let r_sun = norm3(to_sun);
         let r_sun2 = r_sun * r_sun;
-        // Fail-soft (mirrors the SRP torque path): a non-finite sun distance
-        // (NaN state/ephemeris) must not accumulate NaN into a_out.
         if !r_sun.is_finite() || r_sun < 1.0 {
-            return;
+            return Err(LeibnizError::runtime(format!(
+                "SRP Sun-spacecraft geometry is singular at distance {r_sun} km"
+            )));
         }
 
         let body_pos = if let Some(ref prov) = self.shadow_body_provider {
             match step.as_mut() {
-                Some(s) => prov.position_at_in_step(t, s),
-                None => prov.position_at(t),
+                Some(s) => prov.try_position_at_in_step(t, s)?,
+                None => prov.try_position_at(t)?,
             }
         } else {
             [0.0, 0.0, 0.0]
         };
-        let nu = self.shadow_function(&r, &sun, &body_pos);
-        // Defensive NaN guard alongside the small-nu cutoff (the shared
-        // eclipse home already fail-softs non-finite geometry to 1.0).
-        if !nu.is_finite() || nu < 1.0e-10 {
-            return;
+        if !is_finite_vec3(body_pos) {
+            return Err(LeibnizError::runtime(
+                "SRP occulting-body ephemeris provider returned a non-finite position",
+            ));
+        }
+        let body_distance_km = norm3(sub3(r, body_pos));
+        if !body_distance_km.is_finite() {
+            return Err(LeibnizError::runtime(
+                "SRP occulting-body distance is non-finite",
+            ));
+        }
+        if body_distance_km <= self.occulting_body_radius_km {
+            return Err(LeibnizError::runtime(format!(
+                "SRP spacecraft is inside the configured occulting body at distance {body_distance_km} km"
+            )));
+        }
+        let nu = self.shadow_function(&r, &sun, &body_pos)?;
+        if nu < 1.0e-10 {
+            return Ok(());
         }
 
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
@@ -127,14 +192,34 @@ impl SolarRadiationPressure {
             nu * self.p_sr * self.cr * self.area_over_mass_m2_per_kg(current_mass_kg) * au2_r2
                 / r_sun;
 
-        a_out[0] += factor * to_sun[0];
-        a_out[1] += factor * to_sun[1];
-        a_out[2] += factor * to_sun[2];
+        let acceleration = [factor * to_sun[0], factor * to_sun[1], factor * to_sun[2]];
+        if !factor.is_finite() || !is_finite_vec3(acceleration) {
+            return Err(LeibnizError::runtime(
+                "SRP evaluation produced non-finite acceleration",
+            ));
+        }
+        let candidate = [
+            a_out[0] + acceleration[0],
+            a_out[1] + acceleration[1],
+            a_out[2] + acceleration[2],
+        ];
+        if !is_finite_vec3(candidate) {
+            return Err(LeibnizError::runtime(
+                "SRP acceleration accumulation became non-finite",
+            ));
+        }
+        *a_out = candidate;
+        Ok(())
     }
 
     /// Visible-Sun fraction `nu` in [0, 1]; delegates to the shared eclipse
     /// geometry home so force and torque paths use ONE implementation.
-    fn shadow_function(&self, sc: &[f64; 3], sun: &[f64; 3], body: &[f64; 3]) -> f64 {
+    fn shadow_function(
+        &self,
+        sc: &[f64; 3],
+        sun: &[f64; 3],
+        body: &[f64; 3],
+    ) -> LeibnizResult<f64> {
         crate::environment::eclipse::shadow_fraction(
             self.eclipse_model,
             *sc,
@@ -151,12 +236,30 @@ impl Perturbation for SolarRadiationPressure {
         "srp"
     }
 
-    fn acceleration(&self, _t: f64, _r: &[f64; 3], _v: &[f64; 3], _a_out: &mut [f64; 3]) {
-        // SRP requires runtime mass from a TranslationalMass7 state.
+    fn required_state_layout(&self) -> PerturbationStateRequirement {
+        PerturbationStateRequirement::TranslationalMass
     }
 
-    fn acceleration_for_state(&self, t: f64, state: &[f64], a_out: &mut [f64; 3]) {
-        self.acceleration_for_state_impl(t, state, None, a_out);
+    fn acceleration(
+        &self,
+        _t: f64,
+        _r: &[f64; 3],
+        _v: &[f64; 3],
+        _a_out: &mut [f64; 3],
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        Err(LeibnizError::validation(
+            "SRP acceleration requires a translational-mass 7-state",
+        ))
+    }
+
+    fn acceleration_for_state(
+        &self,
+        t: f64,
+        state: &[f64],
+        a_out: &mut [f64; 3],
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        self.acceleration_for_state_impl(t, state, None, a_out)?;
+        Ok(PerturbationEvaluation::default())
     }
 
     fn acceleration_with_context(
@@ -166,8 +269,10 @@ impl Perturbation for SolarRadiationPressure {
         _v: &[f64; 3],
         _step: &mut PerturbationStepContext,
         _a_out: &mut [f64; 3],
-    ) {
-        // SRP requires runtime mass from a TranslationalMass7 state.
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        Err(LeibnizError::validation(
+            "SRP acceleration requires a translational-mass 7-state",
+        ))
     }
 
     fn acceleration_for_state_with_context(
@@ -176,8 +281,9 @@ impl Perturbation for SolarRadiationPressure {
         state: &[f64],
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
-    ) {
-        self.acceleration_for_state_impl(t, state, Some(step), a_out);
+    ) -> LeibnizResult<PerturbationEvaluation> {
+        self.acceleration_for_state_impl(t, state, Some(step), a_out)?;
+        Ok(PerturbationEvaluation::default())
     }
 }
 
@@ -211,9 +317,19 @@ mod tests {
         )
     }
 
+    fn distant_body_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![0.0, AU_KM, 0.0]),
+                Arc::<[f64]>::from(vec![0.0]),
+            )
+            .expect("distant body provider should build"),
+        )
+    }
+
     fn srp_config() -> SrpConfig {
         SrpConfig {
-            occulting_body: crate::mission::scenario::BodyId::new("earth")
+            occulting_body: crate::mission::scenario::BodyRegistryKey::new("earth")
                 .expect("body id should build"),
             cr: 1.2,
             area_m2: crate::runtime::units::AreaM2::new(2.0),
@@ -226,13 +342,10 @@ mod tests {
     #[test]
     fn srp_acceleration_for_state_uses_live_mass_from_mass_extended_state() {
         let srp = SolarRadiationPressure::new(
-            SrpConfig {
-                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                ..srp_config()
-            },
+            srp_config(),
             &super::PerturbationProviders {
                 sun: Some(fixed_sun_provider()),
+                ephemeris: Some(distant_body_provider()),
                 ..super::PerturbationProviders::default()
             },
         )
@@ -254,10 +367,12 @@ mod tests {
         };
 
         let mut accel_mass_4 = [0.0; 3];
-        srp.acceleration_for_state(0.0, &state_mass_4.encode(), &mut accel_mass_4);
+        srp.acceleration_for_state(0.0, &state_mass_4.encode(), &mut accel_mass_4)
+            .expect("SRP should evaluate");
 
         let mut accel_mass_2 = [0.0; 3];
-        srp.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2);
+        srp.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2)
+            .expect("SRP should evaluate");
 
         assert!((accel_mass_2[0] - 2.0 * accel_mass_4[0]).abs() < 1.0e-24);
     }
@@ -265,13 +380,10 @@ mod tests {
     #[test]
     fn srp_acceleration_matches_cannonball_pressure_at_one_au() {
         let srp = SolarRadiationPressure::new(
-            SrpConfig {
-                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                ..srp_config()
-            },
+            srp_config(),
             &super::PerturbationProviders {
                 sun: Some(fixed_sun_provider()),
+                ephemeris: Some(distant_body_provider()),
                 ..super::PerturbationProviders::default()
             },
         )
@@ -286,7 +398,8 @@ mod tests {
         };
 
         let mut accel = [0.0; 3];
-        srp.acceleration_for_state(0.0, &state.encode(), &mut accel);
+        srp.acceleration_for_state(0.0, &state.encode(), &mut accel)
+            .expect("SRP should evaluate");
 
         let expected = -4.56e-9 * 1.2 * 2.0 / 4.0;
         assert!((accel[0] - expected).abs() < 1.0e-20);
@@ -295,15 +408,12 @@ mod tests {
     }
 
     #[test]
-    fn srp_state_path_ignores_non_mass_extended_state() {
+    fn srp_state_path_rejects_non_mass_extended_state() {
         let srp = SolarRadiationPressure::new(
-            SrpConfig {
-                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                ..srp_config()
-            },
+            srp_config(),
             &super::PerturbationProviders {
                 sun: Some(fixed_sun_provider()),
+                ephemeris: Some(distant_body_provider()),
                 ..super::PerturbationProviders::default()
             },
         )
@@ -314,7 +424,8 @@ mod tests {
             velocity: [0.0, 7.5, 0.0],
         };
         let mut accel = [0.0; 3];
-        srp.acceleration_for_state(0.0, &translational.encode(), &mut accel);
+        srp.acceleration_for_state(0.0, &translational.encode(), &mut accel)
+            .expect_err("non-mass SRP path must fail explicitly");
 
         assert_eq!(accel, [0.0; 3]);
     }
@@ -341,8 +452,72 @@ mod tests {
             mass_kg: 250.0,
         };
         let mut accel = [0.0; 3];
-        srp.acceleration_for_state(0.0, &state.encode(), &mut accel);
+        srp.acceleration_for_state(0.0, &state.encode(), &mut accel)
+            .expect("SRP should evaluate");
         assert_eq!(accel, [0.0; 3], "umbra acceleration must be exactly zero");
+    }
+
+    #[test]
+    fn srp_rejects_invalid_mass_or_singular_sun_geometry_without_output() {
+        let srp = SolarRadiationPressure::new(
+            srp_config(),
+            &super::PerturbationProviders {
+                sun: Some(fixed_sun_provider()),
+                ephemeris: Some(distant_body_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("SRP model should build");
+
+        for invalid_mass in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let state = [0.0, 0.0, 0.0, 0.0, 7.5, 0.0, invalid_mass];
+            let mut acceleration = [0.0; 3];
+            srp.acceleration_for_state(0.0, &state, &mut acceleration)
+                .expect_err("invalid SRP runtime mass must fail explicitly");
+            assert_eq!(acceleration, [0.0; 3]);
+        }
+
+        let singular_state = [AU_KM, 0.0, 0.0, 0.0, 7.5, 0.0, 250.0];
+        let mut acceleration = [0.0; 3];
+        srp.acceleration_for_state(0.0, &singular_state, &mut acceleration)
+            .expect_err("coincident Sun-spacecraft geometry must fail explicitly");
+        assert_eq!(acceleration, [0.0; 3]);
+
+        let occulting_srp = SolarRadiationPressure::new(
+            srp_config(),
+            &super::PerturbationProviders {
+                sun: Some(fixed_sun_provider()),
+                ephemeris: Some(origin_body_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("occulting SRP model should build");
+        let inside_body_state = [1_000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 250.0];
+        occulting_srp
+            .acceleration_for_state(0.0, &inside_body_state, &mut acceleration)
+            .expect_err("inside-body shadow geometry must fail explicitly");
+        assert_eq!(acceleration, [0.0; 3]);
+    }
+
+    #[test]
+    fn srp_force_propagates_degenerate_eclipse_geometry() {
+        let srp = SolarRadiationPressure::new(
+            srp_config(),
+            &super::PerturbationProviders {
+                sun: Some(origin_body_provider()),
+                ephemeris: Some(origin_body_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("SRP model builds");
+        let state = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 250.0];
+        let mut acceleration = [0.0; 3];
+
+        let error = srp
+            .acceleration_for_state(0.0, &state, &mut acceleration)
+            .expect_err("coincident Sun/body geometry must remain an error");
+        assert!(error.to_string().contains("body-to-Sun"), "{error}");
+        assert_eq!(acceleration, [0.0; 3]);
     }
 
     #[test]
@@ -367,14 +542,12 @@ mod tests {
         .expect("sun provider should satisfy SRP construction");
         let unshadowed = SolarRadiationPressure::new(
             SrpConfig {
-                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
-                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
                 eclipse_model: EclipseModel::Conical,
                 ..srp_config()
             },
             &super::PerturbationProviders {
                 sun: Some(fixed_sun_provider()),
-                ephemeris: Some(origin_body_provider()),
+                ephemeris: Some(distant_body_provider()),
                 ..super::PerturbationProviders::default()
             },
         )
@@ -382,7 +555,8 @@ mod tests {
 
         let nu = crate::environment::eclipse::conical_shadow_fraction(
             sc_pos, sun_pos, body_pos, 696_340.0, 6378.0,
-        );
+        )
+        .expect("valid conical shadow geometry");
         assert!(
             nu > 0.0 && nu < 1.0,
             "geometry must be strictly penumbral, nu = {nu:e}",
@@ -396,9 +570,13 @@ mod tests {
             mass_kg: 250.0,
         };
         let mut accel_shadowed = [0.0; 3];
-        shadowed.acceleration_for_state(0.0, &state.encode(), &mut accel_shadowed);
+        shadowed
+            .acceleration_for_state(0.0, &state.encode(), &mut accel_shadowed)
+            .expect("shadowed SRP should evaluate");
         let mut accel_unshadowed = [0.0; 3];
-        unshadowed.acceleration_for_state(0.0, &state.encode(), &mut accel_unshadowed);
+        unshadowed
+            .acceleration_for_state(0.0, &state.encode(), &mut accel_unshadowed)
+            .expect("unshadowed SRP should evaluate");
 
         for i in 0..3 {
             let expected = nu * accel_unshadowed[i];
@@ -417,9 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn srp_acceleration_fails_soft_on_non_finite_position() {
-        // NaN position -> NaN sun distance; the accumulator must stay at
-        // exact zeros instead of ingesting NaN (mirrors the torque path).
+    fn srp_acceleration_rejects_non_finite_position() {
         let srp = SolarRadiationPressure::new(
             srp_config(),
             &super::PerturbationProviders {
@@ -439,7 +615,8 @@ mod tests {
                 mass_kg: 250.0,
             };
             let mut accel = [0.0; 3];
-            srp.acceleration_for_state(0.0, &state.encode(), &mut accel);
+            srp.acceleration_for_state(0.0, &state.encode(), &mut accel)
+                .expect_err("non-finite SRP geometry must fail explicitly");
             assert_eq!(
                 accel, [0.0; 3],
                 "non-finite position component {bad} must leave a_out at zeros",

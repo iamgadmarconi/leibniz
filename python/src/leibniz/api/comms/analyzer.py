@@ -33,6 +33,21 @@ from .specs import (
 )
 
 
+def _preflight_contact_batch(spacecraft_count: int, terminal_count: int) -> None:
+    if spacecraft_count <= 0:
+        raise ValueError("contact batch requires at least one spacecraft")
+    if terminal_count <= 0:
+        raise ValueError("contact batch requires at least one ground terminal")
+    item_count = spacecraft_count * terminal_count
+    limit = int(_native.MAX_CONTACT_BATCH_SIZE)
+    if item_count > limit:
+        raise ValueError(
+            "contact batch size "
+            f"({spacecraft_count} spacecraft x {terminal_count} ground terminals = "
+            f"{item_count} contact searches) exceeds the supported limit of {limit}"
+        )
+
+
 class CommsAnalyzer:
     """Orchestrates comms analysis operations over the native bindings.
 
@@ -94,7 +109,9 @@ class CommsAnalyzer:
             comms.to_native(),
             link.to_native(),
             ctx.native,
-            rf_propagation=None if rf_propagation is None else rf_propagation.to_native(),
+            rf_propagation=None
+            if rf_propagation is None
+            else rf_propagation.to_native(),
             modem=None if modem is None else modem.to_native(),
             central_mu_km3_s2=central_mu_km3_s2,
             time_span=time_span,
@@ -151,6 +168,7 @@ class CommsAnalyzer:
         Returns:
             List of native ``CommsContactsResult``, one per terminal.
         """
+        _preflight_contact_batch(1, len(terminals))
         return _native.compute_comms_contacts(
             trajectory,
             [terminal.to_native() for terminal in terminals],
@@ -158,9 +176,13 @@ class CommsAnalyzer:
             link.to_native(),
             ctx.native,
             closure_threshold_db=closure_threshold_db,
-            rf_propagation=None if rf_propagation is None else rf_propagation.to_native(),
+            rf_propagation=None
+            if rf_propagation is None
+            else rf_propagation.to_native(),
             modem=None if modem is None else modem.to_native(),
-            tracking_limits=None if tracking_limits is None else tracking_limits.to_native(),
+            tracking_limits=None
+            if tracking_limits is None
+            else tracking_limits.to_native(),
             central_mu_km3_s2=central_mu_km3_s2,
             attitude=None if attitude is None else attitude.to_native(),
             time_span=time_span,
@@ -220,13 +242,16 @@ class CommsAnalyzer:
             The native ``CommsScheduleResult`` (scheduled, rejected,
             utilization, metrics).
         """
+        _preflight_contact_batch(len(spacecraft), len(terminals))
         return _native.compute_comms_schedule(
             [entry.to_native() for entry in spacecraft],
             [terminal.to_native() for terminal in terminals],
             link.to_native(),
             ctx.native,
             closure_threshold_db=closure_threshold_db,
-            rf_propagation=None if rf_propagation is None else rf_propagation.to_native(),
+            rf_propagation=None
+            if rf_propagation is None
+            else rf_propagation.to_native(),
             modem=None if modem is None else modem.to_native(),
             central_mu_km3_s2=central_mu_km3_s2,
             trim_min_contact_s=trim_min_contact_s,

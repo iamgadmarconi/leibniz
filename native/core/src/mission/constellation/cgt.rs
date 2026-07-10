@@ -1,7 +1,15 @@
 use std::f64::consts::PI;
 
 use super::secular;
-use crate::math::numerics::rootfinding::{brent, expand_bracket};
+use crate::{
+    math::numerics::rootfinding::{brent, expand_bracket},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
+
+const MAX_RGT_REVOLUTIONS: u32 = 10_000_000;
+const MAX_SUBCYCLE_ROWS: usize = 100_000;
+const MAX_CGT_SCALING_SATELLITES: u32 = 500;
+const MAX_CGT_SUBCYCLE_WORK: usize = 1_000_000;
 
 // ── Data structures ──────────────────────────────────────────────────
 
@@ -46,7 +54,7 @@ pub struct CgtSizingResult {
     pub ground_track_spacing_deg: f64,
     pub subcycle_table: Vec<SubcycleEntry>,
     pub n_tracks_covered: u32,
-    pub single_sat_revisit_days: f64,
+    pub single_sat_revisit_days: Option<f64>,
     pub constellation_scaling: Option<ConstellationScaling>,
 }
 
@@ -100,25 +108,20 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 ///
 /// For each offset `k` in `1..D`, solve `d * K' ≡ k (mod D)`.
 ///
-/// Degenerate inputs (`days == 0` or `revolutions == 0`) have no valid subcycle
-/// decomposition and yield an empty table rather than panicking.
-pub fn bezout_subcycles(revolutions: u32, days: u32) -> Vec<SubcycleEntry> {
-    if days == 0 || revolutions == 0 {
-        // No valid subcycle decomposition for degenerate inputs.
-        return Vec::new();
-    }
+pub fn bezout_subcycles(revolutions: u32, days: u32) -> LeibnizResult<Vec<SubcycleEntry>> {
+    validate_repeat_counts(revolutions, days)?;
 
     let k_prime = revolutions % days;
     let s_d = 360.0 / revolutions as f64;
 
     if k_prime == 0 || gcd(k_prime, days) != 1 {
         // K' and D not coprime — no valid subcycle decomposition
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let Some(inv) = mod_inverse(k_prime as i64, days as i64) else {
         // Coprimality was checked above, but guard defensively rather than panic.
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     let mut table = Vec::with_capacity(days as usize - 1);
@@ -133,7 +136,7 @@ pub fn bezout_subcycles(revolutions: u32, days: u32) -> Vec<SubcycleEntry> {
     }
 
     table.sort_by_key(|e| e.days);
-    table
+    Ok(table)
 }
 
 // ── RGT SMA (J2-corrected) ──────────────────────────────────────────
@@ -150,7 +153,17 @@ pub fn rgt_sma_j2(
     r_eq: f64,
     omega_body: f64,
     ecc: f64,
-) -> RgtSmaResult {
+) -> LeibnizResult<RgtSmaResult> {
+    validate_rgt_inputs(
+        revolutions,
+        days,
+        inclination_deg,
+        mu,
+        j2,
+        r_eq,
+        omega_body,
+        ecc,
+    )?;
     let i = inclination_deg.to_radians();
     let r = revolutions as f64;
     let d = days as f64;
@@ -158,6 +171,11 @@ pub fn rgt_sma_j2(
     let t_sid = 2.0 * PI / omega_body;
     let t_target = d * t_sid / r;
     let a0 = (mu * (t_target / (2.0 * PI)).powi(2)).powf(1.0 / 3.0);
+    if !a0.is_finite() || a0 <= r_eq {
+        return Err(LeibnizError::validation(format!(
+            "repeat-ground-track counts imply nonphysical semi-major axis {a0} km for body radius {r_eq} km"
+        )));
+    }
 
     let mut residual = |a_trial: f64| -> f64 {
         let t_n = secular::nodal_period(a_trial, ecc, i, mu, j2, r_eq);
@@ -183,7 +201,7 @@ pub fn rgt_sma_j2(
     let t_n = secular::nodal_period(a, ecc, i, mu, j2, r_eq);
     let t_d = secular::nodal_day(a, ecc, i, mu, j2, r_eq, omega_body);
 
-    RgtSmaResult {
+    let result = RgtSmaResult {
         sma_km: a,
         altitude_km: a - r_eq,
         nodal_period_s: t_n,
@@ -191,7 +209,23 @@ pub fn rgt_sma_j2(
         converged,
         keplerian_sma_km: a0,
         j2_correction_km: a - a0,
+    };
+    if [
+        result.sma_km,
+        result.altitude_km,
+        result.nodal_period_s,
+        result.nodal_day_s,
+        result.keplerian_sma_km,
+        result.j2_correction_km,
+    ]
+    .iter()
+    .any(|value| !value.is_finite())
+    {
+        return Err(LeibnizError::runtime(
+            "repeat-ground-track sizing produced non-finite orbital geometry",
+        ));
     }
+    Ok(result)
 }
 
 // ── CGT sizing ───────────────────────────────────────────────────────
@@ -199,19 +233,23 @@ pub fn rgt_sma_j2(
 /// Compute the revisit time for a single satellite given its swath width.
 ///
 /// `n = floor(SW / S_D)`, then `RT = d_n` from the subcycle table.
-fn single_sat_revisit(subcycles: &[SubcycleEntry], swath_width_deg: f64, s_d: f64) -> (u32, f64) {
+fn single_sat_revisit(
+    subcycles: &[SubcycleEntry],
+    swath_width_deg: f64,
+    s_d: f64,
+) -> (u32, Option<f64>) {
     let n = (swath_width_deg / s_d).floor() as u32;
     if n == 0 {
         // Swath doesn't span even one ground track spacing
         // Revisit = full repeat cycle (worst case)
-        return (0, f64::INFINITY);
+        return (0, None);
     }
     for entry in subcycles {
         if entry.k == n {
-            return (n, entry.days as f64);
+            return (n, Some(entry.days as f64));
         }
     }
-    (n, f64::INFINITY)
+    (n, None)
 }
 
 /// Full CGT constellation sizing.
@@ -229,7 +267,59 @@ pub fn size_cgt(
     r_eq: f64,
     omega_body: f64,
     ecc: f64,
-) -> CgtSizingResult {
+) -> LeibnizResult<CgtSizingResult> {
+    validate_rgt_inputs(
+        revolutions,
+        days,
+        inclination_deg,
+        mu,
+        j2,
+        r_eq,
+        omega_body,
+        ecc,
+    )?;
+    if !swath_width_deg.is_finite() || swath_width_deg <= 0.0 || swath_width_deg > 360.0 {
+        return Err(LeibnizError::validation(format!(
+            "CGT swath width must be finite and in (0, 360] degrees, got {swath_width_deg}"
+        )));
+    }
+    if target_mrt_days.is_some_and(|target| !target.is_finite() || target <= 0.0) {
+        return Err(LeibnizError::validation(
+            "CGT target mean revisit time must be finite and positive",
+        ));
+    }
+    let subcycle_rows = usize::try_from(days - 1)
+        .map_err(|_| LeibnizError::validation("CGT subcycle row count does not fit usize"))?;
+    let table_builds = if target_mrt_days.is_some() {
+        usize::try_from(MAX_CGT_SCALING_SATELLITES)
+            .map_err(|_| LeibnizError::validation("CGT satellite ceiling does not fit usize"))?
+            .checked_add(1)
+            .ok_or_else(|| LeibnizError::validation("CGT table-build count overflowed"))?
+    } else {
+        1
+    };
+    let aggregate_rows = subcycle_rows.checked_mul(table_builds).ok_or_else(|| {
+        LeibnizError::validation("CGT aggregate subcycle work estimate overflowed")
+    })?;
+    if aggregate_rows > MAX_CGT_SUBCYCLE_WORK {
+        return Err(LeibnizError::validation(format!(
+            "CGT aggregate subcycle work {aggregate_rows} exceeds ceiling {MAX_CGT_SUBCYCLE_WORK}"
+        )));
+    }
+    if target_mrt_days.is_some() {
+        let max_effective_revolutions = revolutions
+            .checked_mul(MAX_CGT_SCALING_SATELLITES)
+            .ok_or_else(|| {
+                LeibnizError::validation(
+                    "CGT effective revolution count overflows the supported integer range",
+                )
+            })?;
+        if max_effective_revolutions > MAX_RGT_REVOLUTIONS {
+            return Err(LeibnizError::validation(format!(
+                "CGT effective revolution count {max_effective_revolutions} exceeds ceiling {MAX_RGT_REVOLUTIONS}"
+            )));
+        }
+    }
     let k_int = revolutions / days;
     let k_prime = revolutions % days;
     let q = revolutions as f64 / days as f64;
@@ -252,13 +342,16 @@ pub fn size_cgt(
         r_eq,
         omega_body,
         ecc,
-    );
-    let subcycles = bezout_subcycles(revolutions, days);
+    )?;
+    let subcycles = bezout_subcycles(revolutions, days)?;
     let (n_tracks, single_revisit) = single_sat_revisit(&subcycles, swath_width_deg, s_d);
 
-    let scaling = target_mrt_days.and_then(|target| {
-        for n_sat in 1..=500u32 {
-            let r_eff = revolutions * n_sat;
+    let mut scaling = None;
+    if let Some(target) = target_mrt_days {
+        for n_sat in 1..=MAX_CGT_SCALING_SATELLITES {
+            let r_eff = revolutions
+                .checked_mul(n_sat)
+                .ok_or_else(|| LeibnizError::validation("CGT effective revolutions overflowed"))?;
             let s_d_eff = 360.0 / r_eff as f64;
 
             // Recompute subcycles for the effective (denser) ground track pattern
@@ -269,21 +362,21 @@ pub fn size_cgt(
                 continue;
             }
 
-            let sub_eff = bezout_subcycles(r_eff, days);
+            let sub_eff = bezout_subcycles(r_eff, days)?;
             let (_, revisit) = single_sat_revisit(&sub_eff, swath_width_deg, s_d_eff);
 
-            if revisit <= target {
-                return Some(ConstellationScaling {
+            if let Some(revisit) = revisit.filter(|revisit| *revisit <= target) {
+                scaling = Some(ConstellationScaling {
                     n_sat,
                     effective_spacing_deg: s_d_eff,
                     achieved_revisit_days: revisit,
                 });
+                break;
             }
         }
-        None
-    });
+    }
 
-    CgtSizingResult {
+    Ok(CgtSizingResult {
         rgt,
         sma,
         ground_track_spacing_deg: s_d,
@@ -291,7 +384,72 @@ pub fn size_cgt(
         n_tracks_covered: n_tracks,
         single_sat_revisit_days: single_revisit,
         constellation_scaling: scaling,
+    })
+}
+
+fn validate_repeat_counts(revolutions: u32, days: u32) -> LeibnizResult<()> {
+    if revolutions == 0 || days == 0 {
+        return Err(LeibnizError::validation(
+            "repeat-ground-track revolutions and days must both be positive",
+        ));
     }
+    if revolutions > MAX_RGT_REVOLUTIONS {
+        return Err(LeibnizError::validation(format!(
+            "repeat-ground-track revolutions {revolutions} exceed ceiling {MAX_RGT_REVOLUTIONS}"
+        )));
+    }
+    let rows = usize::try_from(days - 1).map_err(|_| {
+        LeibnizError::validation("repeat-ground-track subcycle rows do not fit usize")
+    })?;
+    if rows > MAX_SUBCYCLE_ROWS {
+        return Err(LeibnizError::validation(format!(
+            "repeat-ground-track subcycle rows {rows} exceed ceiling {MAX_SUBCYCLE_ROWS}"
+        )));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The physical repeat-ground-track contract keeps validated quantities explicit."
+)]
+fn validate_rgt_inputs(
+    revolutions: u32,
+    days: u32,
+    inclination_deg: f64,
+    mu: f64,
+    j2: f64,
+    r_eq: f64,
+    omega_body: f64,
+    ecc: f64,
+) -> LeibnizResult<()> {
+    validate_repeat_counts(revolutions, days)?;
+    if !inclination_deg.is_finite() || !(0.0..=180.0).contains(&inclination_deg) {
+        return Err(LeibnizError::validation(
+            "RGT inclination must be finite and in [0, 180] degrees",
+        ));
+    }
+    if !mu.is_finite() || mu <= 0.0 || !r_eq.is_finite() || r_eq <= 0.0 {
+        return Err(LeibnizError::validation(
+            "RGT gravitational parameter and body radius must be finite and positive",
+        ));
+    }
+    if !j2.is_finite() || j2.abs() >= 1.0 {
+        return Err(LeibnizError::validation(
+            "RGT J2 must be finite with magnitude below one",
+        ));
+    }
+    if !omega_body.is_finite() || omega_body <= 0.0 {
+        return Err(LeibnizError::validation(
+            "RGT body rotation rate must be finite and positive",
+        ));
+    }
+    if !ecc.is_finite() || !(0.0..1.0).contains(&ecc) {
+        return Err(LeibnizError::validation(
+            "RGT eccentricity must be finite and in [0, 1)",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,7 +482,7 @@ mod tests {
     #[test]
     fn bezout_subcycles_landsat() {
         // Landsat-7: R=233, D=16
-        let table = bezout_subcycles(233, 16);
+        let table = bezout_subcycles(233, 16).unwrap();
         assert_eq!(table.len(), 15); // D-1 entries
         // First subcycle (shortest) should be d_1
         let first = &table[0];
@@ -334,7 +492,7 @@ mod tests {
     #[test]
     fn bezout_subcycles_spacing() {
         // R=14, D=1 → S_D = 360/14 ≈ 25.7 deg, K'=0 → not valid
-        let table = bezout_subcycles(14, 1);
+        let table = bezout_subcycles(14, 1).unwrap();
         assert!(table.is_empty()); // K' = 0, degenerate
     }
 
@@ -342,7 +500,8 @@ mod tests {
     fn rgt_sma_landsat7() {
         // Landsat-7: R=233, D=16, i=98.2, circular
         // Expected SMA ~7083 km (altitude ~705 km)
-        let result = rgt_sma_j2(233, 16, 98.2, MU_EARTH, J2_EARTH, R_EARTH, OMEGA_EARTH, 0.0);
+        let result =
+            rgt_sma_j2(233, 16, 98.2, MU_EARTH, J2_EARTH, R_EARTH, OMEGA_EARTH, 0.0).unwrap();
         assert!(result.converged, "RGT SMA solver did not converge");
         assert!(
             (result.sma_km - 7083.0).abs() < 10.0,
@@ -358,7 +517,8 @@ mod tests {
 
     #[test]
     fn rgt_sma_converges() {
-        let result = rgt_sma_j2(233, 16, 98.2, MU_EARTH, J2_EARTH, R_EARTH, OMEGA_EARTH, 0.0);
+        let result =
+            rgt_sma_j2(233, 16, 98.2, MU_EARTH, J2_EARTH, R_EARTH, OMEGA_EARTH, 0.0).unwrap();
         assert!(result.converged);
         assert!(result.j2_correction_km.abs() < 50.0); // J2 correction should be modest
     }
@@ -376,7 +536,8 @@ mod tests {
             R_EARTH,
             OMEGA_EARTH,
             0.0,
-        );
+        )
+        .unwrap();
         assert_eq!(result.rgt.r, 233);
         assert_eq!(result.rgt.d, 16);
         assert_eq!(result.rgt.k, 14); // 233 / 16 = 14
@@ -398,10 +559,67 @@ mod tests {
             R_EARTH,
             OMEGA_EARTH,
             0.0,
-        );
+        )
+        .unwrap();
         if let Some(scaling) = &result.constellation_scaling {
             assert!(scaling.achieved_revisit_days <= 2.0);
             assert!(scaling.n_sat >= 1);
         }
+    }
+
+    #[test]
+    fn size_cgt_represents_undefined_revisit_without_nonfinite_sentinel() {
+        let result = size_cgt(
+            233,
+            16,
+            98.2,
+            0.1,
+            None,
+            MU_EARTH,
+            J2_EARTH,
+            R_EARTH,
+            OMEGA_EARTH,
+            0.0,
+        )
+        .expect("valid sizing request should complete");
+
+        assert_eq!(result.n_tracks_covered, 0);
+        assert_eq!(result.single_sat_revisit_days, None);
+    }
+
+    #[test]
+    fn constellation_sizing_rejects_zero_unbounded_and_nonfinite_inputs_before_work() {
+        assert!(bezout_subcycles(233, 0).is_err());
+        assert!(bezout_subcycles(233, MAX_SUBCYCLE_ROWS as u32 + 2).is_err());
+        assert!(
+            size_cgt(
+                233,
+                16,
+                f64::NAN,
+                2.0,
+                None,
+                MU_EARTH,
+                J2_EARTH,
+                R_EARTH,
+                OMEGA_EARTH,
+                0.0,
+            )
+            .is_err()
+        );
+        assert!(
+            size_cgt(
+                MAX_RGT_REVOLUTIONS,
+                16,
+                98.2,
+                2.0,
+                Some(2.0),
+                MU_EARTH,
+                J2_EARTH,
+                R_EARTH,
+                OMEGA_EARTH,
+                0.0,
+            )
+            .is_err()
+        );
     }
 }

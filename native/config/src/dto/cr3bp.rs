@@ -12,13 +12,17 @@
 //! definition through `Cr3bpDynamicSystem::new`. It is reused by every CR3BP
 //! operation.
 
-use native_core::dynamics::{
-    center_manifold::{CenterManifoldSeedingStrategy, CenterSectionCoord},
-    cr3bp::{
-        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldIntegrator,
-        Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
-        service::{Cr3bpInitialConditionFamily, Cr3bpOrbitFamilyTarget},
+use native_core::{
+    dynamics::{
+        center_manifold::{CenterManifoldSeedingStrategy, CenterSectionCoord},
+        cr3bp::{
+            Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
+            Cr3bpManifoldIntegrator, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+            service::{Cr3bpInitialConditionFamily, Cr3bpOrbitFamilyTarget},
+        },
     },
+    environment::bodies::BodyRegistryKey,
+    runtime::units::GravitationalParameterKm3S2,
 };
 use serde::Deserialize;
 
@@ -33,7 +37,8 @@ use crate::error::CliError;
 ///   * `{ "primary": ..., "secondary": ..., "mu_primary": ..., "mu_secondary": ...,
 ///        "distance_scale_km": ... }` — an explicit typed system lowered through
 ///     `Cr3bpDynamicSystem::new` (which validates distinct bodies, positive
-///     gravitational parameters, and a mass ratio in the open interval (0, 1)).
+///     gravitational parameters ordered as primary > secondary, and therefore
+///     a canonical mass ratio in the open interval (0, 0.5)).
 ///
 /// When `name` is present the typed fields are ignored; the named registry
 /// descriptor is authoritative.
@@ -104,6 +109,14 @@ impl Cr3bpSystemDto {
                     CliError::validation("typed cr3bp system requires `distance_scale_km`")
                         .at("/spec/system/distance_scale_km")
                 })?;
+                let mu_primary = GravitationalParameterKm3S2::new(mu_primary)
+                    .map_err(|e| CliError::from(e).at("/spec/system/mu_primary"))?;
+                let mu_secondary = GravitationalParameterKm3S2::new(mu_secondary)
+                    .map_err(|e| CliError::from(e).at("/spec/system/mu_secondary"))?;
+                let primary = BodyRegistryKey::new(primary)
+                    .map_err(|e| CliError::from(e).at("/spec/system/primary"))?;
+                let secondary = BodyRegistryKey::new(secondary)
+                    .map_err(|e| CliError::from(e).at("/spec/system/secondary"))?;
                 Cr3bpDynamicSystem::new(
                     primary,
                     secondary,
@@ -387,8 +400,9 @@ impl Cr3bpManifoldDirectionDto {
 ///
 /// Mirrors the core [`Cr3bpManifoldIntegrator`] enum: `fixed` selects a
 /// fixed-step Runge-Kutta of the requested `order` (4/6/8), while `adaptive`
-/// and `symplectic` both resolve to DOP853 in the current core build. Lowers to
-/// that enum via [`Cr3bpManifoldMethodDto::into_core`].
+/// selects DOP853. `symplectic` remains a recognized transport tag so the core
+/// can return a typed unsupported-algorithm error; it is never substituted.
+/// Lowers to that enum via [`Cr3bpManifoldMethodDto::into_core`].
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -397,7 +411,8 @@ pub enum Cr3bpManifoldMethodDto {
     Fixed,
     /// Adaptive DOP853.
     Adaptive,
-    /// Symplectic (resolves to DOP853 in the current core build).
+    /// Symplectic polynomial-Hamiltonian integration (unsupported for generic
+    /// CR3BP manifold propagation and rejected by the core).
     Symplectic,
 }
 
@@ -523,8 +538,8 @@ pub struct Cr3bpStateGeometryDto {
 
 // ── cr3bp-heteroclinic (chunk B) ─────────────────────────────────────────────
 
-fn default_heteroclinic_labels() -> (String, String) {
-    ("source".to_string(), "target".to_string())
+fn default_heteroclinic_projection_labels() -> (String, String) {
+    ("x".to_string(), "vx".to_string())
 }
 
 fn default_heteroclinic_delta_v_tol() -> f64 {
@@ -570,9 +585,9 @@ pub struct Cr3bpHeteroclinicDto {
     /// both.
     #[serde(default)]
     pub section_direction: Option<i8>,
-    /// Branch labels `[source_label, target_label]`.
-    #[serde(default = "default_heteroclinic_labels")]
-    pub labels: (String, String),
+    /// Coordinate labels for the two projected state components.
+    #[serde(default = "default_heteroclinic_projection_labels")]
+    pub projection_labels: (String, String),
     /// Delta-V magnitude tolerance below which a connection is impulsive.
     #[serde(default = "default_heteroclinic_delta_v_tol")]
     pub delta_v_tol: f64,
@@ -749,4 +764,54 @@ pub struct Cr3bpCenterManifoldLiftDto {
     pub section_coord: CenterSectionCoordDto,
     /// 2-D plane point `[a0, a1]` on the section to lift.
     pub point: [f64; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cr3bpSystemDto;
+
+    fn typed_system(mu_primary: f64, mu_secondary: f64) -> Cr3bpSystemDto {
+        Cr3bpSystemDto {
+            name: None,
+            primary: Some("earth".into()),
+            secondary: Some("moon".into()),
+            mu_primary: Some(mu_primary),
+            mu_secondary: Some(mu_secondary),
+            distance_scale_km: Some(384_400.0),
+        }
+    }
+
+    #[test]
+    fn typed_system_adapter_rejects_nonfinite_gravitational_parameter() {
+        assert!(typed_system(f64::NAN, 4_902.800_066).into_core().is_err());
+    }
+
+    #[test]
+    fn typed_system_adapter_rejects_reversed_primary_secondary_order() {
+        let err = typed_system(1.0, 2.0)
+            .into_core()
+            .expect_err("primary must have the larger gravitational parameter");
+
+        assert!(err.to_string().contains("mu_primary > mu_secondary"));
+    }
+
+    #[test]
+    fn typed_system_adapter_round_trip_preserves_quantities() {
+        let system = typed_system(398_600.435_507, 4_902.800_066)
+            .into_core()
+            .expect("Earth-Moon quantities should validate");
+
+        assert_eq!(
+            system.mu_primary.raw().to_bits(),
+            398_600.435_507_f64.to_bits()
+        );
+        assert_eq!(
+            system.mu_secondary.raw().to_bits(),
+            4_902.800_066_f64.to_bits()
+        );
+        assert_eq!(
+            system.mu.raw().to_bits(),
+            (4_902.800_066_f64 / (398_600.435_507 + 4_902.800_066)).to_bits()
+        );
+    }
 }

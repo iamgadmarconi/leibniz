@@ -49,9 +49,7 @@ def _circular_state(phase_rad: float, *, epoch: float) -> SpacecraftState:
 def _run_absolute_span(*, num_points: int = 200):
     """One-orbit two-sat co-planar run on the ABSOLUTE time axis."""
     scenario = (
-        Scenario(epoch=ET0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=ET0).add_body("earth", central=True).set_two_body(body="earth")
     )
     simulation = Simulation(scenario, ctx=Context())
     simulation.add_spacecraft(

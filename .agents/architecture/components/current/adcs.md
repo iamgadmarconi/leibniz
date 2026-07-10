@@ -583,7 +583,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | Item | Location | Description |
 |------|----------|-------------|
 | `AocsTelemetryRecorder` | `native/core/src/adcs/simulation/telemetry.rs:23` | Accumulates per-tick truth + FSW outputs into the frozen SoA contract; wheel channels sample-major flat; recorded wheel torque is the CLAMPED allocated command; M6: folds each tick's completed `desat_events` in tick order (`:107`) |
-| `AocsTelemetryRecorder::record_tick` / `record_terminal` / `finish` | `native/core/src/adcs/simulation/telemetry.rs:71` / `:120` / `:197` | Per-tick record; terminal sample repeats the held command channels (fresh truth momenta) with a re-evaluated reference; `finish` validates |
+| `AocsTelemetryRecorder::record_tick` / `record_terminal` / `finish` | `native/core/src/adcs/simulation/telemetry.rs:71` / `:120` / `:197` | Per-tick record; authoritative terminal `Ceased` sample publishes zero command/achieved/wheel/optional-MTQ channels with fresh truth momenta and a re-evaluated reference; `finish` validates |
 | `NavTelemetryRecorder` | `native/core/src/adcs/simulation/nav_telemetry.rs:142` | Per-tick navigation recorder (no terminal row); covariance-family channels are all-or-nothing; `finish` validates |
 | `NavTelemetryRecorder::new` / `record_tick` / `record_events` / `finish` | `native/core/src/adcs/simulation/nav_telemetry.rs:156` / `:174` / `:217` / `:227` | Size for tick capacity; record one row; append chronological update/dropout records; produce the validated view |
 | `NavCovarianceRow` | `native/core/src/adcs/simulation/nav_telemetry.rs:124` | One tick's covariance-family payload (bias estimate, covariance diagonal, true attitude error, NEES) |
@@ -828,8 +828,8 @@ examples. Layer map:
 - `native/core/src/adcs/control/scripted.rs` — `ScriptedController`
   (controller tier 1): three jit-VM expressions over a FROZEN 22-slot
   input vector, registered as `ControllerConfig::Scripted`
-- `native/core/src/adcs/simulation/batch.rs` (DELETED with the
-  unified-simulation cutover) — `BatchAocsSimulationService`: the rayon
+- HISTORY — the standalone ADCS batch module was deleted with the
+  unified-simulation cutover; it formerly housed `BatchAocsSimulationService`, the rayon
   sweep runner mirroring the `BatchPropagationService` /
   `CoverageBatchService` precedents
 - `PreparedAocsSimulation::with_controller_override` (DELETED with the
@@ -886,8 +886,7 @@ examples. Layer map:
   The controller is fully deterministic: no RNG, the only state is the
   integral slots and the `t_in_mode` clock, both zeroed by `reset()`
   (`:387`).
-- **Batch determinism contract** (test invariant, tolerance 0;
-  `native/core/src/adcs/simulation/batch.rs:10`-`:18`):
+- **Batch determinism contract (HISTORY — retired)** (test invariant, tolerance 0):
   `AocsSimulationService::simulate` takes no `Context` and shares no
   mutable state between items; each request carries its own master `seed`
   and every RNG substream derives from it via `math/rng.rs`. Batch results
@@ -915,22 +914,22 @@ examples. Layer map:
   (`native/bindings/src/modules/adcs/mod.rs:1`-`:4`). The Python facade
   emits exactly this schema
   (`python/src/leibniz/api/adcs/__init__.py:1`-`:10`).
-- **Bindings GIL invariant** (code-review guard, enforced by a source-scan
-  test; `native/bindings/src/modules/adcs/simulate.rs:9`-`:14`): the
+- **Bindings GIL invariant (HISTORY — retired)** (formerly enforced by a
+  source-scan test): the
   controller-free `simulate_adcs` path and the batch path are pure Rust
   and MUST run inside `py.detach` (GIL released); the Python-controller
   path MUST NOT detach — the callback re-enters Python every control tick
   and needs the GIL held. Python-callback controllers are BANNED in rayon
   sweeps (`simulate_adcs_batch` has no `controller` parameter; a Python
   law would serialize the sweep on the GIL, `simulate.rs:96`-`:99`).
-- **v1 deferrals (DELIBERATE)**: the transport exposes only the
+- **v1 deferrals (HISTORY — retired direct binding)**: the transport exposed only the
   `gravity_gradient` and `magnetic` torque configs — the core `Aero` and
   `Srp` variants are deferred (SRP torque needs a resolved environment;
   aero needs the atmosphere-provider plumbing;
   `native/config/src/dto/adcs.rs:12`-`:17`). Python control laws return
   body torque ONLY — there is deliberately no way to return
   `Dipole`/`Both` from Python yet
-  (`native/bindings/src/types/adcs/controller.rs:11`-`:15`).
+  (the callback-controller binding type was deleted with the direct runner).
 
 ### Native Core
 
@@ -943,14 +942,14 @@ examples. Layer map:
 - `native/core/src/adcs/control/registry.rs` — `ControllerConfig::Scripted`
   variant (`:28`), validate arm (`:34`), build arm (`:55`; the
   compile-checked match keeps NO wildcard arm)
-- `native/core/src/adcs/simulation/batch.rs` — DELETED (batch tier:
+- HISTORY — deleted standalone ADCS batch module (batch tier:
   `BatchAocsSimulationService` + `BatchAocsSimulationResponse` +
   `AdcsBatchItemResult` + `MAX_ADCS_BATCH_SIZE`)
 - `PreparedAocsSimulation` + `with_controller_override` and
   `FswPipeline::replace_controller` — DELETED (the override seam and its
   crate-private half)
 - `native/core/tests/adcs_scripted_controller_m7.rs`,
-  `native/core/tests/adcs_batch_m7.rs` — public-API integration tests
+  the retired `adcs_batch_m7` public-API integration tests
   (milestone key tests)
 
 #### Public Types

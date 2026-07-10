@@ -1,6 +1,8 @@
 use super::{
     predictor::{StepProposal, accept_step, reject_step},
-    types::{ContinuationPoint, ContinuationResult, PseudoArclengthOptions},
+    types::{
+        ContinuationPoint, ContinuationResult, ContinuationTermination, PseudoArclengthOptions,
+    },
 };
 use crate::{
     dynamics::correctors::{
@@ -102,16 +104,16 @@ pub(crate) fn run_palc<P: PalcProblem>(
     let mut step = initial_step.to_vec();
     let mut rejected_count = 0usize;
     let mut iterations = 0usize;
-    let mut terminated_by_failure = false;
+    let mut termination = None;
 
     if points.len() >= problem.max_members() {
-        return Ok(finalize_result(
+        return finalize_result(
             points,
             rejected_count,
             iterations,
             step,
-            terminated_by_failure,
-        ));
+            ContinuationTermination::MemberBudgetExhausted,
+        );
     }
 
     // PALC needs a tangent seed, so bootstrap one additional corrected point.
@@ -156,21 +158,20 @@ pub(crate) fn run_palc<P: PalcProblem>(
                     problem.step_max(),
                 );
                 if attempt > problem.max_retries_per_step() {
-                    terminated_by_failure = true;
-                    return Ok(finalize_result(
+                    return finalize_result(
                         points,
                         rejected_count,
                         iterations,
                         step,
-                        terminated_by_failure,
-                    ));
+                        ContinuationTermination::CorrectorFailure,
+                    );
                 }
             }
         }
     }
 
     let mut tangent = normalized_secant(&family[0], &family[1])?;
-    while points.len() < problem.max_members() && !terminated_by_failure && !target_reached {
+    while points.len() < problem.max_members() && termination.is_none() && !target_reached {
         let last = family
             .last()
             .ok_or_else(|| {
@@ -220,7 +221,7 @@ pub(crate) fn run_palc<P: PalcProblem>(
                         problem.step_max(),
                     );
                     if attempt > problem.max_retries_per_step() {
-                        terminated_by_failure = true;
+                        termination = Some(ContinuationTermination::CorrectorFailure);
                         break;
                     }
                 }
@@ -228,13 +229,14 @@ pub(crate) fn run_palc<P: PalcProblem>(
         }
     }
 
-    Ok(finalize_result(
-        points,
-        rejected_count,
-        iterations,
-        step,
-        terminated_by_failure,
-    ))
+    let termination = termination.unwrap_or_else(|| {
+        if target_reached {
+            ContinuationTermination::TargetReached
+        } else {
+            ContinuationTermination::MemberBudgetExhausted
+        }
+    });
+    finalize_result(points, rejected_count, iterations, step, termination)
 }
 
 struct PalcCorrection<C> {
@@ -388,19 +390,9 @@ fn finalize_result(
     rejected_count: usize,
     iterations: usize,
     final_step: Vec<f64>,
-    terminated_by_failure: bool,
-) -> ContinuationResult {
-    let accepted_count = points.len();
-    let denominator = (accepted_count + rejected_count).max(1) as f64;
-    ContinuationResult {
-        points,
-        accepted_count,
-        rejected_count,
-        iterations,
-        success_rate: accepted_count as f64 / denominator,
-        final_step,
-        terminated_by_failure,
-    }
+    termination: ContinuationTermination,
+) -> LeibnizResult<ContinuationResult> {
+    ContinuationResult::new(points, rejected_count, iterations, final_step, termination)
 }
 
 fn outside_target_bounds(values: &[f64], target_min: &[f64], target_max: &[f64]) -> bool {
@@ -425,7 +417,25 @@ fn l2_norm_difference(lhs: &[f64], rhs: &[f64]) -> f64 {
 mod tests {
     use super::*;
 
-    struct SimpleFoldProblem;
+    struct SimpleFoldProblem {
+        target_min: [f64; 1],
+        target_max: [f64; 1],
+        max_members: usize,
+        max_retries_per_step: usize,
+        fail_palc_correction: bool,
+    }
+
+    impl Default for SimpleFoldProblem {
+        fn default() -> Self {
+            Self {
+                target_min: [0.0],
+                target_max: [0.20],
+                max_members: 6,
+                max_retries_per_step: 2,
+                fail_palc_correction: false,
+            }
+        }
+    }
 
     impl PalcProblem for SimpleFoldProblem {
         type Correction = Vec<f64>;
@@ -464,18 +474,22 @@ mod tests {
             correction: &Self::Correction,
             correction_delta_norm: f64,
         ) -> LeibnizResult<ContinuationPoint> {
-            Ok(ContinuationPoint {
-                corrected_state: correction.clone(),
-                event_state: correction.clone(),
-                event_time: 0.0,
-                half_period: 0.0,
-                full_period: 0.0,
-                parameter_values: vec![correction[1]],
-                correction_delta_norm,
-                corrector_residual_norm: 0.0,
+            let state = vec![correction[0], correction[1], 0.0, 0.0, 0.0, 0.0];
+            let correction_result = crate::dynamics::correctors::types::CorrectionResult {
+                corrected_state: state.clone(),
+                event_state: state,
+                event_time: 1.0,
+                half_period: 1.0,
                 iterations: 0,
-                diagnostics: None,
-            })
+                residual_norm: 0.0,
+                residual: vec![0.0],
+            };
+            ContinuationPoint::from_converged_correction(
+                &correction_result,
+                vec![correction[1]],
+                correction_delta_norm,
+                None,
+            )
         }
 
         fn bootstrap_prediction(
@@ -491,6 +505,11 @@ mod tests {
         }
 
         fn residual(&self, representation: &[f64]) -> LeibnizResult<Vec<f64>> {
+            if self.fail_palc_correction {
+                return Err(LeibnizError::Runtime(
+                    "synthetic PALC corrector failure".into(),
+                ));
+            }
             Ok(vec![
                 representation[0] * representation[0] - representation[1],
             ])
@@ -509,15 +528,15 @@ mod tests {
         }
 
         fn target_bounds(&self) -> (&[f64], &[f64]) {
-            (&[0.0], &[0.20])
+            (&self.target_min, &self.target_max)
         }
 
         fn max_members(&self) -> usize {
-            6
+            self.max_members
         }
 
         fn max_retries_per_step(&self) -> usize {
-            2
+            self.max_retries_per_step
         }
 
         fn step_min(&self) -> f64 {
@@ -548,7 +567,7 @@ mod tests {
 
     #[test]
     fn projection_and_lift_follow_active_indices() {
-        let problem = SimpleFoldProblem;
+        let problem = SimpleFoldProblem::default();
         let active = problem.project_active(&[1.0, 2.0]).unwrap();
         assert_eq!(active, vec![1.0, 2.0]);
         let full = problem.lift_full(&[0.0, 0.0], &[3.0, 4.0]).unwrap();
@@ -570,9 +589,58 @@ mod tests {
 
     #[test]
     fn palc_traverses_simple_fold() {
-        let result = run_palc(&SimpleFoldProblem, &[0.02]).unwrap();
+        let result = run_palc(&SimpleFoldProblem::default(), &[0.02]).unwrap();
         assert!(result.accepted_count >= 4);
         assert!(result.points.last().unwrap().parameter_values[0] > 0.0);
-        assert!(!result.terminated_by_failure);
+        assert_ne!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
+    }
+
+    #[test]
+    fn palc_target_crossing_wins_on_last_budgeted_member() {
+        let problem = SimpleFoldProblem {
+            target_max: [0.01],
+            max_members: 2,
+            ..SimpleFoldProblem::default()
+        };
+        let result = run_palc(&problem, &[0.02]).expect("PALC bootstrap should succeed");
+
+        assert_eq!(result.accepted_count, 2);
+        assert_eq!(result.termination(), ContinuationTermination::TargetReached);
+    }
+
+    #[test]
+    fn palc_seed_only_run_reports_member_budget_exhausted() {
+        let problem = SimpleFoldProblem {
+            max_members: 1,
+            ..SimpleFoldProblem::default()
+        };
+        let result = run_palc(&problem, &[0.02]).expect("seed-only PALC should succeed");
+
+        assert_eq!(result.accepted_count, 1);
+        assert_eq!(
+            result.termination(),
+            ContinuationTermination::MemberBudgetExhausted
+        );
+    }
+
+    #[test]
+    fn palc_retry_exhaustion_returns_partial_family_with_corrector_failure() {
+        let problem = SimpleFoldProblem {
+            max_retries_per_step: 1,
+            fail_palc_correction: true,
+            ..SimpleFoldProblem::default()
+        };
+        let result = run_palc(&problem, &[0.02])
+            .expect("PALC retry exhaustion should preserve accepted partial members");
+
+        assert_eq!(result.accepted_count, 2);
+        assert_eq!(result.rejected_count, 2);
+        assert_eq!(
+            result.termination(),
+            ContinuationTermination::CorrectorFailure
+        );
     }
 }

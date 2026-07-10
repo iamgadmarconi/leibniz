@@ -30,13 +30,11 @@
 //! azimuthal component tends to zero instead of its analytic limit) and
 //! always stays finite.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 use super::{A_KM, GmstFrame, MIN_RADIUS_KM, MagneticFieldConfig, MagneticFieldModel, NT_TO_TESLA};
 use crate::{
+    environment::source_snapshot::{SourceFileCache, ValidatedSource},
     math::numerics::math::{is_finite_vec3, norm3, scale3},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -61,6 +59,8 @@ const SIN_THETA_MIN: f64 = 1.0e-12;
 const FLOATS_PER_ROW: usize = N_EPOCHS + 1;
 /// Max entries in the process-global from_file coefficient cache.
 const MAX_FILE_CACHE_ENTRIES: usize = 4;
+/// IGRF-14 text is about 42 KiB; one MiB leaves format headroom while bounding I/O.
+const MAX_IGRF_SOURCE_BYTES: u64 = 1024 * 1024;
 
 /// Error raised while loading/parsing an IGRF coefficient file.
 ///
@@ -69,13 +69,11 @@ const MAX_FILE_CACHE_ENTRIES: usize = 4;
 /// [`LeibnizError::External`]).
 #[derive(Debug, thiserror::Error)]
 enum IgrfCoefficientLoadError {
-    #[error("IGRF coefficient file not found: {0}")]
-    NotFound(String),
-    #[error("failed to read IGRF coefficient file '{path}'")]
-    Read {
-        path: String,
+    #[error("IGRF coefficient source '{source_label}' is not valid UTF-8")]
+    Encoding {
+        source_label: String,
         #[source]
-        source: std::io::Error,
+        source: std::str::Utf8Error,
     },
     #[error("malformed IGRF coefficient data in '{source_label}' line {line_no}: {reason}")]
     Malformed {
@@ -200,8 +198,15 @@ fn parse_igrf_text(
         }
         let mut values = [0.0; FLOATS_PER_ROW];
         for (i, token) in float_tokens.iter().enumerate() {
-            values[i] = parse_fortran_float(token)
+            let value = parse_fortran_float(token)
                 .ok_or_else(|| malformed(line_no, format!("unparsable float '{token}'")))?;
+            if !value.is_finite() {
+                return Err(malformed(
+                    line_no,
+                    format!("coefficient value must be finite (got '{token}')"),
+                ));
+            }
+            values[i] = value;
         }
 
         let idx = n * COEFF_STRIDE + m;
@@ -264,59 +269,31 @@ fn embedded_table() -> LeibnizResult<&'static IgrfCoefficientTable> {
         .map_err(|msg| LeibnizError::validation(msg.clone()))
 }
 
-#[derive(Default)]
-struct FileCacheState {
-    entries: HashMap<String, Arc<IgrfCoefficientTable>>,
-    insertion_order: VecDeque<String>,
+fn file_cache() -> &'static SourceFileCache<IgrfCoefficientTable> {
+    static CACHE: OnceLock<SourceFileCache<IgrfCoefficientTable>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        SourceFileCache::new(
+            "IGRF coefficient",
+            MAX_FILE_CACHE_ENTRIES,
+            MAX_IGRF_SOURCE_BYTES,
+        )
+    })
 }
 
-static FILE_CACHE: OnceLock<Mutex<FileCacheState>> = OnceLock::new();
-
 /// Load and parse an on-disk IGRF coefficient file through a small
-/// process-global FIFO cache (max [`MAX_FILE_CACHE_ENTRIES`] entries, keyed by
-/// canonicalized path) so repeated loads are cheap — mirroring the gravity
-/// coefficient-service loading pattern.
-fn load_table_cached(path: &str) -> LeibnizResult<Arc<IgrfCoefficientTable>> {
-    let key = std::fs::canonicalize(path)
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string());
-    let cache = FILE_CACHE.get_or_init(|| Mutex::new(FileCacheState::default()));
-    {
-        let guard = cache
-            .lock()
-            .map_err(|_| LeibnizError::runtime("IGRF coefficient cache mutex is poisoned"))?;
-        if let Some(v) = guard.entries.get(&key) {
-            return Ok(Arc::clone(v));
-        }
-    }
-
-    let p = std::path::Path::new(path);
-    if !p.exists() {
-        return Err(IgrfCoefficientLoadError::NotFound(path.to_string()).into());
-    }
-    let text = std::fs::read_to_string(p).map_err(|source| IgrfCoefficientLoadError::Read {
-        path: path.to_string(),
-        source,
-    })?;
-    let table = Arc::new(parse_igrf_text(&text, path)?);
-
-    let mut guard = cache
-        .lock()
-        .map_err(|_| LeibnizError::runtime("IGRF coefficient cache mutex is poisoned"))?;
-    if let Some(existing) = guard.entries.get(&key) {
-        return Ok(Arc::clone(existing));
-    }
-    while guard.entries.len() >= MAX_FILE_CACHE_ENTRIES {
-        if let Some(oldest_key) = guard.insertion_order.pop_front() {
-            guard.entries.remove(&oldest_key);
-        } else {
-            break;
-        }
-    }
-    guard.insertion_order.push_back(key.clone());
-    guard.entries.insert(key, Arc::clone(&table));
-    Ok(table)
+/// process-global successful-only FIFO cache (max
+/// [`MAX_FILE_CACHE_ENTRIES`] entries) keyed by immutable canonical-path plus
+/// SHA-256 content identity. Concurrent callers share one parsed snapshot.
+fn load_table_cached(path: &str) -> LeibnizResult<Arc<ValidatedSource<IgrfCoefficientTable>>> {
+    file_cache().load(path, |bytes, source_label| {
+        let text = std::str::from_utf8(bytes).map_err(|source| {
+            LeibnizError::from(IgrfCoefficientLoadError::Encoding {
+                source_label: source_label.to_string(),
+                source,
+            })
+        })?;
+        parse_igrf_text(text, source_label).map_err(LeibnizError::from)
+    })
 }
 
 /// Full IGRF-14 spherical-harmonic geomagnetic field model.
@@ -369,7 +346,7 @@ impl IgrfFieldModel {
         .validate()?;
         let table = load_table_cached(path)?;
         Ok(Self::from_table(
-            &table,
+            table.value(),
             epoch_decimal_year,
             gmst0_rad,
             n_max,
@@ -410,27 +387,34 @@ impl IgrfFieldModel {
     }
 
     /// Field vector in tesla on Earth-fixed (ECEF) axes at ECEF position
-    /// `r_ecef_km` (km); `_t_s` is seconds since the model epoch (unused: the
+    /// `r_ecef_km` (km); `t_s` is seconds since the model epoch (unused: the
     /// coefficients are frozen at the construction epoch).
     ///
-    /// Fail-soft: non-finite positions, positions whose squared norm
-    /// overflows f64 (component magnitudes above ~1.3e154 km), or
-    /// `|r| < 1 km` return `[0.0; 3]`. At the exact geographic pole the
-    /// azimuthal component degrades gracefully (clamped `1/sin(theta)`)
-    /// and stays finite.
-    pub fn b_field_ecef_t(&self, _t_s: f64, r_ecef_km: [f64; 3]) -> [f64; 3] {
+    /// Non-finite time/position, an overflowed norm, or `|r| < 1 km` is an
+    /// explicit error. At the exact geographic pole the azimuthal component
+    /// remains finite through the documented `1/sin(theta)` clamp.
+    pub fn b_field_ecef_t(&self, t_s: f64, r_ecef_km: [f64; 3]) -> LeibnizResult<[f64; 3]> {
+        if !t_s.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "IGRF magnetic-field evaluation time must be finite, got {t_s}",
+            )));
+        }
         if !is_finite_vec3(r_ecef_km) {
-            return [0.0; 3];
+            return Err(LeibnizError::validation(format!(
+                "IGRF magnetic-field ECEF position must be finite, got {r_ecef_km:?}",
+            )));
         }
         let [x, y, z] = r_ecef_km;
         let r = norm3(r_ecef_km);
-        // Fail-soft: components above ~1.3e154 km overflow the squared norm
-        // to infinity, which would turn `st = sqrt(x^2 + y^2) / r` into
-        // inf/inf = NaN and poison the whole Legendre recursion. Guard the
-        // overflowed radius here and return exact zeros, matching
-        // `DipoleFieldModel` on the same degenerate inputs.
-        if !r.is_finite() || r < MIN_RADIUS_KM {
-            return [0.0; 3];
+        if !r.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "IGRF magnetic-field ECEF radius overflowed, got {r}",
+            )));
+        }
+        if r < MIN_RADIUS_KM {
+            return Err(LeibnizError::validation(format!(
+                "IGRF magnetic-field ECEF radius must be at least {MIN_RADIUS_KM} km, got {r}",
+            )));
         }
         let n_max = self.n_max as usize;
         let ct = z / r;
@@ -503,7 +487,13 @@ impl IgrfFieldModel {
             b_r * r_hat[1] + b_theta * theta_hat[1] + b_phi * phi_hat[1],
             b_r * r_hat[2] + b_theta * theta_hat[2] + b_phi * phi_hat[2],
         ];
-        scale3(b_nt, NT_TO_TESLA)
+        let field = scale3(b_nt, NT_TO_TESLA);
+        if !is_finite_vec3(field) {
+            return Err(LeibnizError::runtime(
+                "IGRF magnetic-field evaluation produced a non-finite field",
+            ));
+        }
+        Ok(field)
     }
 }
 
@@ -512,19 +502,197 @@ impl MagneticFieldModel for IgrfFieldModel {
         "igrf14"
     }
 
-    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> [f64; 3] {
-        // Fail-soft: a non-finite time makes theta (and hence the sin/cos
-        // back-rotation below) NaN even though the ECEF kernel fail-softs to
-        // a zero field, so guard it here and return exact zeros.
+    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> LeibnizResult<[f64; 3]> {
         if !t_s.is_finite() {
-            return [0.0; 3];
+            return Err(LeibnizError::validation(format!(
+                "IGRF magnetic-field evaluation time must be finite, got {t_s}",
+            )));
+        }
+        if !is_finite_vec3(r_i_km) {
+            return Err(LeibnizError::validation(format!(
+                "IGRF magnetic-field inertial position must be finite, got {r_i_km:?}",
+            )));
         }
         // GMST-only J2000 -> ECEF frame rotation R3(theta); see module docs.
         // The transform is shared with every field strategy; this model
         // contributes only its ECEF spherical-harmonic kernel.
         let frame = GmstFrame::at(self.gmst0_rad, t_s);
         let r_ecef_km = frame.j2000_to_ecef_pos(r_i_km);
-        let b_ecef = self.b_field_ecef_t(t_s, r_ecef_km);
-        frame.ecef_field_to_j2000(b_ecef)
+        let b_ecef = self.b_field_ecef_t(t_s, r_ecef_km)?;
+        let field = frame.ecef_field_to_j2000(b_ecef);
+        if !is_finite_vec3(field) {
+            return Err(LeibnizError::runtime(
+                "IGRF magnetic-field inertial rotation produced a non-finite field",
+            ));
+        }
+        Ok(field)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicU64, Ordering},
+        },
+        thread,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::{
+        IgrfFieldModel, MAX_IGRF_SOURCE_BYTES, MagneticFieldModel, file_cache, load_table_cached,
+    };
+
+    static NEXT_TEMP_PATH_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_path() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should follow the Unix epoch")
+            .as_nanos();
+        let sequence = NEXT_TEMP_PATH_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "leibniz-igrf-coefficients-{}-{nonce}-{sequence}.txt",
+            std::process::id(),
+        ))
+    }
+
+    fn official_text() -> &'static str {
+        include_str!("data/igrf14coeffs.txt")
+    }
+
+    fn modified_g10_2025_text() -> String {
+        let output = official_text().replacen("-29350.0", "-29250.0", 1);
+        assert_ne!(output, official_text());
+        assert_eq!(output.len(), official_text().len());
+        output
+    }
+
+    fn replace_file(path: &PathBuf, contents: &str) {
+        let replacement = path.with_extension("replacement.txt");
+        fs::write(&replacement, contents).expect("replacement fixture should be written");
+        if fs::rename(&replacement, path).is_err() {
+            fs::remove_file(path).expect("existing fixture should be removable");
+            fs::rename(replacement, path).expect("replacement fixture should be installed");
+        }
+    }
+
+    #[test]
+    fn igrf_cache_reloads_when_coefficient_source_at_same_path_changes() {
+        let path = unique_temp_path();
+        let path_text = path.to_string_lossy().into_owned();
+        fs::write(&path, official_text()).expect("initial IGRF fixture should be written");
+        let first_source = load_table_cached(&path_text).expect("initial source should load");
+        let first_model = IgrfFieldModel::from_table(first_source.value(), 2025.0, 0.0, 13);
+
+        // Same-length in-place rewrite: freshness cannot rely on path or size.
+        fs::write(&path, modified_g10_2025_text())
+            .expect("replacement IGRF fixture should be written in place");
+        let second_source = load_table_cached(&path_text).expect("replacement source should load");
+        let second_model = IgrfFieldModel::from_table(second_source.value(), 2025.0, 0.0, 13);
+        let sample = [7000.0, 0.0, 0.0];
+
+        assert!(!Arc::ptr_eq(&first_source, &second_source));
+        assert_ne!(first_source.identity(), second_source.identity());
+        assert_ne!(
+            first_model
+                .b_field_i_t(0.0, sample)
+                .expect("first field evaluates"),
+            second_model
+                .b_field_i_t(0.0, sample)
+                .expect("second field evaluates"),
+        );
+        assert_eq!(file_cache().read_count(&path_text), 2);
+        fs::remove_file(path).expect("temporary IGRF fixture should be removed");
+    }
+
+    #[test]
+    fn igrf_rejects_nonfinite_time_position_and_invalid_radius() {
+        let model = IgrfFieldModel::new(2025.0, 0.0, 13).expect("IGRF model builds");
+
+        assert!(model.b_field_i_t(f64::NAN, [7000.0, 0.0, 0.0]).is_err());
+        assert!(model.b_field_ecef_t(0.0, [f64::NAN, 0.0, 0.0]).is_err());
+        assert!(model.b_field_ecef_t(0.0, [0.5, 0.0, 0.0]).is_err());
+        assert!(
+            model
+                .b_field_ecef_t(0.0, [f64::MAX, f64::MAX, f64::MAX])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn igrf_failed_parse_is_never_cached() {
+        let path = unique_temp_path();
+        let path_text = path.to_string_lossy().into_owned();
+        fs::write(&path, "not an IGRF table\n").expect("invalid fixture should be written");
+        assert!(
+            load_table_cached(&path_text).is_err(),
+            "invalid source must fail",
+        );
+
+        replace_file(&path, official_text());
+        load_table_cached(&path_text).expect("valid replacement must remain loadable");
+
+        assert_eq!(file_cache().read_count(&path_text), 2);
+        fs::remove_file(path).expect("temporary IGRF fixture should be removed");
+    }
+
+    #[test]
+    fn concurrent_igrf_loads_publish_one_source_snapshot() {
+        const THREADS: usize = 8;
+
+        let path = unique_temp_path();
+        let path_text = path.to_string_lossy().into_owned();
+        fs::write(&path, official_text()).expect("IGRF fixture should be written");
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles = (0..THREADS)
+            .map(|_| {
+                let path_text = path_text.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    load_table_cached(&path_text).expect("concurrent IGRF load should succeed")
+                })
+            })
+            .collect::<Vec<_>>();
+        let sources = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("IGRF loader thread should not panic"))
+            .collect::<Vec<_>>();
+
+        assert!(
+            sources[1..]
+                .iter()
+                .all(|candidate| Arc::ptr_eq(&sources[0], candidate))
+        );
+        assert_eq!(file_cache().read_count(&path_text), THREADS);
+        fs::remove_file(path).expect("temporary IGRF fixture should be removed");
+    }
+
+    #[test]
+    fn igrf_source_rejects_oversized_file_before_read_or_cache_admission() {
+        let path = unique_temp_path();
+        let path_text = path.to_string_lossy().into_owned();
+        let file = fs::File::create(&path).expect("oversized fixture should be created");
+        file.set_len(MAX_IGRF_SOURCE_BYTES + 1)
+            .expect("sparse oversized fixture should be sized");
+
+        let error = load_table_cached(&path_text)
+            .err()
+            .expect("oversized source must fail before allocation or parsing");
+        assert!(
+            error
+                .to_string()
+                .contains("exceeds the explicit byte limit")
+        );
+        assert_eq!(file_cache().read_count(&path_text), 0);
+
+        replace_file(&path, official_text());
+        load_table_cached(&path_text).expect("valid replacement must remain loadable");
+        assert_eq!(file_cache().read_count(&path_text), 1);
+        fs::remove_file(path).expect("temporary IGRF fixture should be removed");
     }
 }

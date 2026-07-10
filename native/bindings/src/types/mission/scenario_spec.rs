@@ -1,7 +1,12 @@
 use native_core::{
     dynamics::dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
+    environment::{
+        bodies::BodyRegistryKey as CoreBodyRegistryKey,
+        gravity::SphericalHarmonicTruncation as CoreSphericalHarmonicTruncation,
+    },
+    math::polynomial::PolynomialSystem,
     mission::scenario::{
-        AtmosphereModelId as CoreAtmosphereModelId, BodyId as CoreBodyId,
+        AtmosphereModelId as CoreAtmosphereModelId,
         DragPerturbationDecl as CoreDragPerturbationDecl, DynamicsSpec as CoreDynamicsSpec,
         GravityPerturbationDecl as CoreGravityPerturbationDecl,
         PerturbationSpec as CorePerturbationSpec, ScenarioSpec as CoreScenarioSpec,
@@ -21,7 +26,7 @@ use crate::types::mission::spacecraft::{
 #[pyclass(name = "ScenarioZonalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyScenarioZonalHarmonics {
-    pub(crate) body_name: String,
+    pub(crate) body_name: CoreBodyRegistryKey,
     pub(crate) degree: usize,
 }
 
@@ -37,7 +42,8 @@ impl PyScenarioZonalHarmonics {
     #[pyo3(signature = (body_name, degree))]
     fn declarative(body_name: &str, degree: usize) -> PyResult<Self> {
         Ok(Self {
-            body_name: body_name.to_string(),
+            body_name: CoreBodyRegistryKey::new(body_name)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
             degree,
         })
     }
@@ -50,9 +56,8 @@ impl PyScenarioZonalHarmonics {
 #[pyclass(name = "ScenarioSphericalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyScenarioSphericalHarmonics {
-    pub(crate) body_name: String,
-    pub(crate) degree: usize,
-    pub(crate) order: Option<usize>,
+    pub(crate) body_name: CoreBodyRegistryKey,
+    pub(crate) truncation: CoreSphericalHarmonicTruncation,
 }
 
 #[pymethods]
@@ -67,9 +72,10 @@ impl PyScenarioSphericalHarmonics {
     #[pyo3(signature = (body_name, degree, order = None))]
     fn declarative(body_name: &str, degree: usize, order: Option<usize>) -> PyResult<Self> {
         Ok(Self {
-            body_name: body_name.to_string(),
-            degree,
-            order,
+            body_name: CoreBodyRegistryKey::new(body_name)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            truncation: CoreSphericalHarmonicTruncation::from_optional_order(degree, order)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
         })
     }
 
@@ -81,7 +87,7 @@ impl PyScenarioSphericalHarmonics {
 #[pyclass(name = "ScenarioAtmosphericDrag", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyScenarioAtmosphericDrag {
-    pub(crate) body_name: String,
+    pub(crate) body_name: CoreBodyRegistryKey,
     pub(crate) atmosphere_model: CoreAtmosphereModelId,
 }
 
@@ -104,7 +110,8 @@ impl PyScenarioAtmosphericDrag {
         })?;
 
         Ok(Self {
-            body_name: body_name.to_string(),
+            body_name: CoreBodyRegistryKey::new(body_name)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
             atmosphere_model,
         })
     }
@@ -121,7 +128,7 @@ impl PyScenarioAtmosphericDrag {
 #[pyclass(name = "ScenarioSolarRadiationPressure", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyScenarioSolarRadiationPressure {
-    pub(crate) body_name: String,
+    pub(crate) body_name: CoreBodyRegistryKey,
     pub(crate) eclipse_model: CoreEclipseModel,
 }
 
@@ -143,7 +150,8 @@ impl PyScenarioSolarRadiationPressure {
             ))
         })?;
         Ok(Self {
-            body_name: body_name.to_string(),
+            body_name: CoreBodyRegistryKey::new(body_name)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
             eclipse_model,
         })
     }
@@ -205,7 +213,7 @@ impl PyDynamicsSpec {
 
     #[staticmethod]
     #[pyo3(name = "hamiltonian")]
-    fn py_hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> Self {
+    fn py_hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> PyResult<Self> {
         Self::hamiltonian(jac_h, clmo)
     }
 
@@ -223,9 +231,9 @@ impl PyDynamicsSpec {
 #[derive(Debug, Clone)]
 pub struct PyScenarioSpec {
     pub(crate) dynamics: PyDynamicsSpec,
-    pub(crate) body_names: Vec<String>,
+    pub(crate) body_names: Vec<CoreBodyRegistryKey>,
     pub(crate) epoch_et: Option<f64>,
-    pub(crate) central_body: Option<String>,
+    pub(crate) central_body: Option<CoreBodyRegistryKey>,
     pub(crate) frame: String,
     pub(crate) typed_perturbations: Vec<PyScenarioPerturbationTransport>,
 }
@@ -241,7 +249,10 @@ impl PyScenarioSpec {
         frame = "J2000",
         perturbations = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         py: Python<'_>,
         dynamics: Py<PyDynamicsSpec>,
@@ -270,14 +281,17 @@ impl PyScenarioSpec {
         format!(
             "PyScenarioSpec(dynamics={}, central_body={:?}, frame={})",
             self.dynamics.kind_name(),
-            self.central_body,
+            self.central_body.as_ref().map(CoreBodyRegistryKey::as_str),
             self.frame
         )
     }
 }
 
 impl PyScenarioSpec {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     pub(crate) fn from_parts(
         dynamics: PyDynamicsSpec,
         body_names: Option<Vec<String>>,
@@ -286,9 +300,19 @@ impl PyScenarioSpec {
         frame: String,
         perturbations: Option<Vec<PyScenarioPerturbationTransport>>,
     ) -> PyResult<Self> {
+        let body_names = body_names
+            .unwrap_or_default()
+            .into_iter()
+            .map(CoreBodyRegistryKey::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let central_body = central_body
+            .map(CoreBodyRegistryKey::new)
+            .transpose()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(Self {
             dynamics,
-            body_names: body_names.unwrap_or_default(),
+            body_names,
             epoch_et,
             central_body,
             frame,
@@ -308,19 +332,8 @@ impl PyScenarioSpec {
     }
 
     pub(crate) fn to_core(&self) -> PyResult<Validated<CoreScenarioSpec>> {
-        let body_ids = self
-            .body_names
-            .iter()
-            .cloned()
-            .map(CoreBodyId::new)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        let central_body = self
-            .central_body
-            .as_ref()
-            .map(|name| CoreBodyId::new(name.clone()))
-            .transpose()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let body_ids = self.body_names.clone();
+        let central_body = self.central_body.clone();
         let perturbations = extract_scenario_perturbations(&self.typed_perturbations)?;
 
         CoreScenarioSpec::new(
@@ -358,10 +371,12 @@ impl PyDynamicsSpec {
         }
     }
 
-    pub(crate) fn hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> Self {
-        Self {
+    pub(crate) fn hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> PyResult<Self> {
+        PolynomialSystem::validate_runtime_data(&jac_h, &clmo)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
             payload: PyDynamicsPayload::Hamiltonian { jac_h, clmo },
-        }
+        })
     }
 
     pub(crate) fn kind_name(&self) -> &'static str {
@@ -380,10 +395,14 @@ impl PyDynamicsSpec {
                 system: system.inner.clone(),
             },
             PyDynamicsPayload::NBody => CoreDynamicsSpec::NBody,
-            PyDynamicsPayload::Hamiltonian { jac_h, clmo } => CoreDynamicsSpec::Hamiltonian {
-                jac_h: jac_h.clone(),
-                clmo: clmo.clone(),
-            },
+            PyDynamicsPayload::Hamiltonian { jac_h, clmo } => {
+                PolynomialSystem::validate_runtime_data(jac_h, clmo)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+                CoreDynamicsSpec::Hamiltonian {
+                    jac_h: jac_h.clone(),
+                    clmo: clmo.clone(),
+                }
+            }
         })
     }
 }
@@ -395,38 +414,29 @@ fn extract_scenario_perturbations(
     for payload in perturbations {
         match payload {
             PyScenarioPerturbationTransport::Zonal(spec) => {
-                let body = CoreBodyId::new(spec.body_name.clone())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 let decl = CoreGravityPerturbationDecl {
-                    body,
+                    body: spec.body_name.clone(),
                     degree: spec.degree,
                 };
                 specs.push(CorePerturbationSpec::ZonalGravity(decl));
             }
             PyScenarioPerturbationTransport::SphericalHarmonics(spec) => {
-                let body = CoreBodyId::new(spec.body_name.clone())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                let decl = CoreSphericalHarmonicsPerturbationDecl {
-                    body,
-                    degree: spec.degree,
-                    order: spec.order,
-                };
+                let decl = CoreSphericalHarmonicsPerturbationDecl::from_truncation(
+                    spec.body_name.clone(),
+                    spec.truncation,
+                );
                 specs.push(CorePerturbationSpec::SphericalHarmonics(decl));
             }
             PyScenarioPerturbationTransport::Drag(spec) => {
-                let body = CoreBodyId::new(spec.body_name.clone())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 let decl = CoreDragPerturbationDecl {
-                    body,
+                    body: spec.body_name.clone(),
                     atmosphere_model: spec.atmosphere_model,
                 };
                 specs.push(CorePerturbationSpec::Drag(decl));
             }
             PyScenarioPerturbationTransport::Srp(spec) => {
-                let body = CoreBodyId::new(spec.body_name.clone())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 let decl = CoreSrpPerturbationDecl {
-                    body,
+                    body: spec.body_name.clone(),
                     eclipse_model: spec.eclipse_model,
                 };
                 specs.push(CorePerturbationSpec::Srp(decl));
@@ -452,7 +462,7 @@ mod tests {
     use crate::types::mission::spacecraft::{PySpacecraftSpec, PySpacecraftState};
 
     fn harmonic_oscillator_payload() -> (Vec<Vec<Vec<f64>>>, Vec<Vec<u32>>) {
-        let tables = IndexTables::new(2);
+        let tables = IndexTables::try_new(2).expect("fixed test degree should validate");
         let q0 = ops::poly_variable(0, 2, &tables);
         let p0 = ops::poly_variable(3, 2, &tables);
         let q0_sq = ops::power(&q0, 2, 2, &tables);
@@ -464,7 +474,7 @@ mod tests {
 
         let system = PolynomialSystem::from_poly(&h, &tables, 1.0e-12)
             .expect("harmonic oscillator should build");
-        (system.jac_h, system.clmo)
+        system.into_runtime_parts()
     }
 
     #[test]
@@ -641,7 +651,8 @@ mod tests {
     fn hamiltonian_dynamics_convert_through_typed_transport() {
         let (jac_h, clmo) = harmonic_oscillator_payload();
         let scenario = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::hamiltonian(jac_h, clmo),
+            PyDynamicsSpec::hamiltonian(jac_h, clmo)
+                .expect("Hamiltonian runtime layout should validate"),
             None,
             None,
             None,
@@ -660,6 +671,15 @@ mod tests {
     }
 
     #[test]
+    fn hamiltonian_binding_rejects_malformed_polynomial_layout_before_transport() {
+        Python::initialize();
+        let error = PyDynamicsSpec::hamiltonian(vec![vec![vec![0.0]]; 6], vec![vec![1]])
+            .expect_err("binding construction must reject invalid packed exponents");
+
+        assert!(error.to_string().contains("explicit exponents sum"));
+    }
+
+    #[test]
     fn spherical_harmonics_constructor_is_declarative() {
         let payload = PyScenarioSphericalHarmonics::new("earth".into(), 8, Some(6))
             .expect("constructor should build");
@@ -672,11 +692,29 @@ mod tests {
         match &specs[0] {
             CorePerturbationSpec::SphericalHarmonics(decl) => {
                 assert_eq!(decl.body.as_str(), "earth");
-                assert_eq!(decl.degree, 8);
-                assert_eq!(decl.order, Some(6));
+                assert_eq!(decl.degree(), 8);
+                assert_eq!(decl.order(), 6);
             }
             other => panic!("expected declarative spherical harmonics spec, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn python_spherical_harmonics_delegates_to_native_truncation_limits() {
+        Python::initialize();
+        let error = PyScenarioSphericalHarmonics::declarative("earth", 361, Some(8))
+            .expect_err("Python degree above the native ceiling must fail");
+
+        assert!(error.to_string().contains("execution ceiling of 360"));
+    }
+
+    #[test]
+    fn python_spherical_harmonics_rejects_order_above_degree_without_clamping() {
+        Python::initialize();
+        let error = PyScenarioSphericalHarmonics::declarative("earth", 8, Some(9))
+            .expect_err("Python order above degree must fail");
+
+        assert!(error.to_string().contains("order 9") && error.to_string().contains("degree 8"));
     }
 
     #[test]
@@ -752,7 +790,7 @@ mod tests {
         );
         assert_eq!(
             core.body_ids(),
-            &[CoreBodyId::new("earth").expect("canonical body id")]
+            &[CoreBodyRegistryKey::new("earth").expect("canonical body id")]
         );
     }
 

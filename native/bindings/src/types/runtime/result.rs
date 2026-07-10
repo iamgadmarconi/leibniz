@@ -14,7 +14,7 @@ use pyo3::{
 
 use crate::{
     support::{py_arrays::flat_to_pyarray2, py_errors::to_py_err},
-    types::{dynamics::trajectory::Trajectory, runtime::context::PyContext},
+    types::runtime::context::PyContext,
 };
 
 #[pyclass(from_py_object)]
@@ -108,17 +108,7 @@ impl ManeuverOutcome {
                     "finite".to_string()
                 }
             },
-            status: match outcome.status {
-                native_core::dynamics::propagation::ManeuverOutcomeStatus::Executed => {
-                    "executed".to_string()
-                }
-                native_core::dynamics::propagation::ManeuverOutcomeStatus::Unresolved => {
-                    "unresolved".to_string()
-                }
-                native_core::dynamics::propagation::ManeuverOutcomeStatus::Skipped => {
-                    "skipped".to_string()
-                }
-            },
+            status: outcome.status.wire_tag().to_string(),
             scheduled_epoch_et: outcome.scheduled_epoch_et,
             executed_epoch_et: outcome.executed_epoch_et,
             completed_epoch_et: outcome.completed_epoch_et,
@@ -226,9 +216,7 @@ impl PyEventOutcome {
 }
 
 impl PyEventOutcome {
-    pub(crate) fn from_core(
-        event: native_core::dynamics::propagation::service::EventOutcome,
-    ) -> Self {
+    pub(crate) fn from_core(event: native_core::dynamics::propagation::EventOutcome) -> Self {
         Self {
             time: event.time,
             state: event.state,
@@ -242,241 +230,83 @@ impl PyEventOutcome {
     }
 }
 
-#[pyclass(name = "CacheStats", from_py_object)]
-#[derive(Debug, Clone, Copy)]
-pub struct PyCacheStats {
-    pub(crate) hits: usize,
-    pub(crate) misses: usize,
-    pub(crate) evictions: usize,
-    pub(crate) entries: usize,
+fn vector_diagnostic_shape(
+    sample_times: &[f64],
+    term_ids: &[String],
+    values_flat: &[f64],
+) -> PyResult<(usize, usize)> {
+    let n_samples = sample_times.len();
+    let n_terms = term_ids.len();
+    let expected = n_samples
+        .checked_mul(n_terms)
+        .and_then(|count| count.checked_mul(3))
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "diagnostic output dimensions overflow n_samples * n_terms * 3",
+            )
+        })?;
+    if values_flat.len() != expected {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "values_flat length {} does not match n_samples ({n_samples}) * n_terms ({n_terms}) * 3 = {expected}",
+            values_flat.len(),
+        )));
+    }
+    Ok((n_samples, n_terms))
 }
 
-#[pymethods]
-impl PyCacheStats {
-    #[getter]
-    fn hits(&self) -> usize {
-        self.hits
-    }
-
-    #[getter]
-    fn misses(&self) -> usize {
-        self.misses
-    }
-
-    #[getter]
-    fn evictions(&self) -> usize {
-        self.evictions
-    }
-
-    #[getter]
-    fn entries(&self) -> usize {
-        self.entries
-    }
-
-    fn total_lookups(&self) -> usize {
-        self.hits + self.misses
-    }
-
-    fn hit_rate(&self) -> f64 {
-        let total = self.total_lookups();
-        if total == 0 {
-            0.0
-        } else {
-            self.hits as f64 / total as f64
-        }
-    }
-
-    fn miss_rate(&self) -> f64 {
-        let total = self.total_lookups();
-        if total == 0 {
-            0.0
-        } else {
-            self.misses as f64 / total as f64
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.hits == 0 && self.misses == 0
-    }
-
-    // `to_dict` mirrors the Python-facing API name; the borrow is required by
-    // the pymethods receiver even though the stats struct is `Copy`.
-    #[expect(clippy::wrong_self_convention)]
-    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("hits", self.hits)?;
-        d.set_item("misses", self.misses)?;
-        d.set_item("evictions", self.evictions)?;
-        d.set_item("entries", self.entries)?;
-        d.set_item("total_lookups", self.total_lookups())?;
-        d.set_item("hit_rate", self.hit_rate())?;
-        d.set_item("miss_rate", self.miss_rate())?;
-        Ok(d)
-    }
+fn vector_diagnostic_values_3d<'py>(
+    py: Python<'py>,
+    sample_times: &[f64],
+    term_ids: &[String],
+    values_flat: &[f64],
+) -> PyResult<Bound<'py, pyo3::PyAny>> {
+    let (n_samples, n_terms) = vector_diagnostic_shape(sample_times, term_ids, values_flat)?;
+    let array = Array3::from_shape_vec((n_samples, n_terms, 3), values_flat.to_vec())
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    Ok(array.into_pyarray(py).into_any())
 }
 
-impl PyCacheStats {
-    pub(crate) fn from_core(stats: native_core::dynamics::dynamics::cache::CacheStats) -> Self {
-        Self {
-            hits: stats.hits,
-            misses: stats.misses,
-            evictions: stats.evictions,
-            entries: stats.entries,
-        }
+fn vector_diagnostic_term_values<'py>(
+    py: Python<'py>,
+    sample_times: &[f64],
+    term_ids: &[String],
+    values_flat: &[f64],
+    term_id: &str,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let (n_samples, n_terms) = vector_diagnostic_shape(sample_times, term_ids, values_flat)?;
+    let term_index = term_ids
+        .iter()
+        .position(|candidate| candidate == term_id)
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown term_id '{term_id}', available: {term_ids:?}"
+            ))
+        })?;
+    let mut output = Vec::with_capacity(n_samples * 3);
+    for sample_index in 0..n_samples {
+        let base = sample_index * n_terms * 3 + term_index * 3;
+        output.extend_from_slice(&values_flat[base..base + 3]);
     }
+    flat_to_pyarray2(py, output, n_samples, 3)
 }
 
-#[pyclass(name = "ProviderCacheStats", from_py_object)]
-#[derive(Debug, Clone)]
-pub struct PyProviderCacheStats {
-    pub(crate) sun: Option<PyCacheStats>,
-    pub(crate) central_body: Option<PyCacheStats>,
-    pub(crate) rotation: Option<PyCacheStats>,
-}
-
-#[pymethods]
-impl PyProviderCacheStats {
-    #[getter]
-    fn sun(&self) -> Option<PyCacheStats> {
-        self.sun
-    }
-
-    #[getter]
-    fn central_body(&self) -> Option<PyCacheStats> {
-        self.central_body
-    }
-
-    #[getter]
-    fn rotation(&self) -> Option<PyCacheStats> {
-        self.rotation
-    }
-
-    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        if let Some(stats) = self.sun {
-            d.set_item("sun", stats.to_dict(py)?)?;
+fn vector_diagnostic_values_by_term<'py>(
+    py: Python<'py>,
+    sample_times: &[f64],
+    term_ids: &[String],
+    values_flat: &[f64],
+) -> PyResult<Bound<'py, PyDict>> {
+    let (n_samples, n_terms) = vector_diagnostic_shape(sample_times, term_ids, values_flat)?;
+    let output = PyDict::new(py);
+    for (term_index, term_id) in term_ids.iter().enumerate() {
+        let mut values = Vec::with_capacity(n_samples * 3);
+        for sample_index in 0..n_samples {
+            let base = sample_index * n_terms * 3 + term_index * 3;
+            values.extend_from_slice(&values_flat[base..base + 3]);
         }
-        if let Some(stats) = self.central_body {
-            d.set_item("central_body", stats.to_dict(py)?)?;
-        }
-        if let Some(stats) = self.rotation {
-            d.set_item("rotation", stats.to_dict(py)?)?;
-        }
-        Ok(d)
+        output.set_item(term_id, flat_to_pyarray2(py, values, n_samples, 3)?)?;
     }
-}
-
-impl PyProviderCacheStats {
-    pub(crate) fn from_core(
-        stats: native_core::dynamics::dynamics::providers::ProviderCacheStats,
-    ) -> Self {
-        Self {
-            sun: stats.sun.map(PyCacheStats::from_core),
-            central_body: stats.central_body.map(PyCacheStats::from_core),
-            rotation: stats.rotation.map(PyCacheStats::from_core),
-        }
-    }
-}
-
-#[pyclass(name = "PropagationResponse", from_py_object)]
-#[derive(Debug, Clone)]
-pub struct PropagationResponse {
-    pub(crate) trajectory: Trajectory,
-    pub(crate) event: Option<PyEventOutcome>,
-    pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
-    pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
-    pub(crate) provider_cache_stats: PyProviderCacheStats,
-    pub(crate) egm_cache_stats: PyCacheStats,
-}
-
-#[pymethods]
-impl PropagationResponse {
-    #[getter]
-    fn trajectory(&self) -> Trajectory {
-        self.trajectory.clone()
-    }
-
-    #[getter]
-    fn event(&self) -> Option<PyEventOutcome> {
-        self.event.clone()
-    }
-
-    #[getter]
-    fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
-        self.maneuver_report.clone()
-    }
-
-    #[getter]
-    fn accel_diagnostics(&self) -> Option<AccelerationDiagnostics> {
-        self.accel_diagnostics.clone()
-    }
-
-    #[getter]
-    fn provider_cache_stats(&self) -> PyProviderCacheStats {
-        self.provider_cache_stats.clone()
-    }
-
-    #[getter]
-    fn egm_cache_stats(&self) -> PyCacheStats {
-        self.egm_cache_stats
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let trajectory = Py::new(py, self.trajectory.clone())?;
-        d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
-        if let Some(event) = &self.event {
-            d.set_item("event", event.to_dict(py)?)?;
-        }
-        if let Some(report) = &self.maneuver_report {
-            d.set_item("maneuver_report", report.to_dict(py)?)?;
-        }
-        if let Some(diag) = &self.accel_diagnostics {
-            d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
-        }
-        d.set_item(
-            "provider_cache_stats",
-            self.provider_cache_stats.to_dict(py)?,
-        )?;
-        d.set_item("egm_cache_stats", self.egm_cache_stats.to_dict(py)?)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        let diag = if self.accel_diagnostics.is_some() {
-            "with diagnostics"
-        } else {
-            "no diagnostics"
-        };
-        let maneuvers = self
-            .maneuver_report
-            .as_ref()
-            .map(|report| format!(", {} maneuver outcomes", report.outcomes.len()))
-            .unwrap_or_default();
-        format!(
-            "PropagationResponse({} points, {}{})",
-            self.trajectory.inner.n_points(),
-            diag,
-            maneuvers
-        )
-    }
-}
-
-impl PropagationResponse {
-    pub(crate) fn from_response(
-        resp: native_core::dynamics::propagation::service::PropagationResponse,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            trajectory: Trajectory::from_core(resp.trajectory)?,
-            event: resp.event.map(PyEventOutcome::from_core),
-            maneuver_report: resp.maneuver_report.map(ManeuverExecutionReport::from_core),
-            accel_diagnostics: resp
-                .accel_diagnostics
-                .map(AccelerationDiagnostics::from_core),
-            provider_cache_stats: PyProviderCacheStats::from_core(resp.provider_cache_stats),
-            egm_cache_stats: PyCacheStats::from_core(resp.egm_cache_stats),
-        })
-    }
+    Ok(output)
 }
 
 #[pyclass(from_py_object)]
@@ -485,6 +315,7 @@ pub struct AccelerationDiagnostics {
     pub(crate) term_ids: Vec<String>,
     pub(crate) sample_times: Vec<f64>,
     pub(crate) values_flat: Vec<f64>,
+    pub(crate) density_provenance: Vec<Option<String>>,
     pub(crate) frame: Option<String>,
 }
 
@@ -506,14 +337,19 @@ impl AccelerationDiagnostics {
     fn values_flat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.values_flat.clone())
     }
+    #[getter]
+    fn density_provenance(&self) -> Vec<Option<String>> {
+        self.density_provenance.clone()
+    }
 
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("units", "model_acceleration_units")?;
-        d.set_item("sample_source", "internal_accepted_steps")?;
+        d.set_item("sample_source", "propagation_output_samples")?;
         d.set_item("term_ids", self.term_ids.clone())?;
         d.set_item("sample_times", self.sample_times(py))?;
         d.set_item("values_flat", self.values_flat(py))?;
+        d.set_item("density_provenance", self.density_provenance.clone())?;
         d.set_item("frame", self.frame.clone())?;
         Ok(d)
     }
@@ -524,6 +360,7 @@ impl AccelerationDiagnostics {
             term_ids: self.term_ids.clone(),
             sample_times: self.sample_times.clone(),
             values_flat: self.values_flat.clone(),
+            density_provenance: self.density_provenance.clone(),
             frame: Some(frame.to_string()),
         }
     }
@@ -541,7 +378,8 @@ impl AccelerationDiagnostics {
         epoch_et: f64,
         ctx: &PyContext,
     ) -> PyResult<AccelerationDiagnostics> {
-        let spice = ctx.get().spice();
+        let context = ctx.get();
+        let spice = context.spice();
         let rot = spice
             .pxform(source_frame, target_frame, epoch_et)
             .map_err(to_py_err)?;
@@ -560,6 +398,7 @@ impl AccelerationDiagnostics {
             term_ids: self.term_ids.clone(),
             sample_times: self.sample_times.clone(),
             values_flat: rotated,
+            density_provenance: self.density_provenance.clone(),
             frame: Some(target_frame.to_string()),
         })
     }
@@ -576,21 +415,7 @@ impl AccelerationDiagnostics {
 
     /// Return values reshaped as ``(n_samples, n_terms, 3)`` numpy array.
     fn values_3d<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::PyAny>> {
-        let n_samples = self.sample_times.len();
-        let n_terms = self.term_ids.len();
-        let expected = n_samples * n_terms * 3;
-        if self.values_flat.len() != expected {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "values_flat length {} does not match n_samples ({}) * n_terms ({}) * 3 = {}",
-                self.values_flat.len(),
-                n_samples,
-                n_terms,
-                expected,
-            )));
-        }
-        let arr = Array3::from_shape_vec((n_samples, n_terms, 3), self.values_flat.clone())
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        Ok(arr.into_pyarray(py).into_any())
+        vector_diagnostic_values_3d(py, &self.sample_times, &self.term_ids, &self.values_flat)
     }
 
     /// Extract a single term's acceleration vectors as ``(n_samples, 3)``.
@@ -600,58 +425,18 @@ impl AccelerationDiagnostics {
         py: Python<'py>,
         term_id: &str,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let n_samples = self.sample_times.len();
-        let n_terms = self.term_ids.len();
-        let term_idx = self
-            .term_ids
-            .iter()
-            .position(|t| t == term_id)
-            .ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "unknown term_id '{term_id}', available: {:?}",
-                    self.term_ids
-                ))
-            })?;
-
-        let expected = n_samples * n_terms * 3;
-        if self.values_flat.len() != expected {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "values_flat length inconsistent with n_samples * n_terms * 3",
-            ));
-        }
-
-        let mut out = Vec::with_capacity(n_samples * 3);
-        for i in 0..n_samples {
-            let base = i * n_terms * 3 + term_idx * 3;
-            out.push(self.values_flat[base]);
-            out.push(self.values_flat[base + 1]);
-            out.push(self.values_flat[base + 2]);
-        }
-        flat_to_pyarray2(py, out, n_samples, 3)
+        vector_diagnostic_term_values(
+            py,
+            &self.sample_times,
+            &self.term_ids,
+            &self.values_flat,
+            term_id,
+        )
     }
 
     /// Return per-term acceleration vectors as ``{term_id: ndarray(n_samples, 3)}``.
     fn values_by_term<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let n_samples = self.sample_times.len();
-        let n_terms = self.term_ids.len();
-        let expected = n_samples * n_terms * 3;
-        if self.values_flat.len() != expected {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "values_flat length inconsistent with n_samples * n_terms * 3",
-            ));
-        }
-
-        let dict = PyDict::new(py);
-        for (term_idx, term_id) in self.term_ids.iter().enumerate() {
-            let mut out = Vec::with_capacity(n_samples * 3);
-            for i in 0..n_samples {
-                let base = i * n_terms * 3 + term_idx * 3;
-                out.extend_from_slice(&self.values_flat[base..base + 3]);
-            }
-            let arr = flat_to_pyarray2(py, out, n_samples, 3)?;
-            dict.set_item(term_id, arr)?;
-        }
-        Ok(dict)
+        vector_diagnostic_values_by_term(py, &self.sample_times, &self.term_ids, &self.values_flat)
     }
 
     fn __repr__(&self) -> String {
@@ -663,189 +448,121 @@ impl AccelerationDiagnostics {
     pub(crate) fn from_core(
         diag: native_core::dynamics::dynamics::perturbations::AccelDiagnostics,
     ) -> Self {
+        Self::from_core_in_frame(diag, None)
+    }
+
+    pub(crate) fn from_core_in_frame(
+        diag: native_core::dynamics::dynamics::perturbations::AccelDiagnostics,
+        frame: Option<String>,
+    ) -> Self {
+        let (sample_times, term_ids, values_flat, density_provenance) = diag.into_parts();
         Self {
-            term_ids: diag.term_ids,
-            sample_times: diag.sample_times,
-            values_flat: diag.values_flat,
-            frame: None,
+            term_ids,
+            sample_times,
+            values_flat,
+            density_provenance: density_provenance
+                .into_iter()
+                .map(|provenance| provenance.map(|value| value.to_string()))
+                .collect(),
+            frame,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Batch propagation result
-// ---------------------------------------------------------------------------
-
-#[pyclass(name = "LeibnizErrorInfo", frozen, skip_from_py_object)]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
-pub struct LeibnizErrorInfo {
-    pub(crate) kind: String,
-    pub(crate) message: String,
+pub struct RigidBodyTorqueDiagnostics {
+    pub(crate) term_ids: Vec<String>,
+    pub(crate) sample_times: Vec<f64>,
+    pub(crate) values_flat: Vec<f64>,
+    pub(crate) density_provenance: Vec<Option<String>>,
 }
 
 #[pymethods]
-impl LeibnizErrorInfo {
+impl RigidBodyTorqueDiagnostics {
     #[getter]
-    fn kind(&self) -> String {
-        self.kind.clone()
+    fn term_ids(&self) -> Vec<String> {
+        self.term_ids.clone()
     }
 
     #[getter]
-    fn message(&self) -> String {
-        self.message.clone()
+    fn sample_times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.sample_times.clone())
     }
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("kind", &self.kind)?;
-        d.set_item("message", &self.message)?;
-        Ok(d)
+    #[getter]
+    fn values_flat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.values_flat.clone())
     }
 
-    fn __repr__(&self) -> String {
-        format!(
-            "LeibnizErrorInfo(kind='{}', message='{}')",
-            self.kind, self.message
+    #[getter]
+    fn density_provenance(&self) -> Vec<Option<String>> {
+        self.density_provenance.clone()
+    }
+
+    #[getter]
+    fn n_samples(&self) -> usize {
+        self.sample_times.len()
+    }
+
+    #[getter]
+    fn n_terms(&self) -> usize {
+        self.term_ids.len()
+    }
+
+    fn values_3d<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::PyAny>> {
+        vector_diagnostic_values_3d(py, &self.sample_times, &self.term_ids, &self.values_flat)
+    }
+
+    #[pyo3(signature = (term_id))]
+    fn term_values<'py>(
+        &self,
+        py: Python<'py>,
+        term_id: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vector_diagnostic_term_values(
+            py,
+            &self.sample_times,
+            &self.term_ids,
+            &self.values_flat,
+            term_id,
         )
     }
 
-    fn __str__(&self) -> String {
-        self.message.clone()
-    }
-}
-
-impl LeibnizErrorInfo {
-    pub(crate) fn from_core(error: native_core::runtime::errors::LeibnizError) -> Self {
-        match error {
-            native_core::runtime::errors::LeibnizError::Validation(message) => Self {
-                kind: "validation".to_string(),
-                message,
-            },
-            native_core::runtime::errors::LeibnizError::Config(message) => Self {
-                kind: "config".to_string(),
-                message,
-            },
-            native_core::runtime::errors::LeibnizError::Integration(message) => Self {
-                kind: "integration".to_string(),
-                message,
-            },
-            err @ native_core::runtime::errors::LeibnizError::DimensionMismatch { .. } => Self {
-                kind: "dimension_mismatch".to_string(),
-                message: err.to_string(),
-            },
-            native_core::runtime::errors::LeibnizError::Runtime(message) => Self {
-                kind: "runtime".to_string(),
-                message,
-            },
-            native_core::runtime::errors::LeibnizError::ValueError(message) => Self {
-                kind: "value_error".to_string(),
-                message,
-            },
-            native_core::runtime::errors::LeibnizError::External(error) => Self {
-                kind: "external".to_string(),
-                message: error.to_string(),
-            },
-        }
-    }
-}
-
-#[pyclass(name = "BatchItemResult", frozen, skip_from_py_object)]
-#[derive(Debug, Clone)]
-pub struct BatchItemResult {
-    pub(crate) response: Option<PropagationResponse>,
-    pub(crate) error: Option<LeibnizErrorInfo>,
-}
-
-#[pymethods]
-impl BatchItemResult {
-    #[getter]
-    fn response(&self) -> Option<PropagationResponse> {
-        self.response.clone()
-    }
-
-    #[getter]
-    fn error(&self) -> Option<LeibnizErrorInfo> {
-        self.error.clone()
-    }
-
-    fn is_ok(&self) -> bool {
-        self.response.is_some()
-    }
-
-    fn is_err(&self) -> bool {
-        self.error.is_some()
+    fn values_by_term<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        vector_diagnostic_values_by_term(py, &self.sample_times, &self.term_ids, &self.values_flat)
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        if let Some(response) = &self.response {
-            d.set_item("response", response.to_dict(py)?)?;
-        }
-        if let Some(error) = &self.error {
-            d.set_item("error", error.to_dict(py)?)?;
-        } else {
-            d.set_item("error", py.None())?;
-        }
-        Ok(d)
+        let output = PyDict::new(py);
+        output.set_item("units", "N*m_body")?;
+        output.set_item("sample_source", "propagation_output_samples")?;
+        output.set_item("term_ids", self.term_ids.clone())?;
+        output.set_item("sample_times", self.sample_times(py))?;
+        output.set_item("values_flat", self.values_flat(py))?;
+        output.set_item("density_provenance", self.density_provenance.clone())?;
+        Ok(output)
     }
 
     fn __repr__(&self) -> String {
-        match (&self.response, &self.error) {
-            (Some(_), None) => "BatchItemResult(ok)".to_string(),
-            (None, Some(error)) => {
-                format!("BatchItemResult(err={}): {}", error.kind, error.message)
-            }
-            _ => "BatchItemResult(empty)".to_string(),
-        }
+        format!("RigidBodyTorqueDiagnostics(terms={})", self.term_ids.len())
     }
 }
 
-#[pyclass(name = "BatchPropagationResponse", frozen, skip_from_py_object)]
-#[derive(Debug, Clone)]
-pub struct BatchPropagationResponse {
-    pub(crate) results: Vec<BatchItemResult>,
-    pub(crate) wall_time_ms: f64,
-    pub(crate) success_count: usize,
-    pub(crate) failure_count: usize,
-}
-
-#[pymethods]
-impl BatchPropagationResponse {
-    #[getter]
-    fn results(&self) -> Vec<BatchItemResult> {
-        self.results.clone()
-    }
-    #[getter]
-    fn wall_time_ms(&self) -> f64 {
-        self.wall_time_ms
-    }
-    #[getter]
-    fn success_count(&self) -> usize {
-        self.success_count
-    }
-    #[getter]
-    fn failure_count(&self) -> usize {
-        self.failure_count
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let results_list = pyo3::types::PyList::empty(py);
-        for item in &self.results {
-            results_list.append(item.to_dict(py)?)?;
+impl RigidBodyTorqueDiagnostics {
+    pub(crate) fn from_core(
+        diagnostics: native_core::dynamics::attitude::torques::TorqueDiagnostics,
+    ) -> Self {
+        let (sample_times, term_ids, values_flat, density_provenance) = diagnostics.into_parts();
+        Self {
+            term_ids,
+            sample_times,
+            values_flat,
+            density_provenance: density_provenance
+                .into_iter()
+                .map(|provenance| provenance.map(|value| value.to_string()))
+                .collect(),
         }
-        let d = PyDict::new(py);
-        d.set_item("results", results_list)?;
-        d.set_item("wall_time_ms", self.wall_time_ms)?;
-        d.set_item("success_count", self.success_count)?;
-        d.set_item("failure_count", self.failure_count)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "BatchPropagationResponse(success={}, failure={})",
-            self.success_count, self.failure_count
-        )
     }
 }
 
@@ -1030,5 +747,37 @@ impl ObjectiveRecipeInfo {
             "ObjectiveRecipeInfo(name='{}', score={:.2})",
             self.name, self.score
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::dynamics::propagation::{
+        ManeuverOutcome as CoreManeuverOutcome, ManeuverOutcomeKind, ManeuverOutcomeStatus,
+    };
+
+    use super::ManeuverOutcome;
+
+    #[test]
+    fn maneuver_status_binding_reuses_canonical_wire_tag() {
+        for status in [
+            ManeuverOutcomeStatus::Executed,
+            ManeuverOutcomeStatus::Incomplete,
+            ManeuverOutcomeStatus::Unresolved,
+            ManeuverOutcomeStatus::Skipped,
+        ] {
+            let outcome = ManeuverOutcome::from_core(CoreManeuverOutcome {
+                command_index: 0,
+                kind: ManeuverOutcomeKind::Finite,
+                status,
+                scheduled_epoch_et: Some(0.0),
+                executed_epoch_et: None,
+                completed_epoch_et: None,
+                delta_v_mps: None,
+                mass_delta_kg: None,
+                message: None,
+            });
+            assert_eq!(outcome.status, status.wire_tag());
+        }
     }
 }

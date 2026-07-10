@@ -146,7 +146,9 @@ class FixedTarget:
     def to_dict(self) -> dict:
         state = [float(v) for v in self.state]
         if len(state) != 6:
-            raise ValueError(f"FixedTarget state must have 6 elements, got {len(state)}")
+            raise ValueError(
+                f"FixedTarget state must have 6 elements, got {len(state)}"
+            )
         return {"type": "fixed", "state": state}
 
 
@@ -156,7 +158,9 @@ def _block(value, kind: str) -> dict:
         return value.to_dict()
     if isinstance(value, dict):
         return copy.deepcopy(value)
-    raise TypeError(f"{kind} must be a dict or a dataclass with to_dict(), got {type(value).__name__}")
+    raise TypeError(
+        f"{kind} must be a dict or a dataclass with to_dict(), got {type(value).__name__}"
+    )
 
 
 # ── Payload ──────────────────────────────────────────────────────────────────
@@ -582,6 +586,18 @@ class PayloadAssessmentReport:
 # ── Sweep comparison helper ──────────────────────────────────────────────────
 
 
+def _optional_report_sequence(
+    mapping: Mapping[str, object],
+    key: str,
+) -> Sequence[object]:
+    if key not in mapping or mapping[key] is None:
+        return ()
+    value = mapping[key]
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TypeError(f"access.{key} must be a sequence or None")
+    return value
+
+
 def compare_reports(reports) -> list[dict]:
     """Compare labeled payload assessment reports (e.g. controller-tuning
     sweep points) metric by metric.
@@ -600,21 +616,43 @@ def compare_reports(reports) -> list[dict]:
     items = reports.items() if isinstance(reports, Mapping) else reports
     rows: list[dict] = []
     for label, report in items:
-        data = report.raw if isinstance(report, PayloadAssessmentReport) else dict(report)
+        data = (
+            report.raw if isinstance(report, PayloadAssessmentReport) else dict(report)
+        )
         pointing = data.get("pointing")
         access = data.get("access")
         requirements = data.get("requirements")
+        if access is not None and not isinstance(access, Mapping):
+            raise TypeError("access must be a mapping or None")
         rows.append(
             {
                 "label": label,
-                "pointing_rms_rad": None if pointing is None else pointing.get("rms_rad"),
-                "pointing_max_rad": None if pointing is None else pointing.get("max_rad"),
-                "accuracy_pass": None if pointing is None else pointing.get("accuracy_pass"),
-                "all_pass": None if requirements is None else requirements.get("all_pass"),
+                "pointing_rms_rad": None
+                if pointing is None
+                else pointing.get("rms_rad"),
+                "pointing_max_rad": None
+                if pointing is None
+                else pointing.get("max_rad"),
+                "accuracy_pass": None
+                if pointing is None
+                else pointing.get("accuracy_pass"),
+                "all_pass": None
+                if requirements is None
+                else requirements.get("all_pass"),
                 "efficiency": None if access is None else access.get("efficiency"),
-                "lost_duration_s": None if access is None else access.get("lost_duration_s"),
-                "geometric_count": None if access is None else len(access.get("geometric") or []),
-                "achieved_count": None if access is None else len(access.get("achieved") or []),
+                "lost_duration_s": None
+                if access is None
+                else access.get("lost_duration_s"),
+                "geometric_count": (
+                    None
+                    if access is None
+                    else len(_optional_report_sequence(access, "geometric"))
+                ),
+                "achieved_count": (
+                    None
+                    if access is None
+                    else len(_optional_report_sequence(access, "achieved"))
+                ),
             }
         )
     rows.sort(key=lambda row: str(row["label"]))

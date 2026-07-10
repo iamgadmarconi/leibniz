@@ -13,9 +13,12 @@
 //! ordering; efficiency alone does NOT imply it across code families).
 
 use crate::{
-    comms::modem::{
-        acm::{AcmConfig, AcmPolicy, build_acm_policy},
-        modcod::{ModCod, ModCodRegistry},
+    comms::{
+        input_budget::CommsInputBudget,
+        modem::{
+            acm::{AcmConfig, AcmPolicy, build_acm_policy},
+            modcod::{ModCod, ModCodRegistry},
+        },
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -46,6 +49,7 @@ impl ModemConfig {
     /// ladder's adjacent-rung margin deltas (the chatter regime) surface
     /// at the request boundary rather than mid-series.
     pub fn validate(&self) -> LeibnizResult<()> {
+        CommsInputBudget.validate_modcod_count(self.modcod_ids.len())?;
         if !self.symbol_rate_hz.is_finite() || self.symbol_rate_hz <= 0.0 {
             return Err(LeibnizError::validation(format!(
                 "modem config symbol_rate_hz must be finite and > 0, got {}",
@@ -233,6 +237,21 @@ mod tests {
             ..valid_config()
         };
         expect_rejection(&config, &["duplicate", "dvbs2-qpsk-3/4"]);
+    }
+
+    #[test]
+    fn ladder_count_is_bounded_before_registry_and_duplicate_scans() {
+        let at_limit = ModemConfig {
+            modcod_ids: vec!["dvbs2-qpsk-1/2".to_string(); crate::comms::MAX_MODEM_MODCODS],
+            ..valid_config()
+        };
+        expect_rejection(&at_limit, &["duplicate"]);
+
+        let above_limit = ModemConfig {
+            modcod_ids: vec!["no-such-modcod".to_string(); crate::comms::MAX_MODEM_MODCODS + 1],
+            ..valid_config()
+        };
+        expect_rejection(&above_limit, &["modcod_ids", "supported limit"]);
     }
 
     #[test]

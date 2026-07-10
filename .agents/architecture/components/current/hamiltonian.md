@@ -10,8 +10,8 @@ Hamiltonian support spans two code paths: domain math (polynomial construction, 
 
 - `native/core/src/dynamics/hamiltonian/mod.rs` — module root, re-exports submodules
 - `native/core/src/dynamics/hamiltonian/point.rs` — libration point data types
-- `native/core/src/dynamics/hamiltonian/recurrences.rs` — T_n / R_n / A_n polynomial recurrences
-- `native/core/src/dynamics/hamiltonian/assembly.rs` — polynomial Hamiltonian assembly (kinetic, potential, rotational, LP RHS)
+- `native/core/src/dynamics/hamiltonian/recurrences.rs` — T_n and A_n polynomial recurrences consumed by assembly
+- `native/core/src/dynamics/hamiltonian/assembly.rs` — polynomial Hamiltonian assembly (kinetic, potential, rotational)
 - `native/core/src/dynamics/hamiltonian/shared.rs` — shared term-selection helpers
 - `native/core/src/dynamics/hamiltonian/transforms.rs` — coordinate transforms (complexification, local/modal/synodic)
 - `native/core/src/dynamics/hamiltonian/lie.rs` — Lie series operations (homological equation, exp(L_G))
@@ -37,7 +37,7 @@ Hamiltonian support spans two code paths: domain math (polynomial construction, 
 ### Public API
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `assemble_cr3bp_hamiltonian` | `native/core/src/dynamics/hamiltonian/assembly.rs:148` | Full H = T + U + C for any libration point |
+| `assemble_cr3bp_hamiltonian` | `native/core/src/dynamics/hamiltonian/assembly.rs:145` | Full H = T + U + C for any libration point |
 | `complexification_matrix` | `native/core/src/dynamics/hamiltonian/transforms.rs:24` | 6x6 complexification matrix M for given pairs |
 | `m_matrix` | `native/core/src/dynamics/hamiltonian/transforms.rs:52` | M matrix for specified mix pairs |
 | `m_inv_matrix` | `native/core/src/dynamics/hamiltonian/transforms.rs:57` | Inverse M via conjugate transpose |
@@ -79,13 +79,10 @@ Hamiltonian support spans two code paths: domain math (polynomial construction, 
 | Type | Location | Description |
 |------|----------|-------------|
 | `HamiltonianModel` | `native/core/src/dynamics/dynamics/hamiltonian.rs:58` | Runtime dynamics model wrapping PolynomialSystem |
-| `HamiltonianModel::canonical_rhs` | `native/core/src/dynamics/dynamics/hamiltonian.rs:142` | Compute [dH/dp, -dH/dq] from state |
-| `HamiltonianModel::eval_gradient` | `native/core/src/dynamics/dynamics/hamiltonian.rs:127` | Evaluate (dH/dq, dH/dp) at a state |
-| `HamiltonianModel::from_poly` | `native/core/src/dynamics/dynamics/hamiltonian.rs:95` | Build from polynomial Hamiltonian and index tables |
-| `HamiltonianModel::from_runtime_parts` | `native/core/src/dynamics/dynamics/hamiltonian.rs:79` | Build from raw jac_h and clmo vectors |
+| `HamiltonianModel::canonical_rhs` | `native/core/src/dynamics/dynamics/hamiltonian.rs` | Compute [dH/dp, -dH/dq] from the validated stored polynomial system |
 | `descriptor()` | `native/core/src/dynamics/dynamics/hamiltonian.rs:19` | ModelDescriptor for Hamiltonian registration |
 | `build_spec()` | `native/core/src/dynamics/dynamics/hamiltonian.rs:31` | Validate and wrap jac_h/clmo into ModelSpec |
-| `from_spec()` | `native/core/src/dynamics/dynamics/hamiltonian.rs:39` | Build HamiltonianModel from ModelSpec |
+| `from_spec()` | `native/core/src/dynamics/dynamics/hamiltonian.rs:39` | Sole runtime factory path from validated ModelSpec; stores no parallel label or identity state |
 | `impl TypedDynamics for HamiltonianModel` | `native/core/src/dynamics/dynamics/hamiltonian.rs:150` | Typed dynamics with HamiltonianState6 |
 | `impl DynamicsModel for HamiltonianModel` | `native/core/src/dynamics/dynamics/hamiltonian.rs:177` | Untyped dynamics trait impl |
 | `impl DynamicsState for HamiltonianState6` | `native/core/src/dynamics/dynamics/state.rs:122` | Encode/decode for canonical 6D state |
@@ -127,7 +124,7 @@ Hamiltonian support spans two code paths: domain math (polynomial construction, 
 
 - `python/src/leibniz/api/mission/scenario.py` — Scenario.set_hamiltonian, HamiltonianDynamics
 - `python/src/leibniz/api/mission/spacecraft.py` — SpacecraftState.q, SpacecraftState.p
-- `python/src/leibniz/api/dynamics/propagator.py` — Propagator.propagate, Propagator.propagate_batch
+- `python/src/leibniz/api/mission/simulation.py` — unified `Simulation.run` execution surface
 
 ### Classes & Methods
 | Class.method | Location | Description |
@@ -138,9 +135,7 @@ Hamiltonian support spans two code paths: domain math (polynomial construction, 
 | `SpacecraftState` | `python/src/leibniz/api/mission/spacecraft.py:56` | Public typed state wrapper |
 | `SpacecraftState.q` | `python/src/leibniz/api/mission/spacecraft.py:178` | Canonical generalized coordinates |
 | `SpacecraftState.p` | `python/src/leibniz/api/mission/spacecraft.py:182` | Canonical generalized momenta |
-| `Propagator` | `python/src/leibniz/api/dynamics/propagator.py:215` | Stateless propagation engine |
-| `Propagator.propagate` | `python/src/leibniz/api/dynamics/propagator.py:252` | Single propagation request |
-| `Propagator.propagate_batch` | `python/src/leibniz/api/dynamics/propagator.py:278` | Batch propagation requests |
+| `Simulation.run` | `python/src/leibniz/api/mission/simulation.py` | Executes Hamiltonian lanes through the unified simulation authority |
 
 ## Validation Rules
 
@@ -148,6 +143,8 @@ Hamiltonian support spans two code paths: domain math (polynomial construction, 
 - `SpacecraftState::translational_components` (`native/core/src/mission/spacecraft.rs:1244`) rejects `Hamiltonian6` layout.
 - Trajectory position/velocity projections reject `Hamiltonian6` (`native/bindings/src/types/dynamics/trajectory.rs:122`).
 - `DynamicsContext` reports `StateFrame::Unknown`, `UnitSystem::Unknown`, and `PerturbationTransform::Unsupported` (`native/core/src/dynamics/dynamics/hamiltonian.rs:165`).
+- Collinear CR3BP assembly builds only the T recurrence consumed by the executable Hamiltonian/normal-form path; the orphan R recurrence and Lindstedt-Poincare RHS branch are absent.
+- Runtime Hamiltonian identity is the single static `hamiltonian` model name exposed by both dynamics traits. Construction cannot allocate or retain an ignored configurable label, and the exact regression freezes canonical RHS and polynomial coefficient bits.
 
 ## Cross-References
 

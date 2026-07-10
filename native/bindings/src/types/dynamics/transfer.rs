@@ -11,9 +11,12 @@
 use std::collections::BTreeMap;
 
 use native_core::{
-    dynamics::transfers::mga::{
-        MgaAlgorithmKind, MgaAlgorithmOptions, MgaFamilySearchOptions, MgaMissionMode,
-        MgaTrajectoryModel,
+    dynamics::transfers::{
+        budget::TransferWorkBudget,
+        mga::{
+            MgaAlgorithmKind, MgaAlgorithmOptions, MgaFamilySearchOptions, MgaMissionMode,
+            MgaTrajectoryModel,
+        },
     },
     math::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
 };
@@ -21,7 +24,7 @@ use numpy::PyArray2;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList},
+    types::{PyAny, PyDict, PyList},
 };
 
 use super::trajectory::Trajectory as PyTrajectory;
@@ -1869,9 +1872,13 @@ pub struct MgaOptimizeResult {
     pub(crate) mission_mode: String,
     pub(crate) algorithm_used: String,
     pub(crate) solutions: Vec<MgaSolution>,
-    pub(crate) best_dv: f64,
+    pub(crate) best_dv: Option<f64>,
     pub(crate) f_evals: usize,
     pub(crate) family_assignments_considered: usize,
+    pub(crate) has_feasible_solution: bool,
+    pub(crate) termination: String,
+    pub(crate) mbh_outer_termination: Option<String>,
+    pub(crate) mbh_incumbent_termination: Option<String>,
     pub(crate) converged: bool,
 }
 
@@ -1906,7 +1913,7 @@ impl MgaOptimizeResult {
         self.solutions.clone()
     }
     #[getter]
-    fn best_dv(&self) -> f64 {
+    fn best_dv(&self) -> Option<f64> {
         self.best_dv
     }
     #[getter]
@@ -1916,6 +1923,22 @@ impl MgaOptimizeResult {
     #[getter]
     fn family_assignments_considered(&self) -> usize {
         self.family_assignments_considered
+    }
+    #[getter]
+    fn has_feasible_solution(&self) -> bool {
+        self.has_feasible_solution
+    }
+    #[getter]
+    fn termination(&self) -> &str {
+        &self.termination
+    }
+    #[getter]
+    fn mbh_outer_termination(&self) -> Option<&str> {
+        self.mbh_outer_termination.as_deref()
+    }
+    #[getter]
+    fn mbh_incumbent_termination(&self) -> Option<&str> {
+        self.mbh_incumbent_termination.as_deref()
     }
     #[getter]
     fn converged(&self) -> bool {
@@ -1941,16 +1964,30 @@ impl MgaOptimizeResult {
             "family_assignments_considered",
             self.family_assignments_considered,
         )?;
+        d.set_item("has_feasible_solution", self.has_feasible_solution)?;
+        d.set_item("termination", &self.termination)?;
+        d.set_item("mbh_outer_termination", self.mbh_outer_termination())?;
+        d.set_item(
+            "mbh_incumbent_termination",
+            self.mbh_incumbent_termination(),
+        )?;
         d.set_item("converged", self.converged)?;
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
+        let best_dv = self
+            .best_dv
+            .map(|value| format!("{value:.4}"))
+            .unwrap_or_else(|| "None".to_owned());
         format!(
-            "MgaOptimizeResult(central_body={:?}, n={}, best_dv={:.4}, converged={})",
+            "MgaOptimizeResult(central_body={:?}, n={}, best_dv={}, termination={}, mbh_outer={:?}, mbh_incumbent={:?}, converged={})",
             self.central_body,
             self.solutions.len(),
-            self.best_dv,
+            best_dv,
+            self.termination,
+            self.mbh_outer_termination,
+            self.mbh_incumbent_termination,
             self.converged,
         )
     }
@@ -1959,6 +1996,32 @@ impl MgaOptimizeResult {
 // ---------------------------------------------------------------------------
 // 12. MGA request configuration DTOs
 // ---------------------------------------------------------------------------
+
+fn validate_borrowed_sequence_length(
+    value: &Bound<'_, PyAny>,
+    label: &str,
+    minimum: usize,
+) -> PyResult<usize> {
+    let len = value.len()?;
+    TransferWorkBudget::default()
+        .validate_axis_count(label, len, minimum)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(len)
+}
+
+fn extract_optional_bound_pairs(
+    value: Option<&Bound<'_, PyAny>>,
+    label: &str,
+) -> PyResult<Option<Vec<[f64; 2]>>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let len = validate_borrowed_sequence_length(value, label, 0)?;
+    TransferWorkBudget::default()
+        .validate_recursion_depth(label, len)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    value.extract().map(Some)
+}
 
 /// Named-body MGA problem identity: flyby sequence, launch window, and
 /// ephemeris horizon.
@@ -1980,17 +2043,22 @@ impl MgaSequenceConfig {
     #[new]
     #[pyo3(signature = (sequence, t0_bounds, total_tof_upper_seconds, *, central_body = None))]
     fn new(
-        sequence: Vec<String>,
+        sequence: &Bound<'_, PyAny>,
         t0_bounds: [f64; 2],
         total_tof_upper_seconds: f64,
         central_body: Option<String>,
-    ) -> Self {
-        Self {
-            sequence,
+    ) -> PyResult<Self> {
+        let sequence_len =
+            validate_borrowed_sequence_length(sequence, "MGA sequence body count", 2)?;
+        TransferWorkBudget::default()
+            .validate_recursion_depth("MGA sequence leg count", sequence_len - 1)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            sequence: sequence.extract()?,
             t0_bounds,
             total_tof_upper_seconds,
             central_body,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -2057,29 +2125,44 @@ impl MgaBoundsConfig {
         gamma_bounds_per_flyby = None,
         total_tof_bounds_days = None,
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         launch_vinf_bounds: [f64; 2],
         tof_bounds_days: [f64; 2],
         launch_dir_u_bounds: [f64; 2],
         launch_dir_v_bounds: [f64; 2],
-        tof_bounds_per_leg_days: Option<Vec<[f64; 2]>>,
-        alpha_bounds_per_leg: Option<Vec<[f64; 2]>>,
-        rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
-        gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+        tof_bounds_per_leg_days: Option<&Bound<'_, PyAny>>,
+        alpha_bounds_per_leg: Option<&Bound<'_, PyAny>>,
+        rp_bounds_per_flyby: Option<&Bound<'_, PyAny>>,
+        gamma_bounds_per_flyby: Option<&Bound<'_, PyAny>>,
         total_tof_bounds_days: Option<[f64; 2]>,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        Ok(Self {
             launch_vinf_bounds,
             tof_bounds_days,
             launch_dir_u_bounds,
             launch_dir_v_bounds,
-            tof_bounds_per_leg_days,
-            alpha_bounds_per_leg,
-            rp_bounds_per_flyby,
-            gamma_bounds_per_flyby,
+            tof_bounds_per_leg_days: extract_optional_bound_pairs(
+                tof_bounds_per_leg_days,
+                "tof_bounds_per_leg_days",
+            )?,
+            alpha_bounds_per_leg: extract_optional_bound_pairs(
+                alpha_bounds_per_leg,
+                "alpha_bounds_per_leg",
+            )?,
+            rp_bounds_per_flyby: extract_optional_bound_pairs(
+                rp_bounds_per_flyby,
+                "rp_bounds_per_flyby",
+            )?,
+            gamma_bounds_per_flyby: extract_optional_bound_pairs(
+                gamma_bounds_per_flyby,
+                "gamma_bounds_per_flyby",
+            )?,
             total_tof_bounds_days,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -2146,7 +2229,10 @@ impl MgaMissionConfig {
         mu_central = None,
         ephemeris_n_samples = 1000,
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         trajectory_model: &str,
         mission_mode: &str,
@@ -2228,6 +2314,8 @@ pub struct MgaOptimizerOptions {
     #[pyo3(get)]
     pub(crate) mbh_stop: usize,
     #[pyo3(get)]
+    pub(crate) mbh_max_hops: usize,
+    #[pyo3(get)]
     pub(crate) mbh_perturb: f64,
     #[pyo3(get)]
     pub(crate) seed: u64,
@@ -2235,22 +2323,27 @@ pub struct MgaOptimizerOptions {
 
 impl Default for MgaOptimizerOptions {
     fn default() -> Self {
+        let core = MgaAlgorithmOptions::default();
         Self {
-            algorithm: "jde_sqp".to_owned(),
-            max_revolutions: 0,
-            allow_short_way: true,
-            allow_long_way: false,
-            allow_right_branch: true,
-            allow_left_branch: true,
-            max_family_combinations: 256,
-            population_size: 0,
-            generations: 500,
-            enable_sqp_refinement: false,
-            sqp_refinement_count: 5,
-            sqp_max_iterations: 150,
-            sqp_finite_diff_step: 1e-5,
-            mbh_stop: 5,
-            mbh_perturb: 0.01,
+            algorithm: core.kind.as_str().to_owned(),
+            max_revolutions: core.family_search.max_revolutions,
+            allow_short_way: core.family_search.allow_short_way,
+            allow_long_way: core.family_search.allow_long_way,
+            allow_right_branch: core.family_search.allow_right_branch,
+            allow_left_branch: core.family_search.allow_left_branch,
+            max_family_combinations: core.family_search.max_family_combinations,
+            population_size: core.de_options.population_size,
+            generations: core.de_options.generations,
+            enable_sqp_refinement: core.enable_sqp_refinement,
+            sqp_refinement_count: core.sqp_refinement_count,
+            sqp_max_iterations: core.sqp_options.max_iterations,
+            sqp_finite_diff_step: core.sqp_options.finite_diff_step,
+            mbh_stop: core.mbh_options.stop,
+            mbh_perturb: core.mbh_options.perturb,
+            mbh_max_hops: core.mbh_options.max_hops,
+            // Preserve the established Python API stream. The core uses zero
+            // as a sentinel for its own deterministic default, which is a
+            // different stream from the public MGA default of 42.
             seed: 42,
         }
     }
@@ -2275,10 +2368,14 @@ impl MgaOptimizerOptions {
         sqp_max_iterations = 150,
         sqp_finite_diff_step = 1e-5,
         mbh_stop = 5,
+        mbh_max_hops = 1000,
         mbh_perturb = 0.01,
         seed = 42,
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         algorithm: &str,
         max_revolutions: usize,
@@ -2294,6 +2391,7 @@ impl MgaOptimizerOptions {
         sqp_max_iterations: usize,
         sqp_finite_diff_step: f64,
         mbh_stop: usize,
+        mbh_max_hops: usize,
         mbh_perturb: f64,
         seed: u64,
     ) -> Self {
@@ -2312,6 +2410,7 @@ impl MgaOptimizerOptions {
             sqp_max_iterations,
             sqp_finite_diff_step,
             mbh_stop,
+            mbh_max_hops,
             mbh_perturb,
             seed,
         }
@@ -2322,6 +2421,51 @@ impl MgaOptimizerOptions {
             "MgaOptimizerOptions(algorithm='{}', generations={}, seed={})",
             self.algorithm, self.generations, self.seed,
         )
+    }
+}
+
+#[cfg(test)]
+mod mga_config_tests {
+    use native_core::dynamics::transfers::budget::MAX_TRANSFER_RECURSION_DEPTH;
+
+    use super::*;
+
+    #[test]
+    fn optimizer_defaults_and_mbh_hops_match_core() {
+        let transport = MgaOptimizerOptions::default();
+        let core = MgaAlgorithmOptions::default();
+        let lowered = transport.to_algorithm_options().unwrap();
+
+        assert_eq!(transport.seed, 42);
+        assert_eq!(transport.mbh_max_hops, core.mbh_options.max_hops);
+        assert_eq!(lowered.de_options.seed, 42);
+        assert_eq!(lowered.mbh_options.max_hops, transport.mbh_max_hops);
+
+        let custom = MgaOptimizerOptions {
+            mbh_max_hops: 17,
+            ..transport
+        };
+        assert_eq!(
+            custom.to_algorithm_options().unwrap().mbh_options.max_hops,
+            17
+        );
+    }
+
+    #[test]
+    fn borrowed_mga_sequences_are_bounded_before_vec_extraction() {
+        Python::initialize();
+        Python::attach(|py| {
+            let too_deep = PyList::new(py, vec!["earth"; 18]).unwrap();
+            let error = MgaSequenceConfig::new(too_deep.as_any(), [0.0, 1.0], 1.0, None)
+                .expect_err("sequence recursion depth must be rejected before extraction");
+            assert!(error.to_string().contains("supported limit"));
+
+            let oversized = PyList::new(py, vec![0_u8; MAX_TRANSFER_RECURSION_DEPTH + 1]).unwrap();
+            let error =
+                extract_optional_bound_pairs(Some(oversized.as_any()), "tof_bounds_per_leg_days")
+                    .expect_err("oversized borrowed bounds must fail before pair extraction");
+            assert!(error.to_string().contains("supported limit"));
+        });
     }
 }
 
@@ -2358,6 +2502,7 @@ impl MgaOptimizerOptions {
             },
             mbh_options: MbhOptions {
                 stop: self.mbh_stop,
+                max_hops: self.mbh_max_hops,
                 perturb: self.mbh_perturb,
                 constraint_tolerance: sqp_options.constraint_tolerance,
                 seed: self.seed,

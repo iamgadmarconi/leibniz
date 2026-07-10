@@ -18,11 +18,11 @@
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, AttitudeController,
-        AttitudeReference, ControlInputs, ControllerConfig, ControllerOutput, ControllerRegistry,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, NavigationState,
-        PdGains, SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig,
-        ScriptedOutputKind, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsComponentRunResponse, AocsEnvironmentSpec, AttitudeController, AttitudeReference,
+        ControlInputs, ControllerConfig, ControllerOutput, ControllerRegistry, EstimatorConfig,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, NavigationState, PdGains,
+        SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig, ScriptedOutputKind,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     environment::magnetics::MagneticFieldConfig,
@@ -31,12 +31,13 @@ use native_core::{
         quaternion::{QUAT_IDENTITY, Quat, quat_error, quat_from_axis_angle, quat_rotation_vector},
     },
     mission::attitude::{MagnetorquerSpec, MassProperties, ReactionWheelSpec},
-    runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout, validation::Validatable},
+    runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout},
 };
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
+    run_adcs_component_attitude_only,
 };
 
 // ---------------------------------------------------------------------------

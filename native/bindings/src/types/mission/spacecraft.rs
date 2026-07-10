@@ -8,16 +8,21 @@
 //! element order and units are unambiguous when crossing the Python boundary.
 
 use leibniz_config::{
-    dto::adcs::{AttitudeSubsystemDto, attitude_rcs_propulsion_into_core},
-    translate::attitude_subsystem_dto_into_core,
+    dto::{
+        adcs::{AttitudeSubsystemDto, attitude_rcs_propulsion_into_core},
+        spacecraft::{
+            FuelTankDto as TransportFuelTank, PropulsionSystemDto as TransportPropulsion,
+            ThrusterDto as TransportThruster,
+        },
+    },
+    translate::{attitude_subsystem_dto_into_core, spacecraft_propulsion_into_core},
 };
 use native_core::{
     mission::spacecraft::{
         self, FrameSemantics as CoreFrameSemantics, FrameSpec as CoreFrameSpec,
-        FuelTank as CoreFuelTank, PayloadSpec as CorePayloadSpec,
-        PhysicalProperties as CorePhysicalProperties, PropulsionSystem as CorePropulsionSystem,
-        Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState,
-        ThrusterSpec as CoreThrusterSpec, TimeTag,
+        PayloadSpec as CorePayloadSpec, PhysicalProperties as CorePhysicalProperties,
+        PropulsionSystem as CorePropulsionSystem, Spacecraft as CoreSpacecraft,
+        SpacecraftState as CoreSpacecraftState, TimeTag,
     },
     runtime::{rigid_body_layout::RigidBodyLayout, state_layout::StateLayout},
 };
@@ -181,19 +186,6 @@ impl PyThrusterSpec {
     }
 }
 
-impl PyThrusterSpec {
-    fn to_core(&self) -> PyResult<CoreThrusterSpec> {
-        CoreThrusterSpec::new(
-            self.name.clone(),
-            self.position_b,
-            self.direction_b,
-            self.max_thrust_n,
-            self.isp_s,
-        )
-        .map_err(|err| PyValueError::new_err(err.to_string()))
-    }
-}
-
 #[pyclass(name = "FuelTank", from_py_object)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PyFuelTankSpec {
@@ -206,13 +198,6 @@ impl PyFuelTankSpec {
     #[new]
     fn new(name: String, fuel_mass_kg: f64) -> Self {
         Self { name, fuel_mass_kg }
-    }
-}
-
-impl PyFuelTankSpec {
-    fn to_core(&self) -> PyResult<CoreFuelTank> {
-        CoreFuelTank::new(self.name.clone(), self.fuel_mass_kg)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 }
 
@@ -242,17 +227,29 @@ impl PyPropulsionSpec {
 
 impl PyPropulsionSpec {
     fn to_core(&self) -> PyResult<CorePropulsionSystem> {
-        let tanks = self
-            .tanks
-            .iter()
-            .map(PyFuelTankSpec::to_core)
-            .collect::<PyResult<Vec<_>>>()?;
-        let thrusters = self
-            .thrusters
-            .iter()
-            .map(PyThrusterSpec::to_core)
-            .collect::<PyResult<Vec<_>>>()?;
-        CorePropulsionSystem::new(tanks, thrusters, self.thruster_tank_map.clone())
+        let transport = TransportPropulsion {
+            thrusters: self
+                .thrusters
+                .iter()
+                .map(|thruster| TransportThruster {
+                    name: thruster.name.clone(),
+                    position_b: thruster.position_b,
+                    direction_b: thruster.direction_b,
+                    max_thrust_n: thruster.max_thrust_n,
+                    isp_s: thruster.isp_s,
+                })
+                .collect(),
+            tanks: self
+                .tanks
+                .iter()
+                .map(|tank| TransportFuelTank {
+                    name: tank.name.clone(),
+                    fuel_mass_kg: tank.fuel_mass_kg,
+                })
+                .collect(),
+            thruster_tank_map: self.thruster_tank_map.clone(),
+        };
+        spacecraft_propulsion_into_core(transport, "/spacecraft/propulsion")
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 }
@@ -281,7 +278,10 @@ pub struct PySpacecraftSpec {
 impl PySpacecraftSpec {
     #[new]
     #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None, payloads = None, attitude_json = None))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         name: String,
         mass_kg: f64,
@@ -326,7 +326,10 @@ impl PySpacecraftSpec {
 }
 
 impl PySpacecraftSpec {
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     pub(crate) fn from_parts(
         name: String,
         mass_kg: f64,
@@ -369,37 +372,34 @@ impl PySpacecraftSpec {
 
     pub(crate) fn to_core(&self) -> PyResult<CoreSpacecraft> {
         const ATTITUDE_PATH: &str = "/spacecraft/attitude";
+        let attitude_dto = self.parse_attitude_dto()?;
+        let rcs_propulsion = attitude_dto
+            .as_ref()
+            .map(|attitude| attitude_rcs_propulsion_into_core(attitude, ATTITUDE_PATH))
+            .transpose()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?
+            .flatten();
+        if self.propulsion.is_some() && rcs_propulsion.is_some() {
+            return Err(PyValueError::new_err(
+                "spacecraft cannot define both propulsion and attitude.rcs",
+            ));
+        }
+
         let physical = CorePhysicalProperties::new(self.mass_kg, self.area_m2, self.cd, self.cr)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let mut spacecraft =
             CoreSpacecraft::new(physical).map_err(|err| PyValueError::new_err(err.to_string()))?;
-        if let Some(propulsion) = self.to_core_propulsion()? {
+        if let Some(propulsion) = self.to_core_propulsion()?.or(rcs_propulsion) {
             spacecraft = spacecraft
                 .with_propulsion(propulsion)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
-        if let Some(attitude_dto) = self.parse_attitude_dto()? {
-            // rcs→propulsion lift, mirroring the JSON/CLI path
-            // (`leibniz_config::translate::spacecraft_into_core`): the RCS
-            // block declared on the attitude subsystem lowers onto the parent
-            // spacecraft's propulsion, because the kernel's ADCS component
-            // sources its RCS suite and momentum desaturation exclusively
-            // from `spacecraft.propulsion()`. As on the JSON/CLI path the
-            // lifted RCS propulsion is attached last, so when both an
-            // explicit `propulsion` argument and an attitude `rcs` block are
-            // present the attitude RCS wins.
-            let rcs_propulsion = attitude_rcs_propulsion_into_core(&attitude_dto, ATTITUDE_PATH)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        if let Some(attitude_dto) = attitude_dto {
             let attitude = attitude_subsystem_dto_into_core(attitude_dto, ATTITUDE_PATH)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
             spacecraft = spacecraft
                 .with_attitude(attitude)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            if let Some(propulsion) = rcs_propulsion {
-                spacecraft = spacecraft
-                    .with_propulsion(propulsion)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            }
         }
         if !self.payloads.is_empty() {
             let payloads = self
@@ -470,7 +470,10 @@ impl PySpacecraftState {
         wheel_momenta_nms = None,
         gimbal_angles_rad = None
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn rigid_body(
         q_bi: Vec<f64>,
         omega_b_rad_s: Vec<f64>,
@@ -925,10 +928,8 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_spec_attitude_rcs_takes_precedence_over_explicit_propulsion() {
-        // translate.rs precedence: the lifted RCS propulsion is attached last
-        // (`with_propulsion` replaces), so when both an explicit propulsion
-        // argument and an attitude rcs block are present the rcs wins.
+    fn py_spacecraft_spec_rejects_explicit_propulsion_with_attitude_rcs() {
+        init_python();
         let spec = PySpacecraftSpec::from_parts(
             "rcs-sat".into(),
             500.0,
@@ -941,17 +942,11 @@ mod tests {
         )
         .expect("spacecraft should build");
 
-        let spacecraft = spec
+        let error = spec
             .to_core()
-            .expect("spacecraft with both propulsion sources should convert");
+            .expect_err("two propulsion authorities must be rejected");
 
-        let propulsion = spacecraft
-            .propulsion()
-            .expect("propulsion should be present");
-        assert_eq!(propulsion.thrusters().len(), 1);
-        assert_eq!(propulsion.thrusters()[0].name(), "rcs-a");
-        assert_eq!(propulsion.tanks().len(), 1);
-        assert_eq!(propulsion.tanks()[0].name(), "rcs-tank");
+        assert!(error.to_string().contains("cannot define both propulsion"));
     }
 
     #[test]

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use num_complex::Complex;
 
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
+
 pub const N_VARS: usize = 6;
 
 // ---------------------------------------------------------------------------
@@ -54,11 +56,41 @@ pub struct IndexTables {
 }
 
 impl IndexTables {
+    /// Validate a caller-supplied degree before allocating combinatorial tables.
+    pub fn try_new(max_deg: usize) -> LeibnizResult<Self> {
+        if max_deg > super::MAX_POLYNOMIAL_DEGREE {
+            return Err(LeibnizError::config(format!(
+                "polynomial index-table degree {max_deg} exceeds the supported limit of {}",
+                super::MAX_POLYNOMIAL_DEGREE
+            )));
+        }
+        let total_terms = (0..=max_deg).try_fold(0_usize, |total, degree| {
+            let count =
+                usize::try_from(combinations(degree + N_VARS - 1, N_VARS - 1)).map_err(|_| {
+                    LeibnizError::config("polynomial index-table monomial count does not fit usize")
+                })?;
+            total.checked_add(count).ok_or_else(|| {
+                LeibnizError::config("polynomial index-table monomial-count arithmetic overflow")
+            })
+        })?;
+        if total_terms > super::MAX_POLYNOMIAL_LAYOUT_TERMS {
+            return Err(LeibnizError::config(format!(
+                "polynomial index table has {total_terms} terms, exceeding the supported limit of {}",
+                super::MAX_POLYNOMIAL_LAYOUT_TERMS
+            )));
+        }
+        Ok(Self::build(max_deg))
+    }
+
     /// Build tables for degrees 0 through `max_deg`.
     ///
     /// Matches `_init_index_tables(degree)` exactly, including the nested-loop
     /// enumeration order (k0 descending, then k1 descending, …).
-    pub fn new(max_deg: usize) -> Self {
+    pub(crate) fn new(max_deg: usize) -> Self {
+        Self::try_new(max_deg).expect("internal polynomial degree must satisfy index-table limits")
+    }
+
+    fn build(max_deg: usize) -> Self {
         // --- psi table ---
         // psi[i][d] = C(d + i - 1, i - 1)
         let mut psi = vec![vec![0i64; max_deg + 1]; N_VARS + 1];
@@ -220,6 +252,13 @@ pub fn zero_list(max_deg: usize, tables: &IndexTables) -> Vec<Vec<Complex<f64>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_index_table_constructor_rejects_unbounded_degree_before_allocation() {
+        assert!(IndexTables::try_new(super::super::MAX_POLYNOMIAL_DEGREE).is_ok());
+        assert!(IndexTables::try_new(super::super::MAX_POLYNOMIAL_DEGREE + 1).is_err());
+        assert!(IndexTables::try_new(usize::MAX).is_err());
+    }
 
     #[test]
     fn psi_degree0() {

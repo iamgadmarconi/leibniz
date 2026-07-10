@@ -4,7 +4,7 @@ use super::types::{
 };
 use crate::{
     dynamics::{
-        events::{SectionHit, SurfaceEvent},
+        events::SectionHit,
         poincare::synodic::{TrajectorySamples, detect_trajectories},
         trajectory::Trajectory,
     },
@@ -40,10 +40,11 @@ fn extract_branch_section(
     branch: &ManifoldConnectionsBranchSpec,
     section: &ManifoldConnectionsSectionSpec,
 ) -> LeibnizResult<SectionData> {
-    let corrected_surface = surface_with_direction(
-        &section.surface,
-        corrected_direction(section.surface.direction(), branch.time_direction),
-    );
+    let direction = match branch.time_direction {
+        TrajectoryTimeDirection::Forward => section.surface.direction(),
+        TrajectoryTimeDirection::Backward => section.surface.direction().reversed(),
+    };
+    let corrected_surface = section.surface.clone().with_direction(direction);
     let prepared = branch
         .trajectories
         .iter()
@@ -86,37 +87,6 @@ fn prepare_trajectory_samples(
         states,
         trajectory_index,
     })
-}
-
-fn corrected_direction(
-    direction: Option<i8>,
-    time_direction: TrajectoryTimeDirection,
-) -> Option<i8> {
-    match (direction, time_direction) {
-        (Some(value), TrajectoryTimeDirection::Backward) => Some(-value),
-        _ => direction,
-    }
-}
-
-fn surface_with_direction(surface: &SurfaceEvent, direction: Option<i8>) -> SurfaceEvent {
-    match surface {
-        SurfaceEvent::Plane {
-            component, value, ..
-        } => SurfaceEvent::Plane {
-            component: *component,
-            value: *value,
-            direction,
-        },
-        SurfaceEvent::AffinePlane { normal, offset, .. } => SurfaceEvent::AffinePlane {
-            normal: normal.clone(),
-            offset: *offset,
-            direction,
-        },
-        SurfaceEvent::Sphere { radius, .. } => SurfaceEvent::Sphere {
-            radius: *radius,
-            direction,
-        },
-    }
 }
 
 fn section_data_from_hits(
@@ -164,6 +134,7 @@ mod tests {
     use crate::{
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
+            events::{CrossingDirection, StateProjection2, SurfaceEvent},
             poincare::synodic::{SampleInterpolation, SynodicDetectionSpec},
             trajectory::{Trajectory, TrajectoryMetadata},
         },
@@ -193,18 +164,15 @@ mod tests {
     }
 
     fn section_spec() -> ManifoldConnectionsSectionSpec {
+        let mut detection =
+            SynodicDetectionSpec::new(StateProjection2::new(6, [1, 4]).unwrap()).unwrap();
+        detection.interpolation = SampleInterpolation::Linear;
         ManifoldConnectionsSectionSpec {
-            surface: SurfaceEvent::AffinePlane {
-                normal: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                offset: 0.0,
-                direction: Some(1),
-            },
-            labels: ("y".into(), "vy".into()),
-            detection: SynodicDetectionSpec {
-                projection: [1, 4],
-                interpolation: SampleInterpolation::Linear,
-                ..Default::default()
-            },
+            surface: SurfaceEvent::affine_plane(6, vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0)
+                .unwrap()
+                .with_direction(CrossingDirection::Ascending),
+            projection_labels: ("y".into(), "vy".into()),
+            detection,
         }
     }
 

@@ -11,17 +11,24 @@
 use native_core::{
     dynamics::{
         dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-        trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+        trajectory::{
+            Trajectory as CoreTrajectory, TrajectoryMetadata, TrajectoryQuantitiesService,
+            TrajectorySampleBudget,
+        },
     },
-    environment::frames::{Frame, FrameAxes, FrameOrigin},
+    environment::{
+        bodies::BodyRegistryKey,
+        frames::{Frame, FrameAxes, FrameOrigin},
+    },
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 use crate::{
     support::{
         py_arrays::{
-            flat_to_pyarray2, parse_matrix_2d_flat, validate_finite_array, validate_non_empty,
+            flat_to_pyarray2, matrix_2d_shape, parse_matrix_2d_flat, validate_finite_array,
+            validate_finite_strictly_increasing_array_view, validate_non_empty,
         },
         py_errors::to_py_err,
     },
@@ -92,8 +99,11 @@ impl PublicStateLayout {
         }
     }
 
-    fn frame_parts(self, central_body: Option<&str>) -> (FrameOrigin, FrameAxes, UnitSystem) {
-        match self {
+    fn frame_parts(
+        self,
+        central_body: Option<&str>,
+    ) -> PyResult<(FrameOrigin, FrameAxes, UnitSystem)> {
+        Ok(match self {
             Self::Hamiltonian6 => (
                 match central_body {
                     Some(name) => FrameOrigin::Opaque(name.to_string()),
@@ -104,13 +114,16 @@ impl PublicStateLayout {
             ),
             _ => (
                 match central_body {
-                    Some(name) => FrameOrigin::CentralBody(name.to_string()),
-                    None => FrameOrigin::CentralBody("UNSPECIFIED".to_string()),
+                    Some(name) => FrameOrigin::CentralBody(
+                        BodyRegistryKey::new(name)
+                            .map_err(|error| PyValueError::new_err(error.to_string()))?,
+                    ),
+                    None => FrameOrigin::Opaque("UNSPECIFIED".to_string()),
                 },
                 FrameAxes::Inertial(native_core::environment::frames::InertialAxes::J2000),
                 UnitSystem::DimensionalKm,
             ),
-        }
+        })
     }
 
     fn translational_offsets(self, projection: &str) -> PyResult<(usize, usize)> {
@@ -182,6 +195,17 @@ fn translational_projection_flat(
     Ok(out)
 }
 
+fn translational_quantities(
+    trajectory: &CoreTrajectory,
+    projection: &str,
+    mu: Option<f64>,
+) -> PyResult<native_core::dynamics::trajectory::TrajectoryQuantities> {
+    let prepared =
+        TrajectoryQuantitiesService::prepare(trajectory.n_points(), 6, mu).map_err(to_py_err)?;
+    let projection = translational_projection_flat(trajectory, projection)?;
+    TrajectoryQuantitiesService::compute(prepared, &projection).map_err(to_py_err)
+}
+
 impl Trajectory {
     pub(crate) fn from_core(inner: CoreTrajectory) -> PyResult<Self> {
         PublicStateLayout::from_metadata(inner.metadata())?;
@@ -216,22 +240,25 @@ impl Trajectory {
         epoch_et: Option<f64>,
         state_layout: Option<&str>,
     ) -> PyResult<Self> {
-        let times_vec = validate_finite_array("times", times)?;
-        validate_non_empty("times", times_vec.len())?;
-        let (states_flat, n_rows, dim) = parse_matrix_2d_flat("states", &states)?;
-
-        if n_rows != times_vec.len() {
+        let time_count = times.as_array().len();
+        let (n_rows, dim) = matrix_2d_shape(&states);
+        if n_rows != time_count {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "states has {} rows but times has {} entries — they must match",
-                n_rows,
-                times_vec.len(),
+                n_rows, time_count,
             )));
         }
+        TrajectorySampleBudget::for_history(time_count, dim).map_err(to_py_err)?;
         let state_layout = infer_public_state_layout(state_layout, dim)?;
-
-        let (origin, axes, units) = state_layout.frame_parts(central_body);
-
+        let (origin, axes, units) = state_layout.frame_parts(central_body)?;
         let frame = Frame::new(origin, axes);
+
+        // Borrowed shape and ordered-grid validation precede both full-size
+        // Rust copies. Core construction repeats the same invariant check.
+        validate_finite_strictly_increasing_array_view("times", &times)?;
+        let times_vec = validate_finite_array("times", times)?;
+        let (states_flat, copied_rows, copied_dim) = parse_matrix_2d_flat("states", &states)?;
+        debug_assert_eq!((copied_rows, copied_dim), (n_rows, dim));
 
         let inner = CoreTrajectory::new(
             times_vec,
@@ -371,16 +398,16 @@ impl Trajectory {
 
     #[getter]
     fn central_body(&self) -> Option<String> {
-        self.inner.frame().origin.body_name().map(String::from)
+        self.inner
+            .frame()
+            .origin
+            .body_key()
+            .map(ToString::to_string)
     }
 
     #[getter]
     fn units(&self) -> String {
-        match self.inner.units() {
-            UnitSystem::DimensionalKm => "dimensional_km".to_string(),
-            UnitSystem::Nondimensional => "nondimensional".to_string(),
-            UnitSystem::Unknown => "unknown".to_string(),
-        }
+        self.inner.units().wire_tag().to_string()
     }
 
     #[getter]
@@ -468,23 +495,13 @@ impl Trajectory {
 
     /// Radius magnitude over the trajectory's translational projection.
     fn radius<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let projection = translational_projection_flat(&self.inner, "radius")?;
-        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
-            &projection,
-            self.inner.n_points(),
-            None,
-        );
+        let quantities = translational_quantities(&self.inner, "radius", None)?;
         Ok(PyArray1::from_vec(py, quantities.radius))
     }
 
     /// Speed magnitude over the trajectory's translational projection.
     fn speed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let projection = translational_projection_flat(&self.inner, "speed")?;
-        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
-            &projection,
-            self.inner.n_points(),
-            None,
-        );
+        let quantities = translational_quantities(&self.inner, "speed", None)?;
         Ok(PyArray1::from_vec(py, quantities.speed))
     }
 
@@ -494,12 +511,7 @@ impl Trajectory {
         py: Python<'py>,
         mu: f64,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let projection = translational_projection_flat(&self.inner, "specific_energy")?;
-        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
-            &projection,
-            self.inner.n_points(),
-            Some(mu),
-        );
+        let quantities = translational_quantities(&self.inner, "specific_energy", Some(mu))?;
         let energy = quantities.specific_energy.ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(
                 "specific_energy requires an explicit gravitational parameter mu",
@@ -510,12 +522,7 @@ impl Trajectory {
 
     /// Angular momentum vectors over the trajectory's translational projection.
     fn angular_momentum<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let projection = translational_projection_flat(&self.inner, "angular_momentum")?;
-        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
-            &projection,
-            self.inner.n_points(),
-            None,
-        );
+        let quantities = translational_quantities(&self.inner, "angular_momentum", None)?;
         flat_to_pyarray2(
             py,
             quantities.angular_momentum_flat,
@@ -529,12 +536,7 @@ impl Trajectory {
         &self,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let projection = translational_projection_flat(&self.inner, "angular_momentum_magnitude")?;
-        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
-            &projection,
-            self.inner.n_points(),
-            None,
-        );
+        let quantities = translational_quantities(&self.inner, "angular_momentum_magnitude", None)?;
         Ok(PyArray1::from_vec(
             py,
             quantities.angular_momentum_magnitude,
@@ -554,24 +556,27 @@ impl Trajectory {
 
     /// Set the central body name on the trajectory frame origin.
     /// Returns a new Trajectory with the updated origin.
-    fn with_central_body(&self, body: &str) -> Trajectory {
+    fn with_central_body(&self, body: &str) -> PyResult<Trajectory> {
+        let body =
+            BodyRegistryKey::new(body).map_err(|error| PyValueError::new_err(error.to_string()))?;
         let inner = self
             .inner
             .clone()
-            .with_origin(FrameOrigin::CentralBody(body.to_string()));
-        Trajectory { inner }
+            .with_origin(FrameOrigin::CentralBody(body));
+        Ok(Trajectory { inner })
     }
 
     /// Set the CR3BP system bodies on the trajectory frame origin.
-    fn with_cr3bp_bodies(&self, primary: &str, secondary: &str) -> Trajectory {
+    fn with_cr3bp_bodies(&self, primary: &str, secondary: &str) -> PyResult<Trajectory> {
+        let primary = BodyRegistryKey::new(primary)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let secondary = BodyRegistryKey::new(secondary)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let inner = self
             .inner
             .clone()
-            .with_origin(FrameOrigin::SystemBarycenter {
-                primary: primary.to_string(),
-                secondary: secondary.to_string(),
-            });
-        Trajectory { inner }
+            .with_origin(FrameOrigin::SystemBarycenter { primary, secondary });
+        Ok(Trajectory { inner })
     }
 
     // ------------------------------------------------------------------
@@ -662,6 +667,7 @@ impl Trajectory {
     ///
     /// Returns a new ``Trajectory`` (without derivative data).
     fn sample_at(&self, target_times: PyReadonlyArray1<'_, f64>) -> PyResult<Trajectory> {
+        TrajectorySampleBudget::new(target_times.len()?, self.inner.dim()).map_err(to_py_err)?;
         let times = validate_finite_array("target_times", target_times)?;
         validate_non_empty("target_times", times.len())?;
 
@@ -685,6 +691,7 @@ impl Trajectory {
                 "resample requires at least 2 points",
             ));
         }
+        TrajectorySampleBudget::new(num_points, self.inner.dim()).map_err(to_py_err)?;
         let times = self.inner.times();
         let t0 = times[0];
         let t1 = times[times.len() - 1];
@@ -758,14 +765,18 @@ pub struct PyFrame {
     pub(crate) inner: Frame,
 }
 
+fn body_registry_key(value: &str) -> PyResult<BodyRegistryKey> {
+    BodyRegistryKey::new(value).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 #[pymethods]
 impl PyFrame {
     /// Create a body-centered J2000 inertial frame.
     #[staticmethod]
-    fn body_j2000(body: &str) -> Self {
-        Self {
-            inner: Frame::body_j2000(body),
-        }
+    fn body_j2000(body: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::body_j2000(body_registry_key(body)?),
+        })
     }
 
     /// Create a Sun-centered ecliptic J2000 frame.
@@ -778,18 +789,18 @@ impl PyFrame {
 
     /// Create a CR3BP synodic rotating frame.
     #[staticmethod]
-    fn cr3bp_synodic(primary: &str, secondary: &str) -> Self {
-        Self {
-            inner: Frame::cr3bp_synodic(primary, secondary),
-        }
+    fn cr3bp_synodic(primary: &str, secondary: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::cr3bp_synodic(body_registry_key(primary)?, body_registry_key(secondary)?),
+        })
     }
 
     /// Create a body-centered body-fixed frame.
     #[staticmethod]
-    fn body_fixed(body: &str) -> Self {
-        Self {
-            inner: Frame::body_fixed(body),
-        }
+    fn body_fixed(body: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::body_fixed(body_registry_key(body)?),
+        })
     }
 
     /// Create a Sun-centered J2000 inertial frame.
@@ -802,34 +813,34 @@ impl PyFrame {
 
     /// Create a body-centered orbital rotating frame (body-Sun synodic).
     #[staticmethod]
-    fn body_orbital_rotating(body: &str) -> Self {
-        Self {
-            inner: Frame::body_orbital_rotating(body),
-        }
+    fn body_orbital_rotating(body: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::body_orbital_rotating(body_registry_key(body)?),
+        })
     }
 
     /// Create a body-centered LVLH (Local Vertical Local Horizontal) frame.
     #[staticmethod]
-    fn lvlh(body: &str) -> Self {
-        Self {
-            inner: Frame::lvlh(body),
-        }
+    fn lvlh(body: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::lvlh(body_registry_key(body)?),
+        })
     }
 
     /// Create a body-centered VNB (Velocity-Normal-Binormal) frame.
     #[staticmethod]
-    fn vnb(body: &str) -> Self {
-        Self {
-            inner: Frame::vnb(body),
-        }
+    fn vnb(body: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::vnb(body_registry_key(body)?),
+        })
     }
 
     /// Create a body-centered RTN (Radial-Transverse-Normal) frame.
     #[staticmethod]
-    fn rtn(body: &str) -> Self {
-        Self {
-            inner: Frame::rtn(body),
-        }
+    fn rtn(body: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Frame::rtn(body_registry_key(body)?),
+        })
     }
 
     /// The origin as a human-readable string.
@@ -877,7 +888,10 @@ impl PyFrame {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        dynamics::trajectory::TrajectoryMetadata, runtime::state_layout::StateLayout,
+        dynamics::trajectory::{
+            MAX_TRAJECTORY_SAMPLE_POINTS, TrajectoryMetadata, TrajectorySampleBudget,
+        },
+        runtime::state_layout::StateLayout,
     };
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
@@ -910,6 +924,59 @@ mod tests {
         )
         .expect("states should allocate");
         (times, states)
+    }
+
+    #[test]
+    fn trajectory_resampling_rejects_unbounded_target_work_before_allocation() {
+        assert!(TrajectorySampleBudget::new(2, usize::MAX).is_err());
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "translational6")
+                .expect("kwargs should accept state_layout");
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("trajectory should construct");
+
+            let error = trajectory
+                .call_method1("resample", (MAX_TRAJECTORY_SAMPLE_POINTS + 1,))
+                .expect_err("oversized target grid must be rejected");
+            assert!(error.to_string().contains("target sample count"));
+        });
+    }
+
+    #[test]
+    fn constructor_preflights_history_shape_and_order_before_payload_copy() {
+        assert!(TrajectorySampleBudget::for_history(MAX_TRAJECTORY_SAMPLE_POINTS + 1, 6).is_err());
+
+        let source = include_str!("trajectory.rs");
+        let preflight = source
+            .find("TrajectorySampleBudget::for_history(time_count, dim)")
+            .expect("constructor must preflight its borrowed shape");
+        let time_copy = source
+            .find("let times_vec = validate_finite_array(\"times\", times)")
+            .expect("constructor time copy must remain visible");
+        let state_copy = source
+            .find("let (states_flat, copied_rows, copied_dim) = parse_matrix_2d_flat")
+            .expect("constructor state copy must remain visible");
+        assert!(preflight < time_copy && preflight < state_copy);
+
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let times = PyArray1::from_vec(py, vec![1.0, 0.0]);
+            let states = PyArray2::from_vec2(py, &[vec![0.0; 6], vec![1.0; 6]])
+                .expect("states should allocate");
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("state_layout", "translational6").unwrap();
+            let error = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect_err("unordered construction grid must be rejected");
+            assert!(error.to_string().contains("strictly increasing"));
+        });
     }
 
     #[test]

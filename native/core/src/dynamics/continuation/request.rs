@@ -88,6 +88,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
+        self.seed_request.validate_for_dim(6)?;
         let (_, _, parameter_dim) = continuation_dimensions(&self.spec.parameter)?;
         if parameter_dim == 0 {
             return Err(LeibnizError::validation(
@@ -145,9 +146,16 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
         }
         Ok(match &self.spec.parameter {
             ContinuationParameterSelector::AllState => state.to_vec(),
-            ContinuationParameterSelector::StateIndices(indices) => {
-                indices.iter().map(|&index| state[index]).collect()
-            }
+            ContinuationParameterSelector::StateIndices(indices) => indices
+                .iter()
+                .map(|&index| {
+                    state.get(index).copied().ok_or_else(|| {
+                        LeibnizError::validation(format!(
+                            "CR3BP continuation state index {index} is out of range"
+                        ))
+                    })
+                })
+                .collect::<LeibnizResult<Vec<_>>>()?,
             ContinuationParameterSelector::TargetJacobi => {
                 let mut full = [0.0_f64; 6];
                 full.copy_from_slice(state);
@@ -206,9 +214,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
                 )
             })?);
         }
-        Ok(CorrectionRequest::Cr3bpPeriodicOrbit(
-            crate::dynamics::correctors::request::Cr3bpPeriodicOrbitCorrectionRequest { spec },
-        ))
+        CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(spec))
     }
 
     pub fn palc_options(&self) -> LeibnizResult<PseudoArclengthOptions> {
@@ -220,7 +226,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
     }
 
     pub fn palc_active_indices(&self) -> LeibnizResult<Vec<usize>> {
-        let family = family_definition(self.spec.seed.family, None);
+        let family = family_definition(self.spec.seed.family, None)?;
         let mut indices = family.control_indices;
         match &self.spec.parameter {
             ContinuationParameterSelector::StateIndices(parameter_indices) => {
@@ -234,7 +240,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
                 }
             }
             ContinuationParameterSelector::TargetJacobi => {
-                let jacobi_family = family_definition(self.spec.seed.family, Some(0.0));
+                let jacobi_family = family_definition(self.spec.seed.family, Some(0.0))?;
                 indices = jacobi_family.control_indices;
                 indices.push(TARGET_JACOBI_INDEX);
             }
@@ -356,7 +362,7 @@ fn validate_pseudo_arclength(request: &Cr3bpPeriodicOrbitContinuationRequest) ->
                             "pseudo-arclength continuation currently requires exactly one monitored state index",
                         ));
                     }
-                    let family = family_definition(request.spec.seed.family, None);
+                    let family = family_definition(request.spec.seed.family, None)?;
                     if family.control_indices.contains(&indices[0]) {
                         return Err(LeibnizError::validation(
                             "pseudo-arclength continuation requires a monitored state index outside the CR3BP control set",

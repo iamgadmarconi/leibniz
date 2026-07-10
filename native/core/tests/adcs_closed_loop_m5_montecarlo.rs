@@ -42,9 +42,9 @@ use std::sync::OnceLock;
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline, ModeTimelineEntry,
-        NavTelemetry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig,
+        InitialAttitude, MekfConfig, ModeTimeline, ModeTimelineEntry, NavTelemetry, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -57,7 +57,8 @@ use native_core::{
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
+    run_adcs_component_attitude_only,
 };
 
 // ---------------------------------------------------------------------------

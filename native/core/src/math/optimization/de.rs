@@ -6,7 +6,11 @@
 /// Reference: Brest et al. "Self-Adapting Control Parameters in Differential
 /// Evolution" (IEEE TEC, 2006) for the jDE adaptation rules.
 use super::rng::Rng;
-use super::types::{Bounds, TerminationReason};
+use super::{
+    budget::OptimizationWorkBudget,
+    types::{Bounds, TerminationReason},
+};
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Default xorshift64 seed used when `DeOptions::seed == 0`.
 const DE_DEFAULT_SEED: u64 = 0x853c_49e6_748f_ea9b;
@@ -64,6 +68,117 @@ impl Default for DeOptions {
             seed: 0,
         }
     }
+}
+
+impl DeOptions {
+    pub(crate) fn validated_population_size(&self, bounds: &[Bounds]) -> LeibnizResult<usize> {
+        let population_size = self.validated_population_size_for_dimension(bounds.len())?;
+        for (index, bound) in bounds.iter().copied().enumerate() {
+            if !bound.lower.is_finite() || !bound.upper.is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "differential evolution bound {index} must be finite"
+                )));
+            }
+            if bound.lower > bound.upper {
+                return Err(LeibnizError::validation(format!(
+                    "differential evolution bound {index} has lower {} above upper {}",
+                    bound.lower, bound.upper
+                )));
+            }
+            if !(bound.upper - bound.lower).is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "differential evolution bound {index} width must be finite"
+                )));
+            }
+        }
+        Ok(population_size)
+    }
+
+    pub(crate) fn validated_population_size_for_dimension(
+        &self,
+        dimension: usize,
+    ) -> LeibnizResult<usize> {
+        if dimension == 0 {
+            return Err(LeibnizError::validation(
+                "differential evolution requires at least one decision variable",
+            ));
+        }
+        if self.generations == 0 {
+            return Err(LeibnizError::validation(
+                "differential evolution generations must be positive",
+            ));
+        }
+        if !(1..=10).contains(&self.variant) {
+            return Err(LeibnizError::validation(format!(
+                "differential evolution variant must be in 1..=10, got {}",
+                self.variant
+            )));
+        }
+        validate_probability("differential evolution crossover probability", self.cr)?;
+        validate_probability("differential evolution tau1", self.tau1)?;
+        validate_probability("differential evolution tau2", self.tau2)?;
+        validate_positive_finite("differential evolution scale factor", self.f)?;
+        validate_positive_finite("differential evolution lower scale factor", self.f_lower)?;
+        validate_positive_finite("differential evolution upper scale factor", self.f_upper)?;
+        if self.f_lower > self.f_upper {
+            return Err(LeibnizError::validation(format!(
+                "differential evolution lower scale factor {} exceeds upper scale factor {}",
+                self.f_lower, self.f_upper
+            )));
+        }
+        validate_nonnegative_finite("differential evolution decision tolerance", self.xtol)?;
+        validate_nonnegative_finite("differential evolution objective tolerance", self.ftol)?;
+
+        let minimum_population = variant_donor_count(self.variant) + 1;
+        let population_size = if self.population_size == 0 {
+            dimension
+                .checked_mul(15)
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "differential evolution automatic population size overflows",
+                    )
+                })?
+                .max(minimum_population)
+        } else {
+            if self.population_size < minimum_population {
+                return Err(LeibnizError::validation(format!(
+                    "differential evolution variant {} requires population_size >= \
+                     {minimum_population}, got {}",
+                    self.variant, self.population_size
+                )));
+            }
+            self.population_size
+        };
+        OptimizationWorkBudget.validate_de(dimension, population_size, self.generations)?;
+        Ok(population_size)
+    }
+}
+
+fn validate_probability(label: &str, value: f64) -> LeibnizResult<()> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be finite and in [0, 1], got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_positive_finite(label: &str, value: f64) -> LeibnizResult<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be finite and positive, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nonnegative_finite(label: &str, value: f64) -> LeibnizResult<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be finite and nonnegative, got {value}"
+        )));
+    }
+    Ok(())
 }
 
 /// Result of a Differential Evolution run.
@@ -149,34 +264,13 @@ fn pick_random_indices(rng: &mut Rng, n: usize, exclude: usize, count: usize) ->
 /// `f`: objective function (minimized)
 /// `bounds`: box bounds for each decision variable
 /// `options`: DE configuration
-pub fn solve_de<F>(mut f: F, bounds: &[Bounds], options: &DeOptions) -> DeResult
+pub fn solve_de<F>(mut f: F, bounds: &[Bounds], options: &DeOptions) -> LeibnizResult<DeResult>
 where
     F: FnMut(&[f64]) -> f64,
 {
     let n = bounds.len();
-    // Zero decision variables has no well-defined search space; return an empty
-    // result instead of panicking on caller input.
-    if n == 0 {
-        return DeResult {
-            x: vec![],
-            f: f64::INFINITY,
-            generations: 0,
-            f_evals: 0,
-            termination: TerminationReason::NumericalFailure,
-            population_fitness: vec![],
-            population: vec![],
-        };
-    }
-    // Clamp the mutation variant into the supported [1, 10] range instead of
-    // panicking; out-of-range tags fall back to the nearest valid variant.
-    let variant = options.variant.clamp(1, 10);
-
-    let min_pop = variant_donor_count(variant) + 1; // +1 for the target individual
-    let np = if options.population_size == 0 {
-        (15 * n).max(min_pop)
-    } else {
-        options.population_size.max(min_pop)
-    };
+    let variant = options.variant;
+    let np = options.validated_population_size(bounds)?;
 
     let mut rng = Rng::new_with_default(options.seed, DE_DEFAULT_SEED);
 
@@ -189,7 +283,17 @@ where
         })
         .collect();
 
-    let mut fit: Vec<f64> = pop.iter().map(|x| f(x)).collect();
+    let mut fit = Vec::with_capacity(np);
+    for (index, candidate) in pop.iter().enumerate() {
+        let value = f(candidate);
+        if !value.is_finite() {
+            return Err(LeibnizError::runtime(format!(
+                "differential evolution objective returned non-finite value {value} for initial \
+                 candidate {index}"
+            )));
+        }
+        fit.push(value);
+    }
     let mut f_evals = np;
 
     // Per-individual jDE parameters
@@ -299,6 +403,12 @@ where
 
             // Box-constraint enforcement: random resampling (per PaGMO)
             for d in 0..n {
+                if !tmp[d].is_finite() {
+                    return Err(LeibnizError::runtime(format!(
+                        "differential evolution mutation produced a non-finite decision at \
+                         coordinate {d}"
+                    )));
+                }
                 if tmp[d] < bounds[d].lower || tmp[d] > bounds[d].upper {
                     tmp[d] = rng.uniform_range(bounds[d].lower, bounds[d].upper);
                 }
@@ -307,6 +417,13 @@ where
             // Evaluate and greedy selection
             let new_fit = f(&tmp);
             f_evals += 1;
+            if !new_fit.is_finite() {
+                return Err(LeibnizError::runtime(format!(
+                    "differential evolution objective returned non-finite value {new_fit} at \
+                     generation {} candidate {i}",
+                    _gen + 1
+                )));
+            }
 
             if new_fit <= fit[i] {
                 pop_new[i] = tmp;
@@ -342,12 +459,22 @@ where
         let dx: f64 = (0..n)
             .map(|d| (pop[worst_idx][d] - pop[best_idx][d]).abs())
             .sum();
+        if !dx.is_finite() {
+            return Err(LeibnizError::runtime(
+                "differential evolution decision-space spread became non-finite",
+            ));
+        }
         if dx < options.xtol {
             termination = TerminationReason::Converged;
             break;
         }
 
         let df = (fit[worst_idx] - fit[best_idx]).abs();
+        if !df.is_finite() {
+            return Err(LeibnizError::runtime(
+                "differential evolution objective-space spread became non-finite",
+            ));
+        }
         if df < options.ftol {
             termination = TerminationReason::Converged;
             break;
@@ -356,16 +483,12 @@ where
 
     // Sort population by fitness for top-K extraction
     let mut order: Vec<usize> = (0..np).collect();
-    order.sort_by(|&a, &b| {
-        fit[a]
-            .partial_cmp(&fit[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    order.sort_by(|&a, &b| fit[a].total_cmp(&fit[b]));
 
     let sorted_fit: Vec<f64> = order.iter().map(|&i| fit[i]).collect();
     let sorted_pop: Vec<Vec<f64>> = order.iter().map(|&i| pop[i].clone()).collect();
 
-    DeResult {
+    let result = DeResult {
         x: gb_x,
         f: gb_fit,
         generations: gen_completed,
@@ -373,7 +496,51 @@ where
         termination,
         population_fitness: sorted_fit,
         population: sorted_pop,
+    };
+    validate_result(&result, n, np)?;
+    Ok(result)
+}
+
+fn validate_result(
+    result: &DeResult,
+    dimension: usize,
+    population_size: usize,
+) -> LeibnizResult<()> {
+    if result.x.len() != dimension {
+        return Err(LeibnizError::dimension_mismatch(
+            "differential evolution best decision vector",
+            dimension,
+            result.x.len(),
+        ));
     }
+    if result.population.len() != population_size
+        || result.population_fitness.len() != population_size
+    {
+        return Err(LeibnizError::runtime(
+            "differential evolution returned inconsistent population cardinality",
+        ));
+    }
+    if !result.f.is_finite()
+        || result.x.iter().any(|value| !value.is_finite())
+        || result
+            .population_fitness
+            .iter()
+            .any(|value| !value.is_finite())
+    {
+        return Err(LeibnizError::runtime(
+            "differential evolution returned non-finite best or population values",
+        ));
+    }
+    if let Some((index, candidate)) = result.population.iter().enumerate().find(|(_, candidate)| {
+        candidate.len() != dimension || candidate.iter().any(|value| !value.is_finite())
+    }) {
+        return Err(LeibnizError::runtime(format!(
+            "differential evolution population candidate {index} has invalid dimension {} or \
+             non-finite decisions",
+            candidate.len()
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +560,8 @@ mod tests {
             seed: 42,
             ..Default::default()
         };
-        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts);
+        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts)
+            .expect("valid DE problem should solve");
         assert!(result.f < 1.0e-6, "sphere f={} should be near 0", result.f);
         for v in &result.x {
             assert!(v.abs() < 0.01, "x component {v} should be near 0");
@@ -417,7 +585,8 @@ mod tests {
             },
             &bounds,
             &opts,
-        );
+        )
+        .expect("valid DE problem should solve");
         assert!(result.f < 1.0e-4, "rosenbrock f={}", result.f);
         assert!(
             (result.x[0] - 1.0).abs() < 0.05,
@@ -451,7 +620,8 @@ mod tests {
             },
             &bounds,
             &opts,
-        );
+        )
+        .expect("valid DE problem should solve");
         assert!(result.f < 1.0, "rastrigin f={} should be near 0", result.f);
     }
 
@@ -467,7 +637,8 @@ mod tests {
                 self_adaptive: false,
                 ..Default::default()
             };
-            let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts);
+            let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts)
+                .expect("valid DE problem should solve");
             assert!(result.f.is_finite(), "variant {variant} produced NaN/Inf");
         }
     }
@@ -485,7 +656,8 @@ mod tests {
             seed: 55,
             ..Default::default()
         };
-        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts);
+        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts)
+            .expect("valid DE problem should solve");
         for (i, v) in result.x.iter().enumerate() {
             assert!(
                 *v >= bounds[i].lower && *v <= bounds[i].upper,
@@ -506,7 +678,8 @@ mod tests {
             seed: 42,
             ..Default::default()
         };
-        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts);
+        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts)
+            .expect("valid DE problem should solve");
         assert!(result.f < 0.01, "jDE sphere f={}", result.f);
     }
 
@@ -522,7 +695,8 @@ mod tests {
                 self_adaptive: false,
                 ..Default::default()
             };
-            let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts);
+            let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts)
+                .expect("valid DE problem should solve");
             assert!(
                 result.f.is_finite(),
                 "variant {variant} with np=6 panicked or NaN"
@@ -539,7 +713,8 @@ mod tests {
             seed: 42,
             ..Default::default()
         };
-        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts);
+        let result = solve_de(|x| x.iter().map(|v| v * v).sum(), &bounds, &opts)
+            .expect("valid DE problem should solve");
         assert_eq!(result.population.len(), 10);
         assert_eq!(result.population_fitness.len(), 10);
         assert_eq!(result.population[0].len(), 2);
@@ -554,5 +729,103 @@ mod tests {
                 "population_fitness not sorted"
             );
         }
+    }
+
+    #[test]
+    fn h070_rejects_invalid_options_without_silently_rewriting_them() {
+        let bounds = vec![Bounds::new(-1.0, 1.0)];
+        for options in [
+            DeOptions {
+                variant: 0,
+                ..Default::default()
+            },
+            DeOptions {
+                variant: 10,
+                population_size: 5,
+                ..Default::default()
+            },
+            DeOptions {
+                generations: 0,
+                ..Default::default()
+            },
+            DeOptions {
+                cr: f64::NAN,
+                ..Default::default()
+            },
+            DeOptions {
+                f_lower: 0.9,
+                f_upper: 0.1,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                solve_de(|x| x[0] * x[0], &bounds, &options).is_err(),
+                "invalid DE options must be rejected"
+            );
+        }
+
+        let automatic = DeOptions {
+            generations: 1,
+            population_size: 0,
+            seed: 1,
+            ..Default::default()
+        };
+        let result = solve_de(|x| x[0] * x[0], &bounds, &automatic)
+            .expect("automatic population sizing is an explicit supported mode");
+        assert_eq!(automatic.population_size, 0);
+        assert_eq!(result.population.len(), 15);
+    }
+
+    #[test]
+    fn h070_rejects_invalid_bounds_and_nonfinite_objective_values() {
+        let options = DeOptions {
+            generations: 2,
+            population_size: 6,
+            seed: 7,
+            ..Default::default()
+        };
+        for bounds in [
+            vec![],
+            vec![Bounds::new(f64::NAN, 1.0)],
+            vec![Bounds::new(2.0, 1.0)],
+            vec![Bounds::new(-f64::MAX, f64::MAX)],
+        ] {
+            assert!(solve_de(|_| 0.0, &bounds, &options).is_err());
+        }
+
+        assert!(
+            solve_de(|_| f64::NAN, &[Bounds::new(-1.0, 1.0)], &options).is_err(),
+            "non-finite initial fitness must not enter population ordering"
+        );
+
+        let mut evaluations = 0usize;
+        let error = solve_de(
+            |_| {
+                evaluations += 1;
+                if evaluations > options.population_size {
+                    f64::INFINITY
+                } else {
+                    0.0
+                }
+            },
+            &[Bounds::new(-1.0, 1.0)],
+            &options,
+        )
+        .expect_err("non-finite trial fitness must fail the run atomically");
+        assert!(error.to_string().contains("non-finite"));
+    }
+
+    #[test]
+    fn differential_evolution_rejects_aggregate_work_above_shared_budget() {
+        let options = DeOptions {
+            generations: crate::math::optimization::budget::MAX_OPTIMIZATION_EVALUATIONS,
+            population_size: 6,
+            ..Default::default()
+        };
+
+        let error = solve_de(|x| x[0] * x[0], &[Bounds::new(-1.0, 1.0)], &options)
+            .expect_err("aggregate DE evaluations must be rejected before population allocation");
+
+        assert!(error.to_string().contains("evaluation work"));
     }
 }

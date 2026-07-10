@@ -8,16 +8,19 @@
 //! the access epoch axis IS simulation time, `epoch0_et = 0`).
 
 use native_core::analysis::{
-    access::AccessWindow,
+    access::AccessPass,
     adcs::{
         AchievedAccessReport, AgilityReport, BudgetReport, PayloadAssessmentReport, PointingReport,
         RequirementsReport, WorstWindow,
     },
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::{error::CliError, registry::OperationOutput};
+use crate::{
+    error::CliError,
+    registry::{OperationOutput, OutputProjection},
+};
 
 /// Worst sliding-window statistic (window start + value).
 #[derive(Debug, Serialize)]
@@ -210,11 +213,11 @@ struct AccessWindowDto {
 }
 
 impl AccessWindowDto {
-    fn from_core(window: &AccessWindow) -> Self {
+    fn from_core(window: &AccessPass) -> Self {
         Self {
-            start_s: window.start_epoch_et,
-            end_s: window.end_epoch_et,
-            duration_s: window.duration_s,
+            start_s: window.start_epoch_et(),
+            end_s: window.end_epoch_et(),
+            duration_s: window.duration_s(),
         }
     }
 }
@@ -336,8 +339,37 @@ struct AssessResponseDto {
 /// The ndjson rows carry one object per access window across the three tiers
 /// (`geometric`, `achieved`, `within_budget`), tier-then-time order; without
 /// the access metric the output is the single JSON body.
-pub fn build_assess_output(report: PayloadAssessmentReport) -> Result<OperationOutput, CliError> {
-    let dto = AssessResponseDto {
+pub fn build_assess_output(
+    report: PayloadAssessmentReport,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    if projection == OutputProjection::NdjsonRows
+        && let Some(access) = &report.access
+    {
+        let tiers: [(&str, Option<&Vec<AccessPass>>); 3] = [
+            ("geometric", Some(&access.geometric)),
+            ("achieved", Some(&access.achieved)),
+            ("within_budget", access.within_budget.as_ref()),
+        ];
+        let rows = tiers
+            .into_iter()
+            .filter_map(|(tier, windows)| windows.map(|windows| (tier, windows)))
+            .flat_map(|(tier, windows)| {
+                windows.iter().enumerate().map(move |(i, window)| {
+                    json!({
+                        "tier": tier,
+                        "i": i,
+                        "start_s": window.start_epoch_et(),
+                        "end_s": window.end_epoch_et(),
+                        "duration_s": window.duration_s(),
+                    })
+                })
+            })
+            .collect();
+        return Ok(OperationOutput::row_stream(true, rows));
+    }
+
+    serde_json::to_value(AssessResponseDto {
         ok: true,
         operation: "assess-payload",
         payload: report.payload_name.clone(),
@@ -346,33 +378,7 @@ pub fn build_assess_output(report: PayloadAssessmentReport) -> Result<OperationO
         budgets: report.budgets.as_ref().map(BudgetsDto::from_core),
         access: report.access.as_ref().map(AccessDto::from_core),
         requirements: report.requirements.as_ref().map(RequirementsDto::from_core),
-    };
-    let json = serde_json::to_value(&dto).map_err(CliError::from)?;
-
-    let Some(access) = &report.access else {
-        return Ok(OperationOutput::single(json));
-    };
-
-    let tiers: [(&str, Option<&Vec<AccessWindow>>); 3] = [
-        ("geometric", Some(&access.geometric)),
-        ("achieved", Some(&access.achieved)),
-        ("within_budget", access.within_budget.as_ref()),
-    ];
-    let mut rows: Vec<Value> = Vec::new();
-    for (tier, windows) in tiers {
-        let Some(windows) = windows else { continue };
-        for (i, window) in windows.iter().enumerate() {
-            rows.push(json!({
-                "tier": tier,
-                "i": i,
-                "start_s": window.start_epoch_et,
-                "end_s": window.end_epoch_et,
-                "duration_s": window.duration_s,
-            }));
-        }
-    }
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
     })
+    .map(OperationOutput::single)
+    .map_err(CliError::from)
 }

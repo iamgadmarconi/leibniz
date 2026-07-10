@@ -26,7 +26,7 @@ from leibniz.api import (
     Frames,
 )
 
-ctx = Context()
+ctx = Context.spice()
 bodies = ctx.bodies()
 earth = bodies.get("earth")
 R_earth = earth.radius_km

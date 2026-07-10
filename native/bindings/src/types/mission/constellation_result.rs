@@ -470,7 +470,7 @@ pub struct CgtSizingResult {
     pub(crate) ground_track_spacing_deg: f64,
     pub(crate) subcycle_table: Vec<SubcycleEntry>,
     pub(crate) n_tracks_covered: u32,
-    pub(crate) single_sat_revisit_days: f64,
+    pub(crate) single_sat_revisit_days: Option<f64>,
     pub(crate) constellation_scaling: Option<ConstellationScaling>,
 }
 
@@ -497,7 +497,7 @@ impl CgtSizingResult {
         self.n_tracks_covered
     }
     #[getter]
-    fn single_sat_revisit_days(&self) -> f64 {
+    fn single_sat_revisit_days(&self) -> Option<f64> {
         self.single_sat_revisit_days
     }
     #[getter]
@@ -526,9 +526,13 @@ impl CgtSizingResult {
     }
 
     fn __repr__(&self) -> String {
+        let revisit = self
+            .single_sat_revisit_days
+            .map(|days| format!("{days:.1} days"))
+            .unwrap_or_else(|| "undefined".to_owned());
         format!(
-            "CgtSizingResult(spacing={:.3}°, n_tracks={}, revisit={:.1} days)",
-            self.ground_track_spacing_deg, self.n_tracks_covered, self.single_sat_revisit_days
+            "CgtSizingResult(spacing={:.3}°, n_tracks={}, revisit={})",
+            self.ground_track_spacing_deg, self.n_tracks_covered, revisit
         )
     }
 }

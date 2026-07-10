@@ -1,18 +1,37 @@
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
 pub use crate::runtime::state_layout::StateLayout;
+use crate::{
+    environment::frames::InertialAxes,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateFrame {
-    InertialCartesian,
+    InertialCartesian(InertialAxes),
     Cr3bpRotating,
     Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitSystem {
+    /// Position in kilometers, velocity in kilometers per second, and time
+    /// in seconds.
     DimensionalKm,
+    /// Family-specific nondimensional state and time units (for example
+    /// CR3BP length units and time units).
     Nondimensional,
+    /// Units are not physically specified (canonical/arbitrary models).
     Unknown,
+}
+
+impl UnitSystem {
+    /// Stable transport tag for this unit system.
+    pub const fn wire_tag(self) -> &'static str {
+        match self {
+            Self::DimensionalKm => "dimensional_km",
+            Self::Nondimensional => "nondimensional",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,9 +72,9 @@ pub struct DynamicsContext {
 }
 
 impl DynamicsContext {
-    pub const fn inertial_translational() -> Self {
+    pub const fn inertial_translational(axes: InertialAxes) -> Self {
         Self {
-            frame: StateFrame::InertialCartesian,
+            frame: StateFrame::InertialCartesian(axes),
             units: UnitSystem::DimensionalKm,
             state_layout: StateLayout::Translational6,
             perturbation_transform: PerturbationTransform::Identity,
@@ -88,6 +107,7 @@ impl DynamicsContext {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn arbitrary() -> Self {
         Self {
             frame: StateFrame::Unknown,
@@ -97,5 +117,17 @@ impl DynamicsContext {
                 reason: "model does not declare a perturbation-compatible state layout",
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnitSystem;
+
+    #[test]
+    fn unit_system_wire_tags_are_exhaustive_and_stable() {
+        assert_eq!(UnitSystem::DimensionalKm.wire_tag(), "dimensional_km");
+        assert_eq!(UnitSystem::Nondimensional.wire_tag(), "nondimensional");
+        assert_eq!(UnitSystem::Unknown.wire_tag(), "unknown");
     }
 }

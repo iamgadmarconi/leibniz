@@ -15,6 +15,7 @@ use crate::{
             LambertFamily, MgaOptimizeOptions, MgaTrajectoryModel, SequenceSpec, TableStateProvider,
         },
     },
+    environment::bodies::BodyRegistryKey,
     math::numerics::math::norm3,
     runtime::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS},
 };
@@ -50,16 +51,16 @@ fn circular_table(
         velocities.extend_from_slice(&[-v * theta.sin(), v * theta.cos(), 0.0]);
     }
 
-    BodyEphemerisTable {
-        body_id: body_id.to_string(),
-        mu: mu_body,
+    BodyEphemerisTable::new(
+        BodyRegistryKey::new(body_id).expect("test body key must be valid"),
+        mu_body,
         radius_km,
-        soi_radius_km: semi_major_axis_km,
         min_flyby_altitude_km,
         times,
         positions,
         velocities,
-    }
+    )
+    .expect("synthetic ephemeris table must validate")
 }
 
 fn test_ephemeris() -> Vec<BodyEphemerisTable> {

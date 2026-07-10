@@ -72,8 +72,9 @@ Usage::
 from __future__ import annotations
 
 import copy
+import math
 
-from .._time import tick_count_from_span
+from .._time import resolve_fsw_clock_inputs, validated_integer
 
 
 class AdcsComponentSpec:
@@ -172,10 +173,26 @@ class AdcsComponentSpec:
         simulation-level propagation options (or ``/spec/simulate/integrator``
         for the assess payload); the FSW run block carries no integrator.
         """
+        resolved_tick_count, _ = resolve_fsw_clock_inputs(
+            time_span=None,
+            tick_count=tick_count,
+            control_dt_s=1.0,
+            label="ADCS",
+            required=True,
+        )
+        assert resolved_tick_count is not None
+        t_start_s = float(t_start_s)
+        if not math.isfinite(t_start_s):
+            raise ValueError("ADCS t_start_s must be finite")
         run: dict = {
-            "t_start_s": float(t_start_s),
-            "tick_count": int(tick_count),
-            "seed": int(seed),
+            "t_start_s": t_start_s,
+            "tick_count": resolved_tick_count,
+            "seed": validated_integer(
+                seed,
+                label="ADCS seed",
+                minimum=0,
+                maximum=(1 << 64) - 1,
+            ),
         }
         self._run = run
         return self
@@ -266,35 +283,35 @@ class AdcsComponentSpec:
         simulation-level propagation options (or ``/spec/simulate/integrator``
         for the assess payload); this block never carries an integrator."""
         run = copy.deepcopy(self._run)
-        if time_span is None and tick_count is None:
-            return run
         if self._fsw is None:
-            return None
-        control_dt_s = float(self._fsw["control_dt_s"])
-        if time_span is not None:
-            if len(time_span) != 2:
-                raise ValueError("ADCS time_span must be a two-item tuple")
-            start_s = float(time_span[0])
-            end_s = float(time_span[1])
-            derived_ticks = tick_count_from_span(
-                start_s=start_s,
-                end_s=end_s,
-                control_dt_s=control_dt_s,
-                label="ADCS",
-            )
-            if tick_count is not None and int(tick_count) != derived_ticks:
-                raise ValueError(
-                    "ADCS tick_count does not match time_span and control_dt_s"
-                )
-            tick_count = derived_ticks
-            if t_start_s is None:
-                t_start_s = start_s
+            return run
+        requested_tick_count = tick_count
+        if requested_tick_count is None and time_span is None and run is not None:
+            requested_tick_count = run.get("tick_count")
+        tick_count, span_start_s = resolve_fsw_clock_inputs(
+            time_span=time_span,
+            tick_count=requested_tick_count,
+            control_dt_s=float(self._fsw["control_dt_s"]),
+            label="ADCS",
+        )
+        if span_start_s is not None and t_start_s is None:
+            t_start_s = span_start_s
         if tick_count is None:
             return run
 
         if run is None:
             run = {}
-        run["t_start_s"] = float(0.0 if t_start_s is None else t_start_s)
-        run["tick_count"] = int(tick_count)
-        run["seed"] = int(run.get("seed", 0) if seed is None else seed)
+        effective_start = float(
+            run.get("t_start_s", 0.0) if t_start_s is None else t_start_s
+        )
+        if not math.isfinite(effective_start):
+            raise ValueError("ADCS t_start_s must be finite")
+        run["t_start_s"] = effective_start
+        run["tick_count"] = tick_count
+        run["seed"] = validated_integer(
+            run.get("seed", 0) if seed is None else seed,
+            label="ADCS seed",
+            minimum=0,
+            maximum=(1 << 64) - 1,
+        )
         return run

@@ -36,7 +36,10 @@ pub use suite::{SensorSuiteSpec, build_sensor_suite};
 pub use sun::SunSensor;
 
 use super::estimation::AttitudeTruth;
-use crate::math::{numerics::quaternion::Quat, rng::SeededRng};
+use crate::{
+    math::{numerics::quaternion::Quat, rng::SeededRng},
+    runtime::errors::LeibnizResult,
+};
 
 /// Frozen sensor-kind identifier for telemetry attribution (the exported
 /// per-sensor telemetry names its kind with [`SensorKind::as_str`]).
@@ -178,8 +181,9 @@ pub struct SensorTickSample {
 
 /// Attitude sensor seam (SENSE -> estimate -> guide -> control -> allocate).
 ///
-/// `sample` returns `None` when the sensor produces no sample at this tick
-/// (off-cadence or dropout); the caller logs dropouts. Noise comes
+/// `sample` returns `Ok(None)` when the sensor produces no sample at this tick
+/// (off-cadence or dropout), while environment failures remain errors; the
+/// caller logs only physical dropouts. Noise comes
 /// exclusively from the supplied [`SeededRng`] substream (frozen
 /// determinism convention). Environmental references (sun direction,
 /// magnetic field, eclipse state) come exclusively from the supplied
@@ -202,7 +206,7 @@ pub trait AttitudeSensor: Send {
         truth: &AttitudeTruth,
         env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement>;
+    ) -> LeibnizResult<Option<Measurement>>;
 
     /// Diagnostic TRUTH channel for NEES telemetry: the sensor's true
     /// (simulated) gyro bias, rad/s. Only the gyro overrides this; every
@@ -239,8 +243,8 @@ mod tests {
             _truth: &AttitudeTruth,
             _env: &dyn AocsEnvironment,
             _rng: &mut SeededRng,
-        ) -> Option<Measurement> {
-            None
+        ) -> LeibnizResult<Option<Measurement>> {
+            Ok(None)
         }
     }
 
@@ -264,6 +268,7 @@ mod tests {
         assert!(
             sensor
                 .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .expect("sampling should succeed")
                 .is_none()
         );
 

@@ -43,13 +43,14 @@ use std::sync::Arc;
 use crate::{
     analysis::{
         access::{
-            AccessConfig, AccessConstraint, AccessWindow, ElevationConstraint, StateProvider,
-            compute_access,
+            AccessConfig, AccessConstraint, AccessPass, ConstraintWork, ElevationConstraint,
+            StateProvider, compute_access,
         },
         adcs::AttitudeSource,
     },
     comms::{
         constraints::LinkClosureConstraint,
+        input_budget::CommsInputBudget,
         link::{
             budget::{LinkBudget, LinkDirection, LinkSample},
             pointing::{AttitudePointing, PointedEnd, off_boresight_rad, pointing_loss_db},
@@ -148,7 +149,7 @@ pub struct ContactSamplePoint {
 pub struct ContactResult {
     /// RF-feasible contact windows (elevation AND link closure AND every
     /// extra constraint, AND semantics through the access engine).
-    pub windows: Vec<AccessWindow>,
+    pub windows: Vec<AccessPass>,
     /// Per-sample geometry/Doppler/margin series over the request span.
     pub series: Vec<ContactSamplePoint>,
 }
@@ -209,9 +210,7 @@ impl Validatable for ContactRequest {
         //     fail explicitly for epochs outside `time_bounds` and never
         //     clamp, so any slack here would admit spans whose edge
         //     samples a strictly conforming source must reject — the
-        //     series would then error loudly mid-run while the window
-        //     gate maps the identical epoch to fail-safe no-access (two
-        //     different failure semantics in one run), all AFTER
+        //     series and window gate would then both error mid-run, all AFTER
         //     validation succeeded. Exact containment keeps every epoch
         //     the engine can query inside the bounds.
         if let Some(source) = &attitude {
@@ -253,13 +252,17 @@ impl ContactService {
     /// it) and `target_id` (the station id); `observer_id` stays `None`
     /// (the trajectory endpoint has no id).
     ///
-    /// Errors propagate loudly in the series loop (service convention;
-    /// the fail-safe plus-infinity convention is for constraints only).
+    /// Provider, frame, attitude, and constraint errors propagate loudly.
     pub fn compute(
         request: ContactRequest,
         extra_constraints: &[&dyn AccessConstraint],
         ctx: Context<'_>,
     ) -> LeibnizResult<ContactResult> {
+        let extra_constraint_work = ConstraintWork::sum(extra_constraints.iter().copied())?;
+        CommsInputBudget.validate_contact_extra_constraints(
+            extra_constraints.len(),
+            extra_constraint_work.leaf_evaluations(),
+        )?;
         run_observed("comms.contacts", || {
             let request = request.validate()?.into_inner();
 
@@ -281,7 +284,8 @@ impl ContactService {
             // Brent-refined window edges agree with the series margins
             // (`FreeSpaceOnly` keeps the C2 gate bit-identically).
             let station = request.link.terminal.station();
-            let elevation = ElevationConstraint::new(station);
+            let elevation =
+                ElevationConstraint::new(station, StateProvider::frame(&request.link.trajectory))?;
             let mut link_gate =
                 LinkClosureConstraint::new(budget.clone(), request.closure_threshold_db)?
                     .with_rf_propagation(request.link.rf_propagation)?;
@@ -340,13 +344,13 @@ impl ContactService {
             // are hoisted; only the per-epoch rotation varies inside the
             // loop.
             let topo = TopocentricFrame::from_geodetic_spherical(
-                station.lat_rad,
-                station.lon_rad,
-                station.alt_km,
-                station.body_radius_km,
+                station.lat_rad(),
+                station.lon_rad(),
+                station.alt_km(),
+                station.body_radius_km(),
             );
-            let body_axes = FrameAxes::BodyFixed(station.body_name.clone());
-            let min_elevation_rad = station.min_elevation_rad;
+            let body_axes = FrameAxes::BodyFixed(station.body_name().clone());
+            let min_elevation_rad = station.min_elevation_rad();
             // Build the series RF propagation model once (same config as
             // the link gate; the factory re-validates as its own
             // single-source contract).
@@ -365,8 +369,7 @@ impl ContactService {
             let mut series = Vec::with_capacity(n);
             for i in 0..n {
                 let t_et_s = start + (i as f64) * request.link.sample_step_s;
-                // Errors propagate loudly (service convention; fail-safe
-                // +infinity is for constraints only).
+                // Provider and frame errors propagate loudly.
                 let state = StateProvider::state_at(&request.link.trajectory, t_et_s, &ctx)?;
                 let xf = j2000_to_axes_rotation(&body_axes, t_et_s, &ctx, None)?;
                 // apply() rotates position AND velocity (rotation_rate),
@@ -385,7 +388,7 @@ impl ContactService {
                 // physically meaningless rows, already flagged by
                 // `above_min_elevation`.
                 let atmospheric_db =
-                    rf_model.attenuation_db(budget.frequency_hz(), aer.elevation_rad);
+                    rf_model.attenuation_db(budget.frequency_hz(), aer.elevation_rad)?;
                 // C9 pointing: with an attitude source, the
                 // attitude-rotated body boresight against the station
                 // line of sight yields the off-boresight angle on the
@@ -416,13 +419,27 @@ impl ContactService {
                             ]);
                             let los_i =
                                 sub3([st6[0], st6[1], st6[2]], [state[0], state[1], state[2]]);
-                            let theta = off_boresight_rad(q_bi, *boresight_b, los_i);
+                            let theta = off_boresight_rad(q_bi, *boresight_b, los_i).map_err(
+                                |error| {
+                                    LeibnizError::runtime(format!(
+                                        "contact pointing evaluation failed at epoch {t_et_s}: {error}"
+                                    ))
+                                },
+                            )?;
                             let pointed_pattern = match end {
                                 PointedEnd::Transmit => tx_antenna.pattern(),
                                 PointedEnd::Receive => rx_antenna.pattern(),
                             };
-                            let loss_db =
-                                pointing_loss_db(pointed_pattern, theta, budget.frequency_hz());
+                            let loss_db = pointing_loss_db(
+                                pointed_pattern,
+                                theta,
+                                budget.frequency_hz(),
+                            )
+                            .map_err(|error| {
+                                LeibnizError::runtime(format!(
+                                    "contact pointing-loss evaluation failed at epoch {t_et_s}: {error}"
+                                ))
+                            })?;
                             let (tx_rad, rx_rad) = match end {
                                 PointedEnd::Transmit => (theta, 0.0),
                                 PointedEnd::Receive => (0.0, theta),
@@ -431,12 +448,22 @@ impl ContactService {
                         }
                         None => (0.0, 0.0, None, None),
                     };
-                let breakdown = budget.evaluate(&LinkSample {
-                    range_km: aer.range_km,
+                let link_sample = LinkSample::new(
+                    aer.range_km,
                     tx_off_boresight_rad,
                     rx_off_boresight_rad,
                     atmospheric_db,
-                });
+                )
+                .map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "contact link sample validation failed at epoch {t_et_s}: {error}"
+                    ))
+                })?;
+                let breakdown = budget.evaluate(&link_sample).map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "contact link budget evaluation failed at epoch {t_et_s}: {error}"
+                    ))
+                })?;
                 let margin_db = breakdown.margin_db;
                 // C4 Doppler columns: first-order shift from the projected
                 // range rate plus the exact analytic rate through the
@@ -462,7 +489,7 @@ impl ContactService {
                 // rate * (1 - FER)).
                 let (selected_modcod, achieved_info_rate_bps) = match modem_state.as_mut() {
                     Some(modem) => {
-                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz);
+                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz)?;
                         (Some(id), Some(achieved_bps))
                     }
                     None => (None, None),
@@ -494,16 +521,16 @@ impl ContactService {
             // (documented gotcha), so populate it from the series samples
             // inside each window (None when no sample falls inside).
             for window in &mut windows {
-                window.max_elevation_rad = series
+                let max_elevation_rad = series
                     .iter()
                     .filter(|sample| {
-                        sample.t_et_s >= window.start_epoch_et
-                            && sample.t_et_s <= window.end_epoch_et
+                        sample.t_et_s >= window.start_epoch_et()
+                            && sample.t_et_s <= window.end_epoch_et()
                     })
                     .map(|sample| sample.elevation_rad)
                     .reduce(f64::max);
-                window.target_id = Some(station.id.clone());
-                window.observer_id = None;
+                window.set_max_elevation_rad(max_elevation_rad)?;
+                window.set_labels(None, Some(station.id().to_owned()));
             }
 
             Ok(ContactResult { windows, series })
@@ -531,7 +558,7 @@ mod tests {
             trajectory::{Trajectory, TrajectoryMetadata},
         },
         environment::{
-            bodies::BodyRegistry,
+            bodies::{BodyRegistry, BodyRegistryKey},
             frames::{Frame, FrameOrigin, InertialAxes},
             rf::{RainPolarization, RfPropagationConfig},
             spice::SpiceBackend,
@@ -559,6 +586,12 @@ mod tests {
     /// geometry has a closed-form oracle.
     struct IdentitySpice;
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -587,6 +620,12 @@ mod tests {
         omega_rad_s: f64,
     }
     impl SpiceBackend for RotatingSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -617,6 +656,12 @@ mod tests {
     /// SPICE stub whose frame queries fail (loud-failure test).
     struct FailSpice;
     impl SpiceBackend for FailSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -666,7 +711,8 @@ mod tests {
 
     fn ground_terminal_with_mask(min_elevation_deg: f64) -> GroundTerminalSpec {
         let station =
-            GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(min_elevation_deg);
+            GroundStationSpec::new("gs", 0.0, 0.0, 0.0, min_elevation_deg, "earth", 6378.137)
+                .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -833,7 +879,8 @@ mod tests {
     /// range under IdealPointing): margin >= T iff range <= r_star with
     /// `fspl_db(r_star, f) = M0 - T`.
     fn m0_of(budget: &LinkBudget) -> f64 {
-        let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+        let sample = LinkSample::ideal_free_space(1000.0).expect("valid probe sample");
+        let probe = budget.evaluate(&sample).expect("valid probe evaluation");
         probe.margin_db + probe.fspl_db
     }
 
@@ -844,7 +891,9 @@ mod tests {
     fn tuned_required_ebn0_db() -> f64 {
         let base = flyby_link_request(REQUIRED_EBN0_DB);
         let budget = budget_of(&base);
-        REQUIRED_EBN0_DB + (m0_of(&budget) - fspl_db(1500.0, budget.frequency_hz()))
+        REQUIRED_EBN0_DB
+            + (m0_of(&budget)
+                - fspl_db(1500.0, budget.frequency_hz()).expect("valid closure path loss"))
     }
 
     fn flyby_contact_request(closure_threshold_db: f64) -> ContactRequest {
@@ -938,8 +987,12 @@ mod tests {
         request: &ContactRequest,
         config: &AccessConfig,
         ctx: &Context<'_>,
-    ) -> Vec<AccessWindow> {
-        let elevation = ElevationConstraint::new(request.link.terminal.station());
+    ) -> Vec<AccessPass> {
+        let elevation = ElevationConstraint::new(
+            request.link.terminal.station(),
+            StateProvider::frame(&request.link.trajectory),
+        )
+        .expect("test elevation constraint should be valid");
         let constraints: [&dyn AccessConstraint; 1] = [&elevation];
         compute_access(
             &request.link.trajectory,
@@ -990,27 +1043,27 @@ mod tests {
         assert!(!result.windows.is_empty());
         for (i, (got, oracle)) in result.windows.iter().zip(expected.iter()).enumerate() {
             assert_eq!(
-                got.start_epoch_et.to_bits(),
-                oracle.start_epoch_et.to_bits(),
+                got.start_epoch_et().to_bits(),
+                oracle.start_epoch_et().to_bits(),
                 "window {i} start: {} vs {}",
-                got.start_epoch_et,
-                oracle.start_epoch_et
+                got.start_epoch_et(),
+                oracle.start_epoch_et()
             );
             assert_eq!(
-                got.end_epoch_et.to_bits(),
-                oracle.end_epoch_et.to_bits(),
+                got.end_epoch_et().to_bits(),
+                oracle.end_epoch_et().to_bits(),
                 "window {i} end: {} vs {}",
-                got.end_epoch_et,
-                oracle.end_epoch_et
+                got.end_epoch_et(),
+                oracle.end_epoch_et()
             );
             assert_eq!(
-                got.duration_s.to_bits(),
-                oracle.duration_s.to_bits(),
+                got.duration_s().to_bits(),
+                oracle.duration_s().to_bits(),
                 "window {i} duration"
             );
             assert_eq!(
-                got.tca_epoch_et.to_bits(),
-                oracle.tca_epoch_et.to_bits(),
+                got.tca_epoch_et().map(f64::to_bits),
+                oracle.tca_epoch_et().map(f64::to_bits),
                 "window {i} tca epoch"
             );
         }
@@ -1027,6 +1080,10 @@ mod tests {
 
         let config = AccessConfig {
             brent_tol_s: 1e-9,
+            // Sub-sample window recovery now proves its minimum at the
+            // boundary-refinement tolerance. A 120-second bracket needs more
+            // than the default 50 golden-section iterations to reach 1 ns.
+            tca_max_iter: 64,
             ..AccessConfig::default()
         };
 
@@ -1035,7 +1092,7 @@ mod tests {
             let ctx = Context::new(&spice, &bodies);
             elevation_only_windows(&base, &config, &ctx)
         };
-        let elevation_total_s: f64 = elevation_only.iter().map(|w| w.duration_s).sum();
+        let elevation_total_s: f64 = elevation_only.iter().map(|w| w.duration_s()).sum();
         assert!(elevation_total_s > 0.0);
 
         let mut previous_total_s = f64::INFINITY;
@@ -1059,17 +1116,17 @@ mod tests {
             for window in &result.windows {
                 assert!(
                     elevation_only.iter().any(|e| {
-                        window.start_epoch_et >= e.start_epoch_et - 1e-6
-                            && window.end_epoch_et <= e.end_epoch_et + 1e-6
+                        window.start_epoch_et() >= e.start_epoch_et() - 1e-6
+                            && window.end_epoch_et() <= e.end_epoch_et() + 1e-6
                     }),
                     "threshold {threshold_db} dB: window [{}, {}] is not contained in any \
                      elevation-only window",
-                    window.start_epoch_et,
-                    window.end_epoch_et
+                    window.start_epoch_et(),
+                    window.end_epoch_et()
                 );
             }
 
-            let total_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
+            let total_s: f64 = result.windows.iter().map(|w| w.duration_s()).sum();
             assert!(
                 total_s <= previous_total_s + 1e-9,
                 "threshold {threshold_db} dB: total duration {total_s} s grew past \
@@ -1103,7 +1160,8 @@ mod tests {
         let link = flyby_link_request(tuned_required_ebn0_db());
         let budget = budget_of(&link);
         // T = M0 - fspl_db(1500, f): margin >= T iff range <= 1500 km.
-        let threshold_db = m0_of(&budget) - fspl_db(1500.0, budget.frequency_hz());
+        let threshold_db = m0_of(&budget)
+            - fspl_db(1500.0, budget.frequency_hz()).expect("valid closure path loss");
 
         let request = ContactRequest {
             link,
@@ -1125,14 +1183,14 @@ mod tests {
         let expected_start_s = (3000.0 - half_chord_km) / 5.0;
         let expected_end_s = (3000.0 + half_chord_km) / 5.0;
         assert!(
-            (window.start_epoch_et - expected_start_s).abs() <= 1e-6,
+            (window.start_epoch_et() - expected_start_s).abs() <= 1e-6,
             "window start {} vs closed form {expected_start_s}",
-            window.start_epoch_et
+            window.start_epoch_et()
         );
         assert!(
-            (window.end_epoch_et - expected_end_s).abs() <= 1e-6,
+            (window.end_epoch_et() - expected_end_s).abs() <= 1e-6,
             "window end {} vs closed form {expected_end_s}",
-            window.end_epoch_et
+            window.end_epoch_et()
         );
     }
 
@@ -1171,8 +1229,11 @@ mod tests {
             );
             // Zenith geometry clears the 5 deg mask at every sample.
             assert!(sample.above_min_elevation, "sample {i} mask flag");
+            let link_sample =
+                LinkSample::ideal_free_space(sample.range_km).expect("valid free-space sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.margin_db.to_bits(),
@@ -1354,21 +1415,23 @@ mod tests {
             let expected_max = result
                 .series
                 .iter()
-                .filter(|s| s.t_et_s >= window.start_epoch_et && s.t_et_s <= window.end_epoch_et)
+                .filter(|s| {
+                    s.t_et_s >= window.start_epoch_et() && s.t_et_s <= window.end_epoch_et()
+                })
                 .map(|s| s.elevation_rad)
                 .reduce(f64::max)
                 .expect("series samples should fall inside the window");
             let got = window
-                .max_elevation_rad
+                .max_elevation_rad()
                 .expect("max_elevation_rad should be populated");
             assert_eq!(got.to_bits(), expected_max.to_bits());
-            assert_eq!(window.target_id.as_deref(), Some("gs"));
-            assert!(window.observer_id.is_none());
+            assert_eq!(window.target_id().as_deref(), Some("gs"));
+            assert!(window.observer_id().is_none());
         }
 
         // Sanity anchor: the flyby peaks at zenith (t = 600 s, y = 0).
         let peak = result.windows[0]
-            .max_elevation_rad
+            .max_elevation_rad()
             .expect("max_elevation_rad should be populated");
         assert!((peak - FRAC_PI_2).abs() <= 1e-12, "peak elevation {peak}");
     }
@@ -1475,33 +1538,33 @@ mod tests {
         assert!(!first.windows.is_empty());
         for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
             assert_eq!(
-                a.start_epoch_et.to_bits(),
-                b.start_epoch_et.to_bits(),
+                a.start_epoch_et().to_bits(),
+                b.start_epoch_et().to_bits(),
                 "window {i} start"
             );
             assert_eq!(
-                a.end_epoch_et.to_bits(),
-                b.end_epoch_et.to_bits(),
+                a.end_epoch_et().to_bits(),
+                b.end_epoch_et().to_bits(),
                 "window {i} end"
             );
             assert_eq!(
-                a.duration_s.to_bits(),
-                b.duration_s.to_bits(),
+                a.duration_s().to_bits(),
+                b.duration_s().to_bits(),
                 "window {i} duration"
             );
             assert_eq!(
-                a.tca_epoch_et.to_bits(),
-                b.tca_epoch_et.to_bits(),
+                a.tca_epoch_et().map(f64::to_bits),
+                b.tca_epoch_et().map(f64::to_bits),
                 "window {i} tca epoch"
             );
             assert_eq!(
-                a.tca_range_km.to_bits(),
-                b.tca_range_km.to_bits(),
+                a.tca_range_km().map(f64::to_bits),
+                b.tca_range_km().map(f64::to_bits),
                 "window {i} tca range"
             );
             assert_eq!(
-                a.max_elevation_rad.map(f64::to_bits),
-                b.max_elevation_rad.map(f64::to_bits),
+                a.max_elevation_rad().map(f64::to_bits),
+                b.max_elevation_rad().map(f64::to_bits),
                 "window {i} max elevation"
             );
         }
@@ -1549,18 +1612,18 @@ mod tests {
             for window in &atmo.windows {
                 assert!(
                     free.windows.iter().any(|f| {
-                        window.start_epoch_et >= f.start_epoch_et - 1e-6
-                            && window.end_epoch_et <= f.end_epoch_et + 1e-6
+                        window.start_epoch_et() >= f.start_epoch_et() - 1e-6
+                            && window.end_epoch_et() <= f.end_epoch_et() + 1e-6
                     }),
                     "threshold {threshold_db} dB: atmosphere window [{}, {}] is not \
                      contained in any free-space window",
-                    window.start_epoch_et,
-                    window.end_epoch_et
+                    window.start_epoch_et(),
+                    window.end_epoch_et()
                 );
             }
 
-            let free_total_s: f64 = free.windows.iter().map(|w| w.duration_s).sum();
-            let atmo_total_s: f64 = atmo.windows.iter().map(|w| w.duration_s).sum();
+            let free_total_s: f64 = free.windows.iter().map(|w| w.duration_s()).sum();
+            let atmo_total_s: f64 = atmo.windows.iter().map(|w| w.duration_s()).sum();
             assert!(
                 atmo_total_s <= free_total_s + 1e-9,
                 "threshold {threshold_db} dB: atmosphere total {atmo_total_s} s exceeds \
@@ -1602,8 +1665,9 @@ mod tests {
 
         let mut samples_strictly_inside = 0usize;
         for (i, sample) in result.series.iter().enumerate() {
-            let expected_atmospheric_db =
-                rf_model.attenuation_db(budget.frequency_hz(), sample.elevation_rad);
+            let expected_atmospheric_db = rf_model
+                .attenuation_db(budget.frequency_hz(), sample.elevation_rad)
+                .expect("valid atmospheric evaluation");
             assert_eq!(
                 sample.atmospheric_db.to_bits(),
                 expected_atmospheric_db.to_bits(),
@@ -1612,13 +1676,11 @@ mod tests {
                 expected_atmospheric_db
             );
 
+            let link_sample = LinkSample::new(sample.range_km, 0.0, 0.0, expected_atmospheric_db)
+                .expect("valid atmospheric sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample {
-                    range_km: sample.range_km,
-                    tx_off_boresight_rad: 0.0,
-                    rx_off_boresight_rad: 0.0,
-                    atmospheric_db: expected_atmospheric_db,
-                })
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.margin_db.to_bits(),
@@ -1631,7 +1693,7 @@ mod tests {
             let strictly_inside = result
                 .windows
                 .iter()
-                .any(|w| sample.t_et_s > w.start_epoch_et && sample.t_et_s < w.end_epoch_et);
+                .any(|w| sample.t_et_s > w.start_epoch_et() && sample.t_et_s < w.end_epoch_et());
             if strictly_inside {
                 samples_strictly_inside += 1;
                 assert!(
@@ -1672,33 +1734,33 @@ mod tests {
         assert_eq!(first.windows.len(), second.windows.len());
         for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
             assert_eq!(
-                a.start_epoch_et.to_bits(),
-                b.start_epoch_et.to_bits(),
+                a.start_epoch_et().to_bits(),
+                b.start_epoch_et().to_bits(),
                 "window {i} start"
             );
             assert_eq!(
-                a.end_epoch_et.to_bits(),
-                b.end_epoch_et.to_bits(),
+                a.end_epoch_et().to_bits(),
+                b.end_epoch_et().to_bits(),
                 "window {i} end"
             );
             assert_eq!(
-                a.duration_s.to_bits(),
-                b.duration_s.to_bits(),
+                a.duration_s().to_bits(),
+                b.duration_s().to_bits(),
                 "window {i} duration"
             );
             assert_eq!(
-                a.tca_epoch_et.to_bits(),
-                b.tca_epoch_et.to_bits(),
+                a.tca_epoch_et().map(f64::to_bits),
+                b.tca_epoch_et().map(f64::to_bits),
                 "window {i} tca epoch"
             );
             assert_eq!(
-                a.tca_range_km.to_bits(),
-                b.tca_range_km.to_bits(),
+                a.tca_range_km().map(f64::to_bits),
+                b.tca_range_km().map(f64::to_bits),
                 "window {i} tca range"
             );
             assert_eq!(
-                a.max_elevation_rad.map(f64::to_bits),
-                b.max_elevation_rad.map(f64::to_bits),
+                a.max_elevation_rad().map(f64::to_bits),
+                b.max_elevation_rad().map(f64::to_bits),
                 "window {i} max elevation"
             );
         }
@@ -1778,7 +1840,7 @@ mod tests {
             .expect("rotating compute should succeed");
         assert_eq!(result.series.len(), 11);
 
-        let body_axes = FrameAxes::BodyFixed("earth".to_string());
+        let body_axes = FrameAxes::BodyFixed(BodyRegistryKey::from_static("earth"));
         let station_ecef_km = [RE_KM, 0.0, 0.0];
         let sc_state = [R0_KM, 0.0, 0.0, 0.0, 0.0, 0.0];
         let mut max_abs_range_rate = 0.0_f64;
@@ -1842,33 +1904,33 @@ mod tests {
         assert!(!plain.windows.is_empty());
         for (i, (a, b)) in plain.windows.iter().zip(first.windows.iter()).enumerate() {
             assert_eq!(
-                a.start_epoch_et.to_bits(),
-                b.start_epoch_et.to_bits(),
+                a.start_epoch_et().to_bits(),
+                b.start_epoch_et().to_bits(),
                 "window {i} start"
             );
             assert_eq!(
-                a.end_epoch_et.to_bits(),
-                b.end_epoch_et.to_bits(),
+                a.end_epoch_et().to_bits(),
+                b.end_epoch_et().to_bits(),
                 "window {i} end"
             );
             assert_eq!(
-                a.duration_s.to_bits(),
-                b.duration_s.to_bits(),
+                a.duration_s().to_bits(),
+                b.duration_s().to_bits(),
                 "window {i} duration"
             );
             assert_eq!(
-                a.tca_epoch_et.to_bits(),
-                b.tca_epoch_et.to_bits(),
+                a.tca_epoch_et().map(f64::to_bits),
+                b.tca_epoch_et().map(f64::to_bits),
                 "window {i} tca epoch"
             );
             assert_eq!(
-                a.tca_range_km.to_bits(),
-                b.tca_range_km.to_bits(),
+                a.tca_range_km().map(f64::to_bits),
+                b.tca_range_km().map(f64::to_bits),
                 "window {i} tca range"
             );
             assert_eq!(
-                a.max_elevation_rad.map(f64::to_bits),
-                b.max_elevation_rad.map(f64::to_bits),
+                a.max_elevation_rad().map(f64::to_bits),
+                b.max_elevation_rad().map(f64::to_bits),
                 "window {i} max elevation"
             );
         }
@@ -1958,8 +2020,11 @@ mod tests {
             assert_eq!(sample.pointing_loss_db, None, "sample {i} pointing loss");
             // Margins unchanged: bit-equal to the ideal chain (literal
             // 0.0 off-boresight angles), the pre-C9 evaluation.
+            let link_sample =
+                LinkSample::ideal_free_space(sample.range_km).expect("valid free-space sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.margin_db.to_bits(),
@@ -1977,13 +2042,13 @@ mod tests {
         assert!(!first.windows.is_empty());
         for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
             assert_eq!(
-                a.start_epoch_et.to_bits(),
-                b.start_epoch_et.to_bits(),
+                a.start_epoch_et().to_bits(),
+                b.start_epoch_et().to_bits(),
                 "window {i} start"
             );
             assert_eq!(
-                a.end_epoch_et.to_bits(),
-                b.end_epoch_et.to_bits(),
+                a.end_epoch_et().to_bits(),
+                b.end_epoch_et().to_bits(),
                 "window {i} end"
             );
         }
@@ -2024,7 +2089,8 @@ mod tests {
                 crate::math::numerics::quaternion::QUAT_IDENTITY,
                 [0.0, 0.0, 1.0],
                 los_i,
-            );
+            )
+            .expect("valid pointing geometry");
             assert!(
                 (theta - expected_theta).abs() <= 1e-12,
                 "sample {i}: theta {theta} vs recompute {expected_theta}"
@@ -2037,7 +2103,8 @@ mod tests {
 
             // Pointing loss = the transmit-pattern rolloff at theta
             // (downlink pointed end = Transmit).
-            let expected_loss_db = pointing_loss_db(&tx_pattern, theta, budget.frequency_hz());
+            let expected_loss_db = pointing_loss_db(&tx_pattern, theta, budget.frequency_hz())
+                .expect("valid pointing loss");
             assert!(
                 (loss_db - expected_loss_db).abs() <= 1e-12,
                 "sample {i}: pointing loss {loss_db} vs rolloff {expected_loss_db}"
@@ -2045,13 +2112,11 @@ mod tests {
 
             // Margin: bit-equal to the chain with theta on the transmit
             // slot (identical code path).
+            let link_sample =
+                LinkSample::new(sample.range_km, theta, 0.0, 0.0).expect("valid pointed sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample {
-                    range_km: sample.range_km,
-                    tx_off_boresight_rad: theta,
-                    rx_off_boresight_rad: 0.0,
-                    atmospheric_db: 0.0,
-                })
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.margin_db.to_bits(),
@@ -2150,14 +2215,16 @@ mod tests {
                 crate::math::numerics::quaternion::QUAT_IDENTITY,
                 sc_boresight_b,
                 los_i,
-            );
+            )
+            .expect("valid pointing geometry");
             assert!(
                 (theta - expected_theta).abs() <= 1e-12,
                 "sample {i}: theta {theta} vs spacecraft-boresight recompute {expected_theta}"
             );
 
             // Loss oracle: the RECEIVE pattern's rolloff at theta.
-            let expected_loss_db = pointing_loss_db(&rx_pattern, theta, budget.frequency_hz());
+            let expected_loss_db = pointing_loss_db(&rx_pattern, theta, budget.frequency_hz())
+                .expect("valid pointing loss");
             assert!(
                 (loss_db - expected_loss_db).abs() <= 1e-12,
                 "sample {i}: pointing loss {loss_db} vs rx rolloff {expected_loss_db}"
@@ -2165,13 +2232,11 @@ mod tests {
 
             // Margin oracle: theta lands on the RECEIVE slot (transmit
             // stays the literal 0.0) — bit-exact identical code path.
+            let link_sample =
+                LinkSample::new(sample.range_km, 0.0, theta, 0.0).expect("valid pointed sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample {
-                    range_km: sample.range_km,
-                    tx_off_boresight_rad: 0.0,
-                    rx_off_boresight_rad: theta,
-                    atmospheric_db: 0.0,
-                })
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.margin_db.to_bits(),

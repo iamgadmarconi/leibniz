@@ -20,7 +20,9 @@ The dynamics subsystem owns model families, state types, the typed-dynamics trai
 - `native/core/src/dynamics/dynamics/perturbations/mod.rs` — `Perturbation` trait, perturbation sub-modules
 - `native/core/src/dynamics/dynamics/perturbations/composition.rs` — `compose_dynamics()`
 - `native/core/src/dynamics/dynamics/perturbations/config.rs` — `PerturbationConfig`, `PerturbationKind`
+- `native/core/src/dynamics/dynamics/perturbations/diagnostics.rs` — shared fallible acceleration/torque diagnostic collection invariants
 - `native/core/src/dynamics/dynamics/providers/resolution.rs` — `ResolvedEnvironment`, `ResolvedDynamicsData`
+- `native/core/src/dynamics/dynamics/providers/world.rs` — exact provider facets and force-model-free `ProviderWorldSpec`
 - `native/core/src/runtime/state_layout.rs` — `StateLayout` enum
 
 ### Public Types
@@ -44,7 +46,7 @@ The dynamics subsystem owns model families, state types, the typed-dynamics trai
 | `TypedDynamics` | `native/core/src/dynamics/dynamics/state.rs:158` | Authored contract for models with associated state type |
 | `TypedDynamicsAdapter` | `native/core/src/dynamics/dynamics/state.rs:166` | Erases `TypedDynamics` into `DynamicsModel` |
 | `DynamicsModel` | `native/core/src/dynamics/dynamics/mod.rs:34` | Object-safe runtime RHS trait |
-| `AccelDiagnosticsProvider` | `native/core/src/dynamics/dynamics/mod.rs:43` | Trait for per-term acceleration diagnostics |
+| `AccelDiagnosticsProvider` | `native/core/src/dynamics/dynamics/mod.rs` | Object-safe provider of fallible, owned acceleration term declarations and per-time term batches |
 | `PropagationDynamics` | `native/core/src/dynamics/dynamics/mod.rs:63` | Marker trait: `DynamicsModel + AccelDiagnosticsProvider` |
 | `StmPropagationOptions` | `native/core/src/dynamics/dynamics/variational.rs:8` | Fixed-step STM propagation options |
 | `StmPropagationResult` | `native/core/src/dynamics/dynamics/variational.rs:23` | STM propagation output (state + STM) |
@@ -53,9 +55,11 @@ The dynamics subsystem owns model families, state types, the typed-dynamics trai
 | `PerturbationKind` | `native/core/src/dynamics/dynamics/perturbations/config.rs:10` | Enum: `ZonalHarmonics`, `Egm2008`, `Drag`, `Srp` |
 | `PerturbationConfig` | `native/core/src/dynamics/dynamics/perturbations/config.rs:33` | Pure-data perturbation description |
 | `Perturbation` | `native/core/src/dynamics/dynamics/perturbations/mod.rs:29` | Trait: additive inertial acceleration |
-| `AccelDiagnostics` | `native/core/src/dynamics/dynamics/perturbations/diagnostics.rs:21` | Collected per-term acceleration samples |
-| `AccelTermSample` | `native/core/src/dynamics/dynamics/perturbations/mod.rs:21` | Single named acceleration sample |
-| `ProviderCacheStats` | `native/core/src/dynamics/dynamics/providers/runtime.rs:4` | Cache hit/miss stats for providers |
+| `PerturbationStateRequirement` | `native/core/src/dynamics/dynamics/perturbations/mod.rs` | Declares whether a component consumes translational state or requires translational state plus runtime mass |
+| `PerturbationSample` | `native/core/src/dynamics/dynamics/perturbations/mod.rs` | Complete finite acceleration, mass derivative, and evaluation provenance produced by one fallible component evaluation |
+| `AccelDiagnostics` | `native/core/src/dynamics/dynamics/perturbations/diagnostics.rs` | Complete sample-major acceleration diagnostic result built only after every requested row succeeds |
+| `AccelTermSample` | `native/core/src/dynamics/dynamics/perturbations/diagnostics.rs` | One named acceleration vector and optional density provenance within a Diagnostic Term Batch |
+| `ProviderCacheStats` | `native/core/src/dynamics/dynamics/providers/runtime.rs` | Provider cache observability; access-order-dependent counters are excluded from simulation truth and transport |
 
 ### Public API
 | Function / Method | Location | Description |
@@ -74,16 +78,71 @@ The dynamics subsystem owns model families, state types, the typed-dynamics trai
 | `compose_dynamics(base, perturbations)` | `native/core/src/dynamics/dynamics/perturbations/composition.rs:116` | Wraps base model with perturbation accelerations |
 | `build_nbody_ephemeris_from_registry(...)` | `native/core/src/dynamics/dynamics/nbody_builder.rs:99` | Samples SPICE ephemeris for N-body setup via `Context` |
 
+### Perturbation Evaluation Contract
+
+Configured perturbations are composed through one atomic authority. Each
+component declares its required state layout, validates finite state and any
+required positive runtime mass, and returns one fallible `PerturbationSample`
+containing acceleration, mass derivative, and provenance. Composition evaluates
+the base RHS and every perturbation into scratch storage, rejects provider,
+geometry, or numeric failure, and commits the complete derivative only after all
+components and accumulations are finite.
+
+Construction bundles carry only providers consumed by a perturbation term:
+body ephemeris, that body's rotation, and the Sun ephemeris. Central-body
+rotation remains available through the resolved provider facet for consumers
+that need it, but is not cloned into every perturbation bundle when no term
+reads it.
+
+A resolved provider facet does not authorize force construction. Scenario
+forces are composed only from the explicit force environment selected by the
+request's Environment Demand. A detached base model may still consume a
+force-model-free Provider World for maneuver, torque, or actuator queries
+without inheriting scenario dynamics or perturbations.
+
+`EphemerisProvider` exposes one fallible query surface for dynamics,
+maneuver events, analysis, planning, recipes, and transfers. Queries are valid
+only on the provider's closed sampled interval: non-finite or out-of-coverage
+time is an error, never an endpoint clamp. A single position sample can supply
+position only; velocity and state require authoritative velocities or at least
+two explicit position samples.
+
+Zero is a successful result only when the physical model defines it: complete
+eclipse for SRP, zero atmospheric density (vacuum), zero atmosphere-relative
+flow, or an explicitly inactive thrust command. Short state, missing or invalid
+mass, inside-body or singular geometry, provider failure, and non-finite output
+are errors rather than fabricated zero force.
+
+### Diagnostic Collection Contract
+
+Acceleration and torque diagnostics share one validate-then-commit reducer.
+Providers return owned fallible term batches, so a component failure cannot
+leave caller-visible partial terms. Collection requires a nonzero exact model
+dimension, finite times, exactly `times.len() * dim` finite state values, and
+unique nonempty declared term identities. Every sampled row must emit each
+declared identity exactly once with a finite vector; unknown, duplicate,
+missing, ragged, or non-finite data is an error carrying sample time and term
+provenance.
+
+When acceleration or rigid-body torque diagnostics are explicitly requested
+during propagation, both consume the same stitched finite history inside the
+fallible response-building path. Torque requests require prepared rigid-body
+dynamics with at least one declared torque source. A provider or history
+failure aborts the response before either diagnostic result is attached; no
+zero-prefilled, empty-provider, or partial sibling result is returned.
+
 ### Internal Types
 | Type | Location | Description |
 |------|----------|-------------|
 | `ModelSpec` | `native/core/src/dynamics/dynamics/catalog.rs:71` | `pub(crate)` enum of model construction parameters |
-| `DynamicsRequest` | `native/core/src/dynamics/dynamics/request.rs:68` | `pub(crate)` bundle: model + environment + perturbations + layout |
+| `DynamicsRequest` | `native/core/src/dynamics/dynamics/request.rs` | `pub(crate)` bundle: model, force environment, distinct rigid-body provider world, perturbations, layout, and optional commands |
 | `ManeuverForceSpec` | `native/core/src/dynamics/dynamics/request.rs:64` | Enum wrapping `ThrustForceConfig` |
 | `ThrustForceConfig` | `native/core/src/dynamics/dynamics/request.rs:16` | Propulsion + guidance + reference mass |
-| `PreparedDynamics` | `native/core/src/dynamics/dynamics/service.rs:16` | `pub(crate)` output: composed model + resolved environment |
-| `ResolvedEnvironment` | `native/core/src/dynamics/dynamics/providers/resolution.rs:306` | `pub(crate)` resolved runtime environment |
-| `ResolvedDynamicsData` | `native/core/src/dynamics/dynamics/providers/resolution.rs:39` | `pub(crate)` enum: None/TwoBody/NBody/Cr3bp |
+| `PreparedDynamics` | `native/core/src/dynamics/dynamics/service.rs` | `pub(crate)` output containing the fully composed executable model; environment facets are consumed during preparation rather than retained as result truth |
+| `SharedPropagationContext` | `native/core/src/dynamics/propagation/shared_context.rs` | Invariant-bearing scenario model identity plus mandatory full force environment; no environmentless variant |
+| `ProviderRequirements` / `ProviderWorldSpec` | `native/core/src/dynamics/dynamics/providers/world.rs` | Exact provider-only dependency declaration and force-model-free resolution input |
+| `ResolvedEnvironment` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | `pub(crate)` query object used by both complete force environments and narrow provider worlds |
+| `ResolvedDynamicsData` | `native/core/src/dynamics/dynamics/providers/resolution.rs` | `pub(crate)` enum: None/TwoBody/NBody/Cr3bp; provider-only worlds carry None |
 | `prepare_dynamics(validated)` | `native/core/src/dynamics/dynamics/service.rs:106` | `pub(crate)` builds, aligns layout, composes perturbations |
 | `build_n_body_model_spec(...)` | `native/core/src/dynamics/dynamics/request.rs:113` | `pub(crate)` helper for N-body `ModelSpec` |
 | `registered_model_spec(model)` | `native/core/src/dynamics/dynamics/mod.rs:71` | `pub(crate)` downcasts runtime model to `ModelSpec` |
@@ -95,50 +154,39 @@ The dynamics subsystem owns model families, state types, the typed-dynamics trai
 
 - `native/bindings/src/modules/dynamics/propagation.rs` — propagation and model list exports
 - `native/bindings/src/modules/dynamics/mod.rs` — dynamics binding sub-module wiring
-- `native/bindings/src/types/dynamics/propagation_request.rs` — `PyPropagationRequest`
-- `native/bindings/src/types/runtime/result.rs` — `PropagationResponse`, `BatchPropagationResponse`, `ModelInfo`
+- `native/bindings/src/types/runtime/result.rs` — `ModelInfo` and trajectory-analysis result types
 
 ### Types
 | Binding Type | Location | Maps To |
 |--------------|----------|---------|
-| `PyPropagationRequest` | `native/bindings/src/types/dynamics/propagation_request.rs:18` | Core `PropagationRequest` |
-| `PropagationResponse` | `native/bindings/src/types/runtime/result.rs:358` | Core propagation result |
-| `BatchPropagationResponse` | `native/bindings/src/types/runtime/result.rs:774` | Core batch propagation result |
 | `ModelInfo` | `native/bindings/src/types/runtime/result.rs:901` | Core `ModelDescriptor` |
 
 ### Exports
 | Function | Location | Description |
 |----------|----------|-------------|
 | `list_models()` | `native/bindings/src/modules/dynamics/propagation.rs:30` | Returns list of `ModelInfo` to Python |
-| `propagate_typed(request, ctx)` | `native/bindings/src/modules/dynamics/propagation.rs:102` | Single propagation via `PropagationService` |
-| `propagate_batch_typed(requests, ctx)` | `native/bindings/src/modules/dynamics/propagation.rs:116` | Parallel batch propagation |
 | `resample_trajectory(...)` | `native/bindings/src/modules/dynamics/propagation.rs:48` | Interpolate trajectory onto new time grid |
 | `trajectory_derived_quantities(states)` | `native/bindings/src/modules/dynamics/propagation.rs:79` | Compute speed, energy, etc. from state array |
-| `register(m)` | `native/bindings/src/modules/dynamics/propagation.rs:165` | Registers all exports on the Python module |
+| `register(m)` | `native/bindings/src/modules/dynamics/propagation.rs` | Registers analysis-only exports and native resource-limit constants; direct propagation exports remain absent |
 
 ## Python API
 
 ### Source Files
 
 - `python/src/leibniz/api/dynamics/__init__.py` — empty package init
-- `python/src/leibniz/api/dynamics/propagator.py` — `Propagator`, `IntegratorConfig`, response wrappers
 - `python/src/leibniz/api/dynamics/cr3bp.py` — `CR3BP` analysis facade
 - `python/src/leibniz/api/dynamics/transfers.py` — `Transfer` analysis facade
 - `python/src/leibniz/api/dynamics/elements.py` — `KeplerianElements`, `CartesianElements`, conversion functions
-- `python/src/leibniz/api/__init__.py` — re-exports `Propagator`, `Transfer`, `CR3BP`, `KeplerianElements`
+- `python/src/leibniz/api/mission/simulation.py` — the sole Python execution facade and propagation option types
+- `python/src/leibniz/api/__init__.py` — re-exports `Simulation`, `run_simulation`, `Transfer`, `CR3BP`, and `KeplerianElements`
 
 ### Classes & Methods
 | Class.method | Location | Description |
 |--------------|----------|-------------|
-| `Propagator.__init__` | `python/src/leibniz/api/dynamics/propagator.py:185` | Accepts `IntegratorConfig` and optional diagnostics |
-| `Propagator.list_models` | `python/src/leibniz/api/dynamics/propagator.py:203` | Static method; delegates to native `list_models` |
-| `Propagator.propagate` | `python/src/leibniz/api/dynamics/propagator.py:209` | Single propagation; builds request, calls native |
-| `Propagator.propagate_batch` | `python/src/leibniz/api/dynamics/propagator.py:233` | Parallel batch propagation |
-| `IntegratorConfig` | `python/src/leibniz/api/dynamics/propagator.py:118` | Dataclass: method, tolerances, step limits |
-| `AccelerationDiagnosticsConfig` | `python/src/leibniz/api/dynamics/propagator.py:155` | Dataclass: enabled flag + max diagnostic points |
-| `PropagationResponse` | `python/src/leibniz/api/dynamics/propagator.py:29` | Wraps native response; exposes trajectory, event, report |
-| `BatchPropagationResponse` | `python/src/leibniz/api/dynamics/propagator.py:90` | Wraps native batch; results, wall time, counts |
-| `BatchItemResult` | `python/src/leibniz/api/dynamics/propagator.py:64` | Single item in batch: response or error |
+| `Simulation.run` | `python/src/leibniz/api/mission/simulation.py` | Execute the unified multi-spacecraft simulation contract |
+| `run_simulation` | `python/src/leibniz/api/mission/simulation.py` | Functional wrapper over the same unified execution authority |
+| `IntegratorConfig` | `python/src/leibniz/api/mission/simulation.py` | Integrator method, tolerances, and step limits for unified simulation |
+| `PropagationDiagnosticsConfig` | `python/src/leibniz/api/mission/simulation.py` | Acceleration and torque diagnostic selection for unified simulation |
 | `CR3BP.__init__` | `python/src/leibniz/api/dynamics/cr3bp.py:149` | Accepts system name or `Cr3bpSystem` |
 | `CR3BP.libration_points` | `python/src/leibniz/api/dynamics/cr3bp.py:172` | Computes all five libration points |
 | `CR3BP.initial_condition` | `python/src/leibniz/api/dynamics/cr3bp.py:179` | Generates periodic orbit IC |
@@ -173,7 +221,15 @@ The dynamics subsystem owns model families, state types, the typed-dynamics trai
 - `ThrustForceConfig::validate()` checks throttle range `[0,1]`, positive `reference_mass_kg`, and fuel mass consistency.
 - `align_state_layout()` in `service.rs:133` rejects incompatible layout combinations (e.g. variational requested on translational model).
 - `compose_dynamics()` rejects perturbation wrapping on non-translational layouts (variational, Hamiltonian).
+- `compose_dynamics()` rejects a mass-dependent component on `Translational6`, validates exact finite RHS state and derivative dimensions, and atomically commits only complete finite samples.
+- Drag and SRP require `TranslationalMass7` with finite positive runtime mass; atmospheric-flow and gravity singularities fail explicitly.
+- Every `EphemerisProvider` consumer rejects non-finite/out-of-coverage time and missing velocity support instead of endpoint clamping or fabricating zero velocity.
+- Diagnostic providers and collectors require exact finite history cardinality and exact unique declared/emitted term alignment; requested collection failure aborts propagation response construction.
 - `StateLayout::Arbitrary` is accepted as a pass-through but rejected at the Python trajectory layer.
+- Generic callerless interpolation functions cannot form a second sampled-data
+  authority: raw zero/clamp/ragged scalar/vector/matrix helpers and fallback
+  matrix orthonormalization are deleted. Live trajectory, frame, Hermite, and
+  sampled-rotation paths validate their own time, shape, and rotation domains.
 
 ## Cross-References
 

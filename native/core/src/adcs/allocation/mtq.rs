@@ -14,7 +14,10 @@
 //! SI units: dipole A*m^2, field tesla, torque N*m. Frozen allocator id:
 //! `mtq_cross_product`.
 
-use super::{AllocationFeedback, AllocationResult, TorqueAllocator};
+use super::{
+    AllocationFeedback, AllocationResult, TorqueAllocator,
+    math::{gramian_determinant_and_inverse, pseudoinverse_rows},
+};
 use crate::{
     adcs::control::ControllerOutput,
     dynamics::attitude::commands::ActuatorCommands,
@@ -27,69 +30,6 @@ use crate::{
 /// scale-safe reasoning as `MIN_WHEEL_GRAMIAN_DET` in `allocation/mod.rs`:
 /// unit columns make the gramian entries order one).
 pub(crate) const MIN_UNIT_GRAMIAN_DET: f64 = 1.0e-10;
-
-/// Gramian `G = C C^T` determinant and adjugate inverse of a 3xN column
-/// set — the wheel allocator's construction (`allocation/mod.rs`) factored
-/// for reuse by the MTQ and RCS allocators, including the explicit NaN arm
-/// in the CALLER's guard (NaN comparisons are always false, so a threshold
-/// check alone cannot catch a poisoned determinant).
-///
-/// The returned inverse is meaningful ONLY when the caller has guarded the
-/// determinant (a near-zero or NaN determinant poisons `adjugate / det`).
-pub(crate) fn gramian_det_and_inverse(columns: &[[f64; 3]]) -> (f64, [[f64; 3]; 3]) {
-    let mut g = [[0.0_f64; 3]; 3];
-    for column in columns {
-        for (r, g_row) in g.iter_mut().enumerate() {
-            for (c, entry) in g_row.iter_mut().enumerate() {
-                *entry += column[r] * column[c];
-            }
-        }
-    }
-
-    // det(G) via cofactor expansion along the first row, then the
-    // adjugate-over-det inverse (mirrors `invert3` in
-    // `dynamics/attitude/rigid_body.rs`).
-    let c00 = g[1][1] * g[2][2] - g[1][2] * g[2][1];
-    let c01 = g[1][2] * g[2][0] - g[1][0] * g[2][2];
-    let c02 = g[1][0] * g[2][1] - g[1][1] * g[2][0];
-    let det = g[0][0] * c00 + g[0][1] * c01 + g[0][2] * c02;
-    let inv = 1.0 / det;
-    let g_inv = [
-        [
-            c00 * inv,
-            (g[0][2] * g[2][1] - g[0][1] * g[2][2]) * inv,
-            (g[0][1] * g[1][2] - g[0][2] * g[1][1]) * inv,
-        ],
-        [
-            c01 * inv,
-            (g[0][0] * g[2][2] - g[0][2] * g[2][0]) * inv,
-            (g[0][2] * g[1][0] - g[0][0] * g[1][2]) * inv,
-        ],
-        [
-            c02 * inv,
-            (g[0][1] * g[2][0] - g[0][0] * g[2][1]) * inv,
-            (g[0][0] * g[1][1] - g[0][1] * g[1][0]) * inv,
-        ],
-    ];
-    (det, g_inv)
-}
-
-/// Rows of the N x 3 minimum-norm pseudoinverse `C^T G_inv` over the given
-/// column set (row `i` is `c_i^T G_inv`). Shared by the MTQ and RCS
-/// allocators; mirrors the wheel allocator's build in `allocation/mod.rs`.
-pub(crate) fn pinv_rows(columns: &[[f64; 3]], g_inv: &[[f64; 3]; 3]) -> Vec<[f64; 3]> {
-    columns
-        .iter()
-        .map(|column| {
-            let mut row = [0.0_f64; 3];
-            for (j, entry) in row.iter_mut().enumerate() {
-                *entry =
-                    column[0] * g_inv[0][j] + column[1] * g_inv[1][j] + column[2] * g_inv[2][j];
-            }
-            row
-        })
-        .collect()
-}
 
 /// One MTQ allocation (pkg-internal seam consumed by the composite
 /// allocator).
@@ -142,7 +82,7 @@ impl MtqAllocator {
         let max_dipoles_a_m2: Vec<f64> =
             mtqs.iter().map(MagnetorquerSpec::max_dipole_a_m2).collect();
 
-        let (det, g_inv) = gramian_det_and_inverse(&axes_b);
+        let (det, g_inv) = gramian_determinant_and_inverse(&axes_b);
         if det <= MIN_UNIT_GRAMIAN_DET || det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "mtq allocator: the magnetorquer axes do not span three axes \
@@ -150,7 +90,7 @@ impl MtqAllocator {
                  {MIN_UNIT_GRAMIAN_DET:e})"
             )));
         }
-        let a_pinv = pinv_rows(&axes_b, &g_inv);
+        let a_pinv = pseudoinverse_rows(&axes_b, &g_inv);
 
         Ok(Self {
             axes_b,

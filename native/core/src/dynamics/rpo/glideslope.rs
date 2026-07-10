@@ -45,6 +45,35 @@ use crate::{
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
+pub const MAX_GLIDESLOPE_IMPULSES: usize = 10_000;
+
+/// Bounded preparation-work authority for impulsive glideslope guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GlideslopeImpulseCount(usize);
+
+impl GlideslopeImpulseCount {
+    pub fn new(value: usize) -> LeibnizResult<Self> {
+        if !(2..=MAX_GLIDESLOPE_IMPULSES).contains(&value) {
+            return Err(LeibnizError::validation(format!(
+                "impulsive glideslope impulse_count must be in 2..={MAX_GLIDESLOPE_IMPULSES}, got {value}"
+            )));
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl TryFrom<usize> for GlideslopeImpulseCount {
+    type Error = LeibnizError;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
 /// Minimum activation distance-to-go (km) for a glideslope to be
 /// well-defined; below this the glideslope line direction is degenerate.
 pub(crate) const MIN_GLIDESLOPE_RANGE_KM: f64 = 1e-9;
@@ -184,8 +213,6 @@ fn quantize_to_tick(epoch_s: f64, dt_s: f64) -> f64 {
 pub struct GlideslopeImpulsiveGuidance {
     /// CW model the impulse plan is built against.
     cw: CwModel,
-    /// Phase-activation snapshot the glideslope is anchored to.
-    activation: PhaseActivation,
     /// Approach destination in target LVLH, km.
     target_lvlh_km: [f64; 3],
     /// Initial range rate, km/s (negative closes).
@@ -193,7 +220,7 @@ pub struct GlideslopeImpulsiveGuidance {
     /// Arrival range rate, km/s (negative closes).
     rho_dot_t_km_s: f64,
     /// Number of impulses along the glideslope (at least 2).
-    impulse_count: usize,
+    impulse_count: GlideslopeImpulseCount,
     /// Unit vector from the arrival point back toward the start.
     line_unit: [f64; 3],
     /// Initial distance-to-go at activation, km.
@@ -231,15 +258,10 @@ impl GlideslopeImpulsiveGuidance {
         target_lvlh_km: [f64; 3],
         rho_dot_0_km_s: f64,
         rho_dot_t_km_s: f64,
-        impulse_count: usize,
+        impulse_count: GlideslopeImpulseCount,
         control_dt_s: f64,
     ) -> LeibnizResult<Self> {
-        if impulse_count < 2 {
-            return Err(LeibnizError::validation(format!(
-                "impulsive glideslope requires at least 2 impulses; got \
-                 impulse_count = {impulse_count}"
-            )));
-        }
+        let impulse_count = impulse_count.get();
         if !control_dt_s.is_finite() || control_dt_s <= 0.0 {
             return Err(LeibnizError::validation(format!(
                 "impulsive glideslope requires a finite positive control tick; \
@@ -280,11 +302,10 @@ impl GlideslopeImpulsiveGuidance {
         }
         Ok(Self {
             cw: *cw,
-            activation: *activation,
             target_lvlh_km,
             rho_dot_0_km_s,
             rho_dot_t_km_s,
-            impulse_count,
+            impulse_count: GlideslopeImpulseCount::new(impulse_count)?,
             line_unit,
             rho0_km,
             duration_s,
@@ -324,7 +345,7 @@ impl TranslationalGuidance for GlideslopeImpulsiveGuidance {
         let position = ctx.relative.position_lvlh_km;
         let velocity = ctx.relative.velocity_lvlh_km_s;
 
-        if self.next_impulse >= self.impulse_count {
+        if self.next_impulse >= self.impulse_count.get() {
             // Terminal null impulse at the first tick at or after T (the
             // same tick the last glide leg targeted its arrival at).
             if t >= self.duration_s {
@@ -362,8 +383,6 @@ impl TranslationalGuidance for GlideslopeImpulsiveGuidance {
             .cw
             .solve_two_impulse(position, velocity, waypoint, [0.0; 3], tof_s)?;
         self.next_impulse += 1;
-        // Keep the activation snapshot reachable for diagnostics/debugging.
-        let _ = &self.activation;
         Ok(TranslationalCommand::Impulse {
             dv_lvlh_km_s: solution.dv1_lvlh_km_s,
         })
@@ -380,12 +399,8 @@ impl TranslationalGuidance for GlideslopeImpulsiveGuidance {
 /// is the arrival point itself (never a standoff past it) and the
 /// setpoint decays to zero on station.
 pub struct GlideslopeContinuousGuidance {
-    /// Phase-activation snapshot the glideslope is anchored to.
-    activation: PhaseActivation,
     /// Approach destination in target LVLH, km.
     target_lvlh_km: [f64; 3],
-    /// Initial range rate, km/s (negative closes).
-    rho_dot_0_km_s: f64,
     /// Arrival range rate, km/s (negative closes).
     rho_dot_t_km_s: f64,
     /// Unit vector from the arrival point back toward the start.
@@ -409,9 +424,7 @@ impl GlideslopeContinuousGuidance {
         let (line_unit, _rho0, coefficient_per_s) =
             glideslope_geometry(activation, target_lvlh_km, rho_dot_0_km_s, rho_dot_t_km_s)?;
         Ok(Self {
-            activation: *activation,
             target_lvlh_km,
-            rho_dot_0_km_s,
             rho_dot_t_km_s,
             line_unit,
             coefficient_per_s,
@@ -437,9 +450,6 @@ impl TranslationalGuidance for GlideslopeContinuousGuidance {
             )));
         }
         let rho_now = dot3(offset, self.line_unit);
-        // Keep the anchoring snapshot and initial rate reachable for
-        // diagnostics/debugging.
-        let _ = (&self.activation, self.rho_dot_0_km_s);
         if rho_now <= 0.0 {
             // AT or PAST the arrival plane: stop commanding the (closing)
             // arrival rate and damp the FULL position error back toward
@@ -468,6 +478,35 @@ impl TranslationalGuidance for GlideslopeContinuousGuidance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glideslope_guidance_does_not_retain_dead_activation_state() {
+        let source = include_str!("glideslope.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let continuous = production
+            .split("pub struct GlideslopeContinuousGuidance")
+            .nth(1)
+            .and_then(|tail| tail.split("impl GlideslopeContinuousGuidance").next())
+            .expect("continuous glideslope struct should remain present");
+
+        assert!(!production.contains("activation: PhaseActivation"));
+        assert!(!production.contains("let _ = &self.activation"));
+        assert!(!production.contains("let _ = (&self.activation"));
+        assert!(!continuous.contains("rho_dot_0_km_s: f64"));
+    }
+
+    #[test]
+    fn glideslope_impulse_count_bounds_preparation_work() {
+        assert!(GlideslopeImpulseCount::new(1).is_err());
+        assert_eq!(
+            GlideslopeImpulseCount::new(MAX_GLIDESLOPE_IMPULSES)
+                .expect("documented maximum should validate")
+                .get(),
+            MAX_GLIDESLOPE_IMPULSES
+        );
+        assert!(GlideslopeImpulseCount::new(MAX_GLIDESLOPE_IMPULSES + 1).is_err());
+        assert!(GlideslopeImpulseCount::new(usize::MAX).is_err());
+    }
 
     #[test]
     fn duration_matches_hand_formula() {

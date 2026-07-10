@@ -219,6 +219,29 @@ def test_compare_reports_rows_sorted_with_frozen_keys(
     assert pair_rows == rows
 
 
+@pytest.mark.parametrize("field", ["geometric", "achieved"])
+def test_compare_reports_defaults_only_missing_or_none_access_sequences(
+    field: str,
+) -> None:
+    missing = compare_reports({"missing": {"access": {}}})[0]
+    explicit_none = compare_reports({"none": {"access": {field: None}}})[0]
+    explicit_empty = compare_reports({"empty": {"access": {field: []}}})[0]
+
+    assert missing[f"{field}_count"] == 0
+    assert explicit_none[f"{field}_count"] == 0
+    assert explicit_empty[f"{field}_count"] == 0
+
+
+@pytest.mark.parametrize("field", ["geometric", "achieved"])
+@pytest.mark.parametrize("malformed", [0, False, ""])
+def test_compare_reports_rejects_present_falsy_non_sequences(
+    field: str,
+    malformed: object,
+) -> None:
+    with pytest.raises(TypeError, match=rf"access\.{field} must be a sequence"):
+        compare_reports({"bad": {"access": {field: malformed}}})
+
+
 # ── 5. Error surfacing ───────────────────────────────────────────────────────
 
 

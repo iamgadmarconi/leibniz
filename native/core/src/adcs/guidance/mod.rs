@@ -14,10 +14,10 @@ pub mod timeline;
 
 pub use modes::{AntennaAlign, GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold};
 pub use pointing::{GroundTargetTrack, SunPointing, VelocityAligned};
-pub use profile::{Detumble, QuaternionProfile};
+pub use profile::{Detumble, MAX_ADCS_GUIDANCE_PROFILE_POINTS, QuaternionProfile};
 pub use rpo_modes::{PortAlignment, TargetPointing};
 pub use slew::SlewConfig;
-pub use timeline::{ModeManager, ModeTimeline, ModeTimelineEntry};
+pub use timeline::{MAX_ADCS_GUIDANCE_ENTRIES, ModeManager, ModeTimeline, ModeTimelineEntry};
 
 use super::estimation::NavigationState;
 use crate::{math::numerics::quaternion::Quat, runtime::errors::LeibnizResult};

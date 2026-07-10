@@ -1,143 +1,202 @@
 //! N-body model factory and coast helpers.
 
-use std::sync::Arc;
-
 use crate::{
     dynamics::{
         dynamics::{DynamicsModel, n_body::NBody},
-        integrators::{self, IntegratorConfig},
+        integrators::{self, IntegrationResult, IntegratorConfig},
         propagation::EventOptions,
-        transfers::{
-            kepler::{ic2par_true_anomaly, propagate_kep, signed_time_to_periapsis},
-            mga::BodyEphemerisTable,
-        },
+        transfers::kepler::{ic2par_true_anomaly, propagate_kep, signed_time_to_periapsis},
     },
     math::numerics::math::{dot3, join_state},
-    mission::objectives::types::{DynamicsMode, PlanningContext},
+    mission::objectives::types::{DynamicsMode, PreparedPlanningContext},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
-// ---------------------------------------------------------------------------
-// Factory: NBody model from body ephemeris tables
-// ---------------------------------------------------------------------------
+const TRANSLATIONAL_STATE_DIM: usize = 6;
 
-/// Maximum number of samples on the re-sampled common time grid.
-const MAX_COMMON_SAMPLES: usize = 50_000;
-
-/// Construct an `NBody` dynamics model from body ephemeris tables.
+/// Build the selected N-body model or reject the objective before solving.
 ///
-/// Re-samples all body positions onto a common time grid via linear
-/// interpolation (`BodyEphemerisTable::position_at`), then constructs
-/// the `NBody` model in the flat layout it expects.
-///
-/// The common grid covers `[t_start, t_end]` clamped to the intersection
-/// of all table time ranges.
-pub(crate) fn build_nbody_from_ephemerides(
-    ephemerides: &[BodyEphemerisTable],
-    t_start: f64,
-    t_end: f64,
-    central_mu: f64,
+/// An N-body planning request is a physics contract, not a best-effort hint.
+/// Missing prepared ephemerides therefore cannot be converted into a
+/// successful two-body result.
+pub(crate) fn require_nbody_model(
+    ctx: &PreparedPlanningContext,
+    start_epoch: f64,
+    end_epoch: f64,
+    operation: &str,
 ) -> LeibnizResult<NBody> {
-    if ephemerides.is_empty() {
-        return Err(LeibnizError::validation(
-            "at least one body ephemeris table required for n-body model",
-        ));
-    }
-
-    // Clamp to the intersection of all table time ranges.
-    let grid_start = ephemerides
-        .iter()
-        .filter_map(|t| t.times.first().copied())
-        .fold(t_start, f64::max);
-    let grid_end = ephemerides
-        .iter()
-        .filter_map(|t| t.times.last().copied())
-        .fold(t_end, f64::min);
-
-    if grid_end <= grid_start {
-        return Err(LeibnizError::validation(
-            "body ephemeris tables do not overlap in time",
-        ));
-    }
-
-    // Determine step size: use smallest table step, capped at 1 hour.
-    let smallest_step = ephemerides
-        .iter()
-        .filter(|t| t.times.len() >= 2)
-        .flat_map(|t| t.times.windows(2).map(|w| w[1] - w[0]))
-        .fold(3600.0_f64, f64::min);
-    let step = smallest_step.max(1.0); // floor at 1 second
-
-    let n_samples = ((grid_end - grid_start) / step).ceil() as usize + 1;
-    let n_samples = n_samples.min(MAX_COMMON_SAMPLES);
-    let actual_step = (grid_end - grid_start) / (n_samples - 1).max(1) as f64;
-
-    // Build the common time grid.
-    let times: Vec<f64> = (0..n_samples)
-        .map(|i| grid_start + i as f64 * actual_step)
-        .collect();
-
-    // Build the flat positions array: [body0_pos0, body0_pos1, ..., body1_pos0, ...]
-    let n_bodies = ephemerides.len();
-    let mut positions = Vec::with_capacity(n_bodies * n_samples * 3);
-    for table in ephemerides {
-        for &t in &times {
-            let p = table.position_at(t);
-            positions.push(p[0]);
-            positions.push(p[1]);
-            positions.push(p[2]);
-        }
-    }
-
-    let mus: Vec<f64> = ephemerides.iter().map(|t| t.mu).collect();
-
-    NBody::new(central_mu, &mus, Arc::from(positions), Arc::from(times))
+    validate_nbody_model_coverage(ctx, start_epoch, end_epoch, operation)?;
+    ctx.build_nbody_model(start_epoch, end_epoch)?
+        .ok_or_else(|| LeibnizError::runtime(format!("{operation} lost prepared n-body access")))
 }
 
-// ---------------------------------------------------------------------------
-// N-body periapsis finder via event detection
-// ---------------------------------------------------------------------------
+pub(crate) fn validate_nbody_model_coverage(
+    ctx: &PreparedPlanningContext,
+    start_epoch: f64,
+    end_epoch: f64,
+    operation: &str,
+) -> LeibnizResult<()> {
+    if !matches!(
+        ctx.model_spec(),
+        crate::dynamics::dynamics::ModelSpec::NBody { .. }
+    ) {
+        return Err(LeibnizError::validation(format!(
+            "{operation} requires a prepared n-body runtime with canonical n-body model identity"
+        )));
+    }
+    let ephemeris = ctx.environment().nbody_ephemeris().ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "{operation} requires a prepared n-body runtime with ephemeris access"
+        ))
+    })?;
+    let requested_start = start_epoch - ctx.time_origin_epoch();
+    let requested_end = end_epoch - ctx.time_origin_epoch();
+    let available_start = ephemeris.sample_times_rel.first().copied().ok_or_else(|| {
+        LeibnizError::runtime("prepared n-body runtime is missing its first ephemeris sample")
+    })?;
+    let available_end = ephemeris.sample_times_rel.last().copied().ok_or_else(|| {
+        LeibnizError::runtime("prepared n-body runtime is missing its final ephemeris sample")
+    })?;
+    if requested_start < available_start || requested_end > available_end {
+        return Err(LeibnizError::validation(format!(
+            "{operation} requires n-body ephemeris coverage for the entire requested interval [{requested_start}, {requested_end}], but prepared coverage is [{available_start}, {available_end}]"
+        )));
+    }
+    Ok(())
+}
 
-/// Propagate to periapsis under arbitrary dynamics via event detection.
-///
-/// Detects the next ascending zero-crossing of `r · v` (negative → positive,
-/// i.e. inbound-to-outbound transition at periapsis). **Requires an inbound
-/// state** (`r · v ≤ 0`); outbound states are rejected immediately — callers
-/// should fall back to Kepler propagation (which supports negative coast times).
-pub(super) fn propagate_to_periapsis_nbody(
+fn translational_state(state: &[f64], operation: &str) -> LeibnizResult<([f64; 3], [f64; 3])> {
+    let state = state.get(..TRANSLATIONAL_STATE_DIM).ok_or_else(|| {
+        LeibnizError::runtime(format!(
+            "{operation} returned a state shorter than {TRANSLATIONAL_STATE_DIM} elements"
+        ))
+    })?;
+    if state.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::runtime(format!(
+            "{operation} returned a non-finite translational state"
+        )));
+    }
+    Ok((
+        [state[0], state[1], state[2]],
+        [state[3], state[4], state[5]],
+    ))
+}
+
+/// Extract the final six-state from a numerical propagation without trusting
+/// integration metadata to be self-consistent.
+pub(super) fn final_translational_state(
+    result: &IntegrationResult,
+    operation: &str,
+) -> LeibnizResult<([f64; 3], [f64; 3])> {
+    if result.dim < TRANSLATIONAL_STATE_DIM {
+        return Err(LeibnizError::dimension_mismatch(
+            format!("{operation} state dimension"),
+            TRANSLATIONAL_STATE_DIM,
+            result.dim,
+        ));
+    }
+    let final_row = result.times.len().checked_sub(1).ok_or_else(|| {
+        LeibnizError::runtime(format!("{operation} returned no integration steps"))
+    })?;
+    let start = final_row.checked_mul(result.dim).ok_or_else(|| {
+        LeibnizError::runtime(format!("{operation} state-buffer offset overflowed"))
+    })?;
+    let end = start
+        .checked_add(TRANSLATIONAL_STATE_DIM)
+        .ok_or_else(|| LeibnizError::runtime(format!("{operation} state range overflowed")))?;
+    let state = result.states_flat.get(start..end).ok_or_else(|| {
+        LeibnizError::runtime(format!(
+            "{operation} state buffer is shorter than the reported step count"
+        ))
+    })?;
+    translational_state(state, operation)
+}
+
+fn event_translational_state(
+    result: &IntegrationResult,
+    event_name: &str,
+    max_dt: f64,
+) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
+    let Some(event) = result.event() else {
+        return Err(LeibnizError::validation(format!(
+            "no {event_name} found within {max_dt:.0} s search window"
+        )));
+    };
+    let event_time = event.epoch();
+    if !event_time.is_finite() || event_time < 0.0 || event_time > max_dt {
+        return Err(LeibnizError::runtime(format!(
+            "n-body {event_name} propagation returned invalid event time {event_time}"
+        )));
+    }
+    let (position, velocity) =
+        translational_state(event.state(), &format!("n-body {event_name} propagation"))?;
+    Ok((position, velocity, event_time))
+}
+
+fn propagate_to_radial_turning_point_nbody(
     r: [f64; 3],
     v: [f64; 3],
     model: &dyn DynamicsModel,
     integrator: IntegratorConfig,
     max_dt: f64,
+    direction: i32,
+    event_name: &str,
+    accept_initial_event: bool,
 ) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
-    // Reject outbound states: for hyperbolic orbits r·v > 0 means periapsis
-    // is behind us and no future ascending crossing exists. For elliptic
-    // outbound states the Kepler fallback is more efficient (signed coast).
+    if !max_dt.is_finite() || max_dt <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "n-body {event_name} search window must be finite and positive"
+        )));
+    }
+    if model.dim() < TRANSLATIONAL_STATE_DIM {
+        return Err(LeibnizError::dimension_mismatch(
+            format!("n-body {event_name} model dimension"),
+            TRANSLATIONAL_STATE_DIM,
+            model.dim(),
+        ));
+    }
+
     let rdot_initial = dot3(r, v);
-    if rdot_initial > 0.0 {
+    if direction > 0 && rdot_initial > 0.0 {
         return Err(LeibnizError::validation(
             "outbound state (r·v > 0): n-body periapsis finder requires inbound trajectory",
+        ));
+    }
+    if direction < 0 && rdot_initial < 0.0 {
+        return Err(LeibnizError::validation(
+            "inbound state (r·v < 0): n-body apoapsis finder requires outbound trajectory",
         ));
     }
 
     let y0 = join_state(r, v);
     let t_eval = [0.0, max_dt];
+    let gtol = 1.0e-12;
 
-    // Event: r · v = 0, ascending (r·v crosses from negative to positive = periapsis).
-    let mut rdot =
-        |_t: f64, y: &[f64]| -> LeibnizResult<f64> { Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5]) };
+    // An apoapsis search often begins exactly at periapsis. Do not let the
+    // integrator report that initial, opposite-kind root as the requested
+    // terminal event.
+    let mut rdot = |t: f64, y: &[f64]| -> LeibnizResult<f64> {
+        let value = y[0] * y[3] + y[1] * y[4] + y[2] * y[5];
+        if !accept_initial_event && t == 0.0 && value.abs() <= gtol {
+            Ok(if direction < 0 {
+                2.0 * gtol
+            } else {
+                -2.0 * gtol
+            })
+        } else {
+            Ok(value)
+        }
+    };
     let mut event_fn = integrators::EventFn::Custom(&mut rdot);
 
     let event_options = EventOptions {
-        direction: 1, // ascending: r·v goes negative → positive at periapsis
+        direction,
         terminal: true,
         xtol: 1.0e-10,
-        gtol: 1.0e-12,
+        gtol,
     };
 
     let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
-
     let result = integrators::dispatch(
         integrator,
         &mut rhs,
@@ -148,18 +207,33 @@ pub(super) fn propagate_to_periapsis_nbody(
         &event_options,
     )?;
 
-    if result.event_hit {
-        let t_peri = result.event_time.unwrap_or(0.0);
-        if let Some(ref state) = result.event_state {
-            let r_peri = [state[0], state[1], state[2]];
-            let v_peri = [state[3], state[4], state[5]];
-            return Ok((r_peri, v_peri, t_peri));
-        }
-    }
+    event_translational_state(&result, event_name, max_dt)
+}
 
-    Err(LeibnizError::validation(format!(
-        "no periapsis found within {max_dt:.0} s search window"
-    )))
+/// Propagate to periapsis under arbitrary dynamics via event detection.
+///
+/// Detects the next ascending zero-crossing of `r · v` (negative → positive,
+/// i.e. inbound-to-outbound transition at periapsis). **Requires an inbound
+/// state** (`r · v ≤ 0`); outbound states are rejected immediately.
+pub(super) fn propagate_to_periapsis_nbody(
+    r: [f64; 3],
+    v: [f64; 3],
+    model: &dyn DynamicsModel,
+    integrator: IntegratorConfig,
+    max_dt: f64,
+) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
+    propagate_to_radial_turning_point_nbody(r, v, model, integrator, max_dt, 1, "periapsis", true)
+}
+
+/// Propagate to the next apoapsis under N-body dynamics.
+pub(super) fn propagate_to_apoapsis_nbody(
+    r: [f64; 3],
+    v: [f64; 3],
+    model: &dyn DynamicsModel,
+    integrator: IntegratorConfig,
+    max_dt: f64,
+) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
+    propagate_to_radial_turning_point_nbody(r, v, model, integrator, max_dt, -1, "apoapsis", false)
 }
 
 // ---------------------------------------------------------------------------
@@ -170,25 +244,22 @@ pub(super) fn propagate_to_periapsis_nbody(
 ///
 /// Two-body/CR3BP mode: analytical Kepler propagation (exact, fast).
 /// N-body mode: numerical integration via the context's integrator config.
-/// Falls back to Kepler if n-body construction or integration fails.
 pub(super) fn propagate_coast(
     r: [f64; 3],
     v: [f64; 3],
     dt: f64,
-    ctx: &PlanningContext,
+    ctx: &PreparedPlanningContext,
     epoch: f64,
-) -> ([f64; 3], [f64; 3]) {
-    match ctx.dynamics_mode {
+) -> LeibnizResult<([f64; 3], [f64; 3])> {
+    match ctx.dynamics_mode() {
         DynamicsMode::NBody => {
-            let Ok(Some(model)) = ctx.build_nbody_model(epoch, epoch + dt) else {
-                return propagate_kep(r, v, dt, ctx.mu);
-            };
+            let model = require_nbody_model(ctx, epoch, epoch + dt, "n-body coast")?;
 
             let y0 = join_state(r, v);
             let t_eval = [0.0, dt];
             let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
 
-            let Ok(result) = integrators::dispatch(
+            let result = integrators::dispatch(
                 ctx.integrator,
                 &mut rhs,
                 &y0,
@@ -196,60 +267,193 @@ pub(super) fn propagate_coast(
                 false,
                 None,
                 &EventOptions::default(),
-            ) else {
-                return propagate_kep(r, v, dt, ctx.mu);
-            };
+            )?;
 
-            let n = result.times.len();
-            let Some(last) = n.checked_sub(1) else {
-                return propagate_kep(r, v, dt, ctx.mu);
-            };
-            let idx = last * 6;
-            let Some(last_state) = result.states_flat.get(idx..idx + 6) else {
-                return propagate_kep(r, v, dt, ctx.mu);
-            };
-            (
-                [last_state[0], last_state[1], last_state[2]],
-                [last_state[3], last_state[4], last_state[5]],
-            )
+            final_translational_state(&result, "n-body coast propagation")
         }
-        _ => propagate_kep(r, v, dt, ctx.mu),
+        _ => propagate_kep(r, v, dt, ctx.mu()),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: n-body periapsis coast with fallback
+// Helpers: dynamics-aware periapsis coast
 // ---------------------------------------------------------------------------
 
-/// Coast to periapsis using the best available dynamics.
-///
-/// In n-body mode, attempts event-based periapsis detection; falls back to
-/// Kepler if ephemerides are unavailable or integration fails.
+/// Coast to periapsis using the explicitly selected dynamics.
 pub(super) fn coast_to_periapsis(
     r: [f64; 3],
     v: [f64; 3],
-    ctx: &PlanningContext,
-) -> ([f64; 3], [f64; 3], f64) {
-    let el = ic2par_true_anomaly(r, v, ctx.mu);
-    let dt_kepler = signed_time_to_periapsis(el, ctx.mu);
+    ctx: &PreparedPlanningContext,
+) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
+    let el = ic2par_true_anomaly(r, v, ctx.mu())?;
+    let dt_kepler = signed_time_to_periapsis(el, ctx.mu())?;
 
-    match ctx.dynamics_mode {
+    match ctx.dynamics_mode() {
         DynamicsMode::NBody => {
             let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
-            let Ok(Some(model)) = ctx.build_nbody_model(ctx.epoch, ctx.epoch + max_dt) else {
-                let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
-                return (rp, vp, dt_kepler);
-            };
-            propagate_to_periapsis_nbody(r, v, &model, ctx.integrator, max_dt).unwrap_or_else(
-                |_| {
-                    let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
-                    (rp, vp, dt_kepler)
-                },
-            )
+            let model =
+                require_nbody_model(ctx, ctx.epoch, ctx.epoch + max_dt, "n-body periapsis coast")?;
+            propagate_to_periapsis_nbody(r, v, &model, ctx.integrator, max_dt)
         }
         _ => {
-            let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
-            (rp, vp, dt_kepler)
+            let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu())?;
+            Ok((rp, vp, dt_kepler))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use super::*;
+    use crate::{
+        dynamics::{
+            dynamics::DynamicsContext,
+            events::EventEdge,
+            integrators::{IntegratorMethod, RefinedEventHit},
+        },
+        environment::frames::InertialAxes,
+    };
+
+    fn test_integrator() -> IntegratorConfig {
+        IntegratorConfig {
+            method: IntegratorMethod::Rk4,
+            order: 4,
+            rtol: 1.0e-10,
+            atol: 1.0e-12,
+            max_step: 10.0,
+            min_step: 1.0e-6,
+            max_steps: 1_000,
+        }
+    }
+
+    #[test]
+    fn objective_nbody_models_are_built_only_from_prepared_environment_authority() {
+        let source = include_str!("nbody.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_source.contains("build_nbody_from_ephemerides")
+                && !production_source.contains("MAX_COMMON_SAMPLES"),
+            "the orphan table-regridding factory must not coexist with PreparedPlanningContext authority"
+        );
+        assert!(
+            production_source.contains("ctx.build_nbody_model(start_epoch, end_epoch)"),
+            "prepared PreparedPlanningContext must remain the sole N-body model factory"
+        );
+    }
+
+    fn integration_result() -> IntegrationResult {
+        IntegrationResult {
+            dim: TRANSLATIONAL_STATE_DIM,
+            times: vec![0.0, 1.0],
+            states_flat: vec![0.0; 2 * TRANSLATIONAL_STATE_DIM],
+            derivatives_flat: vec![0.0; 2 * TRANSLATIONAL_STATE_DIM],
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 1,
+            rejected_steps: 0,
+            event: None,
+        }
+    }
+
+    struct FailingDynamics;
+
+    impl DynamicsModel for FailingDynamics {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            "failing_nbody_test_model"
+        }
+
+        fn dim(&self) -> usize {
+            TRANSLATIONAL_STATE_DIM
+        }
+
+        fn rhs(&self, _t: f64, _y: &[f64], _dy: &mut [f64]) -> LeibnizResult<()> {
+            Err(LeibnizError::runtime("forced n-body RHS failure"))
+        }
+
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext::inertial_translational(InertialAxes::J2000)
+        }
+    }
+
+    #[test]
+    fn final_translational_state_rejects_malformed_result_buffer() {
+        let mut result = integration_result();
+        result.states_flat.truncate(TRANSLATIONAL_STATE_DIM);
+
+        let error = final_translational_state(&result, "test coast")
+            .expect_err("short integration buffer must be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("shorter than the reported step count")
+        );
+    }
+
+    #[test]
+    fn event_translational_state_rejects_missing_event_metadata() {
+        let error = RefinedEventHit::new(
+            TRANSLATIONAL_STATE_DIM,
+            f64::NAN,
+            vec![0.0; TRANSLATIONAL_STATE_DIM],
+            EventEdge::AtSurface,
+            0.0,
+        )
+        .expect_err("event without a finite time must be rejected");
+
+        assert!(error.to_string().contains("epoch must be finite"));
+    }
+
+    #[test]
+    fn event_translational_state_rejects_short_event_state() {
+        let error = RefinedEventHit::new(
+            TRANSLATIONAL_STATE_DIM,
+            1.0,
+            vec![0.0; TRANSLATIONAL_STATE_DIM - 1],
+            EventEdge::AtSurface,
+            0.0,
+        )
+        .expect_err("short event state must be rejected");
+
+        assert!(error.to_string().contains("expected 6, got 5"));
+    }
+
+    #[test]
+    fn periapsis_propagation_propagates_integrator_rhs_failure() {
+        let error = propagate_to_periapsis_nbody(
+            [7_000.0, 0.0, 0.0],
+            [-1.0, 7.5, 0.0],
+            &FailingDynamics,
+            test_integrator(),
+            100.0,
+        )
+        .expect_err("integrator failure must abort n-body periapsis search");
+
+        assert!(error.to_string().contains("forced n-body RHS failure"));
+    }
+
+    #[test]
+    fn periapsis_propagation_rejects_outbound_state_without_substitution() {
+        let error = propagate_to_periapsis_nbody(
+            [7_000.0, 0.0, 0.0],
+            [1.0, 7.5, 0.0],
+            &FailingDynamics,
+            test_integrator(),
+            100.0,
+        )
+        .expect_err("outbound n-body state must not switch to Kepler propagation");
+
+        assert!(error.to_string().contains("requires inbound trajectory"));
     }
 }

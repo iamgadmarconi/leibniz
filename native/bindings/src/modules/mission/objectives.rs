@@ -35,7 +35,10 @@ fn objective_recipe_infos_to_python(
 }
 
 #[pyfunction]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn plan_objective(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,
@@ -120,6 +123,14 @@ fn list_available_recipes(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "MAX_OBJECTIVE_TREE_NODES",
+        native_core::mission::objectives::MAX_OBJECTIVE_TREE_NODES,
+    )?;
+    m.add(
+        "MAX_OBJECTIVE_TREE_LEAVES",
+        native_core::mission::objectives::MAX_OBJECTIVE_TREE_LEAVES,
+    )?;
     m.add_function(wrap_pyfunction!(plan_objective, m)?)?;
     m.add_function(wrap_pyfunction!(list_available_recipes, m)?)?;
     Ok(())

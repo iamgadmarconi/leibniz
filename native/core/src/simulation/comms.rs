@@ -1,4 +1,4 @@
-//! Comms-analysis adapters over canonical [`SimulationRun`] outputs.
+//! Trajectory-analysis adapters over canonical [`SimulationRun`] outputs.
 //!
 //! The comms engines still carry owned trajectory fields on their legacy
 //! request shapes. This module keeps the new integration point spacecraft-run
@@ -12,19 +12,57 @@ use crate::{
         network::link::LinkEnd,
         simulation::{CommsDataFlowRequest, ContactSource},
     },
-    dynamics::trajectory::Trajectory,
+    dynamics::{attitude::ReferenceOrbit, trajectory::Trajectory},
+    environment::frames::Frame,
     mission::comms::CommsSubsystem,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
     simulation::{SimulationRun, SpacecraftRun},
 };
 
-/// Run-scoped comms adapter for resolving canonical spacecraft trajectories by id.
+struct RunReferenceOrbitProvider {
+    orbit: ReferenceOrbit,
+    epoch0_et: f64,
+    frame: Frame,
+    time_bounds: (f64, f64),
+}
+
+impl StateProvider for RunReferenceOrbitProvider {
+    fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        let (position_km, velocity_km_s) = self.orbit.state_at(epoch_et - self.epoch0_et)?;
+        Ok([
+            position_km[0],
+            position_km[1],
+            position_km[2],
+            velocity_km_s[0],
+            velocity_km_s[1],
+            velocity_km_s[2],
+        ])
+    }
+
+    fn frame(&self) -> Frame {
+        self.frame.clone()
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        self.time_bounds
+    }
+}
+
+/// Run-scoped adapter for resolving canonical spacecraft trajectories by id.
+///
+/// Every trajectory exposed here is checked against its lane's validity
+/// interval before it can become an analysis [`StateProvider`]. This is the
+/// compatibility boundary for analysis engines whose request shapes still own
+/// a [`Trajectory`]: execution truth always comes from [`SimulationRun`].
 #[derive(Debug, Clone, Copy)]
-pub struct SimulationRunCommsAdapter<'run> {
+pub struct SimulationRunTrajectoryAdapter<'run> {
     run: &'run SimulationRun,
 }
 
-impl<'run> SimulationRunCommsAdapter<'run> {
+impl<'run> SimulationRunTrajectoryAdapter<'run> {
     /// Create an adapter over one canonical simulation run.
     pub fn new(run: &'run SimulationRun) -> Self {
         Self { run }
@@ -41,18 +79,99 @@ impl<'run> SimulationRunCommsAdapter<'run> {
 
     /// Lookup the canonical trajectory for a spacecraft id.
     pub fn trajectory(&self, spacecraft_id: &str) -> LeibnizResult<&'run Trajectory> {
-        self.spacecraft_run(spacecraft_id)?
+        let spacecraft = self.spacecraft_run(spacecraft_id)?;
+        let trajectory = spacecraft
             .trajectory()
             .ok_or_else(|| {
                 LeibnizError::validation(format!(
-                    "simulation result '{spacecraft_id}' has no trajectory output; attach a trajectory component before running comms analysis"
+                    "simulation result '{spacecraft_id}' has no trajectory output; configure lane dynamics before running trajectory analysis"
                 ))
-            })
+            })?;
+        let valid_until_s = spacecraft.valid_until_s().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "simulation result '{spacecraft_id}' is not sealed and has no lane validity interval"
+            ))
+        })?;
+        if trajectory
+            .times()
+            .iter()
+            .any(|sample_time_s| *sample_time_s > valid_until_s)
+        {
+            return Err(LeibnizError::runtime(format!(
+                "simulation result '{spacecraft_id}' contains trajectory samples after lane validity {valid_until_s} s"
+            )));
+        }
+        Ok(trajectory)
     }
 
-    /// Lookup the canonical trajectory as an access/comms [`StateProvider`].
+    /// Borrow a translational run trajectory as an access/comms
+    /// [`StateProvider`]. Attitude-only reference-orbit lanes require
+    /// [`Self::state_provider_with_epoch`] because their propagated trajectory
+    /// stores rotational state.
     pub fn state_provider(&self, spacecraft_id: &str) -> LeibnizResult<&'run dyn StateProvider> {
+        if self
+            .spacecraft_run(spacecraft_id)?
+            .reference_orbit()
+            .is_some()
+        {
+            return Err(LeibnizError::validation(format!(
+                "simulation result '{spacecraft_id}' has an attitude-only trajectory; use state_provider_with_epoch to resolve its run-retained reference orbit"
+            )));
+        }
         Ok(self.trajectory(spacecraft_id)? as &dyn StateProvider)
+    }
+
+    /// Materialize an owned state provider on an explicit epoch axis.
+    ///
+    /// Coupled/scenario lanes share the immutable buffers of the propagated
+    /// run trajectory. Attitude-only lanes instead retain their declared
+    /// reference orbit in [`SpacecraftRun`], because their propagated
+    /// trajectory contains rotational state and cannot expose Cartesian
+    /// translation. Both variants remain bounded by the executed lane span.
+    pub fn state_provider_with_epoch(
+        &self,
+        spacecraft_id: &str,
+        epoch0_et: f64,
+    ) -> LeibnizResult<Box<dyn StateProvider>> {
+        if !epoch0_et.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "simulation trajectory provider epoch0_et must be finite, got {epoch0_et}"
+            )));
+        }
+        let spacecraft = self.spacecraft_run(spacecraft_id)?;
+        let trajectory = self.trajectory(spacecraft_id)?;
+        let (&first_s, &last_s) = trajectory
+            .times()
+            .first()
+            .zip(trajectory.times().last())
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "simulation result '{spacecraft_id}' has an empty canonical trajectory"
+                ))
+            })?;
+        let time_bounds = (epoch0_et + first_s, epoch0_et + last_s);
+        if !time_bounds.0.is_finite() || !time_bounds.1.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "simulation trajectory provider epoch bounds must be finite, got {time_bounds:?}"
+            )));
+        }
+
+        match spacecraft.reference_orbit() {
+            Some(reference_orbit) => {
+                reference_orbit.validate()?;
+                let frame = match reference_orbit {
+                    ReferenceOrbit::Sampled(sampled) => sampled.frame().clone(),
+                    ReferenceOrbit::Kepler { .. } => trajectory.frame().clone(),
+                };
+                Ok(Box::new(RunReferenceOrbitProvider {
+                    orbit: reference_orbit.clone(),
+                    epoch0_et,
+                    frame,
+                    time_bounds,
+                }))
+            }
+            None => Ok(Box::new(trajectory.clone().with_epoch_et(Some(epoch0_et)))),
+        }
     }
 
     /// Fill an existing ground-contact request with a spacecraft trajectory from the run.
@@ -102,9 +221,9 @@ impl<'run> SimulationRunCommsAdapter<'run> {
 }
 
 impl SimulationRun {
-    /// Borrow this run through the comms-analysis adapter.
-    pub fn comms_analysis(&self) -> SimulationRunCommsAdapter<'_> {
-        SimulationRunCommsAdapter::new(self)
+    /// Borrow this run through the canonical trajectory-analysis adapter.
+    pub fn trajectory_analysis(&self) -> SimulationRunTrajectoryAdapter<'_> {
+        SimulationRunTrajectoryAdapter::new(self)
     }
 }
 
@@ -121,7 +240,6 @@ mod tests {
         },
         dynamics::{
             integrators::{IntegratorConfig, IntegratorMethod},
-            maneuvers::types::ManeuverPlan,
             propagation::{
                 DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
             },
@@ -132,13 +250,13 @@ mod tests {
                 AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
                 TransmitterSpec,
             },
-            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
         runtime::context::Context,
         simulation::{
-            SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationSpec,
-            SpacecraftComponentSpec,
+            LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel,
+            SimulationSpec,
         },
     };
 
@@ -146,6 +264,12 @@ mod tests {
     struct IdentitySpice;
 
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -204,8 +328,8 @@ mod tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("earth id should be valid")),
-            vec![BodyId::new("earth").expect("earth id should be valid")],
+            Some(BodyRegistryKey::new("earth").expect("earth id should be valid")),
+            vec![BodyRegistryKey::new("earth").expect("earth id should be valid")],
             Vec::new(),
         )
         .expect("scenario should validate")
@@ -254,10 +378,8 @@ mod tests {
             SimulatedObjectId::new(id).expect("id should validate"),
             spacecraft_model(),
             initial_state(position_km, velocity_km_s),
-            vec![
-                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
-                    .expect("trajectory component should validate"),
-            ],
+            Vec::new(),
+            LaneDynamicsSpec::scenario(),
         )
         .expect("simulated spacecraft should validate")
     }
@@ -294,7 +416,8 @@ mod tests {
     }
 
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(0.0);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 0.0, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -383,7 +506,7 @@ mod tests {
         let ctx = context(&spice, &bodies);
         let run = run_unified_simulation(ctx);
         let provider = run
-            .comms_analysis()
+            .trajectory_analysis()
             .state_provider(SPACECRAFT_ID)
             .expect("spacecraft state provider should resolve");
 
@@ -401,7 +524,7 @@ mod tests {
         let ctx = context(&spice, &bodies);
         let run = run_unified_simulation(ctx);
         let request = run
-            .comms_analysis()
+            .trajectory_analysis()
             .with_ground_contact_trajectory(SPACECRAFT_ID, placeholder_contact_request())
             .expect("ground contact request should resolve the spacecraft trajectory");
 
@@ -434,7 +557,7 @@ mod tests {
             schedule: None,
         };
         let request = run
-            .comms_analysis()
+            .trajectory_analysis()
             .with_ground_source_trajectory(SPACECRAFT_ID, request)
             .expect("comms request should resolve the spacecraft trajectory");
 
@@ -452,7 +575,7 @@ mod tests {
         let run = run_unified_simulation(ctx);
 
         let err = run
-            .comms_analysis()
+            .trajectory_analysis()
             .trajectory("unknown")
             .expect_err("unknown spacecraft id should fail");
 

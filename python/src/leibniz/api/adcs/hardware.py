@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from .._time import validated_integer
+
 
 def _vec3(values: Sequence[float]) -> list[float]:
     """Copy a 3-vector into a plain JSON-ready list."""
@@ -323,7 +325,14 @@ class Rcs:
         return {
             "tanks": [tank.to_dict() for tank in self.tanks],
             "thrusters": [thruster.to_dict() for thruster in self.thrusters],
-            "thruster_tank_map": [int(index) for index in self.thruster_tank_map],
+            "thruster_tank_map": [
+                validated_integer(
+                    index,
+                    label=f"thruster_tank_map[{position}]",
+                    minimum=0,
+                )
+                for position, index in enumerate(self.thruster_tank_map)
+            ],
         }
 
 

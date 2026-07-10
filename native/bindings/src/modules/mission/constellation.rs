@@ -1,8 +1,11 @@
 use native_core::mission::constellation::{cgt, secular, walker};
 use pyo3::{prelude::*, types::PyModule};
 
-use crate::types::mission::constellation_result::{
-    CgtSizingResult, J2SecularRates, RgtSmaResult, SubcycleEntry, WalkerSizingResult,
+use crate::{
+    support::py_errors::to_py_err,
+    types::mission::constellation_result::{
+        CgtSizingResult, J2SecularRates, RgtSmaResult, SubcycleEntry, WalkerSizingResult,
+    },
 };
 
 // ── Walker / SOC sizing ──────────────────────────────────────────────
@@ -15,7 +18,8 @@ fn size_walker_constellation(
     inclination_deg: f64,
     body_radius_km: f64,
 ) -> PyResult<WalkerSizingResult> {
-    let result = walker::size_walker(altitude_km, elevation_deg, inclination_deg, body_radius_km);
+    let result = walker::size_walker(altitude_km, elevation_deg, inclination_deg, body_radius_km)
+        .map_err(to_py_err)?;
     Ok(WalkerSizingResult::from_core(&result))
 }
 
@@ -41,7 +45,7 @@ fn j2_secular_rates(
 #[pyfunction]
 #[pyo3(signature = (revolutions, days))]
 fn bezout_subcycles(revolutions: u32, days: u32) -> PyResult<Vec<SubcycleEntry>> {
-    let table = cgt::bezout_subcycles(revolutions, days);
+    let table = cgt::bezout_subcycles(revolutions, days).map_err(to_py_err)?;
     Ok(table.iter().map(SubcycleEntry::from_core).collect())
 }
 
@@ -49,7 +53,10 @@ fn bezout_subcycles(revolutions: u32, days: u32) -> PyResult<Vec<SubcycleEntry>>
 
 #[pyfunction]
 #[pyo3(signature = (revolutions, days, inclination_deg, mu, j2, r_eq, omega_body, ecc = 0.0))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn rgt_sma_j2(
     revolutions: u32,
     days: u32,
@@ -69,7 +76,8 @@ fn rgt_sma_j2(
         r_eq,
         omega_body,
         ecc,
-    );
+    )
+    .map_err(to_py_err)?;
     Ok(RgtSmaResult::from_core(&result))
 }
 
@@ -80,7 +88,10 @@ fn rgt_sma_j2(
     revolutions, days, inclination_deg, swath_width_deg,
     mu, j2, r_eq, omega_body, ecc = 0.0, target_mrt_days = None
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn size_cgt_constellation(
     revolutions: u32,
     days: u32,
@@ -104,7 +115,8 @@ fn size_cgt_constellation(
         r_eq,
         omega_body,
         ecc,
-    );
+    )
+    .map_err(to_py_err)?;
     Ok(CgtSizingResult::from_core(&result))
 }
 

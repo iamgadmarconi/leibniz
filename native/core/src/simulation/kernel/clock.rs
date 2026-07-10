@@ -13,10 +13,11 @@ use crate::{
 /// Component interior sub-cadences are NOT recorded here: each contract's
 /// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence)
 /// declaration is folded directly (LCM across a lane's components) into the
-/// lane dynamics interval `t_eval` by the compiler
-/// (`fold_sub_cadence_multiplicities` in `kernel/compile.rs`).
+/// lane dynamics interval `t_eval` by the compiler using the shared
+/// [`fold_sub_cadence_multiplicities`](crate::simulation::budget::fold_sub_cadence_multiplicities)
+/// budget helper.
 #[derive(Debug, Clone)]
-pub struct ClockPlan {
+pub(crate) struct ClockPlan {
     pub(in crate::simulation::kernel) samples_s: Arc<[f64]>,
     pub(in crate::simulation::kernel) control_dt_s: Option<f64>,
     pub(in crate::simulation::kernel) control_tick_count: usize,
@@ -24,7 +25,7 @@ pub struct ClockPlan {
 
 impl ClockPlan {
     /// Single-sourced endpoint/staleness tolerance for all clock-grid comparisons.
-    pub(crate) const ENDPOINT_TOL_S: f64 = 1.0e-9;
+    pub(crate) const ENDPOINT_TOL_S: f64 = ComponentClockRequirement::ENDPOINT_TOLERANCE_S;
 
     /// Build a clock from propagation output samples plus every tick-driven
     /// component declared by the modeled spacecraft.
@@ -33,7 +34,7 @@ impl ClockPlan {
         spacecraft: &[SimulatedSpacecraft],
     ) -> LeibnizResult<Self> {
         crate::dynamics::propagation::validate_t_eval(&options.t_eval)?;
-        let samples_s: Arc<[f64]> = Arc::from(options.t_eval.clone().into_boxed_slice());
+        let samples_s = options.shared_t_eval();
         let mut control_grid: Option<ComponentClockRequirement> = None;
         for object in spacecraft {
             for component in object.components() {
@@ -64,6 +65,11 @@ impl ClockPlan {
     /// Shared output/sample grid in seconds.
     pub fn samples_s(&self) -> &[f64] {
         &self.samples_s
+    }
+
+    /// Share the canonical grid with compiled lanes and the completed run.
+    pub(crate) fn shared_samples_s(&self) -> Arc<[f64]> {
+        Arc::clone(&self.samples_s)
     }
 
     /// First sample time in seconds.
@@ -151,19 +157,20 @@ fn record_component_clock(
     requirement: ComponentClockRequirement,
     samples_s: &[f64],
 ) -> LeibnizResult<()> {
-    let t_start_s = requirement.t_start_s();
-    let t_final_s = requirement.t_final_s();
     let output_start_s = samples_s[0];
     let output_end_s = samples_s[samples_s.len() - 1];
-    if (t_start_s - output_start_s).abs() > ClockPlan::ENDPOINT_TOL_S
-        || (t_final_s - output_end_s).abs() > ClockPlan::ENDPOINT_TOL_S
-    {
+    if (requirement.t_start_s() - output_start_s).abs() > ClockPlan::ENDPOINT_TOL_S {
         return Err(LeibnizError::validation(format!(
-            "{component} component span [{t_start_s}, {t_final_s}] s must match simulation clock span [{output_start_s}, {output_end_s}] s",
+            "{component} component start {} s must match simulation clock start {output_start_s} s",
+            requirement.t_start_s(),
         )));
     }
-
-    let candidate = requirement;
+    let candidate = ComponentClockRequirement::resolve_for_span(
+        output_start_s,
+        output_end_s,
+        requirement.dt_s(),
+        requirement.tick_count(),
+    )?;
     match clock {
         Some(existing)
             if (existing.t_start_s() - candidate.t_start_s()).abs() > ClockPlan::ENDPOINT_TOL_S
@@ -254,7 +261,34 @@ mod tests {
         );
     }
 
-    // --- Component span vs run span -------------------------------------------
+    // --- Shared component-clock input resolution ------------------------------
+
+    #[test]
+    fn explicit_tick_count_matching_physical_span_is_accepted() {
+        let requirement = ComponentClockRequirement::resolve_for_span(4.0, 10.0, 2.0, 3)
+            .expect("three two-second ticks should cover the physical span");
+
+        assert_eq!(requirement, ComponentClockRequirement::new(4.0, 2.0, 3));
+    }
+
+    #[test]
+    fn explicit_tick_count_conflicting_with_span_is_rejected() {
+        let error = ComponentClockRequirement::resolve_for_span(0.0, 6.0, 2.0, 4)
+            .expect_err("four ticks conflict with a three-tick span");
+
+        assert_eq!(
+            error.to_string(),
+            "validation: component tick_count 4 must match simulation clock span [0, 6] s at control_dt_s 2 s; expected 3",
+        );
+    }
+
+    #[test]
+    fn non_integral_physical_span_is_rejected() {
+        let error = ComponentClockRequirement::resolve_for_span(0.0, 5.0, 2.0, 2)
+            .expect_err("a partial control tick must not be rounded away");
+
+        assert!(error.to_string().contains("integer multiple"));
+    }
 
     #[test]
     fn component_span_longer_than_the_run_is_rejected() {
@@ -272,7 +306,7 @@ mod tests {
         .expect_err("a component span longer than the run must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("component span [0, 120] s must match simulation clock span [0, 60] s"),
+            msg.contains("component tick_count 120 must match simulation clock span [0, 60] s"),
             "unexpected error: {msg}"
         );
         assert!(clock.is_none(), "the mismatched grid must not be recorded");

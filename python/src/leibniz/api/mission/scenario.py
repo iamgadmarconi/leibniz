@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Optional, Union
 
 import leibniz._native as _native
 
-from ..runtime.context import _catalog_context
+from ..runtime.context import Context
 from ...core.errors import ValidationError
 
 
@@ -51,9 +52,11 @@ class Scenario:
         *,
         epoch: Optional[float] = None,
         frame: str = "J2000",
+        ctx: Optional[Context] = None,
     ) -> None:
         self._epoch = epoch
         self._frame = frame
+        self._ctx = ctx or Context.analytic()
         self._body_names: list[str] = []
         self._dynamics: Optional[Dynamics] = None
         self._central_body: Optional[str] = None
@@ -73,8 +76,26 @@ class Scenario:
 
     @property
     def bodies(self) -> dict[str, _native.CelestialBody]:
-        registry = _catalog_context().bodies()
+        registry = self._ctx.bodies()
         return {name: registry.get(name) for name in self._body_names}
+
+    @property
+    def context(self) -> Context:
+        """Runtime context used by body lookup conveniences."""
+        return self._ctx
+
+    def with_context(self, ctx: Context) -> Scenario:
+        """Return an isolated scenario view bound to one explicit context.
+
+        Rebinding never mutates the caller's scenario. This lets independent
+        simulations share one declarative source scenario without changing
+        each other's body-registry lookup context.
+        """
+        bound = copy(self)
+        bound._ctx = ctx
+        bound._body_names = list(self._body_names)
+        bound._typed_perturbations = dict(self._typed_perturbations)
+        return bound
 
     @property
     def body_names(self) -> list[str]:
@@ -109,7 +130,9 @@ class Scenario:
                 self._dynamics.clmo,
             )
         else:
-            raise ValidationError(f"Unsupported dynamics type: {type(self._dynamics).__name__}")
+            raise ValidationError(
+                f"Unsupported dynamics type: {type(self._dynamics).__name__}"
+            )
 
         perturbations = self._native_perturbations()
         return _native.PyScenarioSpec(
@@ -123,11 +146,8 @@ class Scenario:
 
     @staticmethod
     def _canonicalize(name: str) -> str:
-        """Canonical body name: collapse whitespace to underscores, lowercase.
-
-        Matches the canonicalization in native ``BodyId::new()``.
-        """
-        return "_".join(name.split()).lower()
+        """Return the native-owned canonical body registry key."""
+        return _native.canonical_body_registry_key(name)
 
     def add_body(self, name: str, *, central: bool = False) -> Scenario:
         key = self._canonicalize(name)
@@ -148,7 +168,7 @@ class Scenario:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
             )
-        entry = _catalog_context().bodies().get(key)
+        entry = self._ctx.bodies().get(key)
         if entry is None:
             raise ValidationError(
                 f"Body '{name}' not in body registry. Check registry contents."
@@ -192,7 +212,9 @@ class Scenario:
         key = self._canonicalize(body_name)
         payload: object
         if model == "egm2008":
-            payload = _native.ScenarioSphericalHarmonics.declarative(key, degree, order=order)
+            payload = _native.ScenarioSphericalHarmonics.declarative(
+                key, degree, order=order
+            )
         else:
             payload = _native.ScenarioZonalHarmonics.declarative(key, degree)
         self._set_perturbation(key, "gravity", payload)
@@ -217,7 +239,9 @@ class Scenario:
         self._set_perturbation(
             key,
             "srp",
-            _native.ScenarioSolarRadiationPressure.declarative(key, eclipse_model=eclipse),
+            _native.ScenarioSolarRadiationPressure.declarative(
+                key, eclipse_model=eclipse
+            ),
         )
         return self
 

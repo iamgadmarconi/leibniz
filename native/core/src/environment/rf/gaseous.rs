@@ -46,18 +46,18 @@ const HZ_TO_GHZ: f64 = 1.0e-9;
 
 /// Lower edge, GHz, of the flat frequency-validity clamp: the simplified
 /// dry-air/water-vapor fits (ITU-R P.676-3 Annex 2; Ippolito ch. 8) are
-/// stated for frequencies above about 1 GHz. Pub so the request-boundary
+/// stated for frequencies above about 1 GHz. Visible to the parent so the request-boundary
 /// carrier check (`RfPropagationConfig::validate_carrier_frequency_hz`)
 /// shares the single source of truth.
-pub const FREQUENCY_VALIDITY_MIN_GHZ: f64 = 1.0;
+pub(super) const FREQUENCY_VALIDITY_MIN_GHZ: f64 = 1.0;
 
 /// Upper edge, GHz, of the flat frequency-validity clamp: the dry-air
 /// approximation (ITU-R P.676-3 Annex 2; Ippolito ch. 8) is valid below
 /// the 60 GHz oxygen absorption complex; 57 GHz is the fit's stated
 /// upper edge. Frequencies outside the window clamp flat at both edges
-/// (fail-soft eval); the request boundary rejects them loudly. Pub so
+/// (internal defensive behavior); the request boundary rejects them loudly. Visible to
 /// the carrier check shares the single source of truth.
-pub const FREQUENCY_VALIDITY_MAX_GHZ: f64 = 57.0;
+pub(super) const FREQUENCY_VALIDITY_MAX_GHZ: f64 = 57.0;
 
 /// Dry-air equivalent height, km, for the zenith integration
 /// (frequencies below the 57 GHz oxygen-complex edge). Source: ITU-R
@@ -169,7 +169,8 @@ fn zenith_attenuation_db_checked(frequency_hz: f64, water_vapor_density_g_m3: f6
 ///
 /// Fail-soft: exactly 0.0 for non-finite or non-strictly-positive
 /// frequency; otherwise finite and at least 0.0.
-pub fn gaseous_specific_attenuation_dry_db_km(frequency_hz: f64) -> f64 {
+#[cfg(test)]
+fn gaseous_specific_attenuation_dry_db_km(frequency_hz: f64) -> f64 {
     match clamped_frequency_ghz(frequency_hz) {
         Some(f_ghz) => fail_soft_db(dry_specific_attenuation_db_km(f_ghz)),
         None => 0.0,
@@ -184,7 +185,8 @@ pub fn gaseous_specific_attenuation_dry_db_km(frequency_hz: f64) -> f64 {
 /// frequency and for non-finite or negative density (density 0.0 is
 /// valid dry-only air and also yields exactly 0.0); otherwise finite
 /// and at least 0.0.
-pub fn gaseous_specific_attenuation_water_db_km(
+#[cfg(test)]
+fn gaseous_specific_attenuation_water_db_km(
     frequency_hz: f64,
     water_vapor_density_g_m3: f64,
 ) -> f64 {
@@ -209,7 +211,8 @@ pub fn gaseous_specific_attenuation_water_db_km(
 /// Fail-soft: exactly 0.0 for non-finite or non-strictly-positive
 /// frequency and for non-finite or negative density; otherwise finite
 /// and at least 0.0.
-pub fn gaseous_zenith_attenuation_db(frequency_hz: f64, water_vapor_density_g_m3: f64) -> f64 {
+#[cfg(test)]
+fn gaseous_zenith_attenuation_db(frequency_hz: f64, water_vapor_density_g_m3: f64) -> f64 {
     match zenith_attenuation_db_checked(frequency_hz, water_vapor_density_g_m3) {
         Some(zenith_db) => fail_soft_db(zenith_db),
         None => 0.0,
@@ -229,7 +232,7 @@ pub fn gaseous_zenith_attenuation_db(frequency_hz: f64, water_vapor_density_g_m3
 /// Fail-soft: exactly 0.0 for non-finite elevation, non-finite or
 /// non-strictly-positive frequency, or non-finite or negative density;
 /// otherwise finite and at least 0.0.
-pub fn gaseous_slant_attenuation_db(
+pub(super) fn gaseous_slant_attenuation_db(
     frequency_hz: f64,
     elevation_rad: f64,
     water_vapor_density_g_m3: f64,

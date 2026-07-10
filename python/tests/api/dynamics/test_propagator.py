@@ -11,12 +11,13 @@ import pytest
 
 import leibniz._native as _native
 import leibniz.api as public_api
+import leibniz.api.mission.simulation as simulation_api
 from leibniz.api.mission.planner import Planner
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import (
-    AccelerationDiagnosticsConfig,
     EventConfig,
     IntegratorConfig,
+    PropagationDiagnosticsConfig,
     Simulation,
 )
 from leibniz.api.mission.spacecraft import (
@@ -35,15 +36,87 @@ LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
 ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
 
 
+def test_symplectic_binding_rejects_complex_coefficients_without_real_projection():
+    jac_h = [[np.zeros(1, dtype=np.complex128)] for _ in range(6)]
+    clmo_h = [np.array([0], dtype=np.uint32)]
+
+    with pytest.raises(ValueError, match="complex coefficients are not accepted"):
+        _native.integrate_symplectic(
+            jac_h,
+            clmo_h,
+            np.zeros(6),
+            np.array([0.0, 1.0]),
+            2,
+            1.0,
+        )
+
+
+def test_symplectic_binding_rejects_shape_before_coefficient_extraction():
+    class ShapeOnlyCoefficients:
+        dtype = SimpleNamespace(kind="f")
+
+        def __len__(self):
+            return 2
+
+        def __iter__(self):
+            raise AssertionError("oversized coefficient payload must not be extracted")
+
+    jac_h = [[ShapeOnlyCoefficients()] for _ in range(6)]
+    clmo_h = [np.array([0], dtype=np.uint32)]
+
+    with pytest.raises(ValueError, match="expected exactly 1"):
+        _native.integrate_symplectic(
+            jac_h,
+            clmo_h,
+            np.zeros(6),
+            np.array([0.0, 1.0]),
+            2,
+            1.0,
+        )
+
+
+def test_symplectic_binding_accepts_maximum_supported_order_preflight():
+    jac_h = [[np.zeros(1, dtype=np.float64)] for _ in range(6)]
+    clmo_h = [np.array([0], dtype=np.uint32)]
+
+    result = _native.integrate_symplectic(
+        jac_h,
+        clmo_h,
+        np.zeros(6),
+        np.array([0.0, 1.0]),
+        12,
+        1.0,
+    )
+
+    assert result[0].shape == (2,)
+    assert result[1].shape == (2, 6)
+
+
+def test_symplectic_binding_accepts_one_point_initial_state_grid():
+    jac_h = [[np.zeros(1, dtype=np.float64)] for _ in range(6)]
+    clmo_h = [np.array([0], dtype=np.uint32)]
+    initial_state = np.arange(6, dtype=np.float64)
+
+    result = _native.integrate_symplectic(
+        jac_h,
+        clmo_h,
+        initial_state,
+        np.array([42.0]),
+        2,
+        1.0,
+    )
+
+    assert result[0].tolist() == [42.0]
+    assert result[1].tolist() == [initial_state.tolist()]
+
+
 def _ctx() -> Context:
     return Context()
 
 
 def _leo_scenario() -> Scenario:
     return (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
 
 
@@ -136,12 +209,16 @@ def _run_single_trajectory(
     time_span: tuple[float, float],
     num_points: int = 1000,
     config: IntegratorConfig | None = None,
-    diagnostics: AccelerationDiagnosticsConfig | None = None,
+    diagnostics: PropagationDiagnosticsConfig | None = None,
     event: EventConfig | None = None,
 ):
-    simulation = Simulation(scenario, ctx=_ctx(), config=config, diagnostics=diagnostics)
+    simulation = Simulation(
+        scenario, ctx=_ctx(), config=config, diagnostics=diagnostics
+    )
     simulation.add_spacecraft(spacecraft, state)
-    return simulation.run(time_span, num_points=num_points, event=event)[spacecraft.name].trajectory
+    return simulation.run(time_span, num_points=num_points, event=event)[
+        spacecraft.name
+    ].trajectory
 
 
 class TestRetiredPropagatorSurface:
@@ -152,6 +229,10 @@ class TestRetiredPropagatorSurface:
         assert not hasattr(_native, "propagate_typed")
         assert not hasattr(_native, "propagate_batch_typed")
 
+    def test_acceleration_only_diagnostics_alias_is_not_exported(self):
+        assert not hasattr(public_api, "AccelerationDiagnosticsConfig")
+        assert not hasattr(simulation_api, "AccelerationDiagnosticsConfig")
+
 
 class TestIntegratorConfig:
     def test_defaults(self):
@@ -159,6 +240,8 @@ class TestIntegratorConfig:
         assert cfg.method == "dop853"
         assert cfg.rtol == 1e-12
         assert cfg.atol == 1e-12
+        assert cfg.min_step == 1e-15
+        assert cfg.max_steps == 10_000_000
         assert cfg.order == 4
 
     def test_negative_rtol_raises(self):
@@ -183,22 +266,45 @@ class TestIntegratorConfig:
 
     def test_bad_order_raises(self):
         with pytest.raises(ValueError, match="order"):
-            IntegratorConfig(order=3)
+            IntegratorConfig(method="fixed", order=3)
 
 
-class TestAccelDiagConfig:
+class TestPropagationDiagnosticsConfig:
     def test_defaults(self):
-        cfg = AccelerationDiagnosticsConfig()
-        assert cfg.enabled is False
+        cfg = PropagationDiagnosticsConfig()
+        assert cfg.return_accel_diagnostics is False
+        assert cfg.return_torque_diagnostics is False
         assert cfg.max_points == 4000
 
     def test_zero_max_points_raises(self):
         with pytest.raises(ValueError, match="max_points"):
-            AccelerationDiagnosticsConfig(max_points=0)
+            PropagationDiagnosticsConfig(max_points=0)
 
     def test_bad_max_points_uses_native_ceiling(self):
-        with pytest.raises(ValueError, match=str(_native.MAX_ACCEL_DIAGNOSTIC_POINTS)):
-            AccelerationDiagnosticsConfig(max_points=_native.MAX_ACCEL_DIAGNOSTIC_POINTS + 1)
+        with pytest.raises(ValueError, match=str(_native.MAX_DIAGNOSTIC_POINTS)):
+            PropagationDiagnosticsConfig(max_points=_native.MAX_DIAGNOSTIC_POINTS + 1)
+
+    def test_legacy_acceleration_only_shape_is_rejected(self):
+        legacy = SimpleNamespace(enabled=True, max_points=10)
+        with pytest.raises(TypeError, match="PropagationDiagnosticsConfig"):
+            Simulation(_leo_scenario(), ctx=_ctx(), diagnostics=legacy)
+
+    def test_torque_request_reaches_native_options_without_enabling_acceleration(self):
+        native = PropagationDiagnosticsConfig(
+            return_torque_diagnostics=True,
+            max_points=17,
+        ).to_native()
+
+        assert native.enabled is False
+        assert native.return_torque_diagnostics is True
+        assert native.max_points == 17
+
+    def test_shared_max_points_limit_rejects_oversized_torque_request(self):
+        with pytest.raises(ValueError, match=str(_native.MAX_DIAGNOSTIC_POINTS)):
+            PropagationDiagnosticsConfig(
+                return_torque_diagnostics=True,
+                max_points=_native.MAX_DIAGNOSTIC_POINTS + 1,
+            )
 
 
 class TestEventConfig:
@@ -213,7 +319,10 @@ class TestEventConfig:
         ("kwargs", "message"),
         [
             ({"event_type": "unknown"}, "event_type"),
-            ({"event_type": "plane_crossing", "event_component": -1}, "event_component"),
+            (
+                {"event_type": "plane_crossing", "event_component": -1},
+                "event_component",
+            ),
             ({"event_type": "plane_crossing", "direction": 2}, "direction"),
             ({"event_type": "plane_crossing", "xtol": 0.0}, "xtol"),
             ({"event_type": "plane_crossing", "gtol": -1.0}, "gtol"),
@@ -225,10 +334,11 @@ class TestEventConfig:
 
 
 class TestNativeConversion:
-    def test_scenario_is_context_free(self):
+    def test_scenario_has_safe_analytic_context(self):
         scenario = _leo_scenario()
 
-        assert not hasattr(scenario, "_ctx")
+        assert isinstance(scenario.context, Context)
+        assert scenario.context.capabilities == Context.analytic().capabilities
 
     def test_two_body_body_selection_stays_symbolic_in_python(self):
         scenario = _leo_scenario()
@@ -293,7 +403,9 @@ class TestSimulationPropagation:
     def test_uses_single_native_run_simulation_surface(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["scenario"] = scenario
             calls["spacecraft"] = spacecraft
             calls["options"] = options
@@ -349,17 +461,12 @@ class TestSimulationPropagation:
         np.testing.assert_allclose(initial[:3], final[:3], atol=1.0)
         np.testing.assert_allclose(initial[3:], final[3:], atol=1e-3)
 
-    def test_two_body_srp_still_propagates_through_public_api(self):
-        trajectory = _run_single_trajectory(
-            _leo_srp_scenario(),
-            _leo_spacecraft(),
-            _leo_state(),
-            time_span=(0, 3600),
-            num_points=60,
-        )
-
-        assert trajectory.n_points == 60
-        assert np.isfinite(np.asarray(trajectory.states)).all()
+    def test_two_body_srp_requires_ephemeris_capability(self):
+        spacecraft = _leo_spacecraft()
+        simulation = Simulation(_leo_srp_scenario(), ctx=Context.analytic())
+        simulation.add_spacecraft(spacecraft, _leo_state())
+        with pytest.raises(NativeError, match="ephemeris states"):
+            simulation.run(time_span=(0, 3600), num_points=60)
 
     def test_hamiltonian_propagation_preserves_canonical_state_contract(self):
         trajectory = _run_single_trajectory(
@@ -383,7 +490,9 @@ class TestSimulationPropagation:
 
         with pytest.raises(ValueError, match="Hamiltonian6"):
             _ = state.position
-        with pytest.raises(ValueError, match="Hamiltonian6|translational position/velocity semantics"):
+        with pytest.raises(
+            ValueError, match="Hamiltonian6|translational position/velocity semantics"
+        ):
             trajectory.position_at(0.05)
 
     def test_hamiltonian_lanes_use_canonical_batch_boundary(self):
@@ -408,7 +517,9 @@ class TestSimulationPropagation:
     def test_maneuver_plan_flows_through_spacecraft_lane(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["spacecraft"] = spacecraft
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
@@ -417,13 +528,16 @@ class TestSimulationPropagation:
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
 
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        simulation.add_spacecraft(_leo_spacecraft("sat-1"), _leo_state(), planner=planner)
+        simulation.add_spacecraft(
+            _leo_spacecraft("sat-1"), _leo_state(), planner=planner
+        )
         run = simulation.run(time_span=(0.0, 1.0), num_points=2)
 
         assert run["sat-1"].trajectory.n_points == 2
         assert len(calls["spacecraft"]) == 1
+        assert calls["spacecraft"][0].components == []
         assert isinstance(
-            calls["spacecraft"][0].components[0].maneuver_plan,
+            calls["spacecraft"][0].dynamics_maneuver_plan,
             _native.PyManeuverPlan,
         )
 
@@ -431,7 +545,9 @@ class TestSimulationPropagation:
         monkeypatch.setattr(
             _native,
             "run_simulation",
-            lambda *args, **kwargs: (_ for _ in ()).throw(NativeError("native failure")),
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                NativeError("native failure")
+            ),
         )
 
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -440,11 +556,15 @@ class TestSimulationPropagation:
         with pytest.raises(NativeError, match="native failure"):
             simulation.run(time_span=(0.0, 1.0), num_points=2)
 
-    def test_python_does_not_clamp_max_steps_when_diagnostics_enabled(self, monkeypatch):
+    def test_python_does_not_clamp_max_steps_when_diagnostics_enabled(
+        self, monkeypatch
+    ):
         calls: dict[str, object] = {}
         recorded: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+        def fake_run_simulation(
+            scenario, spacecraft, options, ctx, max_threads=None, budget=None
+        ):
             calls["options"] = options
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
@@ -461,7 +581,10 @@ class TestSimulationPropagation:
             _leo_scenario(),
             ctx=_ctx(),
             config=IntegratorConfig(max_steps=12345),
-            diagnostics=AccelerationDiagnosticsConfig(enabled=True, max_points=10),
+            diagnostics=PropagationDiagnosticsConfig(
+                return_accel_diagnostics=True,
+                max_points=10,
+            ),
         )
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
         simulation.run(time_span=(0.0, 1.0), num_points=2)

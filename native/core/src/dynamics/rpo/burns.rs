@@ -4,7 +4,7 @@
 //!
 //! FROZEN conventions: impulses are applied at tick boundaries,
 //! right-continuously; the commanded LVLH delta-v rotates to inertial via
-//! the TRANSPOSE of the `rsw_basis_from_rv` rows (rows R, S, W) evaluated
+//! the inverse of `LocalOrbitalBasis::rsw` (rows R, S, W) evaluated
 //! at the TARGET state; km, km/s. [`BurnExecutor::execute`] is the ONLY
 //! LVLH-to-inertial delta-v conversion point. `RcsFinite` burns through
 //! the true attitude are the M10 extension.
@@ -14,7 +14,7 @@
 //! the NEXT sequencer step — one tick late (frozen).
 
 use crate::{
-    environment::frames::rsw_basis_from_rv,
+    environment::frames::LocalOrbitalBasis,
     math::numerics::math::{cross3, is_finite_vec3, norm3},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -25,8 +25,7 @@ use crate::{
 /// Minimum delta-v magnitude, km/s: callers must not emit null burns.
 const MIN_BURN_DV_KM_S: f64 = 1e-15;
 /// Minimum target position norm (km) for a well-defined RSW/LVLH frame
-/// (mirrors `rpo/relative.rs`; `rsw_basis_from_rv` would otherwise fall
-/// back silently to an identity basis).
+/// (mirrors `rpo/relative.rs` and the fallible shared basis constructor).
 const MIN_TARGET_RADIUS_KM: f64 = 1e-6;
 /// Minimum target specific angular momentum norm (km^2/s) for a
 /// well-defined RSW/LVLH frame (mirrors `rpo/relative.rs`).
@@ -66,7 +65,7 @@ pub struct BurnRecord {
     /// Commanded delta-v in target LVLH axes, km/s.
     pub dv_lvlh_km_s: [f64; 3],
     /// Applied delta-v on inertial axes, km/s (LVLH-to-inertial via the
-    /// transpose of the `rsw_basis_from_rv` rows at the target state).
+    /// inverse of `LocalOrbitalBasis::rsw` at the target state).
     pub dv_inertial_km_s: [f64; 3],
     /// Delta-v magnitude, km/s.
     pub dv_mag_km_s: f64,
@@ -88,7 +87,10 @@ pub struct BurnExecutor {
 
 impl BurnExecutor {
     /// New executor with an empty ledger.
-    #[allow(clippy::new_without_default)] // Package-owned internals; construction stays explicit.
+    #[allow(
+        clippy::new_without_default,
+        reason = "This package-owned burn ledger keeps construction explicit instead of implying a default mission policy."
+    )]
     pub fn new() -> Self {
         Self {
             records: Vec::new(),
@@ -117,7 +119,7 @@ impl BurnExecutor {
     /// flat truth state right-continuously and appending the ledger entry.
     ///
     /// FROZEN frame conversion — the ONLY LVLH-to-inertial delta-v
-    /// conversion point: `c_li = rsw_basis_from_rv(target_r_km,
+    /// conversion point: `c_li = LocalOrbitalBasis::rsw(target_r_km,
     /// target_v_km_s)` has rows R, S, W expressed in inertial axes, so
     /// `dv_inertial = transpose(c_li) * dv_lvlh`, implemented as
     /// `dv_i[j] = sum_i dv_lvlh[i] * c_li[i][j]`.
@@ -132,7 +134,10 @@ impl BurnExecutor {
     /// `layout.dim()`; a degenerate target state (undefined LVLH frame);
     /// and a zero-magnitude delta-v (norm below `1e-15`) — callers must
     /// not emit null burns.
-    #[allow(clippy::too_many_arguments)] // Frozen scaffold signature: truth-state seam takes the full burn context.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )] // Frozen scaffold signature: truth-state seam takes the full burn context.
     pub fn execute(
         &mut self,
         t_s: f64,
@@ -163,9 +168,8 @@ impl BurnExecutor {
                 layout.dim()
             )));
         }
-        // DEGENERACY: `rsw_basis_from_rv` silently falls back to an
-        // identity basis on degenerate input; burns must error instead
-        // (mirrors the `rpo/relative.rs` guards).
+        // Preserve RPO-specific tolerance diagnostics before invoking the
+        // fallible shared basis constructor (mirrors `rpo/relative.rs`).
         if !is_finite_vec3(target_r_km) || !is_finite_vec3(target_v_km_s) {
             return Err(LeibnizError::validation(format!(
                 "burn target state must be finite, got r {target_r_km:?}, v {target_v_km_s:?}"
@@ -193,7 +197,7 @@ impl BurnExecutor {
 
         // FROZEN conversion point: rows of c_li are R, S, W in inertial
         // axes, so dv_inertial = transpose(c_li) * dv_lvlh.
-        let dv_inertial_km_s = lvlh_to_inertial_dv(target_r_km, target_v_km_s, dv_lvlh_km_s);
+        let dv_inertial_km_s = lvlh_to_inertial_dv(target_r_km, target_v_km_s, dv_lvlh_km_s)?;
 
         // Apply right-continuously to the inertial-velocity block of the
         // frozen coupled canonical layout [r(3), v(3), ...].
@@ -228,7 +232,10 @@ impl BurnExecutor {
     /// `dv_lvlh_km_s` or `dv_inertial_km_s`; a commanded magnitude
     /// `norm3(dv_lvlh_km_s)` below the `1e-15` null-burn floor; and a
     /// `duration_s` that is not positive finite.
-    #[allow(clippy::too_many_arguments)] // Frozen scaffold signature: the ledger seam takes the full burn context.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )] // Frozen scaffold signature: the ledger seam takes the full burn context.
     pub fn record_finite(
         &mut self,
         t_s: f64,
@@ -278,27 +285,19 @@ impl BurnExecutor {
 
 /// Rotate a commanded LVLH delta-v onto inertial axes — the frozen
 /// transpose conversion (the ONLY LVLH-to-inertial delta-v conversion in
-/// the crate): the rows of `c_li = rsw_basis_from_rv(target_r, target_v)`
+/// the crate): the rows of `c_li = LocalOrbitalBasis::rsw(target_r, target_v)`
 /// are R, S, W in inertial axes, so
 /// `dv_inertial = transpose(c_li) * dv_lvlh`, implemented as
 /// `dv_i[j] = sum_i dv_lvlh[i] * c_li[i][j]`. Used by
 /// [`BurnExecutor::execute`] (after its degeneracy guards) and by the
 /// RcsFinite burn path in `rpo/simulation/service.rs`, whose ledger entry
 /// goes through [`BurnExecutor::record_finite`] (the state is not mutated
-/// — the truth dynamics realize the RCS forces). Callers must pre-exclude
-/// target-state degeneracy (`rsw_basis_from_rv` falls back silently to an
-/// identity basis).
+/// — the truth dynamics realize the RCS forces). Degenerate target states
+/// are rejected by the shared basis constructor.
 pub(crate) fn lvlh_to_inertial_dv(
     target_r_km: [f64; 3],
     target_v_km_s: [f64; 3],
     dv_lvlh_km_s: [f64; 3],
-) -> [f64; 3] {
-    let c_li = rsw_basis_from_rv(target_r_km, target_v_km_s);
-    let mut dv_inertial_km_s = [0.0; 3];
-    for (j, dv_j) in dv_inertial_km_s.iter_mut().enumerate() {
-        for (i, dv_lvlh_i) in dv_lvlh_km_s.iter().enumerate() {
-            *dv_j += dv_lvlh_i * c_li[i][j];
-        }
-    }
-    dv_inertial_km_s
+) -> LeibnizResult<[f64; 3]> {
+    Ok(LocalOrbitalBasis::rsw(target_r_km, target_v_km_s)?.local_to_source(dv_lvlh_km_s))
 }

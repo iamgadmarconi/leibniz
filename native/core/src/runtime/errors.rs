@@ -46,21 +46,6 @@ impl LeibnizError {
         Self::Config(msg.into())
     }
 
-    /// Alias for `config` — kept for call-site clarity in model setup code.
-    pub fn model_config(msg: impl Into<String>) -> Self {
-        Self::Config(msg.into())
-    }
-
-    /// Alias for `config` — kept for call-site clarity in provider setup code.
-    pub fn provider_config(msg: impl Into<String>) -> Self {
-        Self::Config(msg.into())
-    }
-
-    /// Alias for `config` — kept for call-site clarity in event setup code.
-    pub fn event_config(msg: impl Into<String>) -> Self {
-        Self::Config(msg.into())
-    }
-
     pub fn integration(msg: impl Into<String>) -> Self {
         Self::Integration(msg.into())
     }

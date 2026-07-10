@@ -41,7 +41,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -291,12 +291,10 @@ fn dsn_810_005_style_xband_downlink_budget_terms() {
     )
     .expect("downlink budget builds from resolved ends");
 
-    let b = budget.evaluate(&LinkSample {
-        range_km: DL_RANGE_KM,
-        tx_off_boresight_rad: 0.0,
-        rx_off_boresight_rad: 0.0,
-        atmospheric_db: 0.0,
-    });
+    let sample = LinkSample::new(DL_RANGE_KM, 0.0, 0.0, 0.0).expect("valid downlink budget sample");
+    let b = budget
+        .evaluate(&sample)
+        .expect("valid downlink budget evaluation");
 
     // Echoed inputs pass through exactly.
     assert_eq!(b.frequency_hz, DL_FREQUENCY_HZ);
@@ -367,12 +365,11 @@ fn dsn_810_005_style_xband_downlink_budget_terms() {
     // Negative control: perturbing the range by 1 km must change fspl_db
     // by exactly 20*log10(2001/2000) (raw-f64 independent recomputation),
     // proving the fixture evaluates the live chain, not a cached constant.
-    let perturbed = budget.evaluate(&LinkSample {
-        range_km: DL_RANGE_KM + 1.0,
-        tx_off_boresight_rad: 0.0,
-        rx_off_boresight_rad: 0.0,
-        atmospheric_db: 0.0,
-    });
+    let perturbed_sample =
+        LinkSample::new(DL_RANGE_KM + 1.0, 0.0, 0.0, 0.0).expect("valid perturbed budget sample");
+    let perturbed = budget
+        .evaluate(&perturbed_sample)
+        .expect("valid perturbed budget evaluation");
     let fspl_delta_db = perturbed.fspl_db - b.fspl_db;
     let expected_delta_db = 20.0 * ((DL_RANGE_KM + 1.0) / DL_RANGE_KM).log10();
     assert!(
@@ -435,7 +432,8 @@ fn dsn_810_005_uplink_eirp_cross_check() {
         diameter_m: UL_DISH_DIAMETER_M,
         aperture_efficiency: 1.0,
     }
-    .gain_dbi(0.0, UL_FREQUENCY_HZ);
+    .gain_dbi(0.0, UL_FREQUENCY_HZ)
+    .expect("valid unit-efficiency gain evaluation");
     let unit_eta_abs_db = (unit_eta_gain_dbi - g_max_dbi).abs();
     assert!(
         unit_eta_abs_db <= UL_UNIT_ETA_GAIN_ABS_DB,
@@ -472,12 +470,10 @@ fn dsn_810_005_uplink_eirp_cross_check() {
     .expect("uplink budget builds from resolved ends");
 
     // Any finite range: EIRP is range-independent by construction.
-    let b = budget.evaluate(&LinkSample {
-        range_km: 40_000.0,
-        tx_off_boresight_rad: 0.0,
-        rx_off_boresight_rad: 0.0,
-        atmospheric_db: 0.0,
-    });
+    let sample = LinkSample::new(40_000.0, 0.0, 0.0, 0.0).expect("valid uplink budget sample");
+    let b = budget
+        .evaluate(&sample)
+        .expect("valid uplink budget evaluation");
 
     // Consistency cross-check against the published figure, metric
     // eirp_external_abs_db (regression-pin semantics: eta was fitted to
@@ -509,6 +505,10 @@ fn dsn_810_005_uplink_eirp_cross_check() {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -643,9 +643,16 @@ fn contact_boundary_matches_analytic_closed_form() {
     let period_s = TAU / n_rad_s;
     let t_center_s = 0.5 * period_s;
 
-    let station = GroundStationSpec::new("dss-sim", 0.0, 0.0)
-        .with_min_elevation_deg(ELEVATION_MASK_DEG)
-        .with_body("earth", BODY_RADIUS_KM);
+    let station = GroundStationSpec::new(
+        "dss-sim",
+        0.0,
+        0.0,
+        0.0,
+        ELEVATION_MASK_DEG,
+        "earth",
+        BODY_RADIUS_KM,
+    )
+    .expect("test ground station should be valid");
     let terminal = GroundTerminalSpec::new(station)
         .with_antennas(vec![ground_dish_antenna()])
         .expect("ground antennas validate")
@@ -726,40 +733,42 @@ fn contact_boundary_matches_analytic_closed_form() {
     println!(
         "contact window: start_et_s = {:?}, end_et_s = {:?}, duration_s = {:?} \
          (closed form: {expected_start_et_s:?}, {expected_end_et_s:?}, {expected_duration_s:?})",
-        window.start_epoch_et, window.end_epoch_et, window.duration_s
+        window.start_epoch_et(),
+        window.end_epoch_et(),
+        window.duration_s()
     );
 
-    let start_abs_s = (window.start_epoch_et - expected_start_et_s).abs();
+    let start_abs_s = (window.start_epoch_et() - expected_start_et_s).abs();
     assert!(
         start_abs_s <= CONTACT_BOUNDARY_ABS_S,
         "window start {} vs closed form {expected_start_et_s}: abs err {start_abs_s} s",
-        window.start_epoch_et
+        window.start_epoch_et()
     );
-    let end_abs_s = (window.end_epoch_et - expected_end_et_s).abs();
+    let end_abs_s = (window.end_epoch_et() - expected_end_et_s).abs();
     assert!(
         end_abs_s <= CONTACT_BOUNDARY_ABS_S,
         "window end {} vs closed form {expected_end_et_s}: abs err {end_abs_s} s",
-        window.end_epoch_et
+        window.end_epoch_et()
     );
-    let duration_abs_s = (window.duration_s - expected_duration_s).abs();
+    let duration_abs_s = (window.duration_s() - expected_duration_s).abs();
     assert!(
         duration_abs_s <= CONTACT_DURATION_ABS_S,
         "window duration {} vs closed form {expected_duration_s}: abs err {duration_abs_s} s",
-        window.duration_s
+        window.duration_s()
     );
 
     // Leibniz-side pinned baseline (regression pin at the interior Brent
     // tolerance; pending external comparison — see the pinned consts).
-    let start_pin_abs_s = (window.start_epoch_et - PINNED_WINDOW_START_ET_S).abs();
+    let start_pin_abs_s = (window.start_epoch_et() - PINNED_WINDOW_START_ET_S).abs();
     assert!(
         start_pin_abs_s <= PINNED_WINDOW_ABS_S,
         "window start {} vs pinned baseline {PINNED_WINDOW_START_ET_S}: abs err {start_pin_abs_s} s",
-        window.start_epoch_et
+        window.start_epoch_et()
     );
-    let end_pin_abs_s = (window.end_epoch_et - PINNED_WINDOW_END_ET_S).abs();
+    let end_pin_abs_s = (window.end_epoch_et() - PINNED_WINDOW_END_ET_S).abs();
     assert!(
         end_pin_abs_s <= PINNED_WINDOW_ABS_S,
         "window end {} vs pinned baseline {PINNED_WINDOW_END_ET_S}: abs err {end_pin_abs_s} s",
-        window.end_epoch_et
+        window.end_epoch_et()
     );
 }

@@ -1,12 +1,17 @@
 use super::{
     MultiRevBranch, TransferPath,
+    budget::TransferWorkBudget,
     manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec},
-    mga::{MgaAlgorithmOptions, MgaMissionMode, MgaTrajectoryModel},
+    mga::{
+        MgaAlgorithmOptions, MgaMissionMode, MgaOperationPlan, MgaOperationShape,
+        MgaTrajectoryModel,
+    },
     types::{MgaTransferSolution, TRANSFER_FRAME_NAME, TransferSpec, TransferStrategySpec},
 };
 use crate::{
     dynamics::{dynamics::context::UnitSystem, trajectory::Trajectory},
-    mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    environment::bodies::BodyRegistryKey,
+    mission::scenario::{DynamicsSpec, ScenarioSpec},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -40,8 +45,8 @@ pub(crate) enum PreparedTransferRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct LambertBodyLookupRequest {
     pub(crate) scenario: Validated<ScenarioSpec>,
-    pub departure_body: String,
-    pub arrival_body: String,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
     pub departure_et: f64,
     pub arrival_et: f64,
     pub revolutions: usize,
@@ -66,8 +71,8 @@ pub(crate) struct LambertTrajectoryLookupRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct LambertPorkchopBodyLookupRequest {
     pub(crate) scenario: Validated<ScenarioSpec>,
-    pub departure_body: String,
-    pub arrival_body: String,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
     pub departure_epochs: Vec<f64>,
     pub arrival_epochs: Vec<f64>,
     pub revolutions: usize,
@@ -79,8 +84,8 @@ pub(crate) struct LambertPorkchopBodyLookupRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct LambertPropagationBodyLookupRequest {
     pub(crate) scenario: Validated<ScenarioSpec>,
-    pub departure_body: String,
-    pub arrival_body: String,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
     pub departure_et: f64,
     pub arrival_et: f64,
     pub revolutions: usize,
@@ -93,7 +98,7 @@ pub(crate) struct LambertPropagationBodyLookupRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct FlybyBodyLookupRequest {
     pub(crate) scenario: Validated<ScenarioSpec>,
-    pub body: String,
+    pub body: BodyRegistryKey,
     pub v_inf_in: [f64; 3],
     pub periapsis_radius_km: Option<f64>,
     pub beta: f64,
@@ -102,7 +107,7 @@ pub(crate) struct FlybyBodyLookupRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct TisserandBodyLookupRequest {
     pub(crate) scenario: Validated<ScenarioSpec>,
-    pub body_names: Vec<String>,
+    pub body_names: Vec<BodyRegistryKey>,
     pub v_inf_range: [f64; 2],
     pub n_vinf: usize,
     pub n_points: usize,
@@ -111,7 +116,7 @@ pub(crate) struct TisserandBodyLookupRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct MgaNamedSequenceRequest {
     pub(crate) scenario: Validated<ScenarioSpec>,
-    pub sequence: Vec<String>,
+    pub sequence: Vec<BodyRegistryKey>,
     pub t0_bounds: [f64; 2],
     pub total_tof_upper_seconds: f64,
     pub launch_vinf_bounds: [f64; 2],
@@ -137,9 +142,9 @@ pub(crate) struct MgaNamedSequenceRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MgaSequenceEnumerationRequest {
-    pub departure_body: String,
-    pub arrival_body: String,
-    pub flyby_candidates: Vec<String>,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
+    pub flyby_candidates: Vec<BodyRegistryKey>,
     pub max_flybys: usize,
     pub allow_resonant: bool,
 }
@@ -151,52 +156,89 @@ pub(crate) struct MgaSolutionPropagationRequest {
     pub samples_per_leg: usize,
 }
 
-fn normalize_body_id(value: String) -> LeibnizResult<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Err(LeibnizError::validation(
-            "transfer body identifiers must be non-empty",
-        ));
-    }
-    Ok(normalized)
+fn validate_mga_named_work(
+    sequence_len: usize,
+    ephemeris_n_samples: usize,
+    trajectory_model: MgaTrajectoryModel,
+    mission_mode: MgaMissionMode,
+    total_tof_bounds_days: Option<[f64; 2]>,
+    max_c3: Option<f64>,
+    max_arrival_vinf: Option<f64>,
+    algorithm: &MgaAlgorithmOptions,
+) -> LeibnizResult<()> {
+    let budget = TransferWorkBudget::default();
+    budget.validate_axis_count("MGA sequence body count", sequence_len, 2)?;
+    let n_legs = sequence_len - 1;
+    budget.validate_recursion_depth("MGA sequence leg count", n_legs)?;
+    budget.checked_grid_cells(
+        "MGA ephemeris grid",
+        &[
+            ("MGA sequence body count", sequence_len, 2),
+            ("MGA ephemeris sample count", ephemeris_n_samples, 2),
+        ],
+    )?;
+    let n_inequality_constraints = usize::from(max_c3.is_some())
+        + usize::from(max_arrival_vinf.is_some())
+        + 2 * usize::from(total_tof_bounds_days.is_some());
+    MgaOperationPlan::preflight(
+        MgaOperationShape::for_named_sequence(
+            n_legs,
+            trajectory_model,
+            mission_mode,
+            n_inequality_constraints,
+        )?,
+        algorithm,
+    )?;
+    Ok(())
+}
+
+fn validate_mga_propagation_work(
+    leg_count: usize,
+    body_count: usize,
+    samples_per_leg: usize,
+) -> LeibnizResult<()> {
+    TransferWorkBudget::default().checked_grid_cells(
+        "MGA propagation grid",
+        &[
+            ("MGA ephemeris body count", body_count, 1),
+            ("MGA propagation leg count", leg_count, 1),
+            ("MGA samples per leg", samples_per_leg, 2),
+        ],
+    )?;
+    Ok(())
 }
 
 fn resolve_central_body(
-    request_central_body: Option<String>,
-    departure_body: &str,
-    arrival_body: &str,
+    request_central_body: Option<BodyRegistryKey>,
+    departure_body: &BodyRegistryKey,
+    arrival_body: &BodyRegistryKey,
     ctx: Context<'_>,
-) -> LeibnizResult<String> {
+) -> LeibnizResult<BodyRegistryKey> {
     let registry = ctx.bodies();
     let central_body = request_central_body
         .unwrap_or_else(|| registry.infer_central_body(departure_body, arrival_body));
-    registry.get(&central_body).ok_or_else(|| {
+    registry.get_by_key(&central_body).ok_or_else(|| {
         LeibnizError::validation(format!("body '{central_body}' not found in registry"))
     })?;
     Ok(central_body)
 }
 
 fn build_transfer_scenario<'a>(
-    central_body: &str,
-    body_ids: impl IntoIterator<Item = &'a str>,
+    central_body: &BodyRegistryKey,
+    body_ids: impl IntoIterator<Item = &'a BodyRegistryKey>,
     time_origin_epoch: f64,
 ) -> LeibnizResult<Validated<ScenarioSpec>> {
-    let central_body_id = BodyId::new(central_body.to_string())?;
     let mut scenario_body_ids = Vec::new();
     for body_id in body_ids {
-        let body_id = BodyId::new(body_id.to_string())?;
-        if !scenario_body_ids
-            .iter()
-            .any(|existing| existing == &body_id)
-        {
-            scenario_body_ids.push(body_id);
+        if !scenario_body_ids.iter().any(|existing| existing == body_id) {
+            scenario_body_ids.push(body_id.clone());
         }
     }
     if !scenario_body_ids
         .iter()
-        .any(|existing| existing == &central_body_id)
+        .any(|existing| existing == central_body)
     {
-        scenario_body_ids.push(central_body_id.clone());
+        scenario_body_ids.push(central_body.clone());
     }
 
     // Frame-audit note: transfer scenarios deliberately ride the transfer
@@ -209,7 +251,7 @@ fn build_transfer_scenario<'a>(
         DynamicsSpec::TwoBody,
         TRANSFER_FRAME_NAME,
         Some(time_origin_epoch),
-        Some(central_body_id),
+        Some(central_body.clone()),
         scenario_body_ids,
         Vec::new(),
     )
@@ -217,6 +259,7 @@ fn build_transfer_scenario<'a>(
 
 impl LambertBodyLookupRequest {
     fn validate(&self) -> LeibnizResult<()> {
+        TransferWorkBudget::default().validate_revolutions(self.revolutions)?;
         require_positive_finite(
             self.arrival_et - self.departure_et,
             "Lambert transfer time of flight",
@@ -264,6 +307,7 @@ fn validate_lambert_trajectory_input(trajectory: &Trajectory, label: &str) -> Le
 
 impl LambertTrajectoryLookupRequest {
     fn validate(&self) -> LeibnizResult<()> {
+        TransferWorkBudget::default().validate_revolutions(self.revolutions)?;
         require_positive_finite(
             self.arrival_epoch_et - self.departure_epoch_et,
             "Lambert trajectory transfer time of flight",
@@ -282,11 +326,16 @@ impl LambertTrajectoryLookupRequest {
 
 impl LambertPorkchopBodyLookupRequest {
     fn validate(&self) -> LeibnizResult<()> {
-        if self.departure_epochs.is_empty() || self.arrival_epochs.is_empty() {
-            return Err(LeibnizError::validation(
-                "Lambert porkchop body lookup requires non-empty departure and arrival grids",
-            ));
-        }
+        let budget = TransferWorkBudget::default();
+        let grid_cells = budget.checked_grid_cells(
+            "Lambert porkchop grid",
+            &[
+                ("departure epoch count", self.departure_epochs.len(), 1),
+                ("arrival epoch count", self.arrival_epochs.len(), 1),
+            ],
+        )?;
+        budget.checked_solver_work("Lambert porkchop solve", &[("Lambert solves", grid_cells)])?;
+        budget.validate_revolutions(self.revolutions)?;
         require_strictly_increasing(&self.departure_epochs, "departure_epochs")?;
         require_strictly_increasing(&self.arrival_epochs, "arrival_epochs")?;
         Ok(())
@@ -295,15 +344,19 @@ impl LambertPorkchopBodyLookupRequest {
 
 impl LambertPropagationBodyLookupRequest {
     fn validate(&self) -> LeibnizResult<()> {
+        let budget = TransferWorkBudget::default();
+        budget.checked_grid_cells(
+            "Lambert propagation grid",
+            &[
+                ("Lambert ephemeris body count", 2, 1),
+                ("Lambert propagation sample count", self.samples_per_arc, 2),
+            ],
+        )?;
+        budget.validate_revolutions(self.revolutions)?;
         require_positive_finite(
             self.arrival_et - self.departure_et,
             "Lambert propagation transfer time of flight",
         )?;
-        if self.samples_per_arc < 2 {
-            return Err(LeibnizError::validation(
-                "samples_per_arc must be at least 2",
-            ));
-        }
         Ok(())
     }
 }
@@ -321,20 +374,23 @@ impl FlybyBodyLookupRequest {
 
 impl TisserandBodyLookupRequest {
     fn validate(&self) -> LeibnizResult<()> {
-        if self.body_names.is_empty() {
+        TransferWorkBudget::default().checked_grid_cells(
+            "Tisserand contour grid",
+            &[
+                ("Tisserand body count", self.body_names.len(), 1),
+                ("Tisserand contour count", self.n_vinf, 1),
+                ("Tisserand points per contour", self.n_points, 1),
+            ],
+        )?;
+        require_all_finite(&self.v_inf_range, "v_inf_range")?;
+        if self.v_inf_range[0] < 0.0 {
             return Err(LeibnizError::validation(
-                "Tisserand body lookup requires at least one body",
+                "v_inf_range lower bound must be nonnegative",
             ));
         }
-        require_all_finite(&self.v_inf_range, "v_inf_range")?;
         if self.v_inf_range[1] <= self.v_inf_range[0] {
             return Err(LeibnizError::validation(
                 "v_inf_range upper bound must exceed lower bound",
-            ));
-        }
-        if self.n_vinf == 0 || self.n_points == 0 {
-            return Err(LeibnizError::validation(
-                "Tisserand body lookup requires positive contour dimensions",
             ));
         }
         Ok(())
@@ -343,11 +399,17 @@ impl TisserandBodyLookupRequest {
 
 impl MgaNamedSequenceRequest {
     fn validate(&self) -> LeibnizResult<()> {
-        if self.sequence.len() < 2 {
-            return Err(LeibnizError::validation(
-                "MGA named-body sequence requires at least two bodies",
-            ));
-        }
+        let budget = TransferWorkBudget::default();
+        validate_mga_named_work(
+            self.sequence.len(),
+            self.ephemeris_n_samples,
+            self.trajectory_model,
+            self.mission_mode,
+            self.total_tof_bounds_days,
+            self.max_c3,
+            self.max_arrival_vinf,
+            &self.algorithm,
+        )?;
         require_all_finite(&self.t0_bounds, "t0_bounds")?;
         if self.t0_bounds[1] < self.t0_bounds[0] {
             return Err(LeibnizError::validation(
@@ -369,16 +431,6 @@ impl MgaNamedSequenceRequest {
         require_optional_positive_finite(self.max_c3, "max_c3")?;
         require_optional_positive_finite(self.max_arrival_vinf, "max_arrival_vinf")?;
         require_optional_positive_finite(self.mu_central, "mu_central")?;
-        if self.algorithm.family_search.max_family_combinations == 0 {
-            return Err(LeibnizError::validation(
-                "max_family_combinations must be positive",
-            ));
-        }
-        if self.ephemeris_n_samples < 2 {
-            return Err(LeibnizError::validation(
-                "ephemeris_n_samples must be at least 2",
-            ));
-        }
         for (label, bounds_set) in [
             (
                 "tof_bounds_per_leg_days",
@@ -392,6 +444,7 @@ impl MgaNamedSequenceRequest {
             ),
         ] {
             if let Some(bounds_set) = bounds_set {
+                budget.validate_axis_count(label, bounds_set.len(), 0)?;
                 for (idx, bounds) in bounds_set.iter().enumerate() {
                     require_all_finite(bounds, &format!("{label}[{idx}]"))?;
                 }
@@ -406,25 +459,29 @@ impl MgaNamedSequenceRequest {
 
 impl MgaSequenceEnumerationRequest {
     fn validate(&self) -> LeibnizResult<()> {
+        TransferWorkBudget::default().checked_sequence_result_upper_bound(
+            &self.departure_body,
+            &self.arrival_body,
+            &self.flyby_candidates,
+            self.max_flybys,
+            self.allow_resonant,
+        )?;
         Ok(())
     }
 }
 
 impl MgaSolutionPropagationRequest {
     fn validate(&self) -> LeibnizResult<()> {
-        if self.solution.legs.is_empty() {
-            return Err(LeibnizError::validation(
-                "MGA transfer propagation requires at least one leg",
-            ));
-        }
+        validate_mga_propagation_work(
+            self.solution.legs.len(),
+            self.solution.sequence_body_ids.len(),
+            self.samples_per_leg,
+        )?;
         if !self.solution.launch_epoch.is_finite() {
             return Err(LeibnizError::validation("launch_epoch must be finite"));
         }
         require_positive_finite(self.solution.total_tof_days, "total_tof_days")?;
         require_positive_finite(self.solution.mu, "mu")?;
-        if self.samples_per_leg == 0 {
-            return Err(LeibnizError::validation("samples_per_leg must be positive"));
-        }
         for (index, leg) in self.solution.legs.iter().enumerate() {
             leg.departure_state.translational_components().map_err(|error| {
                 LeibnizError::validation(format!(
@@ -502,22 +559,17 @@ impl TransferRequest {
                     path,
                     branch,
                 } => {
+                    TransferWorkBudget::default().validate_revolutions(revolutions)?;
                     let ctx = ctx.ok_or_else(|| {
                         LeibnizError::validation(
                             "named-body Lambert transfer requests require Context-backed normalization",
                         )
                     })?;
-                    let departure_body = normalize_body_id(departure_body)?;
-                    let arrival_body = normalize_body_id(arrival_body)?;
-                    let central_body = resolve_central_body(
-                        central_body.map(normalize_body_id).transpose()?,
-                        &departure_body,
-                        &arrival_body,
-                        ctx,
-                    )?;
+                    let central_body =
+                        resolve_central_body(central_body, &departure_body, &arrival_body, ctx)?;
                     let scenario = build_transfer_scenario(
                         &central_body,
-                        [departure_body.as_str(), arrival_body.as_str()],
+                        [&departure_body, &arrival_body],
                         departure_et.min(arrival_et),
                     )?;
                     PreparedTransferRequest::LambertBodyLookup(LambertBodyLookupRequest {
@@ -566,19 +618,26 @@ impl TransferRequest {
                     path,
                     branch,
                 } => {
+                    let budget = TransferWorkBudget::default();
+                    let grid_cells = budget.checked_grid_cells(
+                        "Lambert porkchop grid",
+                        &[
+                            ("departure epoch count", departure_epochs.len(), 1),
+                            ("arrival epoch count", arrival_epochs.len(), 1),
+                        ],
+                    )?;
+                    budget.checked_solver_work(
+                        "Lambert porkchop solve",
+                        &[("grid cells", grid_cells)],
+                    )?;
+                    budget.validate_revolutions(revolutions)?;
                     let ctx = ctx.ok_or_else(|| {
                         LeibnizError::validation(
                             "named-body Lambert porkchop requests require Context-backed normalization",
                         )
                     })?;
-                    let departure_body = normalize_body_id(departure_body)?;
-                    let arrival_body = normalize_body_id(arrival_body)?;
-                    let central_body = resolve_central_body(
-                        central_body.map(normalize_body_id).transpose()?,
-                        &departure_body,
-                        &arrival_body,
-                        ctx,
-                    )?;
+                    let central_body =
+                        resolve_central_body(central_body, &departure_body, &arrival_body, ctx)?;
                     let departure_start = *departure_epochs.first().ok_or_else(|| {
                         LeibnizError::validation(
                             "Lambert porkchop body lookup requires non-empty departure and arrival grids",
@@ -591,7 +650,7 @@ impl TransferRequest {
                     })?;
                     let scenario = build_transfer_scenario(
                         &central_body,
-                        [departure_body.as_str(), arrival_body.as_str()],
+                        [&departure_body, &arrival_body],
                         departure_start.min(arrival_end),
                     )?;
                     PreparedTransferRequest::LambertPorkchopBodyLookup(
@@ -620,22 +679,25 @@ impl TransferRequest {
                     branch,
                     samples_per_arc,
                 } => {
+                    let budget = TransferWorkBudget::default();
+                    budget.checked_grid_cells(
+                        "Lambert propagation grid",
+                        &[
+                            ("Lambert ephemeris body count", 2, 1),
+                            ("Lambert propagation sample count", samples_per_arc, 2),
+                        ],
+                    )?;
+                    budget.validate_revolutions(revolutions)?;
                     let ctx = ctx.ok_or_else(|| {
                         LeibnizError::validation(
                             "named-body Lambert propagation requests require Context-backed normalization",
                         )
                     })?;
-                    let departure_body = normalize_body_id(departure_body)?;
-                    let arrival_body = normalize_body_id(arrival_body)?;
-                    let central_body = resolve_central_body(
-                        central_body.map(normalize_body_id).transpose()?,
-                        &departure_body,
-                        &arrival_body,
-                        ctx,
-                    )?;
+                    let central_body =
+                        resolve_central_body(central_body, &departure_body, &arrival_body, ctx)?;
                     let scenario = build_transfer_scenario(
                         &central_body,
-                        [departure_body.as_str(), arrival_body.as_str()],
+                        [&departure_body, &arrival_body],
                         departure_et.min(arrival_et),
                     )?;
                     PreparedTransferRequest::LambertPropagationBodyLookup(
@@ -659,8 +721,7 @@ impl TransferRequest {
                     periapsis_radius_km,
                     beta,
                 } => {
-                    let body = normalize_body_id(body)?;
-                    let scenario = build_transfer_scenario(&body, [body.as_str()], 0.0)?;
+                    let scenario = build_transfer_scenario(&body, [&body], 0.0)?;
                     PreparedTransferRequest::FlybyBodyLookup(FlybyBodyLookupRequest {
                         scenario,
                         body,
@@ -675,28 +736,27 @@ impl TransferRequest {
                     n_vinf,
                     n_points,
                 } => {
+                    TransferWorkBudget::default().checked_grid_cells(
+                        "Tisserand contour grid",
+                        &[
+                            ("Tisserand body count", body_names.len(), 1),
+                            ("Tisserand contour count", n_vinf, 1),
+                            ("Tisserand points per contour", n_points, 1),
+                        ],
+                    )?;
                     let ctx = ctx.ok_or_else(|| {
                         LeibnizError::validation(
                             "named-body Tisserand requests require Context-backed normalization",
                         )
                     })?;
-                    let body_names = body_names
-                        .into_iter()
-                        .map(normalize_body_id)
-                        .collect::<LeibnizResult<Vec<_>>>()?;
                     let first_body = body_names.first().ok_or_else(|| {
                         LeibnizError::validation("Tisserand body lookup requires at least one body")
                     })?;
                     let last_body = body_names.last().ok_or_else(|| {
                         LeibnizError::validation("Tisserand body lookup requires at least one body")
                     })?;
-                    let central_body =
-                        resolve_central_body(None, first_body.as_str(), last_body.as_str(), ctx)?;
-                    let scenario = build_transfer_scenario(
-                        &central_body,
-                        body_names.iter().map(String::as_str),
-                        0.0,
-                    )?;
+                    let central_body = resolve_central_body(None, first_body, last_body, ctx)?;
+                    let scenario = build_transfer_scenario(&central_body, body_names.iter(), 0.0)?;
                     PreparedTransferRequest::TisserandBodyLookup(TisserandBodyLookupRequest {
                         scenario,
                         body_names,
@@ -712,13 +772,17 @@ impl TransferRequest {
                     max_flybys,
                     allow_resonant,
                 } => {
+                    TransferWorkBudget::default().checked_sequence_result_upper_bound(
+                        &departure_body,
+                        &arrival_body,
+                        &flyby_candidates,
+                        max_flybys,
+                        allow_resonant,
+                    )?;
                     PreparedTransferRequest::MgaSequenceEnumeration(MgaSequenceEnumerationRequest {
-                        departure_body: normalize_body_id(departure_body)?,
-                        arrival_body: normalize_body_id(arrival_body)?,
-                        flyby_candidates: flyby_candidates
-                            .into_iter()
-                            .map(normalize_body_id)
-                            .collect::<LeibnizResult<Vec<_>>>()?,
+                        departure_body,
+                        arrival_body,
+                        flyby_candidates,
                         max_flybys,
                         allow_resonant,
                     })
@@ -748,15 +812,44 @@ impl TransferRequest {
                     mu_central,
                     ephemeris_n_samples,
                 } => {
+                    validate_mga_named_work(
+                        sequence.len(),
+                        ephemeris_n_samples,
+                        trajectory_model,
+                        mission_mode,
+                        total_tof_bounds_days,
+                        max_c3,
+                        max_arrival_vinf,
+                        &algorithm,
+                    )?;
+                    for (label, bounds_len) in [
+                        (
+                            "tof_bounds_per_leg_days",
+                            tof_bounds_per_leg_days.as_ref().map(Vec::len),
+                        ),
+                        (
+                            "alpha_bounds_per_leg",
+                            alpha_bounds_per_leg.as_ref().map(Vec::len),
+                        ),
+                        (
+                            "rp_bounds_per_flyby",
+                            rp_bounds_per_flyby.as_ref().map(Vec::len),
+                        ),
+                        (
+                            "gamma_bounds_per_flyby",
+                            gamma_bounds_per_flyby.as_ref().map(Vec::len),
+                        ),
+                    ] {
+                        if let Some(bounds_len) = bounds_len {
+                            TransferWorkBudget::default()
+                                .validate_axis_count(label, bounds_len, 0)?;
+                        }
+                    }
                     let ctx = ctx.ok_or_else(|| {
                         LeibnizError::validation(
                             "named-body MGA requests require Context-backed normalization",
                         )
                     })?;
-                    let sequence = sequence
-                        .into_iter()
-                        .map(normalize_body_id)
-                        .collect::<LeibnizResult<Vec<_>>>()?;
                     let first_body = sequence.first().ok_or_else(|| {
                         LeibnizError::validation(
                             "MGA named-body sequence requires at least two bodies",
@@ -767,15 +860,10 @@ impl TransferRequest {
                             "MGA named-body sequence requires at least two bodies",
                         )
                     })?;
-                    let central_body = resolve_central_body(
-                        central_body.map(normalize_body_id).transpose()?,
-                        first_body.as_str(),
-                        last_body.as_str(),
-                        ctx,
-                    )?;
-                    let scenario_bodies = sequence.iter().map(String::as_str).collect::<Vec<_>>();
+                    let central_body =
+                        resolve_central_body(central_body, first_body, last_body, ctx)?;
                     let scenario =
-                        build_transfer_scenario(&central_body, scenario_bodies, t0_bounds[0])?;
+                        build_transfer_scenario(&central_body, sequence.iter(), t0_bounds[0])?;
                     PreparedTransferRequest::MgaNamedSequence(MgaNamedSequenceRequest {
                         scenario,
                         sequence,
@@ -806,30 +894,14 @@ impl TransferRequest {
                     solution,
                     samples_per_leg,
                 } => {
-                    let mut solution = solution;
-                    solution.central_body = normalize_body_id(solution.central_body)?;
-                    solution.sequence_body_ids = solution
-                        .sequence_body_ids
-                        .into_iter()
-                        .map(normalize_body_id)
-                        .collect::<LeibnizResult<Vec<_>>>()?;
-                    for leg in &mut solution.legs {
-                        leg.departure_body =
-                            normalize_body_id(std::mem::take(&mut leg.departure_body))?;
-                        leg.arrival_body =
-                            normalize_body_id(std::mem::take(&mut leg.arrival_body))?;
-                    }
-                    for flyby in &mut solution.flybys {
-                        flyby.body_id = normalize_body_id(std::mem::take(&mut flyby.body_id))?;
-                    }
-                    let scenario_bodies = solution
-                        .sequence_body_ids
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>();
+                    validate_mga_propagation_work(
+                        solution.legs.len(),
+                        solution.sequence_body_ids.len(),
+                        samples_per_leg,
+                    )?;
                     let scenario = build_transfer_scenario(
                         &solution.central_body,
-                        scenario_bodies.iter().copied(),
+                        solution.sequence_body_ids.iter(),
                         solution.launch_epoch,
                     )?;
                     PreparedTransferRequest::MgaSolutionPropagation(MgaSolutionPropagationRequest {
@@ -870,13 +942,78 @@ impl From<ManifoldConnectionsSpec> for TransferSpec {
 mod tests {
     use super::{PreparedTransferRequest, TransferRequest};
     use crate::{
-        dynamics::transfers::{MultiRevBranch, TransferPath, TransferSpec},
+        dynamics::transfers::{
+            MAX_TRANSFER_AXIS_SAMPLES, MAX_TRANSFER_RECURSION_DEPTH, MAX_TRANSFER_RESULTS,
+            MAX_TRANSFER_REVOLUTIONS, MAX_TRANSFER_SOLVER_WORK_UNITS, MultiRevBranch, TransferPath,
+            TransferSpec, TransferWorkBudget,
+        },
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
-        mission::scenario::BodyId,
+        mission::scenario::BodyRegistryKey,
         runtime::{context::Context, errors::LeibnizResult},
     };
 
     struct MockSpice;
+
+    #[test]
+    fn transfer_work_budget_rejects_every_unbounded_surface_before_work() {
+        let budget = TransferWorkBudget::default();
+
+        for label in [
+            "porkchop axis",
+            "Tisserand axis",
+            "propagation samples",
+            "ephemeris samples",
+            "MGA candidates",
+        ] {
+            assert!(
+                budget
+                    .validate_axis_count(label, MAX_TRANSFER_AXIS_SAMPLES + 1, 1)
+                    .is_err(),
+                "{label} must reject limit + 1"
+            );
+        }
+        assert!(
+            budget
+                .checked_grid_cells(
+                    "transfer grid",
+                    &[("rows", 1_001, 1), ("columns", 1_000, 1)],
+                )
+                .is_err()
+        );
+        assert!(
+            budget
+                .checked_solver_work(
+                    "transfer solver",
+                    &[("solver work", MAX_TRANSFER_SOLVER_WORK_UNITS + 1)],
+                )
+                .is_err()
+        );
+        assert!(
+            budget
+                .checked_solver_work("transfer solver", &[("left", usize::MAX), ("right", 2)],)
+                .is_err()
+        );
+        assert!(
+            budget
+                .validate_recursion_depth("MGA recursion", MAX_TRANSFER_RECURSION_DEPTH + 1,)
+                .is_err()
+        );
+        assert!(
+            budget
+                .validate_result_count("MGA results", MAX_TRANSFER_RESULTS + 1)
+                .is_err()
+        );
+        assert!(
+            budget
+                .validate_revolutions(MAX_TRANSFER_REVOLUTIONS + 1)
+                .is_err()
+        );
+        assert!(
+            budget
+                .checked_sequence_result_upper_bound(&0, &1, &[2, 3], usize::MAX, false)
+                .is_err()
+        );
+    }
 
     impl SpiceBackend for MockSpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
@@ -971,8 +1108,8 @@ mod tests {
 
         match request.strategy {
             PreparedTransferRequest::LambertBodyLookup(payload) => {
-                assert_eq!(payload.departure_body, "earth");
-                assert_eq!(payload.arrival_body, "mars");
+                assert_eq!(payload.departure_body.as_str(), "earth");
+                assert_eq!(payload.arrival_body.as_str(), "mars");
                 assert_eq!(
                     payload
                         .scenario
@@ -986,13 +1123,24 @@ mod tests {
                 assert_eq!(
                     payload.scenario.body_ids(),
                     &[
-                        BodyId::new("earth").expect("body id should build"),
-                        BodyId::new("mars").expect("body id should build"),
-                        BodyId::new("sun").expect("body id should build"),
+                        BodyRegistryKey::new("earth").expect("body id should build"),
+                        BodyRegistryKey::new("mars").expect("body id should build"),
+                        BodyRegistryKey::new("sun").expect("body id should build"),
                     ]
                 );
             }
             other => panic!("expected named-body Lambert request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tisserand_request_rejects_negative_v_infinity_before_preparation() {
+        let error = TransferRequest::from_spec_with_context(
+            TransferSpec::tisserand_body_lookup(vec!["earth".into()], [-1.0, 5.0], 3, 10),
+            test_context(),
+        )
+        .expect_err("v-infinity is a magnitude and cannot have a negative lower bound");
+
+        assert!(error.to_string().contains("nonnegative"));
     }
 }

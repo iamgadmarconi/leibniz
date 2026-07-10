@@ -55,7 +55,7 @@
 //! - No power gating (N4), no routing (N3), no transport DTOs (N4).
 
 use crate::{
-    analysis::access::AccessWindow,
+    analysis::access::AccessPass,
     comms::{
         crosslink::{CrosslinkContactRequest, CrosslinkContactService},
         intervals::schedule_gate_windows,
@@ -335,7 +335,7 @@ pub struct IslDirectionReport {
     /// RAW C5 crosslink windows — Earth-limb occlusion AND link closure
     /// already encoded (the schedule gate surfaces only through
     /// `closed`; `pass_count` counts these).
-    pub windows: Vec<AccessWindow>,
+    pub windows: Vec<AccessPass>,
     /// Per-sample link margin, dB (FROZEN sign: achieved - required),
     /// via the C6 steps 5a/5b index mapping
     /// ([`crosslink_columns`](super::channel::crosslink_columns)).
@@ -393,7 +393,7 @@ pub struct IslDataFlowResponse {
 struct PreparedDirection {
     /// RAW crosslink windows (report windows; `pass_count` counts them
     /// — the schedule gate never rewrites them).
-    windows: Vec<AccessWindow>,
+    windows: Vec<AccessPass>,
     /// Per-sample link margin on the sim grid.
     margin_db: Vec<f64>,
     /// Per-sample Earth-limb occlusion flag on the sim grid.
@@ -469,8 +469,8 @@ fn prepare_direction(
     // `None` leaves the gate as the RAW response windows, the
     // schedule-free bit-identical path; report windows stay RAW: the
     // gate surfaces only through `closed`).
-    let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref());
-    let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&result.windows);
+    let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref())?;
+    let gate_windows: &[AccessPass] = schedule_gate.as_deref().unwrap_or(&result.windows);
 
     // (5) The directed channel: capacity from the existing C5/C4
     //     link-budget/modem chain (the FROZEN capacity single home —
@@ -641,7 +641,7 @@ impl IslDataFlowService {
                         node_a.clone(),
                         node_b.clone(),
                         "a_to_b",
-                        ctx,
+                        ctx.clone(),
                     )
                 })
                 .transpose()?;
@@ -653,7 +653,7 @@ impl IslDataFlowService {
                         node_b.clone(),
                         node_a.clone(),
                         "b_to_a",
-                        ctx,
+                        ctx.clone(),
                     )
                 })
                 .transpose()?;

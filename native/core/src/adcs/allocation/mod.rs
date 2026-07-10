@@ -14,6 +14,7 @@
 
 pub mod cmg;
 pub mod composite;
+pub(crate) mod math;
 pub mod mtq;
 pub mod rcs;
 
@@ -22,6 +23,7 @@ pub use composite::CompositeAllocator;
 pub use mtq::MtqAllocator;
 pub use rcs::{RcsAllocator, RcsAllocatorConfig};
 
+use self::math::{gramian_determinant_and_inverse, pseudoinverse_rows};
 use super::control::ControllerOutput;
 use crate::{
     dynamics::attitude::commands::ActuatorCommands,
@@ -165,25 +167,7 @@ impl WheelPseudoinverseAllocator {
             .map(ReactionWheelSpec::max_torque_nm)
             .collect();
 
-        // Gramian G = A A^T (3x3 symmetric, order one for unit axes).
-        let mut g = [[0.0_f64; 3]; 3];
-        for axis in &axes_b {
-            for (r, g_row) in g.iter_mut().enumerate() {
-                for (c, entry) in g_row.iter_mut().enumerate() {
-                    *entry += axis[r] * axis[c];
-                }
-            }
-        }
-
-        // det(G) via cofactor expansion along the first row, then the
-        // adjugate-over-det inverse — mirrors the guard style of `invert3`
-        // in `dynamics/attitude/rigid_body.rs`, including the explicit NaN
-        // arm (NaN comparisons are always false, so `<=` alone cannot catch
-        // a poisoned determinant).
-        let c00 = g[1][1] * g[2][2] - g[1][2] * g[2][1];
-        let c01 = g[1][2] * g[2][0] - g[1][0] * g[2][2];
-        let c02 = g[1][0] * g[2][1] - g[1][1] * g[2][0];
-        let det = g[0][0] * c00 + g[0][1] * c01 + g[0][2] * c02;
+        let (det, g_inv) = gramian_determinant_and_inverse(&axes_b);
         if det <= MIN_WHEEL_GRAMIAN_DET || det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "wheel pseudoinverse allocator: the wheel spin axes do not \
@@ -191,37 +175,7 @@ impl WheelPseudoinverseAllocator {
                  <= {MIN_WHEEL_GRAMIAN_DET:e})"
             )));
         }
-        let inv = 1.0 / det;
-        // inverse = adjugate / det = cofactor-transpose / det.
-        let g_inv = [
-            [
-                c00 * inv,
-                (g[0][2] * g[2][1] - g[0][1] * g[2][2]) * inv,
-                (g[0][1] * g[1][2] - g[0][2] * g[1][1]) * inv,
-            ],
-            [
-                c01 * inv,
-                (g[0][0] * g[2][2] - g[0][2] * g[2][0]) * inv,
-                (g[0][2] * g[1][0] - g[0][0] * g[1][2]) * inv,
-            ],
-            [
-                c02 * inv,
-                (g[0][1] * g[2][0] - g[0][0] * g[2][1]) * inv,
-                (g[0][0] * g[1][1] - g[0][1] * g[1][0]) * inv,
-            ],
-        ];
-
-        // A_pinv = A^T G_inv: row i is s_i^T G_inv.
-        let a_pinv: Vec<[f64; 3]> = axes_b
-            .iter()
-            .map(|axis| {
-                let mut row = [0.0_f64; 3];
-                for (j, entry) in row.iter_mut().enumerate() {
-                    *entry = axis[0] * g_inv[0][j] + axis[1] * g_inv[1][j] + axis[2] * g_inv[2][j];
-                }
-                row
-            })
-            .collect();
+        let a_pinv = pseudoinverse_rows(&axes_b, &g_inv);
 
         // Row-space projector P = A_pinv A: P[i][j] = a_pinv[i] . s_j.
         let mut projector = vec![0.0_f64; n * n];

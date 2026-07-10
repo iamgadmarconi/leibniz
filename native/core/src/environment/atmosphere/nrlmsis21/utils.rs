@@ -17,11 +17,6 @@ pub fn s_get(s: &SplineTable, l: isize, k: usize) -> f64 {
     s[s_index_l(l)][s_index_k(k)]
 }
 
-#[inline]
-pub fn s_set(s: &mut SplineTable, l: isize, k: usize, v: f64) {
-    s[s_index_l(l)][s_index_k(k)] = v;
-}
-
 pub fn alt2gph(lat_deg: f64, alt_km: f64) -> f64 {
     let a: f64 = 6378.1370 * 1.0e3;
     let finv: f64 = 298.257223563;
@@ -67,21 +62,6 @@ pub fn alt2gph(lat_deg: f64, alt_km: f64) -> f64 {
     u -= vc;
 
     (u - u0) / g0 / 1000.0
-}
-
-pub fn gph2alt(theta_deg: f64, gph_km: f64) -> f64 {
-    let epsilon: f64 = 0.0005;
-    let mut x = gph_km;
-    let mut n = 0;
-    let mut dx: f64 = epsilon + epsilon;
-    while dx.abs() > epsilon && n < 10 {
-        let y = alt2gph(theta_deg, x);
-        let dydz = (alt2gph(theta_deg, x + dx) - y) / dx;
-        dx = (gph_km - y) / dydz;
-        x += dx;
-        n += 1;
-    }
-    x
 }
 
 /// Evaluate the B-spline basis table at `x` over the knot vector `nodes`.

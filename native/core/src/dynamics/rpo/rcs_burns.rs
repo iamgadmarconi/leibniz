@@ -30,7 +30,7 @@
 //!   re-targeting absorbs it.
 
 use crate::{
-    adcs::allocation::mtq::{gramian_det_and_inverse, pinv_rows},
+    adcs::allocation::math::{gramian_determinant_and_inverse, pseudoinverse_rows},
     math::numerics::{
         math::{dot3, is_finite_vec3, norm3, normalize3},
         quaternion::{Quat, quat_normalize, quat_rotate_inv},
@@ -145,7 +145,7 @@ pub struct RcsFiniteBurnPlan {
 #[derive(Debug, Clone)]
 pub struct RcsFiniteBurnPlanner {
     /// Per-thruster full-throttle body-frame force columns, N
-    /// (`thruster.force_b(1.0)`), suite order; column `j` of the 3xN
+    /// (`thruster.full_thrust_force_b()`), suite order; column `j` of the 3xN
     /// force matrix `F`.
     force_columns_n: Vec<[f64; 3]>,
     /// Rows of the N x 3 pseudoinverse `F_pinv = F^T (F F^T)^{-1}` over
@@ -176,7 +176,7 @@ impl RcsFiniteBurnPlanner {
         let force_columns_n: Vec<[f64; 3]> = rcs
             .thrusters()
             .iter()
-            .map(|thruster| thruster.force_b(1.0))
+            .map(|thruster| thruster.full_thrust_force_b())
             .collect();
 
         // Span guard on the NORMALIZED force columns (scale-safe; zero
@@ -185,7 +185,7 @@ impl RcsFiniteBurnPlanner {
             .iter()
             .filter_map(|column| normalize3(*column))
             .collect();
-        let (unit_det, _) = gramian_det_and_inverse(&normalized);
+        let (unit_det, _) = gramian_determinant_and_inverse(&normalized);
         if unit_det <= MIN_UNIT_FORCE_GRAMIAN_DET || unit_det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "rcs finite burn planner: the thruster force columns do not span \
@@ -199,7 +199,7 @@ impl RcsFiniteBurnPlanner {
         // Pseudoinverse over the DIMENSIONAL force columns. The span guard
         // above implies a positive dimensional determinant; the explicit
         // arm is defensive (mirrors the torque allocators).
-        let (det, g_inv) = gramian_det_and_inverse(&force_columns_n);
+        let (det, g_inv) = gramian_determinant_and_inverse(&force_columns_n);
         if det <= 0.0 || det.is_nan() {
             return Err(LeibnizError::validation(format!(
                 "rcs finite burn planner: dimensional force-column gramian is \
@@ -207,7 +207,7 @@ impl RcsFiniteBurnPlanner {
                  normalized span guard"
             )));
         }
-        let f_pinv = pinv_rows(&force_columns_n, &g_inv);
+        let f_pinv = pseudoinverse_rows(&force_columns_n, &g_inv);
 
         Ok(Self {
             force_columns_n,

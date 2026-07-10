@@ -80,12 +80,16 @@ These conventions are frozen at C7; violations are defects.
   (`cylindrical_shadow_fraction` — bit-frozen; never re-derive or
   reorder shadow math). The conical model is a documented future
   extension.
-- **Fail-soft solar evaluation**: `solar_input_w` never panics and
-  never returns NaN — it returns exactly `0.0` W on non-finite input
-  components, a degenerate spacecraft-to-sun range, or (for
-  `BodyFixedLvlh`) degenerate orbit geometry, guarded BEFORE
-  `rsw_basis_from_rv` could silently fabricate an identity triad (the
-  `adcs/guidance/modes.rs` guard-first idiom).
+- **Frozen raw helper; fallible service boundary**: the public
+  `solar_input_w` signature, factor order, valid-input bits, and legacy
+  fail-soft `0.0` behavior remain frozen for C7 compatibility. Neither
+  comms service calls it directly. Both use the one crate-private
+  `validated_solar_input_w` authority, which rejects non-finite input or
+  derived geometry, degenerate Sun range, undefined `BodyFixedLvlh`
+  basis, and non-finite computed generation before publishing a solar
+  sample or entering a battery march. Successful exact zero therefore
+  remains physical eclipse or non-illuminated incidence, not an invalid
+  geometry sentinel.
 - **DoD floor single home**: `floor_wh = capacity_wh · (1 −
   depth_of_discharge_limit)` lives ONLY in `BatterySpec::floor_wh` —
   consumers call the getter and never re-derive the formula. A limit of
@@ -154,7 +158,8 @@ These conventions are frozen at C7; violations are defects.
 - `native/core/src/comms/simulation/power.rs` — the power evaluation
   home for the data-flow march: `SOLAR_CONSTANT_W_M2`,
   `solar_irradiance_w_m2`, `SECONDS_PER_HOUR`, `PowerFlowInput`,
-  `solar_input_w`, `battery_delta_wh`, `battery_step_wh`,
+  the frozen `solar_input_w`, the shared fallible service boundary
+  `validated_solar_input_w`, `battery_delta_wh`, `battery_step_wh`, and
   `transmit_gate_allows`
 - `native/core/src/comms/simulation/flow.rs` — the C6 march extended
   with the optional power gate: `DataFlowInput.power`, the three
@@ -206,13 +211,13 @@ These conventions are frozen at C7; violations are defects.
 | `PowerSubsystem` getters | `native/core/src/mission/power.rs:284`-`:295` | `solar_array`, `battery`, `loads` |
 | `Spacecraft::with_power` | `native/core/src/mission/spacecraft.rs:466` | Builder: attach a `PowerSubsystem`; revalidates the whole spacecraft aggregate (the `with_comms` pattern) |
 | `Spacecraft::power` | `native/core/src/mission/spacecraft.rs:512` | Getter: `Option<&PowerSubsystem>`; `None` when no power subsystem is configured (power stays optional — the C6 regression) |
-| `solar_input_w` | `native/core/src/comms/simulation/power.rs:95` | Solar power collected at one sample, W: the FROZEN factor order `solar_irradiance_w_m2(d) · area · cell_efficiency · incidence · nu` (the inverse-square irradiance at the spacecraft-to-sun range `d`) with `nu` from the frozen `environment/eclipse` `cylindrical_shadow_fraction` (never re-derived); incidence 1.0 for `SunTracking`, the M4 RSW-rotated clamped dot product for `BodyFixedLvlh`; fail-soft `0.0` W on non-finite input, degenerate sun range (≤ 1e-12 km), or degenerate orbit geometry (guard-first, before `rsw_basis_from_rv` could return identity); never panics, never NaN |
+| `solar_input_w` | `native/core/src/comms/simulation/power.rs` | Compatibility math helper with the FROZEN factor order `solar_irradiance_w_m2(d) · area · cell_efficiency · incidence · nu`; its signature, valid-input bits, and legacy fail-soft invalid-input behavior remain unchanged. Application services never call it without the fallible boundary below. |
 | `battery_delta_wh` | `native/core/src/comms/simulation/power.rs:169` | Battery energy change over one step, Wh (FROZEN formula and op order): `energy_wh = net_power_w · step_s / SECONDS_PER_HOUR`; charging (`net >= 0.0`) yields `energy_wh · charge_efficiency`, discharging `energy_wh / discharge_efficiency`; UNclamped — `battery_step_wh` applies the clamp |
 | `battery_step_wh` | `native/core/src/comms/simulation/power.rs:187` | Battery energy after one step, Wh: the delta applied then clamped with the direct min/max ASSIGNMENT form `min(max(state + delta, floor_wh), capacity_wh)` — within `[floor_wh, capacity_wh]` EXACTLY by construction for every (including non-dyadic) bound |
 | `transmit_gate_allows` | `native/core/src/comms/simulation/power.rs:220` | The FROZEN gate rule, evaluated at step start (ZOH): allowed iff `battery_wh` STRICTLY above `floor_wh()` AND the projected UNclamped with-transmit state at step end is at least `floor_wh()`; condition (2) is algebraically "solar plus deliverable battery headroom covers the total load over the step" |
 | `DataFlowSim::run` (power extension) | `native/core/src/comms/simulation/flow.rs:199` | The C6 march plus the FROZEN power step order when `power` is `Some`: state-at-sample pushes `battery_wh` before any update; the final sample records the base load ungated; per step — (b) `want_transmit = scheduled_bps > 0.0`, (c) `transmit_gate_allows` on the step-start state, (d) a gated step zeroes the WHOLE step's `scheduled_bps`, (e) `transmit_gated[i] = want_transmit && !allowed`, (f) the unchanged C6 drain path, (g) `load_w = base + transmit while transmitting`, (h) `battery_step_wh` update with a loud per-sample overflow guard. With `power: None` the executed float ops are BIT-IDENTICAL to C6 and the power channels stay empty |
 | `CommsSimulationRequest::validate` (power rules) | `native/core/src/comms/simulation/service.rs:271`-`:312` | Rules (f1)–(f4) — see Validation Rules |
-| `CommsSimulationService::simulate` (power steps) | `native/core/src/comms/simulation/service.rs:455` | Step (2c): with `power: Some`, precompute the per-sample solar series on the sim grid `t_i = start + i·dt` BEFORE the source moves into the engine — spacecraft states through `StateProvider::state_at` on the request trajectory, the sun state through the SPICE-backed `CelestialBody::state_at` relative to the trajectory frame's central body (both looked up ONCE from `ctx.bodies()`), `solar_input_w` with the central body as the occulting body (cylindrical, the frozen v1 model); the trajectory frame origin must be `FrameOrigin::CentralBody` and both body lookups must resolve, else a loud validation error. Step (6): the march runs with a `PowerFlowInput` built from the subsystem battery, base load, the transmitter's transmit load, and the precomputed solar series. Step (7): the five telemetry power fields fill from the march plus `TransmitGateEvent::from_flags`; empty otherwise (C6-identical) |
+| `CommsSimulationService::simulate` (power steps) | `native/core/src/comms/simulation/service.rs` | Step (2c): with `power: Some`, resolve every state and pass it through `validated_solar_input_w` before appending the per-sample solar series. Any invalid geometry aborts before contact evaluation, the battery march, or telemetry; valid samples retain the frozen `solar_input_w` bits. Step (6) consumes the complete series through `PowerFlowInput`; step (7) publishes the power group. The network service applies the same boundary before constructing `NetworkPowerInput`. |
 | `TransmitGateEvent::from_flags` | `native/core/src/analysis/comms/telemetry.rs:105` | Collapse per-sample gate flags into grid-quantized maximal runs (one event per run of consecutive `true` flags, epochs = the run's first/last sample times); deterministic, never panics — mismatched slice lengths truncate to the shorter (a defensive convention, not a supported shape) |
 | `CommsTelemetry::validate` (power group) | `native/core/src/analysis/comms/telemetry.rs:293`-`:347` | The OPTIONAL power-group shape rules — see Validation Rules |
 
@@ -221,6 +226,7 @@ These conventions are frozen at C7; violations are defects.
 | Item | Location | Description |
 |------|----------|-------------|
 | `validate_fraction_in_unit_interval` | `native/core/src/mission/power.rs:27` | Module-private shared rule: a dimensionless fraction must be finite, strictly above `0.0`, and at most `1.0` (boundary `1.0` accepted) — used by the efficiency and DoD-limit windows |
+| `validated_solar_input_w` | `native/core/src/comms/simulation/power.rs` | Shared crate-private service boundary used by both comms simulation and network services. It validates raw and derived solar geometry before invoking the frozen helper, then requires finite nonnegative output; exact zero succeeds only for valid eclipse or non-illuminated incidence. |
 | `PowerPrecompute` | `native/core/src/comms/simulation/service.rs:482` | Function-local (inside `simulate`): the precomputed per-sample solar series plus the resolved transmit load, built at step (2c) before the source moves into the engine and consumed by the march bridge at step (6) and the telemetry assembly at step (7) |
 
 ## Validation Rules
@@ -265,10 +271,17 @@ These conventions are frozen at C7; violations are defects.
   in v1); (f4) the loads spec must carry a transmit-load entry keyed by
   the ground link's `transmitter` name
 - Service solar-precompute resolution rules
-  (`native/core/src/comms/simulation/service.rs:499`-`:518`): the
+  (`native/core/src/comms/simulation/service.rs` and
+  `native/core/src/comms/network/service.rs`): the
   trajectory frame origin must be `FrameOrigin::CentralBody`; the
   central body and `"sun"` must resolve in `ctx.bodies()`;
-  provider/SPICE state failures propagate loudly
+  provider/SPICE state failures propagate loudly. Before either service
+  invokes the frozen helper or appends a series sample,
+  `validated_solar_input_w` requires finite spacecraft position and
+  velocity, Sun position, occulting-body position and radius; a finite
+  spacecraft-to-Sun vector and range greater than `1e-12` km; a defined
+  finite RSW basis for `BodyFixedLvlh`; and finite nonnegative computed
+  generation. Failure returns no march or telemetry response.
 - `CommsTelemetry` power-group shape rules
   (`native/core/src/analysis/comms/telemetry.rs:293`-`:347`): the group
   counts as PRESENT when ANY of the five power fields is non-empty
@@ -291,37 +304,15 @@ These conventions are frozen at C7; violations are defects.
   naming the transmitter (`:2504`); `deny_unknown_fields` holds inside
   the block (a stray key is a parse error at `/spec`)
 
-## Python Surface (C10)
+## Python Surface
 
-The C10 user surface exposes the power specs and the power telemetry to
-python with NO changes to any core power code (every constructor
-delegates validation to the core spec constructors; `LeibnizError` maps
-through `to_py_err`). Full surface documentation lives in
-[comms.md](comms.md), section "Transport And User Surface (C10)"; the
-power-specific rows are:
-
-| Surface item | Location | Description |
-|--------------|----------|-------------|
-| `SolarArray` (bindings) | `native/bindings/src/types/comms/power.rs:22` | Staticmethod-only: `sun_tracking(area_m2, cell_efficiency)` and `body_fixed_lvlh(area_m2, cell_efficiency, normal_lvlh)` (the frozen M4 RSW LVLH triad) — wraps `SolarArraySpec` |
-| `Battery` (bindings) | `native/bindings/src/types/comms/power.rs:64` | `(capacity_wh, depth_of_discharge_limit, charge_efficiency, discharge_efficiency)` — Wh plus fractions in `(0, 1]`; wraps `BatterySpec` (the `floor_wh` DoD-floor home stays core-side) |
-| `Loads` (bindings) | `native/bindings/src/types/comms/power.rs:97` | `(base_load_w, transmit_loads=[])` — `(transmitter_name, watts)` pairs; wraps `LoadSpec` |
-| `PowerSubsystem` (bindings) | `native/bindings/src/types/comms/power.rs:125` | `(solar_array, battery, loads)` — wraps the core `PowerSubsystem`; passed as the optional `power` keyword of `simulate_comms` (`native/bindings/src/modules/comms/compute.rs:298`) |
-| Python dataclasses | `python/src/leibniz/api/comms/specs.py:653` / `:703` / `:730` / `:751` | `SolarArray`, `Battery`, `Loads`, `PowerSubsystem` — declarative mirrors with `to_native()` lowering, consumed by `CommsAnalyzer.simulate(power=...)` (`python/src/leibniz/api/comms/analyzer.py:174`) |
-| `CommsSimulationResult` power channels | `native/bindings/src/types/comms/results.rs:837` | `battery_wh` (Wh), `solar_input_w` (W), `load_w` (W) as numpy float64 arrays, `transmit_gated` as a numpy bool array — each `None` when the run carried no power block, mirroring the frozen empty-Vec-means-absent telemetry convention; `transmit_gate_events` as `(start_et_s, end_et_s)` tuples (empty when absent or never gated) |
-
-Locked by: the bindings empty-means-absent key test
-`simulation_result_power_channels_none_when_absent`
-(`cargo test -p native-python`), the python facade test
-`test_power_channels_present_iff_power_passed`
-(`python/tests/api/comms/test_simulation.py`), and the golden
-simulate-comms case with a sun-tracking power subsystem — pinned
-battery-channel values in `native/core/tests/comms_golden_c10.rs`
-(1e-9 Wh at the pinned indices, both battery clamps exercised) and the
-committed transport baseline
-`validation/baselines/comms_c10_golden.json`
-(`native/config/tests/comms_golden_c10.rs`). Example 14
-(`examples/python/14_constellation_downlink.py`) demonstrates the
-power-gated simulation end to end.
+The former standalone C10 power-binding classes and comms-simulation power
+facade were retired during public execution unification. The current Python
+package does not expose named `SolarArray`, `Battery`, `Loads`, or
+`PowerSubsystem` adapters. Power remains an invariant-bearing native domain in
+`native/core/src/mission/power.rs`, consumed internally by the comms simulation
+service. A future Python surface must lower through that domain rather than
+recreating the retired parallel DTO tree.
 
 ## Cross-References
 
@@ -373,6 +364,7 @@ power-gated simulation end to end.
   carries the subsystem directly in v1)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases" and
+  "Fail-Closed Comms Solar Generation (C11 / LNZ-H075)" and
   "Comms User Surface and External Validation (C10) Native Cases";
   `native/core/tests/comms_power_c7.rs`,
   `native/core/tests/comms_golden_c10.rs` (the power-gated golden

@@ -34,7 +34,7 @@ from leibniz.api.dynamics.elements import (
 # ---------------------------------------------------------------------------
 # 1. Runtime context (provides body constants and ephemeris)
 # ---------------------------------------------------------------------------
-ctx = Context()
+ctx = Context.spice()
 bodies = ctx.bodies()
 earth = bodies.get("earth")
 print(f"Earth  mu = {earth.mu:.4f} km^3/s^2")

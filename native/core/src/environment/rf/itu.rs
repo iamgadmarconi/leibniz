@@ -1,16 +1,18 @@
 //! Analytic ITU-style atmospheric attenuation model (C3): gaseous (dry
 //! air plus water vapor) plus rain composition.
 //!
-//! FROZEN conventions: Hz/rad in, dB out; attenuation always finite and
-//! at least 0.0; fail-soft eval (never panics, never emits NaN), loud
-//! `validate` at build time; results below the 5 degree elevation
+//! FROZEN conventions: Hz/rad in, dB out; successful attenuation is finite and
+//! at least 0.0; invalid evaluation is fallible and `validate` is loud at
+//! build time; results below the 5 degree elevation
 //! validity floor (`ELEVATION_VALIDITY_FLOOR_RAD` in `environment/rf`)
 //! are extrapolations. The gaseous term delegates to the P.676-style
 //! math in `environment/rf/gaseous`; the rain term delegates to the
 //! P.618/P.838-style math in `environment/rf/rain`.
 
-use super::{RainPolarization, RfPropagationConfig, RfPropagationModel};
-use crate::runtime::errors::LeibnizResult;
+use super::{
+    RainPolarization, RfPropagationConfig, RfPropagationModel, validate_evaluation_inputs,
+};
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Analytic gaseous plus rain slant-path attenuation model.
 ///
@@ -67,15 +69,18 @@ impl RfPropagationModel for ItuAnalyticModel {
     /// Total atmospheric attenuation, dB: gaseous slant term plus rain
     /// slant term (see the struct docs for the P.676/P.618 delegation).
     ///
-    /// Fail-soft: non-finite or non-positive `frequency_hz`, or
-    /// non-finite `elevation_rad`, returns exactly 0.0; a defensive
-    /// final clamp maps any non-finite or negative composite total to
-    /// 0.0. Attenuation is therefore never negative, which keeps
-    /// atmosphere-degraded contacts a subset of free-space contacts.
-    fn attenuation_db(&self, frequency_hz: f64, elevation_rad: f64) -> f64 {
-        if !frequency_hz.is_finite() || frequency_hz <= 0.0 || !elevation_rad.is_finite() {
-            return 0.0;
+    /// Invalid inputs, carriers outside the configured analytic validity
+    /// windows, or a non-finite composite result return an error.
+    fn attenuation_db(&self, frequency_hz: f64, elevation_rad: f64) -> LeibnizResult<f64> {
+        validate_evaluation_inputs(frequency_hz, elevation_rad)?;
+        RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3: self.water_vapor_density_g_m3,
+            rain_rate_mm_h: self.rain_rate_mm_h,
+            rain_exceedance_percent: self.rain_exceedance_percent,
+            rain_height_km: self.rain_height_km,
+            rain_polarization: self.rain_polarization,
         }
+        .validate_carrier_frequency_hz(frequency_hz)?;
         let total = super::gaseous::gaseous_slant_attenuation_db(
             frequency_hz,
             elevation_rad,
@@ -89,9 +94,11 @@ impl RfPropagationModel for ItuAnalyticModel {
             self.rain_polarization,
         );
         if !total.is_finite() || total < 0.0 {
-            return 0.0;
+            return Err(LeibnizError::runtime(format!(
+                "rf propagation model produced invalid attenuation {total} dB",
+            )));
         }
-        total
+        Ok(total)
     }
 }
 
@@ -122,9 +129,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The model output bit-equals the direct sum of the pub sibling-module
-    /// slant terms with identical arguments — regardless of whether the
-    /// siblings are stubs or finished models.
+    /// The model output bit-equals the direct sum of the private analytic
+    /// kernels for valid in-window arguments.
     #[test]
     fn itu_composition_identity() {
         let model = model();
@@ -133,7 +139,6 @@ mod tests {
             (8.4e9, 0.5),
             (26.0e9, 0.2),
             (32.0e9, ELEVATION_VALIDITY_FLOOR_RAD),
-            (60.0e9, 0.03),
         ];
         for (frequency_hz, elevation_rad) in pairs_hz_rad {
             let expected = gaseous::gaseous_slant_attenuation_db(
@@ -148,7 +153,9 @@ mod tests {
                 RAIN_EXCEEDANCE_PERCENT,
                 RAIN_POLARIZATION,
             );
-            let got = model.attenuation_db(frequency_hz, elevation_rad);
+            let got = model
+                .attenuation_db(frequency_hz, elevation_rad)
+                .expect("valid in-window evaluation");
             assert_eq!(
                 got.to_bits(),
                 expected.to_bits(),
@@ -159,31 +166,13 @@ mod tests {
     }
 
     #[test]
-    fn itu_fail_soft_and_invariant() {
+    fn itu_evaluation_is_fallible_and_success_is_finite_non_negative() {
         let model = model();
-        let frequencies_hz = [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            -8.4e9,
-            0.0,
-            2.2e9,
-            8.4e9,
-            32.0e9,
-        ];
-        let elevations_rad = [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            -0.2,
-            0.0,
-            0.05,
-            0.5,
-            FRAC_PI_2,
-        ];
-        for &frequency_hz in &frequencies_hz {
-            for &elevation_rad in &elevations_rad {
-                let attenuation_db = model.attenuation_db(frequency_hz, elevation_rad);
+        for frequency_hz in [2.2e9, 8.4e9, 32.0e9] {
+            for elevation_rad in [-0.2, 0.0, 0.05, 0.5, FRAC_PI_2] {
+                let attenuation_db = model
+                    .attenuation_db(frequency_hz, elevation_rad)
+                    .expect("finite in-window evaluation should succeed");
                 assert!(
                     attenuation_db.is_finite(),
                     "attenuation at f = {frequency_hz} Hz, el = {elevation_rad} rad \
@@ -194,17 +183,22 @@ mod tests {
                     "attenuation at f = {frequency_hz} Hz, el = {elevation_rad} rad \
                      must be at least 0.0, got {attenuation_db}",
                 );
-                let degenerate =
-                    !frequency_hz.is_finite() || frequency_hz <= 0.0 || !elevation_rad.is_finite();
-                if degenerate {
-                    assert_eq!(
-                        attenuation_db.to_bits(),
-                        0.0f64.to_bits(),
-                        "degenerate input f = {frequency_hz} Hz, el = {elevation_rad} rad \
-                         must return exactly +0.0",
-                    );
-                }
             }
+        }
+
+        for frequency_hz in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -8.4e9,
+            0.0,
+            0.5e9,
+            41.0e9,
+        ] {
+            assert!(model.attenuation_db(frequency_hz, 0.5).is_err());
+        }
+        for elevation_rad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(model.attenuation_db(8.4e9, elevation_rad).is_err());
         }
     }
 

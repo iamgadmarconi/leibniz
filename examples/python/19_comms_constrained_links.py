@@ -36,7 +36,7 @@ from leibniz.api.mission.ground_stations import get_ground_station
 # ---------------------------------------------------------------------------
 print("=== Constrained Comms Link Access ===")
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 

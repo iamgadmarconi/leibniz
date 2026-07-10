@@ -43,7 +43,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         comms::{FlowDirection, backlog_stats, data_latency_series},
         coverage::GroundStationSpec,
     },
@@ -60,7 +60,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
@@ -90,6 +90,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -152,7 +156,8 @@ fn gaussian(peak_gain_dbi: f64) -> GainPattern {
 /// (`gs-tx`, the uplink source) and a receive chain (`gs-rx`, the
 /// downlink sink) on one dish.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -315,10 +320,10 @@ fn simulate(request: CommsDataFlowRequest) -> CommsDataFlowResponse {
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN closure-gate rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 fn assert_bits_identical(a: &[f64], b: &[f64], channel: &str) {
@@ -797,10 +802,10 @@ fn uplink_schedule_gates_the_transfer() {
     assert_eq!(unscheduled.windows.len(), 1);
     let window = &unscheduled.windows[0];
     assert!(
-        window.start_epoch_et < SCHED.0 && SCHED.1 < window.end_epoch_et,
+        window.start_epoch_et() < SCHED.0 && SCHED.1 < window.end_epoch_et(),
         "the schedule must sit strictly inside the RF window [{}, {}]",
-        window.start_epoch_et,
-        window.end_epoch_et
+        window.start_epoch_et(),
+        window.end_epoch_et()
     );
 
     let response = simulate(uplink_request(
@@ -813,12 +818,12 @@ fn uplink_schedule_gates_the_transfer() {
     // The response windows stay the RAW RF-feasible windows.
     assert_eq!(response.windows.len(), 1);
     assert_eq!(
-        response.windows[0].start_epoch_et.to_bits(),
-        window.start_epoch_et.to_bits()
+        response.windows[0].start_epoch_et().to_bits(),
+        window.start_epoch_et().to_bits()
     );
     assert_eq!(
-        response.windows[0].end_epoch_et.to_bits(),
-        window.end_epoch_et.to_bits()
+        response.windows[0].end_epoch_et().to_bits(),
+        window.end_epoch_et().to_bits()
     );
     assert_eq!(response.summary.pass_count, 1);
 
@@ -984,28 +989,28 @@ fn uplink_replays_bit_identically() {
     assert!(!first.windows.is_empty());
     for (i, (a, b)) in first.windows.iter().zip(&second.windows).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start"
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end"
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch"
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range"
         );
     }

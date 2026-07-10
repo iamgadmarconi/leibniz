@@ -1,4 +1,5 @@
 pub mod common;
+pub mod deferred_sequence;
 pub mod json_ops;
 pub mod py_arrays;
 pub mod py_callbacks;

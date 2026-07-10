@@ -29,6 +29,15 @@ pub fn arrival_delta_v(v_inf: f64, orbit_radius: f64, mu: f64) -> LeibnizResult<
     let v_circular = (mu / orbit_radius).sqrt();
     let v_approach = (v_inf * v_inf + 2.0 * mu / orbit_radius).sqrt();
     let delta_v = v_approach - v_circular;
+    if [v_circular, v_approach, delta_v]
+        .iter()
+        .any(|value| !value.is_finite())
+        || delta_v < 0.0
+    {
+        return Err(LeibnizError::validation(
+            "arrival inputs produce non-finite or non-physical outputs",
+        ));
+    }
 
     Ok(ArrivalResult {
         delta_v,
@@ -106,5 +115,11 @@ mod tests {
             (dep.delta_v - arr.delta_v).abs() < 1.0e-12,
             "departure and arrival dV should be identical for the same geometry"
         );
+    }
+
+    #[test]
+    fn rejects_overflowed_arrival_output() {
+        assert!(arrival_delta_v(f64::MAX, R_MARS, MU_MARS).is_err());
+        assert!(arrival_delta_v_from_altitude(2.5, f64::MAX, f64::MAX, MU_MARS).is_err());
     }
 }

@@ -32,7 +32,7 @@ from leibniz.api import (
 )
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian
 
-ctx = Context()
+ctx = Context.spice()
 bodies = ctx.bodies()
 earth = bodies.get("earth")
 R_earth = earth.radius_km

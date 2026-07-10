@@ -6,15 +6,20 @@
 //! and any computation that does not query planetary ephemerides.
 
 use native_core::{
-    adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
+    adcs::{
+        AocsComponentRunResponse, AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig,
+        EstimatorConfig, ModeTimeline, MomentumManagerConfig, SensorSuiteSpec, SlewConfig,
+        WheelAllocatorConfig,
+    },
     dynamics::{
+        attitude::RigidBodySpec,
         integrators::{IntegratorConfig, IntegratorMethod},
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     environment::spice::SpiceBackend,
     mission::{
         attitude::AttitudeSubsystem,
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -23,9 +28,29 @@ use native_core::{
     },
     simulation::{
         AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsSpec, SimulatedObjectId,
-        SimulatedSpacecraft, SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
+        SimulatedSpacecraft, Simulation, SimulationRun, SimulationSpec, SpacecraftComponentSpec,
     },
 };
+
+/// Example-side ADCS fixture. Production execution is always lowered through
+/// the unified [`AdcsSpacecraftConfig`] surface.
+#[derive(Debug, Clone)]
+pub struct AocsComponentRunRequest {
+    pub rigid_body: RigidBodySpec,
+    pub t_start_s: f64,
+    pub control_dt_s: f64,
+    pub tick_count: usize,
+    pub estimator: EstimatorConfig,
+    pub sensors: SensorSuiteSpec,
+    pub environment: AocsEnvironmentSpec,
+    pub guidance: ModeTimeline,
+    pub controller: ControllerConfig,
+    pub allocator: WheelAllocatorConfig,
+    pub slew: Option<SlewConfig>,
+    pub cmg_allocator: Option<CmgSteeringConfig>,
+    pub momentum_manager: Option<MomentumManagerConfig>,
+    pub seed: u64,
+}
 
 /// A SPICE backend that returns identity transforms and zero-state vectors.
 ///
@@ -80,6 +105,27 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
     native_core::environment::bodies::BodyRegistry::default_solar_system()
 }
 
+/// Execute one dynamics-only spacecraft through the unified simulation
+/// boundary used by the introductory propagation examples.
+pub fn run_single_spacecraft(
+    object_id: &str,
+    spacecraft: Spacecraft,
+    initial_state: SpacecraftState,
+    scenario: native_core::runtime::validation::Validated<ScenarioSpec>,
+    options: PropagationOptions,
+    dynamics: LaneDynamicsSpec,
+    context: Context<'_>,
+) -> LeibnizResult<SimulationRun> {
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new(object_id)?,
+        spacecraft,
+        initial_state,
+        dynamics,
+    )?;
+    let spec = SimulationSpec::new(scenario, vec![object], options)?;
+    Simulation::run(spec, context, None)
+}
+
 /// Lane-truth initial-state seeds and truth-segment integrator for an ADCS
 /// example lane.
 ///
@@ -116,7 +162,7 @@ pub fn example_truth_integrator() -> IntegratorConfig {
 ///
 /// The examples still assemble an [`AocsComponentRunRequest`] because it is a
 /// compact way to describe the flight-software stack. Execution, however, is
-/// owned by [`SimulationKernel`]: this helper converts the request into a
+/// owned by [`Simulation`]: this helper converts the request into a
 /// spacecraft object with one ADCS component plus an attitude-only lane
 /// dynamics spec (K3: the ADCS component owns FSW only; truth is a lane
 /// property), and extracts that component's output from the unified per-object
@@ -144,15 +190,15 @@ pub fn run_adcs_request(
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
-    )?
-    .with_dynamics(dynamics)?;
+        dynamics,
+    )?;
     let spec = SimulationSpec::new(earth_two_body_scenario(t_start_s)?, vec![object], options)?;
     let spice = NullSpice;
     let bodies = default_bodies();
     let ctx = Context::new(&spice, &bodies);
-    let run = SimulationKernel::run(spec, ctx, None)?;
+    let run = Simulation::run(spec, ctx, None)?;
     run.spacecraft_by_id("adcs")
-        .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
+        .and_then(|object| object.adcs_component("adcs"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
 }
@@ -164,8 +210,8 @@ fn earth_two_body_scenario(
         DynamicsSpec::TwoBody,
         "J2000",
         Some(t_start_s),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )
 }

@@ -1,3 +1,4 @@
+pub(crate) mod budget;
 pub(crate) mod equilibria;
 pub(crate) mod families;
 pub(crate) mod manifolds;
@@ -5,12 +6,19 @@ pub(crate) mod normal_form;
 pub mod service;
 pub mod systems;
 
-pub use equilibria::{Cr3bpEquilibriumPoint, Cr3bpLibrationPointId};
+pub use budget::{
+    Cr3bpWorkBudget, MAX_CR3BP_AXIS_SAMPLES, MAX_CR3BP_FAMILY_MEMBERS, MAX_CR3BP_INTEGRATOR_WORK,
+    MAX_CR3BP_SAMPLE_ROWS,
+};
+pub use equilibria::{Cr3bpEquilibriumPoint, Cr3bpLibrationPointId, Cr3bpLinearModes};
 pub use families::{Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest};
 pub use manifolds::{
     Cr3bpManifoldDirection, Cr3bpManifoldIntegrator, Cr3bpManifoldRequest, Cr3bpManifoldResult,
 };
-pub use normal_form::PreparedCr3bpCenterManifold;
+pub use normal_form::{
+    MAX_NORMAL_FORM_DEGREE, MAX_NORMAL_FORM_MONOMIAL_WORK, MAX_NORMAL_FORM_MONOMIALS,
+    MIN_NORMAL_FORM_DEGREE, NormalFormDegree, PreparedCr3bpCenterManifold,
+};
 pub use service::{
     Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult, Cr3bpCenterManifoldMapRequest,
     Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldRequest, Cr3bpCenterManifoldResult,
@@ -27,12 +35,12 @@ pub use systems::{
 mod service_boundary_tests {
     use super::{
         Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
-        OrbitFamilySeedRequest, named_system,
+        NormalFormDegree, OrbitFamilySeedRequest, named_system,
     };
     use crate::{
         dynamics::center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
         environment::{
-            bodies::BodyRegistry,
+            bodies::{BodyRegistry, BodyRegistryKey},
             frames::{FrameAxes, FrameOrigin},
             spice::SpiceBackend,
         },
@@ -125,11 +133,12 @@ mod service_boundary_tests {
         let ctx = Context::new(&spice, &bodies);
         let system = Cr3bpDynamicSystem::from_static(
             &named_system("earth_moon").expect("earth_moon should resolve"),
-        );
+        )
+        .expect("registered CR3BP system should validate");
         let request = super::service::Cr3bpOrbitFamilyRequest {
             system: system.clone(),
             seed: OrbitFamilySeedRequest {
-                mu: system.mu,
+                mu: system.mu.raw(),
                 family: Cr3bpPeriodicOrbitFamily::Lyapunov,
                 libration_point: Cr3bpLibrationPointId::L1,
                 amplitude_x: Some(0.01),
@@ -153,8 +162,8 @@ mod service_boundary_tests {
         assert_eq!(
             first.frame().origin,
             FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into(),
+                primary: BodyRegistryKey::from_static("earth"),
+                secondary: BodyRegistryKey::from_static("moon"),
             }
         );
         assert!(matches!(first.frame().axes, FrameAxes::Synodic { .. }));
@@ -165,13 +174,14 @@ mod service_boundary_tests {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let mars = bodies.get("mars").expect("mars should resolve");
-        let phobos = bodies.get("phobos").expect("phobos should resolve");
-        let system = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0).unwrap();
+        let earth = bodies.get("earth").expect("earth should resolve");
+        let moon = bodies.get("moon").expect("moon should resolve");
+        let system = Cr3bpDynamicSystem::from_bodies(earth, moon, 384_400.0).unwrap();
+        assert!(system.named_id.is_none(), "from_bodies must remain dynamic");
         let request = super::service::Cr3bpOrbitFamilyRequest {
             system: system.clone(),
             seed: OrbitFamilySeedRequest {
-                mu: system.mu,
+                mu: system.mu.raw(),
                 family: Cr3bpPeriodicOrbitFamily::Lyapunov,
                 libration_point: Cr3bpLibrationPointId::L1,
                 amplitude_x: Some(0.01),
@@ -195,8 +205,8 @@ mod service_boundary_tests {
         assert_eq!(
             first.frame().origin,
             FrameOrigin::SystemBarycenter {
-                primary: "mars".into(),
-                secondary: "phobos".into(),
+                primary: BodyRegistryKey::from_static("earth"),
+                secondary: BodyRegistryKey::from_static("moon"),
             }
         );
         assert!(matches!(first.frame().axes, FrameAxes::Synodic { .. }));
@@ -207,9 +217,10 @@ mod service_boundary_tests {
         let request = super::service::Cr3bpCenterManifoldMapRequest {
             system: Cr3bpDynamicSystem::from_static(
                 &named_system("earth_moon").expect("earth_moon should resolve"),
-            ),
+            )
+            .expect("registered CR3BP system should validate"),
             libration_point: Cr3bpLibrationPointId::L1,
-            degree: 4,
+            degree: NormalFormDegree::new(4).unwrap(),
             energy: 0.7,
             section_coord: CenterSectionCoord::Q3,
             seeding_strategy: Some(CenterManifoldSeedingStrategy::AxisAligned),

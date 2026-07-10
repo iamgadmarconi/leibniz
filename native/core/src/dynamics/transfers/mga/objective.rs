@@ -1,6 +1,7 @@
 use super::{
     domain::MgaMissionMode, problem::MgaKernelProblem, results::MgaResult, variables::MgaVariables,
 };
+use crate::environment::bodies::BodyRegistryKey;
 
 pub(super) fn terminal_arrival_cost(
     v_inf_arrival: f64,
@@ -33,16 +34,15 @@ pub(super) fn terminal_arrival_cost(
     }
 }
 
-pub(super) fn is_asteroid_body_id(body_id: &str) -> bool {
-    let lower = body_id.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("ast_") else {
+pub(super) fn is_asteroid_body_id(body_id: &BodyRegistryKey) -> bool {
+    let Some(rest) = body_id.as_str().strip_prefix("ast_") else {
         return false;
     };
     !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
 }
 
-pub(super) fn flyby_penalty_coefficient(body_id: &str) -> f64 {
-    match body_id.trim().to_ascii_lowercase().as_str() {
+pub(super) fn flyby_penalty_coefficient(body_id: &BodyRegistryKey) -> f64 {
+    match body_id.as_str() {
         "jupiter" => 0.001,
         "venus" | "earth" | "mars" | "saturn" => 0.01,
         _ => 0.01,

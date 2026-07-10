@@ -10,7 +10,7 @@
 use std::f64::consts::PI;
 
 use crate::{
-    math::numerics::math::{rot_x, rotate_state},
+    math::numerics::math::{mul_mat3_vec3, rot_x, rotate_state},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -44,25 +44,37 @@ fn normalize_inertial_frame(name: &str) -> Option<&'static str> {
     }
 }
 
+fn inertial_vector_transform(from: &str, to: &str) -> Option<Mat3> {
+    let from = normalize_inertial_frame(from)?;
+    let to = normalize_inertial_frame(to)?;
+    match (from, to) {
+        (from, to) if from == to => Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        ("ECLIPJ2000", "J2000") => Some(eclipj2000_to_j2000_matrix()),
+        ("J2000", "ECLIPJ2000") => Some(j2000_to_eclipj2000_matrix()),
+        _ => None,
+    }
+}
+
+/// Rotate a three-component vector between ECLIPJ2000 and J2000/ICRF.
+///
+/// This applies only the constant inertial-axis rotation: it is suitable for
+/// free vectors such as angular velocity and acceleration, which have no
+/// translational-origin component.
+pub fn rotate_inertial_vector(from: &str, to: &str, vector: [f64; 3]) -> LeibnizResult<[f64; 3]> {
+    let rotation = inertial_vector_transform(from, to).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "closed-form inertial rotation does not support {from} → {to}"
+        ))
+    })?;
+    Ok(mul_mat3_vec3(rotation, vector))
+}
+
 /// Closed-form 6×6 state transform between ECLIPJ2000 and J2000/ICRF.
 ///
 /// Returns `None` when the pair is not this constant inertial reduction so
 /// callers can fall through to SPICE.
 pub fn inertial_state_transform(from: &str, to: &str) -> Option<[[f64; 6]; 6]> {
-    let from = normalize_inertial_frame(from)?;
-    let to = normalize_inertial_frame(to)?;
-    if from == to {
-        let mut m = [[0.0; 6]; 6];
-        for (i, row) in m.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        return Some(m);
-    }
-    let r = match (from, to) {
-        ("ECLIPJ2000", "J2000") => eclipj2000_to_j2000_matrix(),
-        ("J2000", "ECLIPJ2000") => j2000_to_eclipj2000_matrix(),
-        _ => return None,
-    };
+    let r = inertial_vector_transform(from, to)?;
     let mut m = [[0.0; 6]; 6];
     for i in 0..3 {
         for j in 0..3 {
@@ -75,28 +87,11 @@ pub fn inertial_state_transform(from: &str, to: &str) -> Option<[[f64; 6]; 6]> {
 
 /// Rotate a 6-component state between ECLIPJ2000 and J2000/ICRF without SPICE.
 pub fn rotate_inertial_state(from: &str, to: &str, state: &[f64; 6]) -> LeibnizResult<[f64; 6]> {
-    let from_n = normalize_inertial_frame(from).ok_or_else(|| {
+    let r = inertial_vector_transform(from, to).ok_or_else(|| {
         LeibnizError::validation(format!(
-            "closed-form inertial rotation does not support frame '{from}'"
+            "closed-form inertial rotation does not support {from} → {to}"
         ))
     })?;
-    let to_n = normalize_inertial_frame(to).ok_or_else(|| {
-        LeibnizError::validation(format!(
-            "closed-form inertial rotation does not support frame '{to}'"
-        ))
-    })?;
-    if from_n == to_n {
-        return Ok(*state);
-    }
-    let r = match (from_n, to_n) {
-        ("ECLIPJ2000", "J2000") => eclipj2000_to_j2000_matrix(),
-        ("J2000", "ECLIPJ2000") => j2000_to_eclipj2000_matrix(),
-        _ => {
-            return Err(LeibnizError::validation(format!(
-                "closed-form inertial rotation does not support {from} → {to}"
-            )));
-        }
-    };
     Ok(rotate_state(r, state))
 }
 
@@ -138,6 +133,20 @@ mod tests {
         for i in 0..6 {
             assert!((back[i] - state[i]).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn free_vector_transform_matches_each_state_block() {
+        let vector = [0.3, -0.4, 0.5];
+        let state = [
+            vector[0], vector[1], vector[2], vector[0], vector[1], vector[2],
+        ];
+
+        let transformed_vector = rotate_inertial_vector("J2000", "ECLIPJ2000", vector).unwrap();
+        let transformed_state = rotate_inertial_state("J2000", "ECLIPJ2000", &state).unwrap();
+
+        assert_eq!(transformed_vector, transformed_state[..3]);
+        assert_eq!(transformed_vector, transformed_state[3..]);
     }
 
     #[test]

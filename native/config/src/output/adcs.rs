@@ -1,22 +1,28 @@
 //! Serializable response DTOs for the ADCS component nested under `simulate`.
 //!
-//! Reads the core response's public fields into serde DTOs and surfaces
-//! per-sample rows through `OperationOutput.rows` for ndjson emission. Optional
-//! telemetry channels follow the frozen empty-equals-absent convention: an empty
-//! channel is serialized as an empty array in the JSON body and omitted from the
-//! ndjson rows.
+//! The canonical JSON builder mirrors every core response field. The optional
+//! NDJSON row projection is generated separately and never shapes canonical
+//! JSON. Optional telemetry channels follow the frozen empty-equals-absent
+//! convention: an empty channel is serialized as an empty array in the JSON
+//! body and omitted from NDJSON rows.
 
-use native_core::adcs::{AocsComponentRunResponse, SensorTelemetry, SensorTelemetryData};
+use native_core::{
+    adcs::{AocsComponentRunResponse, NavTelemetry, SensorTelemetry, SensorTelemetryData},
+    analysis::adcs::AdcsTelemetryView,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{error::CliError, registry::OperationOutput};
+use crate::{
+    error::CliError,
+    registry::{OperationOutput, OutputProjection},
+};
 
 /// Telemetry channels (frozen `AdcsTelemetryView` SoA contract,
 /// `analysis/adcs/telemetry.rs`). Per-wheel flat channels are sample-major
 /// (`[sample * wheel_count + wheel]`).
 #[derive(Debug, Serialize)]
-struct TelemetryDto {
+pub(super) struct TelemetryDto {
     /// Sample times, seconds.
     times_s: Vec<f64>,
     /// True body-to-inertial quaternion per sample, scalar-first Hamilton.
@@ -40,6 +46,10 @@ struct TelemetryDto {
     wheel_momentum_nms: Vec<f64>,
     /// Per-wheel torque, N*m, sample-major flat (empty = absent).
     wheel_torque_nm: Vec<f64>,
+    /// Attitude-mode transitions on the run timeline.
+    mode_transitions: Vec<ModeTransitionDto>,
+    /// Momentum-desaturation events on the run timeline.
+    desat_events: Vec<DesatEventDto>,
 }
 
 /// Raw measurement telemetry of one configured attitude sensor. Rows sit
@@ -139,6 +149,10 @@ struct ModeTransitionDto {
     from_mode: String,
     /// Mode name after the transition.
     to_mode: String,
+    /// Commanded attitude before the transition, scalar-first body-to-inertial.
+    q_from_bi: [f64; 4],
+    /// Commanded attitude after the transition, scalar-first body-to-inertial.
+    q_to_bi: [f64; 4],
 }
 
 /// One momentum desaturation event.
@@ -155,7 +169,7 @@ struct DesatEventDto {
 /// Navigation telemetry (one row per control tick, no terminal row;
 /// covariance-family channels empty = absent per the frozen convention).
 #[derive(Debug, Serialize)]
-struct NavDto {
+pub(super) struct NavDto {
     /// Control tick times, seconds.
     times_s: Vec<f64>,
     /// Estimated body-to-inertial quaternion per tick.
@@ -170,8 +184,28 @@ struct NavDto {
     attitude_err_rad: Vec<[f64; 3]>,
     /// Normalized estimation error squared per tick (empty = absent).
     nees: Vec<f64>,
-    /// Number of sensor dropouts over the run.
-    dropout_count: usize,
+    /// Estimator measurement-update diagnostics, chronological.
+    update_records: Vec<EstimatorUpdateDto>,
+    /// Sensor dropouts, chronological.
+    dropouts: Vec<SensorDropoutDto>,
+}
+
+/// One estimator measurement update.
+#[derive(Debug, Serialize)]
+struct EstimatorUpdateDto {
+    t_s: f64,
+    sensor: String,
+    innovation: Vec<f64>,
+    s_diag: Vec<f64>,
+    nis: f64,
+    accepted: bool,
+}
+
+/// One scheduled sensor sample that dropped out.
+#[derive(Debug, Serialize)]
+struct SensorDropoutDto {
+    t_s: f64,
+    sensor: String,
 }
 
 /// Full ADCS component response body.
@@ -186,14 +220,8 @@ struct AdcsResponseDto {
     /// K6 (frozen convention 7): the translational r/v (and mass) prefix was
     /// deleted; authoritative absolute state lives only on the run trace.
     final_attitude_flat: Vec<f64>,
-    /// Number of control ticks run (the nav telemetry row count).
-    tick_count: usize,
     /// Telemetry channels.
     telemetry: TelemetryDto,
-    /// Guidance mode transitions.
-    mode_transitions: Vec<ModeTransitionDto>,
-    /// Momentum desaturation events.
-    desat_events: Vec<DesatEventDto>,
     /// Navigation telemetry.
     nav: NavDto,
     /// Raw per-sensor measurement telemetry, one entry per configured
@@ -201,79 +229,19 @@ struct AdcsResponseDto {
     sensors: Vec<SensorDto>,
 }
 
-/// Shape a closed-loop AOCS component response into a nested output.
-///
-/// The JSON body carries the full telemetry SoA plus the per-sensor raw
-/// measurement channels (`sensors`, JSON body ONLY — sensor rows sit on
-/// per-sensor due-tick grids, not the telemetry sample grid, so they never
-/// join the ndjson rows); the ndjson rows carry one object per telemetry
-/// sample with the required channels (`i`, `t`, `q_true`, `omega_true`,
-/// `q_ref`) plus each optional channel (`omega_ref`, `torque_cmd`,
-/// `torque_achieved`, `mtq_dipole_cmd`, `wheel_momentum`, `wheel_torque`)
-/// ONLY when it is present (frozen empty-equals-absent convention).
-/// Per-wheel momentum and torque rows carry `wheel_count` values sliced
-/// from the sample-major flat channels.
-pub fn build_adcs_output(response: AocsComponentRunResponse) -> Result<OperationOutput, CliError> {
-    let telemetry = &response.telemetry;
-    let wheel_count = telemetry.wheel_count;
-
-    let mut rows: Vec<Value> = Vec::with_capacity(telemetry.times_s.len());
-    for (i, &t) in telemetry.times_s.iter().enumerate() {
-        let mut row = json!({
-            "i": i,
-            "t": t,
-            "q_true": telemetry.q_true_bi[i],
-            "omega_true": telemetry.omega_true_b_rad_s[i],
-            "q_ref": telemetry.q_ref_bi[i],
-        });
-        let fields = row.as_object_mut().expect("row is a JSON object");
-        if !telemetry.omega_ref_b_rad_s.is_empty() {
-            fields.insert("omega_ref".into(), json!(telemetry.omega_ref_b_rad_s[i]));
-        }
-        if !telemetry.torque_cmd_b_nm.is_empty() {
-            fields.insert("torque_cmd".into(), json!(telemetry.torque_cmd_b_nm[i]));
-        }
-        if !telemetry.torque_achieved_b_nm.is_empty() {
-            fields.insert(
-                "torque_achieved".into(),
-                json!(telemetry.torque_achieved_b_nm[i]),
-            );
-        }
-        if !telemetry.mtq_dipole_cmd_b_a_m2.is_empty() {
-            fields.insert(
-                "mtq_dipole_cmd".into(),
-                json!(telemetry.mtq_dipole_cmd_b_a_m2[i]),
-            );
-        }
-        if !telemetry.wheel_momentum_nms.is_empty() {
-            let momenta = &telemetry.wheel_momentum_nms[i * wheel_count..(i + 1) * wheel_count];
-            fields.insert("wheel_momentum".into(), json!(momenta));
-        }
-        if !telemetry.wheel_torque_nm.is_empty() {
-            let torques = &telemetry.wheel_torque_nm[i * wheel_count..(i + 1) * wheel_count];
-            fields.insert("wheel_torque".into(), json!(torques));
-        }
-        rows.push(row);
-    }
-
-    let dto = AdcsResponseDto {
-        seed: response.seed,
-        t_final_s: response.t_final_s,
-        final_attitude_flat: response.final_attitude_flat.clone(),
-        tick_count: response.nav.times_s.len(),
-        telemetry: TelemetryDto {
-            times_s: telemetry.times_s.clone(),
-            q_true_bi: telemetry.q_true_bi.clone(),
-            q_ref_bi: telemetry.q_ref_bi.clone(),
-            omega_true_b_rad_s: telemetry.omega_true_b_rad_s.clone(),
-            omega_ref_b_rad_s: telemetry.omega_ref_b_rad_s.clone(),
-            torque_cmd_b_nm: telemetry.torque_cmd_b_nm.clone(),
-            torque_achieved_b_nm: telemetry.torque_achieved_b_nm.clone(),
-            mtq_dipole_cmd_b_a_m2: telemetry.mtq_dipole_cmd_b_a_m2.clone(),
-            wheel_count,
-            wheel_momentum_nms: telemetry.wheel_momentum_nms.clone(),
-            wheel_torque_nm: telemetry.wheel_torque_nm.clone(),
-        },
+pub(super) fn telemetry_dto(telemetry: &AdcsTelemetryView) -> TelemetryDto {
+    TelemetryDto {
+        times_s: telemetry.times_s.clone(),
+        q_true_bi: telemetry.q_true_bi.clone(),
+        q_ref_bi: telemetry.q_ref_bi.clone(),
+        omega_true_b_rad_s: telemetry.omega_true_b_rad_s.clone(),
+        omega_ref_b_rad_s: telemetry.omega_ref_b_rad_s.clone(),
+        torque_cmd_b_nm: telemetry.torque_cmd_b_nm.clone(),
+        torque_achieved_b_nm: telemetry.torque_achieved_b_nm.clone(),
+        mtq_dipole_cmd_b_a_m2: telemetry.mtq_dipole_cmd_b_a_m2.clone(),
+        wheel_count: telemetry.wheel_count,
+        wheel_momentum_nms: telemetry.wheel_momentum_nms.clone(),
+        wheel_torque_nm: telemetry.wheel_torque_nm.clone(),
         mode_transitions: telemetry
             .mode_transitions
             .iter()
@@ -281,6 +249,8 @@ pub fn build_adcs_output(response: AocsComponentRunResponse) -> Result<Operation
                 time_s: transition.time_s,
                 from_mode: transition.from_mode.clone(),
                 to_mode: transition.to_mode.clone(),
+                q_from_bi: transition.q_from_bi,
+                q_to_bi: transition.q_to_bi,
             })
             .collect(),
         desat_events: telemetry
@@ -292,28 +262,275 @@ pub fn build_adcs_output(response: AocsComponentRunResponse) -> Result<Operation
                 delta_momentum_nms: event.delta_momentum_nms,
             })
             .collect(),
-        nav: NavDto {
-            times_s: response.nav.times_s.clone(),
-            q_est_bi: response.nav.q_est_bi.clone(),
-            omega_est_b_rad_s: response.nav.omega_est_b_rad_s.clone(),
-            bias_est_rad_s: response.nav.bias_est_rad_s.clone(),
-            cov_diag: response.nav.cov_diag.clone(),
-            attitude_err_rad: response.nav.attitude_err_rad.clone(),
-            nees: response.nav.nees.clone(),
-            dropout_count: response.nav.dropouts.len(),
-        },
-        sensors: response.sensors.iter().map(SensorDto::from_core).collect(),
-    };
+    }
+}
 
-    let json = serde_json::to_value(&dto).map_err(CliError::from)?;
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
+pub(super) fn nav_dto(nav: &NavTelemetry) -> NavDto {
+    NavDto {
+        times_s: nav.times_s.clone(),
+        q_est_bi: nav.q_est_bi.clone(),
+        omega_est_b_rad_s: nav.omega_est_b_rad_s.clone(),
+        bias_est_rad_s: nav.bias_est_rad_s.clone(),
+        cov_diag: nav.cov_diag.clone(),
+        attitude_err_rad: nav.attitude_err_rad.clone(),
+        nees: nav.nees.clone(),
+        update_records: nav
+            .update_records
+            .iter()
+            .map(|record| EstimatorUpdateDto {
+                t_s: record.t_s,
+                sensor: record.sensor.clone(),
+                innovation: record.innovation.clone(),
+                s_diag: record.s_diag.clone(),
+                nis: record.nis,
+                accepted: record.accepted,
+            })
+            .collect(),
+        dropouts: nav
+            .dropouts
+            .iter()
+            .map(|record| SensorDropoutDto {
+                t_s: record.t_s,
+                sensor: record.sensor.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Canonical, lossless ADCS component payload shared by all transports.
+pub fn adcs_response_value(response: &AocsComponentRunResponse) -> Result<Value, CliError> {
+    serde_json::to_value(AdcsResponseDto {
+        seed: response.seed,
+        t_final_s: response.t_final_s,
+        final_attitude_flat: response.final_attitude_flat.clone(),
+        telemetry: telemetry_dto(&response.telemetry),
+        nav: nav_dto(&response.nav),
+        sensors: response.sensors.iter().map(SensorDto::from_core).collect(),
     })
+    .map_err(CliError::from)
+}
+
+/// Number of rows in the optional ADCS projection.
+pub(crate) fn adcs_row_count(response: &AocsComponentRunResponse) -> usize {
+    response.telemetry.times_s.len()
+}
+
+pub(crate) fn validate_adcs_rows(response: &AocsComponentRunResponse) -> Result<(), CliError> {
+    response.telemetry.validate().map_err(CliError::from)
+}
+
+/// Construct one optional ADCS row without materializing the surrounding row
+/// stream.
+pub(crate) fn adcs_row(response: &AocsComponentRunResponse, i: usize) -> Value {
+    let telemetry = &response.telemetry;
+    let wheel_count = telemetry.wheel_count;
+    let mut fields = serde_json::Map::with_capacity(11);
+    fields.insert("i".into(), json!(i));
+    fields.insert("t".into(), json!(telemetry.times_s[i]));
+    fields.insert("q_true".into(), json!(telemetry.q_true_bi[i]));
+    fields.insert("omega_true".into(), json!(telemetry.omega_true_b_rad_s[i]));
+    fields.insert("q_ref".into(), json!(telemetry.q_ref_bi[i]));
+    if !telemetry.omega_ref_b_rad_s.is_empty() {
+        fields.insert("omega_ref".into(), json!(telemetry.omega_ref_b_rad_s[i]));
+    }
+    if !telemetry.torque_cmd_b_nm.is_empty() {
+        fields.insert("torque_cmd".into(), json!(telemetry.torque_cmd_b_nm[i]));
+    }
+    if !telemetry.torque_achieved_b_nm.is_empty() {
+        fields.insert(
+            "torque_achieved".into(),
+            json!(telemetry.torque_achieved_b_nm[i]),
+        );
+    }
+    if !telemetry.mtq_dipole_cmd_b_a_m2.is_empty() {
+        fields.insert(
+            "mtq_dipole_cmd".into(),
+            json!(telemetry.mtq_dipole_cmd_b_a_m2[i]),
+        );
+    }
+    if !telemetry.wheel_momentum_nms.is_empty() {
+        let momenta = &telemetry.wheel_momentum_nms[i * wheel_count..(i + 1) * wheel_count];
+        fields.insert("wheel_momentum".into(), json!(momenta));
+    }
+    if !telemetry.wheel_torque_nm.is_empty() {
+        let torques = &telemetry.wheel_torque_nm[i * wheel_count..(i + 1) * wheel_count];
+        fields.insert("wheel_torque".into(), json!(torques));
+    }
+    Value::Object(fields)
+}
+
+/// Optional row projection. Rows never define or mutate the canonical JSON.
+pub fn adcs_rows(response: &AocsComponentRunResponse) -> Vec<Value> {
+    (0..adcs_row_count(response))
+        .map(|i| adcs_row(response, i))
+        .collect()
+}
+
+/// Shape a closed-loop AOCS component response into a nested output.
+///
+/// The JSON body carries the full telemetry SoA plus raw per-sensor channels.
+/// Sensor rows remain in canonical JSON because they use per-sensor due-tick
+/// grids. The optional NDJSON projection carries one object per control sample
+/// with required attitude channels plus each optional actuator channel only
+/// when present (frozen empty-equals-absent convention).
+pub fn build_adcs_output(
+    response: AocsComponentRunResponse,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    match projection {
+        OutputProjection::CanonicalJson => {
+            adcs_response_value(&response).map(OperationOutput::single)
+        }
+        OutputProjection::NdjsonRows => {
+            validate_adcs_rows(&response)?;
+            Ok(OperationOutput::row_stream(true, adcs_rows(&response)))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use native_core::{
+        adcs::{EstimatorUpdateRecord, NavTelemetry, SensorDropoutRecord},
+        analysis::adcs::{AdcsTelemetryView, DesatEventRecord, ModeTransitionRecord},
+    };
+
+    use super::*;
+
+    fn sorted_keys(value: &Value) -> Vec<&str> {
+        let mut keys = value
+            .as_object()
+            .expect("JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn full_response() -> AocsComponentRunResponse {
+        AocsComponentRunResponse {
+            telemetry: AdcsTelemetryView {
+                times_s: vec![1.0],
+                q_true_bi: vec![[1.0, 0.0, 0.0, 0.0]],
+                q_ref_bi: vec![[0.9, 0.1, 0.2, 0.3]],
+                omega_true_b_rad_s: vec![[1.0, 2.0, 3.0]],
+                omega_ref_b_rad_s: vec![[4.0, 5.0, 6.0]],
+                torque_cmd_b_nm: vec![[7.0, 8.0, 9.0]],
+                torque_achieved_b_nm: vec![[10.0, 11.0, 12.0]],
+                mtq_dipole_cmd_b_a_m2: vec![[0.1, 0.2, 0.3]],
+                wheel_count: 2,
+                wheel_momentum_nms: vec![13.0, 14.0],
+                wheel_torque_nm: vec![15.0, 16.0],
+                mode_transitions: vec![ModeTransitionRecord {
+                    time_s: 0.5,
+                    from_mode: "sun".into(),
+                    to_mode: "nadir".into(),
+                    q_from_bi: [0.1, 0.2, 0.3, 0.4],
+                    q_to_bi: [0.5, 0.6, 0.7, 0.8],
+                }],
+                desat_events: vec![DesatEventRecord {
+                    start_time_s: 0.2,
+                    end_time_s: 0.4,
+                    delta_momentum_nms: 17.0,
+                }],
+            },
+            final_attitude_flat: vec![18.0, 19.0],
+            t_final_s: 1.0,
+            seed: 23,
+            nav: NavTelemetry {
+                times_s: vec![0.0],
+                q_est_bi: vec![[1.0, 0.0, 0.0, 0.0]],
+                omega_est_b_rad_s: vec![[20.0, 21.0, 22.0]],
+                bias_est_rad_s: vec![[23.0, 24.0, 25.0]],
+                cov_diag: vec![[26.0, 27.0, 28.0, 29.0, 30.0, 31.0]],
+                attitude_err_rad: vec![[32.0, 33.0, 34.0]],
+                nees: vec![35.0],
+                update_records: vec![EstimatorUpdateRecord {
+                    t_s: 0.0,
+                    sensor: "star".into(),
+                    innovation: vec![36.0, 37.0],
+                    s_diag: vec![38.0, 39.0],
+                    nis: 40.0,
+                    accepted: false,
+                }],
+                dropouts: vec![SensorDropoutRecord {
+                    t_s: 0.25,
+                    sensor: "gyro".into(),
+                }],
+            },
+            sensors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn canonical_adcs_field_census_keeps_every_core_channel() {
+        let response = full_response();
+        let value = adcs_response_value(&response).expect("response serializes");
+        assert_eq!(
+            sorted_keys(&value),
+            [
+                "final_attitude_flat",
+                "nav",
+                "seed",
+                "sensors",
+                "t_final_s",
+                "telemetry"
+            ]
+        );
+        assert_eq!(
+            sorted_keys(&value["telemetry"]),
+            [
+                "desat_events",
+                "mode_transitions",
+                "mtq_dipole_cmd_b_a_m2",
+                "omega_ref_b_rad_s",
+                "omega_true_b_rad_s",
+                "q_ref_bi",
+                "q_true_bi",
+                "times_s",
+                "torque_achieved_b_nm",
+                "torque_cmd_b_nm",
+                "wheel_count",
+                "wheel_momentum_nms",
+                "wheel_torque_nm",
+            ]
+        );
+        assert_eq!(
+            sorted_keys(&value["nav"]),
+            [
+                "attitude_err_rad",
+                "bias_est_rad_s",
+                "cov_diag",
+                "dropouts",
+                "nees",
+                "omega_est_b_rad_s",
+                "q_est_bi",
+                "times_s",
+                "update_records",
+            ]
+        );
+        assert_eq!(
+            value["telemetry"]["mode_transitions"][0]["q_from_bi"][3],
+            0.4
+        );
+        assert_eq!(value["telemetry"]["mode_transitions"][0]["q_to_bi"][3], 0.8);
+        assert_eq!(
+            value["nav"]["update_records"][0]["innovation"],
+            json!([36.0, 37.0])
+        );
+        assert_eq!(value["nav"]["update_records"][0]["accepted"], false);
+        assert_eq!(value["nav"]["dropouts"][0]["sensor"], "gyro");
+        assert_eq!(adcs_rows(&response).len(), 1);
+        assert_eq!(
+            value,
+            adcs_response_value(&response).expect("row generation cannot mutate canonical JSON")
+        );
+    }
+}
+
+#[cfg(test)]
+mod raw_sensor_transport_tests {
     use native_core::{
         adcs::{NavTelemetry, SensorKind, SensorTelemetry, SensorTelemetryData},
         analysis::adcs::AdcsTelemetryView,
@@ -425,17 +642,15 @@ mod tests {
     /// additive fields require updating these pins DELIBERATELY.
     #[test]
     fn response_body_keys_are_pinned() {
-        let output = build_adcs_output(full_response()).expect("synthetic response shapes");
+        let output = build_adcs_output(full_response(), OutputProjection::CanonicalJson)
+            .expect("synthetic response shapes");
         let body = &output.json;
 
         let mut expected_body = vec![
             "seed",
             "t_final_s",
             "final_attitude_flat",
-            "tick_count",
             "telemetry",
-            "mode_transitions",
-            "desat_events",
             "nav",
             "sensors",
         ];
@@ -454,6 +669,8 @@ mod tests {
             "wheel_count",
             "wheel_momentum_nms",
             "wheel_torque_nm",
+            "mode_transitions",
+            "desat_events",
         ];
         expected_telemetry.sort_unstable();
         assert_eq!(sorted_keys(&body["telemetry"]), expected_telemetry);
@@ -466,7 +683,8 @@ mod tests {
             "cov_diag",
             "attitude_err_rad",
             "nees",
-            "dropout_count",
+            "update_records",
+            "dropouts",
         ];
         expected_nav.sort_unstable();
         assert_eq!(sorted_keys(&body["nav"]), expected_nav);
@@ -477,7 +695,8 @@ mod tests {
     /// measurement arrays present for that kind.
     #[test]
     fn sensor_block_keys_and_kind_strings_are_pinned() {
-        let output = build_adcs_output(full_response()).expect("synthetic response shapes");
+        let output = build_adcs_output(full_response(), OutputProjection::CanonicalJson)
+            .expect("synthetic response shapes");
         let sensors = output.json["sensors"].as_array().expect("sensors array");
         assert_eq!(sensors.len(), 5);
 
@@ -537,7 +756,8 @@ mod tests {
     /// optional channels leave NO row keys behind.
     #[test]
     fn row_keys_are_pinned_and_follow_empty_equals_absent() {
-        let output = build_adcs_output(full_response()).expect("synthetic response shapes");
+        let output = build_adcs_output(full_response(), OutputProjection::NdjsonRows)
+            .expect("synthetic response shapes");
         let rows = output.rows.as_ref().expect("rows present");
         assert_eq!(rows.len(), 2);
         let mut expected_row = vec![
@@ -568,11 +788,13 @@ mod tests {
         minimal.telemetry.wheel_momentum_nms = Vec::new();
         minimal.telemetry.wheel_torque_nm = Vec::new();
         minimal.sensors = Vec::new();
-        let output = build_adcs_output(minimal).expect("minimal response shapes");
+        let canonical = adcs_response_value(&minimal).expect("minimal canonical response");
+        let output = build_adcs_output(minimal, OutputProjection::NdjsonRows)
+            .expect("minimal response shapes");
         let rows = output.rows.as_ref().expect("rows present");
         let mut expected_minimal = vec!["i", "t", "q_true", "omega_true", "q_ref"];
         expected_minimal.sort_unstable();
         assert_eq!(sorted_keys(&rows[0]), expected_minimal);
-        assert_eq!(output.json["sensors"], json!([]));
+        assert_eq!(canonical["sensors"], json!([]));
     }
 }

@@ -1,4 +1,8 @@
 use super::runtime::PreparedCenterManifold;
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
+
+pub const DEFAULT_CENTER_MANIFOLD_SEEDS: usize = 20;
+pub const DEFAULT_CENTER_MANIFOLD_MAP_ITERATIONS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterSectionCoord {
@@ -17,11 +21,6 @@ impl CenterSectionCoord {
             Self::Q3 => 2,
             Self::P3 => 3,
         }
-    }
-
-    /// Extracts this coordinate's value from a reduced 4D state vector.
-    pub(crate) fn extract(self, state: &[f64]) -> f64 {
-        state[self.index()]
     }
 
     pub(crate) fn section_index(self) -> usize {
@@ -107,12 +106,18 @@ impl CenterSectionCoord {
         [self.plane_axis(0), self.plane_axis(1)]
     }
 
-    pub(crate) fn resolve_plane_axis(self, axis: Self) -> Self {
+    pub(crate) fn resolve_plane_axis(self, axis: Self) -> LeibnizResult<Self> {
         let [axis0, axis1] = self.plane_axes();
         if axis == axis0 || axis == axis1 {
-            axis
+            Ok(axis)
         } else {
-            axis0
+            Err(LeibnizError::validation(format!(
+                "single-axis seeding coordinate '{}' is not in the '{}' section plane; expected '{}' or '{}'",
+                axis.section_label(),
+                self.section_label(),
+                axis0.section_label(),
+                axis1.section_label(),
+            )))
         }
     }
 }
@@ -193,7 +198,7 @@ impl Default for CenterManifoldSeedingOptions {
     fn default() -> Self {
         Self {
             strategy: CenterManifoldSeedingStrategy::AxisAligned,
-            n_seeds: 20,
+            n_seeds: DEFAULT_CENTER_MANIFOLD_SEEDS,
         }
     }
 }
@@ -222,7 +227,7 @@ impl CenterManifoldMapSpec {
             seeding: CenterManifoldSeedingOptions::default(),
             integration: CenterMapIntegrationOptions::default(),
             energy_solve: CenterEnergySolveOptions::default(),
-            iterations: 10,
+            iterations: DEFAULT_CENTER_MANIFOLD_MAP_ITERATIONS,
         }
     }
 }
