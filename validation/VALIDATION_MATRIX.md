@@ -1307,6 +1307,171 @@ unaffected.
 | `p4_attitude_error_fails_sample_loudly` | `power_geometry_eclipse_p4.rs` (error propagation): an attitude source erroring strictly inside its bounds makes `evaluate_array_illumination` return `Err` carrying the source's own message — the frozen no-silent-fallback rule holds through the whole evaluator, not just the pointing enum. |
 | `p4_evaluator_determinism_bit_identical` | `power_geometry_eclipse_p4.rs` (determinism, `to_bits` tolerance 0): two identical evaluator calls on a non-trivial fixture (true attitude at a slerped interior epoch, conical penumbra geometry, multiple distinct panels — penumbra fraction strictly in (0, 1), all incidences nonzero) replay bit-identically on every f64 field including each per-panel incidence entry — no RNG anywhere in P4. |
 
+## Power Load Timeline Composition (P5) Native Cases
+
+These cases validate milestone P5 of the power master plan: the
+load-composition layer `native/core/src/power/loads/` — the
+grid/interval single home `interval.rs` (`MarchGrid` with the frozen
+product-rule times, half-open `TimeInterval`,
+`validate_disjoint_sorted`, the frozen ceil-of-snapped-relative-offset
+`quantize_interval` / `interval_flags` quantization, and the
+out-of-span-aware `zoh_resample_index`); the composition core
+`timeline.rs` (the CLOSED `LoadSource` enum with the FROZEN channel
+names `base` / `modes` / `comms:{transmitter}` / `adcs_actuators` /
+`payload:{name}`, `LoadTimeline::compose` with the left-to-right
+declaration-order total, and `LoadTimeline::validate`); the sources
+`modes.rs` (`ModeScheduleSpec` — overlapping schedules rejected),
+`comms_transmit.rs` (`CommsTransmitSource` +
+`transmit_intervals_from_telemetry` — `LoadSpec.transmit_loads_w`
+single home, one-full-step energy run-end rule), `payload.rs`
+(`PayloadDutySource::from_payload` params-present rule), and `adcs.rs`
+(`AdcsActuatorSource` — momentum-derived wheel speed, regen-braking
+`abs()` clamp, `MtqDipoleSeries` closed form); plus the P5 optional
+electrical params on `ReactionWheelSpec` / `MagnetorquerSpec` /
+`PayloadSpec` (`mission/attitude.rs` / `mission/spacecraft.rs`,
+back-compat `None` defaults) and the grid-trio relocation to
+`math/numerics/grid.rs` (comms re-imports through
+`comms/link/service.rs`; the three bit-frozen goldens `comms_power_c7`
+/ `comms_network_power_n4` / `comms_golden_c10` passing UNCHANGED are
+the relocation-neutrality oracle). The six suites run as the
+separate-crate public-API integration files
+`native/core/tests/power_loads_intervals_p5.rs` /
+`power_specs_actuators_p5.rs` / `power_loads_timeline_p5.rs` /
+`power_loads_comms_payload_p5.rs` / `power_loads_adcs_p5.rs` /
+`power_loads_integration_p5.rs` via
+`cargo test -p native-core --test <file stem>`. P5 adds no
+`validation/cases/*.yml` case ids and no baselines, so the python
+documentation guard
+(`python/tests/validation/test_validation_documentation.py`) is
+unaffected — keeping this section in sync with the six test files is a
+MANUAL maintenance-rule obligation (same as P4).
+
+| Case | What It Validates |
+| --- | --- |
+| `a_march_grid_rejects_non_finite_start_naming_field` | `power_loads_intervals_p5.rs` (message-substring rejection): NaN / ±infinity `MarchGrid` start each reject naming `start_et_s`. |
+| `a_march_grid_rejects_bad_step_naming_field` | `power_loads_intervals_p5.rs` (message-substring rejection): zero / negative / NaN / infinite step each reject naming `step_s`. |
+| `a_march_grid_rejects_zero_sample_count_naming_field` | `power_loads_intervals_p5.rs` (message-substring rejection): a zero `sample_count` rejects naming the field. |
+| `a_march_grid_product_rule_exact_on_integer_second_grid` | `power_loads_intervals_p5.rs` (exact f64 `assert_eq`): the frozen product rule — `time_at(i)` equals `start + i as f64 * step` exactly on an integer-second grid at et scale 8e8 s, and `times()` echoes `time_at` entry for entry. |
+| `b_time_interval_rejects_start_equal_to_end` | `power_loads_intervals_p5.rs` (message-substring rejection): an empty interval (`start == end`) rejects naming `start_et_s` — half-open intervals cannot be empty. |
+| `b_time_interval_rejects_start_above_end` | `power_loads_intervals_p5.rs` (message-substring rejection): a reversed interval rejects stating the strictly-below bound. |
+| `b_time_interval_rejects_non_finite` | `power_loads_intervals_p5.rs` (message-substring rejection): NaN / ±infinity endpoints each reject naming the offending endpoint field. |
+| `c_disjoint_sorted_accepts_touching_intervals` | `power_loads_intervals_p5.rs` (accept): TOUCHING intervals (prev end == next start — ends exclusive) and the empty list pass `validate_disjoint_sorted`. |
+| `c_disjoint_sorted_rejects_overlap_naming_argument` | `power_loads_intervals_p5.rs` (message-substring rejection): an overlap rejects naming the caller-supplied argument name and the offending index pair. |
+| `c_disjoint_sorted_rejects_unsorted_order_naming_argument` | `power_loads_intervals_p5.rs` (message-substring rejection): unsorted starts reject naming the argument and the strictly-increasing-starts rule. |
+| `d_window_narrower_than_step_containing_one_node` | PLAN KEY TEST (`power_loads_intervals_p5.rs`, exact index assertion): a sub-step window containing exactly one grid node ([18, 25) on a 10 s grid) quantizes to exactly that sample — `Some((2, 3))`. |
+| `d_window_narrower_than_step_between_nodes_is_none` | PLAN KEY TEST (`power_loads_intervals_p5.rs`, exact index assertion): a sub-step window strictly BETWEEN two nodes ([12, 18)) quantizes to NOTHING (`None`) — the documented narrower-than-step edge contract. |
+| `d_window_straddling_several_nodes_covers_exactly_those` | `power_loads_intervals_p5.rs` (exact index assertion): a window straddling grid nodes ([15, 47)) covers exactly the contained nodes — `Some((2, 5))`. |
+| `d_start_exactly_on_node_is_included` | `power_loads_intervals_p5.rs` (exact index assertion): a start exactly on a node INCLUDES that node (start-inclusive — ceil of the snapped integer ratio). |
+| `d_end_exactly_on_node_is_excluded` | `power_loads_intervals_p5.rs` (exact index assertion): an end exactly on a node EXCLUDES that node (end-exclusive). |
+| `d_edge_within_snap_tolerance_behaves_as_on_node` | `power_loads_intervals_p5.rs` (exact index assertion): edges 1e-10 relative off a node (inside the single-home `SAMPLE_GRID_SNAP_REL_TOL` = 1e-9) snap and behave as exactly-on-node, on both the start and end edges and from both sides. |
+| `d_sub_tolerance_window_straddling_a_node_covers_it` | `power_loads_intervals_p5.rs` (exact index assertion): a sub-snap-tolerance window whose BOTH edges snap to the SAME node still covers that node when the raw half-open window contains it (`Some((k, k+1))`, also via `interval_flags`), while sub-tolerance windows entirely on one side of the node (or ending exactly on it) quantize to `None`. |
+| `d_sub_tolerance_window_straddling_the_first_node_covers_it` | `power_loads_intervals_p5.rs` (exact index assertion): the node-straddle rescue clamps to the grid — straddling node 0 with a pre-grid start yields `Some((0, 1))`; straddling phantom nodes before the grid or past its end yields `None`. |
+| `d_edge_far_outside_snap_tolerance_does_not_snap` | `power_loads_intervals_p5.rs` (exact index assertion): edges 1e-6 relative off a node (far outside the snap) do NOT snap — the start skips the node, the end covers it. |
+| `d_snap_case_at_realistic_et_scale` | `power_loads_intervals_p5.rs` (exact index assertion): at epoch magnitude 8e8 s the RELATIVE-offset formulation keeps node coincidence exact (an absolute-time formulation would round at the epoch's ~1.2e-7 s ulp and misplace edges). |
+| `d_interval_entirely_off_grid_is_none` | `power_loads_intervals_p5.rs` (exact index assertion): intervals entirely before or after the grid quantize to `None`. |
+| `d_interval_covering_whole_grid_yields_full_range` | `power_loads_intervals_p5.rs` (exact index assertion): an interval covering the whole grid clamps to the full range `(0, sample_count)`. |
+| `e_interval_flags_equal_union_of_per_interval_quantizations` | `power_loads_intervals_p5.rs` (exact boolean-vector equality): `interval_flags` equals the independently recomputed union of the per-interval `quantize_interval` ranges on a hand-built 3-interval fixture (including a `None` member), and is input-order independent. |
+| `f_shared_start_reproduces_plain_floor` | `power_loads_intervals_p5.rs` (exact index assertion): with shared start epochs `zoh_resample_index` equals plain `floor(i·dt / source_step)` while in span, maps the last covered instant to `source_len − 1`, and returns `None` at/beyond the end of the last covered source step. |
+| `f_offset_start_matches_hand_computed_indices` | `power_loads_intervals_p5.rs` (exact index assertion): a grid starting 4 s after the source start maps to the hand-computed source indices, with `None` from the end of the last covered step onward (the out-of-span 0 W rule's index-level home). |
+| `f_grid_sample_before_source_start_is_none` | `power_loads_intervals_p5.rs` (exact index assertion): grid samples strictly before the source start return `None`; the sample exactly at the source start maps to `Some(0)`. |
+| `f_grid_time_within_snap_tolerance_of_source_start_maps_to_zero` | `power_loads_intervals_p5.rs` (exact index assertion): a grid sample 1e-10 s before the source start (ratio inside the snap) maps to `Some(0)`, not `None`; 0.5 s before stays `None`. |
+| `f_degenerate_source_guards_return_none` | `power_loads_intervals_p5.rs` (exact): zero / negative / NaN / infinite source step and zero source length each return `None` — never a panic. |
+| `f_et_scale_offset_subtraction_happens_once` | `power_loads_intervals_p5.rs` (exact index assertion): at et scale the epoch-magnitude subtraction happens exactly ONCE on the two start epochs — indices match the small-scale hand values exactly. |
+| `g_quantization_is_bit_identical_across_calls` | `power_loads_intervals_p5.rs` (determinism, `to_bits` tolerance 0): repeated `quantize_interval` / `interval_flags` / `times()` calls on a non-integer-step et-scale fixture replay identically. |
+| `h_uniform_grid_step_rejects_fewer_than_two_samples_naming_argument` | `power_loads_intervals_p5.rs` (message-substring rejection): the single-home `uniform_grid_step` rejects empty and single-sample grids naming the 2-sample minimum and the caller's argument. |
+| `h_uniform_grid_step_rejects_non_positive_or_non_finite_first_step` | `power_loads_intervals_p5.rs` (message-substring rejection): zero, negative, and NaN first steps reject naming the strict-positivity rule. |
+| `h_uniform_grid_step_rejects_genuinely_non_uniform_grid_naming_index` | `power_loads_intervals_p5.rs` (message-substring rejection): a genuinely non-uniform grid rejects naming the uniformity rule and the first offending index (both `times_s[2]` and `index 2` substrings). |
+| `h_uniform_grid_step_accepts_product_rule_grid_at_fractional_et_epoch` | `power_loads_intervals_p5.rs` (span-averaged-ulp step reconstruction): genuinely uniform product-rule grids at fractional et epochs (positive AND pre-J2000, steps 0.1/0.3/0.7 s, epoch-ulp jitter beyond the bare relative tolerance — mutation-guarded) are ACCEPTED, and the returned canonical step is the span average, reconstructing the true step within a couple of epoch ulps over the span. |
+| `h_uniform_grid_step_is_exact_on_exactly_representable_grids` | `power_loads_intervals_p5.rs` (exact f64 `assert_eq`): an exactly representable et-scale grid (8e8 + 10·i) derives the step 10.0 exactly. |
+| `wheel_electrical_rejects_bad_motor_efficiency_naming_the_field` | `power_specs_actuators_p5.rs` (message-substring rejection): `motor_efficiency` of 0.0 / −0.5 / 1.5 / NaN / ±infinity each reject naming the field — the frozen half-open (0, 1] fraction convention via the `mission::power` validator single home. |
+| `wheel_electrical_accepts_efficiency_exactly_one` | `power_specs_actuators_p5.rs` (exact f64): `motor_efficiency` exactly 1.0 is accepted (half-open (0, 1] boundary). |
+| `wheel_electrical_rejects_bad_idle_power_naming_the_field` | `power_specs_actuators_p5.rs` (message-substring rejection): negative / NaN / infinite `idle_power_w` each reject naming the field. |
+| `wheel_electrical_accepts_zero_idle_power` | `power_specs_actuators_p5.rs` (exact f64): `idle_power_w` exactly 0.0 is a valid non-negative draw. |
+| `wheel_electrical_getters_echo_inputs_exactly` | `power_specs_actuators_p5.rs` (exact f64 `assert_eq`): both `WheelElectricalSpec` getters echo the constructor inputs. |
+| `mtq_electrical_rejects_bad_moment_constant_naming_the_field` | `power_specs_actuators_p5.rs` (message-substring rejection): zero / negative / NaN / ±infinity `moment_constant_a_m2_per_a` each reject naming the field (finite strictly positive). |
+| `mtq_electrical_rejects_bad_resistance_naming_the_field` | `power_specs_actuators_p5.rs` (message-substring rejection): zero / negative / NaN / ±infinity `resistance_ohm` each reject naming the field. |
+| `mtq_electrical_getters_echo_inputs_exactly` | `power_specs_actuators_p5.rs` (exact f64 `assert_eq`): both `MtqElectricalSpec` getters echo the constructor inputs. |
+| `reaction_wheel_five_arg_constructor_defaults_electrical_none` | `power_specs_actuators_p5.rs` (back-compat freeze): the frozen five-arg `ReactionWheelSpec::new` keeps working, validates, and defaults `electrical()` to `None`. |
+| `magnetorquer_three_arg_constructor_defaults_electrical_none` | `power_specs_actuators_p5.rs` (back-compat freeze): the frozen three-arg `MagnetorquerSpec::new` keeps working, validates, and defaults `electrical()` to `None`. |
+| `payload_one_arg_constructor_defaults_power_none` | `power_specs_actuators_p5.rs` (back-compat freeze): the frozen one-arg `PayloadSpec::new` keeps working, validates, and defaults `power_w()` to `None`. |
+| `attitude_subsystem_built_like_existing_fixtures_still_validates` | `power_specs_actuators_p5.rs` (back-compat freeze): a pre-P5-shaped `AttitudeSubsystem` (three wheels + one magnetorquer, no electrical params anywhere) still validates, all optional groups `None`. |
+| `wheel_with_electrical_attaches_and_getter_returns_params` | `power_specs_actuators_p5.rs` (exact f64): `ReactionWheelSpec::with_electrical` attaches the group, re-runs the aggregate validate, and `electrical()` returns the exact params. |
+| `mtq_with_electrical_attaches_and_getter_returns_params` | `power_specs_actuators_p5.rs` (exact f64): `MagnetorquerSpec::with_electrical` attaches, revalidates, and echoes the params. |
+| `invalid_electrical_params_fail_at_construction_before_attachment` | `power_specs_actuators_p5.rs` (message-substring rejection): an invalid `WheelElectricalSpec` / `MtqElectricalSpec` cannot exist — `new()` rejects BEFORE any `with_electrical` attachment (private fields, no hand-built invalid inner value). |
+| `payload_with_power_rejects_bad_values_naming_the_field` | `power_specs_actuators_p5.rs` (message-substring rejection): negative / NaN / infinite `with_power_w` values each reject naming `payload power_w`. |
+| `payload_with_power_accepts_zero_and_positive_watts` | `power_specs_actuators_p5.rs` (exact f64): `power_w` exactly 0.0 (a zero channel downstream, distinct from `None`) and positive watts are both accepted and echoed. |
+| `payload_power_builder_is_order_independent_with_boresight` | `power_specs_actuators_p5.rs` (exact `PartialEq`): `with_power_w` and `with_boresight` compose in either order to the identical spec. |
+| `electrical_spec_clone_partial_eq_round_trips` | `power_specs_actuators_p5.rs` (exact `PartialEq`): both electrical spec types clone-compare equal. |
+| `wheel_with_params_clone_partial_eq_round_trips` | `power_specs_actuators_p5.rs` (exact `PartialEq`): a wheel with params clone-compares equal, and compares UNEQUAL to the same wheel without params (the optional group participates in `PartialEq`). |
+| `p5_sum_identity_base_plus_three_mode_schedule` | PLAN KEY TEST (`power_loads_timeline_p5.rs`, 1e-12 sum identity): base + three-mode-schedule composition — at EVERY sample `total_w[i]` matches the channel re-sum within `1e-12 · max(1.0, total)`, non-vacuously (the mode channel contributes), and the composed timeline self-validates. |
+| `p5_overlapping_schedule_rejected_touching_accepted` | PLAN KEY TEST (`power_loads_timeline_p5.rs`, message-substring rejection + accept): an overlapping mode schedule rejects naming the schedule; unsorted windows reject; TOUCHING windows (ends exclusive) are accepted. |
+| `p5_mode_schedule_validation_errors` | `power_loads_timeline_p5.rs` (message-substring rejection): unknown scheduled mode (named), duplicate mode names (named), negative / NaN wattage (naming the mode), and an empty mode table each reject. |
+| `p5_mode_window_quantization_end_exclusive` | `power_loads_timeline_p5.rs` (exact index assertion): a window from node t3 to node t7 sets exactly samples 3–6 to the mode wattage (end exclusive), all other samples exactly 0.0 W. |
+| `p5_base_source_validation_and_constant_channel` | `power_loads_timeline_p5.rs` (message-substring rejection + exact f64): negative / NaN base `load_w` reject naming `base load_w`; a valid base source yields the exact constant channel and total. |
+| `p5_duplicate_channel_names_rejected` | `power_loads_timeline_p5.rs` (message-substring rejection): two `Base` sources in one compose reject naming the duplicate channel (the `LoadSpec` duplicate-transmitter mirror). |
+| `p5_empty_sources_zero_total` | `power_loads_timeline_p5.rs` (exact f64): an empty source list is legal — no channels, total exactly 0.0 everywhere, `validate()` passes. |
+| `p5_channel_lookup_present_and_absent` | `power_loads_timeline_p5.rs` (exact): `channel()` returns `Some` for composed names and `None` for absent / empty names. |
+| `p5_validate_passes_on_compose_outputs` | `power_loads_timeline_p5.rs` (accept): `LoadTimeline::validate()` passes on compose outputs and their clones (private fields make corrupted timelines unconstructible from outside). |
+| `p5_compose_bit_identical_replay` | `power_loads_timeline_p5.rs` (determinism, `to_bits` tolerance 0): two identical compose calls replay bit-identically on every channel, the total, and the times. |
+| `p5_times_match_grid_times_exactly` | `power_loads_timeline_p5.rs` (`to_bits` tolerance 0): `LoadTimeline::times_s()` bit-equals `MarchGrid::times()` entry for entry. |
+| `p5_frozen_channel_names` | `power_loads_timeline_p5.rs` (exact string): the FROZEN `base` and `modes` channel names from the `channel_name()` single home. |
+| `p5_mode_window_empty_name_rejected` | `power_loads_timeline_p5.rs` (message-substring rejection): empty / blank mode window names reject at `ModeWindow` construction. |
+| `a_from_schedule_rejects_transmitter_missing_from_load_spec_naming_it` | `power_loads_comms_payload_p5.rs` (message-substring rejection): a transmitter with no `LoadSpec.transmit_loads_w` entry rejects naming the transmitter and the required entry (the comms power gate f4 mirror). |
+| `a_from_schedule_picks_up_exactly_the_load_spec_wattage` | `power_loads_comms_payload_p5.rs` (exact f64 `assert_eq`): the source wattage equals `LoadSpec::transmit_load_w` exactly (the single home, never re-derived), the schedule is stored as given, and the FROZEN `comms:{transmitter}` channel name is produced. |
+| `a_from_schedule_rejects_overlapping_schedule` | `power_loads_comms_payload_p5.rs` (message-substring rejection): an overlapping explicit transmit schedule rejects naming the disjointness rule. |
+| `b_link_closed_runs_collapse_with_end_one_full_step_past_last_true_node` | PLAN KEY TEST (`power_loads_comms_payload_p5.rs`, exact f64 endpoints): maximal `link_closed` runs collapse into intervals ending ONE FULL ZOH step past the last true node — the energy-interval rule, deliberately different from `TransmitGateEvent::from_flags` which ends AT the last true node. |
+| `b_all_false_pattern_yields_no_intervals` | `power_loads_comms_payload_p5.rs` (exact): an all-false `link_closed` pattern derives zero intervals. |
+| `b_all_true_pattern_yields_one_interval_ending_at_the_final_node` | `power_loads_comms_payload_p5.rs` (exact f64 endpoints): an all-true pattern derives one interval ending AT the final telemetry node (half-open — frozen C7: no step follows the final sample, base-only load is recorded there), never one step past it. |
+| `b_run_reaching_the_final_sample_carries_no_energy_at_the_final_node` | `power_loads_comms_payload_p5.rs` (exact f64 endpoints + exact f64 series): a run reaching the FINAL telemetry sample ends AT the final node ([10, 30) for F T T T), and on a co-extensive march grid the final node carries exactly 0 W — consistent with the C7 flow's base-only recorded load there. |
+| `b_run_of_only_the_final_sample_yields_no_interval` | `power_loads_comms_payload_p5.rs` (exact): a run consisting of ONLY the final telemetry sample yields NO interval — no step follows it, so no transmit energy exists to book. |
+| `c_gated_mid_run_sample_trims_the_interval` | `power_loads_comms_payload_p5.rs` (exact f64 endpoints): a `transmit_gated` sample inside a link-closed run (power vetoed the whole step's drain — frozen C7 semantics, not link closure) is excluded from the energy interval, trimming the run. |
+| `c_gated_interior_sample_splits_the_run` | `power_loads_comms_payload_p5.rs` (exact f64 endpoints): a gated sample strictly interior to a longer run splits it into two energy intervals around the veto. |
+| `c_empty_transmit_gated_power_group_absent_gates_nothing` | `power_loads_comms_payload_p5.rs` (exact f64 endpoints): all five power-group fields empty means the group is ABSENT and nothing is gated — identical intervals to the ungated derivation. |
+| `d_non_uniform_times_rejected_naming_the_offending_index` | `power_loads_comms_payload_p5.rs` (message-substring rejection): a strictly-increasing but NON-uniform telemetry grid rejects naming the first offending index and the uniformity rule (`CommsTelemetry` only guarantees strictly increasing times). |
+| `d_single_sample_telemetry_rejected` | `power_loads_comms_payload_p5.rs` (message-substring rejection): single-sample telemetry rejects — one sample cannot define a ZOH step width. |
+| `d_uniform_product_rule_telemetry_at_fractional_et_epoch_is_accepted` | `power_loads_comms_payload_p5.rs` (exact starts + 1e-6 s ends): genuinely uniform product-rule telemetry (`fl(start + j·0.1)` at a fractional et epoch ~8.06e8 s, consecutive-difference jitter at the epoch ulp beyond a bare 1e-9-relative step tolerance — mutation-guarded) is ACCEPTED; run starts sit exactly on the recorded nodes and interior ends land within a hair of the next node. |
+| `e_evaluate_from_telemetry_on_finer_grid_hand_checked_per_sample` | `power_loads_comms_payload_p5.rs` (exact f64 `assert_eq`): telemetry-derived intervals (25→10 s in the integration file; 10→5 s here) evaluated on a FINER march grid match the hand-checked per-sample wattage series (half-open node coverage). |
+| `e_window_narrower_than_grid_step_containing_one_node_yields_one_sample` | PLAN KEY TEST (`power_loads_comms_payload_p5.rs`, exact f64): a 2 s schedule window on a 5 s grid containing one node activates exactly one sample. |
+| `e_window_narrower_than_grid_step_between_nodes_yields_no_samples` | `power_loads_comms_payload_p5.rs` (exact f64): a sub-step window strictly between nodes activates NO sample (all-zero channel). |
+| `e_window_straddling_grid_nodes_covers_start_inclusive_end_exclusive_set` | `power_loads_comms_payload_p5.rs` (exact f64): [10, 20) on a 5 s grid activates nodes 10 and 15 (start inclusive) and NOT node 20 (end exclusive). |
+| `f_from_payload_without_power_w_returns_ok_none` | `power_loads_comms_payload_p5.rs` (exact): the PARAMS-PRESENT rule — a `PayloadSpec` without `power_w` yields `Ok(None)` from `from_payload` (no source, not a zero channel). |
+| `f_from_payload_with_power_w_evaluates_wattage_inside_windows` | `power_loads_comms_payload_p5.rs` (exact f64 `assert_eq`): `with_power_w(25.0)` yields a source carrying the payload's name and wattage, the FROZEN `payload:{name}` channel name, and the exact windowed series (end-exclusive). |
+| `f_negative_power_w_rejected_via_new` | `power_loads_comms_payload_p5.rs` (message-substring rejection): negative `power_w` rejects naming `payload power_w`. |
+| `f_empty_name_rejected_via_new` | `power_loads_comms_payload_p5.rs` (message-substring rejection): a blank payload name rejects naming the non-empty rule. |
+| `f_overlapping_windows_rejected_via_new` | `power_loads_comms_payload_p5.rs` (message-substring rejection): overlapping duty windows reject naming the disjointness rule. |
+| `g_evaluate_is_bit_identical_across_calls` | `power_loads_comms_payload_p5.rs` (determinism, `to_bits` tolerance 0): repeated comms-transmit and payload evaluations replay bit-identically. |
+| `a_wheel_spinup_constant_torque_power_is_linear` | PLAN KEY TEST (`power_loads_adcs_p5.rs`, 1e-12 relative wheel linearity): the wheel spin-up analytic case — constant torque from rest gives `P(t) = idle + τ²·t / (J·η)`, checked per sample against the closed form within 1e-12 relative AND exactly linear (constant consecutive differences within 1e-12 absolute); wheel speed DERIVED as `ω = h / J` (no wheel-speed telemetry channel exists). |
+| `b_regen_braking_clamp_gives_bitwise_identical_power` | `power_loads_adcs_p5.rs` (`to_bits` tolerance 0): the regenerative-braking `abs()` clamp — the braking profile (τ negated) draws BITWISE the same power as spin-up (regen NOT credited, plan-frozen v1). |
+| `c_wheel_without_electrical_params_contributes_nothing` | `power_loads_adcs_p5.rs` (1e-12 relative): the params-present rule — in a two-wheel source, the wheel WITHOUT `WheelElectricalSpec` contributes exactly nothing despite nonzero telemetry; the powered wheel's closed form alone survives. |
+| `d_rejects_wheels_len_mismatch_vs_wheel_count` | `power_loads_adcs_p5.rs` (message-substring rejection): `wheels.len()` differing from telemetry `wheel_count` rejects naming `wheel_count`. |
+| `d_rejects_wheels_with_absent_wheel_channels` | `power_loads_adcs_p5.rs` (message-substring rejection): wheels supplied while the telemetry `wheel_momentum_nms` channel is absent (empty) rejects naming the missing channel. |
+| `d_rejects_source_with_no_contributing_path` | `power_loads_adcs_p5.rs` (message-substring rejection): a source with NO electrical params anywhere (no powered wheel, no MTQ series) rejects saying it has no electrical parameters and should be omitted. |
+| `d_rejects_non_uniform_telemetry_times_naming_index` | `power_loads_adcs_p5.rs` (message-substring rejection): non-uniform ADCS telemetry times reject naming the uniformity rule and the offending index when wheels are supplied (the wheel path is the only consumer of the telemetry time grid; ZOH resampling needs a uniform step). |
+| `d_wheel_path_accepts_uniform_product_rule_telemetry_at_fractional_et_epoch` | `power_loads_adcs_p5.rs` (1e-12 relative): genuinely uniform product-rule telemetry at a fractional et epoch (~8.06e8 s, epoch-ulp consecutive-difference jitter beyond a bare 1e-9-relative tolerance — mutation-guarded) builds a wheel source, and a co-extensive march grid reads the constant wheel power at every sample (the derived span-averaged step is clean enough for ZOH resampling). |
+| `d_mtq_only_source_places_no_grid_requirements_on_telemetry_times` | `power_loads_adcs_p5.rs` (exact f64 `assert_eq`): an MTQ-only source (wheels empty) accepts single-sample AND non-uniform telemetry times — the MTQ path resamples the `MtqDipoleSeries`' own grid and never touches them — and evaluates the identical closed-form channel in both cases. |
+| `d_rejects_single_sample_telemetry` | `power_loads_adcs_p5.rs` (message-substring rejection): single-sample ADCS telemetry rejects — at least 2 samples are needed to define the ZOH step. |
+| `d_rejects_magnetorquers_without_dipole_series` | `power_loads_adcs_p5.rs` (message-substring rejection): magnetorquers supplied without an `MtqDipoleSeries` reject naming the missing series — telemetry carries no dipole channel (the scoped deferral), and silently-unused actuators are config bugs. |
+| `d_rejects_series_coil_lacking_electrical_params_naming_coil` | `power_loads_adcs_p5.rs` (message-substring rejection): a series coil whose magnetorquer lacks `MtqElectricalSpec` rejects naming the magnetorquer and the coil index. |
+| `d_rejects_series_coil_count_mismatch` | `power_loads_adcs_p5.rs` (message-substring rejection): `magnetorquers.len()` differing from the series `coil_count` rejects naming `coil_count`. |
+| `e_mtq_closed_form_exact_on_dyadic_values` | PLAN KEY TEST (`power_loads_adcs_p5.rs`, exact f64 `assert_eq`): the MTQ closed form `P = (m / k)² · R` is EXACT on dyadic values (0.6 / 1.2 / 25 → 6.25 W); zero dipole draws exactly 0.0 W. |
+| `e_two_coil_series_sums_the_closed_forms` | `power_loads_adcs_p5.rs` (1e-12 relative + exact zero): a two-coil series sums the per-coil closed forms per sample; an all-zero-dipole sample is exactly 0.0 W. |
+| `f_zoh_resampling_reads_the_covering_telemetry_sample` | `power_loads_adcs_p5.rs` (1e-12 relative + exact zero): a torque-probe fixture proves each march sample reads the ZOH-covering telemetry sample (hand-checked mapping on offset grids), and samples past the final covered telemetry step are EXACTLY 0.0 W (the out-of-span rule — no data, not epsilon). |
+| `f_grid_samples_before_telemetry_start_are_exactly_zero` | `power_loads_adcs_p5.rs` (exact zero + 1e-12 relative): march samples before the telemetry start are exactly 0.0 W; the sample at the telemetry start reads the first telemetry sample. |
+| `g_series_rejects_bad_step_naming_field` | `power_loads_adcs_p5.rs` (message-substring rejection): zero / negative / NaN / infinite `MtqDipoleSeries` step each reject naming `step_s`. |
+| `g_series_rejects_non_finite_start_naming_field` | `power_loads_adcs_p5.rs` (message-substring rejection): a non-finite series start rejects naming `start_et_s`. |
+| `g_series_rejects_zero_coil_count_naming_field` | `power_loads_adcs_p5.rs` (message-substring rejection): a zero `coil_count` rejects naming the field. |
+| `g_series_rejects_length_not_multiple_of_coil_count` | `power_loads_adcs_p5.rs` (message-substring rejection): a flat data length that is not an exact multiple of `coil_count` rejects naming `dipole_a_m2` and `coil_count`. |
+| `g_series_rejects_non_finite_entry_naming_field` | `power_loads_adcs_p5.rs` (message-substring rejection): NaN / ±infinity dipole entries each reject naming the offending flat index. |
+| `g_series_rejects_empty_data_naming_field` | `power_loads_adcs_p5.rs` (message-substring rejection): an empty dipole vector rejects naming `dipole_a_m2`. |
+| `g_series_sample_count_and_getters` | `power_loads_adcs_p5.rs` (exact `assert_eq`): the series getters echo the inputs and `sample_count()` is the exact flat-length / coil-count quotient. |
+| `h_evaluate_is_bit_identical_across_calls` | `power_loads_adcs_p5.rs` (determinism, `to_bits` tolerance 0): a combined wheel + MTQ source (both paths live, offset non-integer grid) replays bit-identically across evaluations. |
+| `a_full_composition_sum_identity_at_every_sample` | PLAN KEY TEST (`power_loads_integration_p5.rs`, 1e-12 sum identity): ALL FIVE source kinds (Base, 2-mode schedule, telemetry-derived `CommsTransmit` on a 25 s grid vs the 10 s march, wheel-spin-up + 1-coil-MTQ `AdcsActuators`, `from_payload` `PayloadDuty`) composed on one 200-sample et-scale (8e8 s) grid — at EVERY sample the total matches the five-channel sum within `1e-12 · max(1.0, total)`, non-vacuously (every channel contributes a nonzero sample somewhere). |
+| `b_frozen_channel_names_present_exactly_once_and_reachable` | `power_loads_integration_p5.rs` (exact): the five FROZEN channel names (`base`, `modes`, `comms:x-band`, `adcs_actuators`, `payload:cam`) each appear exactly once, `channel()` lookup succeeds for each, and declaration order is preserved (the frozen summation order). |
+| `c_compose_replay_is_bit_identical` | `power_loads_integration_p5.rs` (determinism, `to_bits` tolerance 0): the full five-source composition replays bit-identically on every channel, the total, and the times. |
+| `d_identical_windows_quantize_to_identical_sample_sets_across_sources` | `power_loads_integration_p5.rs` (exact index/mask assertion): cross-source quantization consistency — a payload window and a mode window with IDENTICAL `TimeInterval` endpoints activate the identical sample-index set (nonzero-mask equality; hand-checked to samples 33–46 for the [330, 470) relative window on the 10 s grid). |
+| `e_gated_telemetry_step_produces_no_transmit_load_on_covered_march_samples` | `power_loads_integration_p5.rs` (exact f64): the gated comms telemetry sample (power veto, frozen C7 semantics) produces exactly 0.0 W transmit load on EVERY march sample whose ZOH step maps into the gated 25 s telemetry step (samples 25–27, non-vacuous), while the adjacent ungated closed steps carry the full wattage. |
+| `f_validate_passes_on_the_composed_timeline` | `power_loads_integration_p5.rs` (accept): `LoadTimeline::validate()` passes on the composed all-sources result. |
+
 ## Contact Scheduling and Station Contention (C8) Native Cases
 
 These cases validate the comms C8 contact-scheduling layer: the

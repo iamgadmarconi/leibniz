@@ -924,6 +924,281 @@ changes are the internal bit-identical `lvlh_incidence` delegation
 inside `solar_input_w` and its step-(e) never-NaN product clamp (a
 bit-exact no-op for every finite product).
 
+## Load Timeline Composition (P5)
+
+P5 landed `native/core/src/power/loads/` (`mod.rs` + `interval.rs` +
+`timeline.rs` + `modes.rs` + `comms_transmit.rs` + `payload.rs` +
+`adcs.rs`): per-source named load channels composed onto one explicit
+march grid with an exact total — the load side the P6 march will feed
+into the EPS solve. Every public item is re-exported at both the
+`native_core::power::loads` module root and the `native_core::power`
+root. Fully deterministic (no RNG; bit-identical replay locked per
+source and for the whole composition). Guarded by the six
+separate-crate integration files
+`native/core/tests/power_loads_intervals_p5.rs` /
+`power_specs_actuators_p5.rs` / `power_loads_timeline_p5.rs` /
+`power_loads_comms_payload_p5.rs` / `power_loads_adcs_p5.rs` /
+`power_loads_integration_p5.rs` (matrix section "Power Load Timeline
+Composition (P5) Native Cases").
+
+### `power/loads/` module map
+
+- **`interval.rs`** — the grid/interval primitive home: `MarchGrid`
+  (explicit `start_et_s` / `step_s` / `sample_count` grid; `time_at(i)`
+  uses the frozen PRODUCT rule `start + i as f64 * step`, never
+  repeated addition), the half-open `TimeInterval` (start-inclusive,
+  end-exclusive; empty and reversed intervals rejected),
+  `validate_disjoint_sorted` (strictly increasing starts, no overlap —
+  TOUCHING intervals are legal because ends are exclusive, mirroring
+  the `transmit_gate_events` rule), `quantize_interval` /
+  `interval_flags` (the frozen quantization rule below), and
+  `zoh_resample_index` (the out-of-span-aware ZOH resampler below).
+
+- **`timeline.rs`** — the composition core: the CLOSED `LoadSource`
+  enum (`Base { load_w }` / `Modes` / `CommsTransmit` / `AdcsActuators`
+  / `PayloadDuty` — exhaustive matches, no wildcard arms; a new variant
+  fails to compile until handled everywhere), the frozen
+  `channel_name()` single home, the named per-sample `LoadChannel`, and
+  `LoadTimeline::compose(grid, sources)` which evaluates every source
+  in declaration order, defensively re-checks each returned series
+  (length, finite, non-negative), rejects duplicate channel names (the
+  `LoadSpec` duplicate-transmitter mirror), and builds the exact total.
+  `LoadTimeline::validate()` re-checks the whole invariant set
+  including the 1e-12-relative total-vs-re-sum identity.
+
+- **`modes.rs`** — the mode-schedule source: `ModeScheduleSpec` holds a
+  named `(mode, load W)` table plus `ModeWindow` occupancies. Validation
+  requires at least one mode, unique non-empty mode names, finite
+  non-negative wattages, every window referencing a known mode, and a
+  sorted NON-OVERLAPPING schedule (an overlapping mode schedule is a
+  loud validation error; touching windows are legal). Evaluation writes
+  each window's wattage into its quantized samples; uncovered samples
+  are 0.0 W.
+
+- **`comms_transmit.rs`** — the comms-transmit source:
+  `CommsTransmitSource` applies a per-transmitter constant load over
+  half-open transmit intervals, built either `from_schedule` (explicit
+  intervals) or `from_telemetry` (the `CommsTelemetry` analysis
+  contract — NEVER the `comms/` domain, per the layering rule). The
+  wattage single home is `mission::power::LoadSpec::transmit_load_w`
+  — a transmitter with no `transmit_loads_w` entry is a validation
+  error naming it (the comms power gate f4 mirror), and the value is
+  never re-derived. `transmit_intervals_from_telemetry` is the frozen
+  telemetry-to-interval derivation (below).
+
+- **`payload.rs`** — the payload duty source: `PayloadDutySource`
+  (name, active draw W, disjoint sorted duty windows).
+  `from_payload(&PayloadSpec, windows)` returns `Ok(None)` when the
+  spec declares no `power_w` — the params-present rule below — and
+  otherwise delegates to `new` with the payload's own name. Exactly
+  `0.0` W is a legal draw (a zero channel), distinct from `None` (no
+  channel at all).
+
+- **`adcs.rs`** — the ADCS actuator source: `AdcsActuatorSource`
+  derives reaction-wheel motor power and magnetorquer coil power from
+  the `AdcsTelemetryView` analysis contract plus the mission electrical
+  spec single homes. The two formula homes live here:
+  `wheel_electrical_power_w` (`P = |τ·ω| / motor_efficiency +
+  idle_power_w`) and `mtq_coil_power_w` (`P = (m / k)² · R`). MTQ
+  dipole commands arrive via the explicit sample-major
+  `MtqDipoleSeries` (the scoped deferral below). Construction rejects
+  wheel-count mismatches, absent wheel channels when wheels are
+  supplied, NON-UNIFORM telemetry time grids WHEN wheels are supplied
+  (the wheel path is the only consumer of the telemetry time grid; the
+  check is the single-home `uniform_grid_step` in `interval.rs`, whose
+  tolerance carries an epoch-ulp term so genuinely uniform
+  product-rule grids at fractional et epochs pass, naming the first
+  offending index — `AdcsTelemetryView` only guarantees strictly
+  increasing times, and ZOH resampling needs a uniform step; MTQ-only
+  sources resample the `MtqDipoleSeries`' own grid and place NO
+  sample-count or uniformity requirement on the telemetry times),
+  magnetorquers without a dipole series (configs stay honest), series
+  coils lacking electrical params (naming the coil), coil-count
+  mismatches, and a source with NO contributing path at all (no wheel
+  with electrical params and no MTQ series — "should be omitted").
+
+### The FROZEN quantization rule
+
+Interval-to-grid quantization is single-homed in
+`interval.rs::quantize_interval` and shared by every windowed source
+(modes, comms transmit, payload): sample `i` is active iff the
+half-open `[start, end)` covers grid NODE `t_i` (decisions at step
+START — frozen convention 4). The computation runs on RELATIVE offsets
+— `rel = (edge − grid.start) / step`, the epoch-magnitude subtraction
+happening exactly ONCE per edge, never on absolute per-sample times
+(the documented et-scale ulp lesson from `zoh_source_index`). Each
+ratio is snapped to its nearest integer with the single-home snap
+tolerance `SAMPLE_GRID_SNAP_REL_TOL` (relative, with `abs()` on the
+nearest because offsets here can be negative), then BOTH indices are
+ceilings of the snapped relative offsets: `first = ceil(rel_start)` (a
+start exactly on node `k` includes `k` — start-inclusive) and
+`end_exclusive = ceil(rel_end)` (an end exactly on node `m` excludes
+`m` — end-exclusive), clamped to the grid in f64 before casting. When
+`end_exclusive <= first` the interval quantizes to NOTHING — this is
+how a window narrower than the step that sits strictly BETWEEN two
+nodes activates no sample at all, while an equally narrow window
+containing one node activates exactly that sample. Degenerate
+node-straddle rescue: when BOTH edges snap to the SAME node `k` (a
+window narrower than the snap tolerance centred near a node), the
+snapped pair alone would be the empty range `(k, k)` — the RAW ratios
+decide instead: the window covers node `k` iff
+`rel_start <= k < rel_end`, quantizing to `(k, k + 1)`, while a
+sub-tolerance window entirely on one side of the node still yields
+`None`. A payload window and
+a mode window with identical `TimeInterval` endpoints therefore
+activate the identical sample-index set across sources (locked by
+`d_identical_windows_quantize_to_identical_sample_sets_across_sources`).
+
+### The grid-math relocation (P0 idiom)
+
+The comms ZOH grid trio — `sample_count`, `zoh_source_index`, and the
+snap tolerance `SAMPLE_GRID_SNAP_REL_TOL` — was relocated VERBATIM from
+`comms/link/service.rs` to the new single home
+`math/numerics/grid.rs`, with comms re-importing the trio through
+`comms/link/service.rs` (a `pub(crate) use`), exactly the P0
+solar-constant relocation idiom. This exists so `power/loads` can reuse
+the frozen comms ZOH semantics WITHOUT importing `comms/` (frozen
+layering rule 7: `power/` never imports `comms/`). Zero arithmetic
+change — the three bit-identity goldens (`comms_power_c7`,
+`comms_network_power_n4`, `comms_golden_c10`) enforce that the
+relocation is byte-neutral.
+
+### FROZEN channel names + total summation order
+
+`LoadSource::channel_name()` is the single home of the frozen names:
+`base`, `modes`, `comms:{transmitter}` (e.g. `comms:x-band`),
+`adcs_actuators`, `payload:{name}` (e.g. `payload:cam`). Duplicate
+channel names are rejected at compose time. `total_w[i]` is the plain
+LEFT-TO-RIGHT sum over channels in source DECLARATION ORDER at every
+sample — the exactness contract behind the 1e-12 sum identity and
+bit-identical replay (the same idiom as the P4 effective-area sum). An
+empty source list is legal: no channels, all-zero total.
+
+### The params-present rule
+
+A load term contributes only when its electrical parameters are
+present; absence is never silently zero-filled at the spec level:
+
+- a reaction wheel whose `electrical()` is `None` contributes exactly
+  0.0 W (other wheels in the same source still count) — but a source
+  with NO contributing path at all is rejected outright;
+- a `PayloadSpec` without `power_w` yields NO source (`from_payload`
+  returns `Ok(None)`), not a zero channel;
+- an explicit `MtqDipoleSeries` requires electrical params on EVERY
+  coil — a series coil lacking `MtqElectricalSpec` is a loud config
+  error naming the coil (an explicitly-supplied command series with an
+  unusable coil is a config bug, not a zero).
+
+### Wheel-speed derivation + regenerative-braking clamp
+
+`AdcsTelemetryView` carries NO wheel-speed channel (recon truth): the
+wheel angular rate is DERIVED as `ω = wheel_momentum_nms /
+ReactionWheelSpec::rotor_inertia_kg_m2` (h = J·ω), with per-wheel
+applied torque read from the `wheel_torque_nm` channel (both channels
+sample-major flat, `sample * wheel_count + wheel`). The `abs()` in
+`wheel_electrical_power_w` IS the frozen regenerative-braking clamp:
+when `τ·ω < 0` the wheel decelerates and returns mechanical power, but
+v1 still charges the full `|τ·ω| / η` electrical draw — regenerated
+energy is NOT credited back to the bus (locked bitwise by
+`b_regen_braking_clamp_gives_bitwise_identical_power`). Note
+`idle_power_w` is drawn whenever the telemetry covers the sample — a
+powered wheel idles even at zero torque.
+
+### SCOPED DEFERRAL: telemetry-driven magnetorquer power
+
+`AdcsTelemetryView` carries NO magnetorquer dipole channel, so
+telemetry-driven MTQ power is deferred: dipole commands arrive via the
+explicit `MtqDipoleSeries` input (sample-major flat, own uniform grid
+on the run timeline, no epoch rebasing, magnitudes deliberately NOT
+clamped against `max_dipole_a_m2` — the series is recorded truth data,
+not a command to saturate here). When the telemetry SoA grows a dipole
+channel, the derivation slots in beside the wheel path.
+
+### Out-of-span 0 W + the one-full-step run-end rule
+
+ZOH resampling of an external uniform series (the ADCS telemetry grid,
+the MTQ dipole series) onto the march grid uses
+`interval.rs::zoh_resample_index`, whose out-of-span contract is
+deliberately DIFFERENT from the comms `zoh_source_index` (which clamps
+to the series end because comms grids are co-extensive by
+construction): a march sample BEFORE the source span or AT-OR-BEYOND
+the end of the last covered source step returns `None` — there is no
+data there, and the load composition treats it as exactly 0.0 W (never
+an extrapolated hold).
+
+Telemetry-derived transmit intervals follow the matching energy-side
+rule: `transmit_intervals_from_telemetry` collapses maximal
+`link_closed AND NOT gated` runs `j0..j1` with `j1 < n - 1` into
+`[times_s[j0], times_s[j1] + step)` — an interior run's end extends
+ONE FULL ZOH step past the last true node, because telemetry sample
+`j` is ZOH-active over `[t_j, t_j + step)`. FINAL-sample exception
+(frozen C7 semantics): the producing C7 flow simulates NO step after
+the final telemetry sample and records base-only, ungated load there
+(`comms/simulation/flow.rs`), so a run reaching sample `n - 1` ends AT
+`times_s[n - 1]` (half-open — the final node carries no transmit
+energy) and a run of only the final sample yields no interval;
+extending past the final node would book one telemetry step of energy
+the comms simulation never drew. The interior rule deliberately
+DIFFERS from `TransmitGateEvent::from_flags`
+(`analysis/comms/telemetry.rs`), which ends AT the last true node:
+that type is a reporting artifact, this one is an energy interval —
+dropping an interior run's last step width would under-count transmit
+energy by one full step per run. `gated` means the optional
+`transmit_gated` channel is present (non-empty) AND vetoes the
+sample — frozen C7 semantics: a gated sample means power vetoed that
+whole step's drain, never link closure; an empty channel means the
+power group is absent and nothing is gated. The telemetry grid must be
+UNIFORM per the single-home `uniform_grid_step` check in `interval.rs`
+(at least 2 samples; every consecutive difference matching the first
+within `UNIFORM_GRID_REL_TOL` = 1e-9 relative to the step PLUS an
+epoch-ulp slack of a few `f64::EPSILON · max|t|` — telemetry times
+come from the frozen product rule at absolute et epochs, so a
+genuinely uniform grid's consecutive differences jitter at the epoch
+ulp, ~1.19e-7 s near et = 8e8 s; the first offending index is named)
+since `CommsTelemetry` only guarantees strictly increasing times. The
+canonical step handed to interval construction and ZOH resampling is
+the span average `(times_s[n-1] - times_s[0]) / (n - 1)`, not the
+ulp-polluted first difference.
+
+### New optional electrical spec params (back-compat)
+
+P5 added optional electrical parameter groups to the mission spec
+single homes, all defaulting to ABSENT so every existing constructor
+call keeps compiling and validating unchanged:
+
+- `ReactionWheelSpec.electrical: Option<WheelElectricalSpec>` —
+  `WheelElectricalSpec { motor_efficiency, idle_power_w }`
+  (`motor_efficiency` a fraction in the frozen half-open (0, 1] via
+  the `mission::power` fraction validator; `idle_power_w` finite
+  non-negative); attached via `with_electrical` (re-runs the aggregate
+  validate), read via `electrical()`;
+- `MagnetorquerSpec.electrical: Option<MtqElectricalSpec>` —
+  `MtqElectricalSpec { moment_constant_a_m2_per_a, resistance_ohm }`
+  (both finite strictly positive), same `with_electrical` /
+  `electrical()` idiom;
+- `PayloadSpec.power_w: Option<f64>` — finite non-negative (exactly
+  `0.0` accepted), attached via `with_power_w`, read via `power_w()`.
+
+The five-arg `ReactionWheelSpec::new`, three-arg
+`MagnetorquerSpec::new`, and one-arg `PayloadSpec::new` constructors
+default every group to `None` (locked by the
+`*_constructor_defaults_*` cases in `power_specs_actuators_p5.rs`).
+The formula homes stay in `power/loads/adcs.rs` — the spec types are
+pure configuration.
+
+### P5 deferrals (explicit)
+
+- **Telemetry-driven MTQ power** — no dipole channel in
+  `AdcsTelemetryView`; the explicit `MtqDipoleSeries` is the v1 input
+  (scoped deferral above).
+- **Per-payload telemetry duty derivation** — payload duty windows are
+  explicit `TimeInterval` inputs; no payload activity telemetry channel
+  exists to derive them from.
+- **Load channels in the power telemetry SoA** — the P6
+  `analysis/power` `PowerTelemetry` SoA will carry the per-source load
+  channels and the total produced here (forward pointer: P6 march /
+  service consumption; no service consumes `power/loads` yet).
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -1019,7 +1294,7 @@ it), load composition, and march infrastructure.
 | P2 | EPS topology + bus solve — **COMPLETE** | `power/eps/`: closed enum `EpsTopology { DirectEnergyTransfer, PeakPowerTracking { mppt_efficiency } }` + validated `EpsModel` with the FROZEN ten-step per-step bus solve (harness efficiency, linear charge taper + coulomb-headroom cap, shunt, AT-OR-BELOW-floor load shed at step start); `EpsStepResult` with the 1e-12 balance identity — see "EPS Topology and Bus Solve (P2)" |
 | P3 | Spec surface + tier plumbing — **COMPLETE** | `mission/power/` directory-module extensions (back-compat): cell/circuit/thermal/battery-cell/EPS specs + `ElectricalPowerSpec`, `initial_soc` (closed the start-full deferral), `PowerModelFidelity` selector; the comms service consumes `Spacecraft.power` with request-field precedence (closed that deferral) — see "Current State After P3" |
 | P4 | Geometry: panels, attitude incidence, conical eclipse — **COMPLETE** | `power/geometry/`: multi-panel `PanelSpec { name, normal_b, area_m2 }` + `PanelArraySpec`; the CLOSED `PointingSource` enum — `TrueAttitude` (`AttitudeSource`) / analytic fallbacks — with the frozen attitude-first rule and no-silent-fallback error semantics; the frozen-convention-9 incidence single home (`lvlh_incidence` relocated bit-identically out of `power/energy.rs`); the per-sample `evaluate_array_illumination` evaluator; eclipse model selector (cylindrical frozen default, conical via `environment/eclipse`) — see "Geometry: Panels, Attitude Incidence, Conical Eclipse (P4)" |
-| P5 | Load timeline composition | `power/loads/`: `LoadTimeline` — per-source named channels + exact total; `Base`, `ModeTimeline`, `CommsTransmit`, `AdcsActuators` (wheel + MTQ electrical from ADCS telemetry, new optional electrical spec params), `PayloadDuty` |
+| P5 | Load timeline composition — **COMPLETE** | `power/loads/`: `LoadTimeline` — per-source named channels + exact left-to-right total on an explicit `MarchGrid`; `Base`, `ModeScheduleSpec`, `CommsTransmit` (schedule or `CommsTelemetry`-derived energy intervals), `AdcsActuators` (wheel `\|τ·ω\|/η + idle` with momentum-derived ω + MTQ `(m/k)²·R` from the explicit `MtqDipoleSeries`), `PayloadDuty` (`from_payload` params-present rule); new optional electrical params on `ReactionWheelSpec` / `MagnetorquerSpec` / `PayloadSpec` (back-compat); grid trio relocated to `math/numerics/grid.rs` — see "Load Timeline Composition (P5)" |
 | P6 | Standalone power service + analysis | `power/simulation/`: `PowerSimulationService` over a trajectory / `SimulationRun` adapter; `analysis/power/`: `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, eclipse depth, energy shares, throughput) |
 | P7 | Coupled comms gate upgrade | Trait `TransmitPowerModel` in `power/`; `EnergyBalanceModel` (bit-identical, goldens prove) and `ElectricalModel` impls; comms flow consumes the trait; the P0 re-export shim is DELETED; optional electrical telemetry channels; N4 hook same treatment or documented deferral |
 | P8 | Transport + python surface | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI subcommand); bindings + `PowerAnalyzer` python facade with numpy channels; python example |
@@ -1114,13 +1389,21 @@ Still-open C7 deferrals and the milestones that close them:
   `native/core/tests/power_geometry_panels_p4.rs`,
   `native/core/tests/power_geometry_incidence_p4.rs`,
   `native/core/tests/power_geometry_eclipse_p4.rs`
+- P5 load-composition guards:
+  `native/core/tests/power_loads_intervals_p5.rs`,
+  `native/core/tests/power_specs_actuators_p5.rs`,
+  `native/core/tests/power_loads_timeline_p5.rs`,
+  `native/core/tests/power_loads_comms_payload_p5.rs`,
+  `native/core/tests/power_loads_adcs_p5.rs`,
+  `native/core/tests/power_loads_integration_p5.rs`
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
   Models (P1) Native Cases", "EPS Topology and Bus Solve (P2)
   Native Cases", "Spec Surface and Tier Plumbing (P3) Native
-  Cases", and "Power Geometry: Panels, Attitude Incidence, Conical
-  Eclipse (P4) Native Cases"
+  Cases", "Power Geometry: Panels, Attitude Incidence, Conical
+  Eclipse (P4) Native Cases", and "Power Load Timeline Composition
+  (P5) Native Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`

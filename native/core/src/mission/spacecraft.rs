@@ -15,7 +15,10 @@ use crate::{
         quaternion::quat_norm,
     },
     mission::{
-        attitude::AttitudeSubsystem, comms::CommsSubsystem, fov::FovGeometry, power::PowerSubsystem,
+        attitude::{AttitudeSubsystem, validate_finite_non_negative},
+        comms::CommsSubsystem,
+        fov::FovGeometry,
+        power::PowerSubsystem,
     },
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -638,6 +641,7 @@ pub struct PayloadSpec {
     reference_b: Option<[f64; 3]>,
     fov: Option<FovGeometry>,
     pointing: Option<PointingRequirement>,
+    power_w: Option<f64>,
 }
 
 impl PayloadSpec {
@@ -648,9 +652,20 @@ impl PayloadSpec {
             reference_b: None,
             fov: None,
             pointing: None,
+            power_w: None,
         };
         payload.validate()?;
         Ok(payload)
+    }
+
+    /// Attaches the optional active-power draw of this payload in W
+    /// (P5, finite, at least 0.0 — exactly 0.0 accepted); `None` means
+    /// the payload draws no modeled power. Re-runs full spec
+    /// validation (the `Spacecraft::with_power` idiom).
+    pub fn with_power_w(mut self, power_w: f64) -> LeibnizResult<Self> {
+        self.power_w = Some(power_w);
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn with_boresight(mut self, boresight_b: [f64; 3]) -> LeibnizResult<Self> {
@@ -719,6 +734,11 @@ impl PayloadSpec {
         if let Some(pointing) = &self.pointing {
             pointing.validate()?;
         }
+        if let Some(power_w) = self.power_w {
+            // Exactly 0.0 is accepted: a zero-watt payload contributes
+            // a zero channel downstream.
+            validate_finite_non_negative(power_w, "payload power_w")?;
+        }
         Ok(())
     }
 
@@ -740,6 +760,17 @@ impl PayloadSpec {
 
     pub fn pointing(&self) -> Option<&PointingRequirement> {
         self.pointing.as_ref()
+    }
+
+    /// Optional active-power draw in W (P5); `None` means no modeled
+    /// power draw.
+    ///
+    /// P5 params-present rule: a `PayloadDuty` load source built from
+    /// this spec contributes only when `power_w` is `Some` —
+    /// `power/loads/payload.rs` `PayloadDutySource::from_payload`
+    /// returns `None` otherwise.
+    pub fn power_w(&self) -> Option<f64> {
+        self.power_w
     }
 }
 
@@ -1563,6 +1594,7 @@ mod tests {
             reference_b: None,
             fov: None,
             pointing: None,
+            power_w: None,
         };
 
         assert!(spec.validate().is_err());
@@ -1733,6 +1765,7 @@ mod tests {
                 reference_b: None,
                 fov: None,
                 pointing: None,
+                power_w: None,
             }])
             .expect_err("invalid payload should fail during closed construction");
 

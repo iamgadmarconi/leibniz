@@ -3,11 +3,13 @@ pub mod adcs;
 pub mod comms;
 pub mod coverage;
 
-/// Deprecated location: the crate-wide telemetry facility lives in
-/// [`crate::runtime::observability`]. This re-export keeps the historical
-/// `analysis::observability` path compiling for external consumers
-/// (e.g. the Python bindings crate).
-pub use crate::runtime::observability;
+/// Same rationale as the error re-export above: the frozen P0 layering
+/// audit (`power_domain_p0::p0_power_layering_source_audit`) forbids the
+/// bare `comms` path token anywhere in `power/` code, so the comms
+/// analysis CONTRACT is re-exported at the `analysis` root to give
+/// `power/loads` (P5) a legal import path. It is a re-export of the same
+/// item, never a second home.
+pub use comms::CommsTelemetry;
 
 /// The analysis contracts (e.g. [`crate::analysis::adcs::AttitudeSource::attitude_at`])
 /// already carry `LeibnizResult` in their signatures; this re-export gives
@@ -16,3 +18,8 @@ pub use crate::runtime::observability;
 /// ONE crate-wide error type. It is a re-export of the same items, never a
 /// second home.
 pub use crate::runtime::errors::{LeibnizError, LeibnizResult};
+/// Deprecated location: the crate-wide telemetry facility lives in
+/// [`crate::runtime::observability`]. This re-export keeps the historical
+/// `analysis::observability` path compiling for external consumers
+/// (e.g. the Python bindings crate).
+pub use crate::runtime::observability;

@@ -14,13 +14,14 @@
 //! no RNG anywhere in this domain.
 //!
 //! Submodules per the plan: `electrical/` landed in P1, `eps/` landed
-//! in P2, and `geometry/` landed in P4; still future are `loads/` (P5),
-//! `simulation/` (P6), `degradation/` (P9).
+//! in P2, `geometry/` landed in P4, and `loads/` landed in P5; still
+//! future are `simulation/` (P6), `degradation/` (P9).
 
 pub mod electrical;
 pub mod energy;
 pub mod eps;
 pub mod geometry;
+pub mod loads;
 
 pub use eps::{
     ChargeSplit, DetOperatingPoint, EpsModel, EpsStepInput, EpsStepResult, EpsTopology,
@@ -35,4 +36,11 @@ pub use geometry::{
     ArrayIllumination, IncidenceGeometry, PanelArraySpec, PanelSpec, PointingSource,
     ResolvedPointing, SolarSampleGeometry, attitude_incidence, evaluate_array_illumination,
     lvlh_incidence,
+};
+pub use loads::{
+    AdcsActuatorSource, CommsTransmitSource, LoadChannel, LoadSource, LoadTimeline, MarchGrid,
+    ModeScheduleSpec, ModeWindow, MtqDipoleSeries, PayloadDutySource, TimeInterval,
+    UNIFORM_GRID_REL_TOL, interval_flags, mtq_coil_power_w, quantize_interval,
+    transmit_intervals_from_telemetry, uniform_grid_step, validate_disjoint_sorted,
+    wheel_electrical_power_w, zoh_resample_index,
 };
