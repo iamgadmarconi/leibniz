@@ -5508,6 +5508,55 @@ mod armed_tick_event_k4_tests {
     }
 
     #[test]
+    fn long_fixed_finite_burn_honors_max_step_instead_of_dense_row_cap() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(200.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let run = |max_steps| {
+            PropagationService::prepare_with_context(
+                circular_request_with_spacecraft_and_integrator(
+                    plan.clone(),
+                    vec![0.0, 200.0],
+                    finite_burn_spacecraft(),
+                    IntegratorConfig {
+                        method: IntegratorMethod::Fixed,
+                        order: 4,
+                        rtol: 1.0e-9,
+                        atol: 1.0e-12,
+                        max_step: 1.0,
+                        min_step: 1.0e-12,
+                        max_steps,
+                    },
+                ),
+                context(),
+            )
+            .and_then(PropagationService::run)
+        };
+
+        let ok = run(1_000).expect("a 1 s fixed lattice must be admitted when max_steps allows it");
+        let final_state = ok
+            .trajectory
+            .state_at_index(ok.trajectory.n_points() - 1)
+            .expect("final burn state should exist");
+        assert!(final_state.iter().all(|value| value.is_finite()));
+
+        match run(64) {
+            Ok(_) => panic!(
+                "a 200 s burn at max_step=1 s must not silently coarsen under the 64-row dense cap"
+            ),
+            Err(error) => assert!(error.to_string().contains("max_steps")),
+        }
+    }
+
+    #[test]
     fn long_finite_burn_report_excludes_two_body_gravity_velocity_change() {
         let burn_duration_s = 600.0;
         let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {

@@ -7,7 +7,7 @@ use super::{events::EventOptions, options::OutputSampling};
 use crate::{
     dynamics::{
         dynamics::PreparedDynamics,
-        integrators::{EventFn, IntegrationResult, IntegratorConfig},
+        integrators::{self, EventFn, IntegrationResult, IntegratorConfig},
         maneuvers::{
             event_conditions::{PreparedEventCondition, PreparedFrameResolver, build_event_fn},
             guidance::{GuidanceCommand, GuidanceLaw, SharedGuidanceLaw},
@@ -243,7 +243,7 @@ impl<'a> FiniteBurnExecutor<'a> {
                     ));
                 }
                 let finite_end = natural_end.min(execution_end);
-                let t_eval = self.burn_wide_grid(burn_start, finite_end);
+                let t_eval = self.burn_wide_grid(burn_start, finite_end)?;
                 (
                     self.integrate_grid(state, &t_eval, dynamics, None, &EventOptions::default())?,
                     natural_end <= execution_end,
@@ -258,7 +258,7 @@ impl<'a> FiniteBurnExecutor<'a> {
                     gtol: 1.0e-12,
                 };
                 let mut event = EventFn::Custom(&mut *built.func);
-                let t_eval = self.burn_wide_grid(burn_start, execution_end);
+                let t_eval = self.burn_wide_grid(burn_start, execution_end)?;
                 let leg =
                     self.integrate_grid(state, &t_eval, dynamics, Some(&mut event), &options)?;
                 let completed = leg.event.is_some();
@@ -289,7 +289,7 @@ impl<'a> FiniteBurnExecutor<'a> {
                     xtol: 1.0e-12,
                     gtol: 1.0e-12,
                 };
-                let t_eval = self.burn_wide_grid(burn_start, execution_end);
+                let t_eval = self.burn_wide_grid(burn_start, execution_end)?;
                 let leg =
                     self.integrate_grid(state, &t_eval, dynamics, Some(&mut event), &options)?;
                 let completed = leg.event.is_some();
@@ -424,18 +424,53 @@ impl<'a> FiniteBurnExecutor<'a> {
             .max(2)
     }
 
-    fn burn_wide_grid(&self, burn_start: f64, burn_end: f64) -> Vec<f64> {
-        let total_intervals = self.default_steps().saturating_sub(1).max(1);
+    /// Build the immutable burn-wide sample lattice.
+    ///
+    /// Adaptive methods treat this grid as output sampling only; their step
+    /// control remains `max_step` / tolerances. Fixed-step methods take one
+    /// RK step per lattice interval, so the lattice must also honor
+    /// `integrator.max_step` across the full burn rather than the legacy
+    /// per-chunk 64-row dense floor.
+    fn burn_wide_grid(&self, burn_start: f64, burn_end: f64) -> LeibnizResult<Vec<f64>> {
         let duration = burn_end - burn_start;
+        let mut total_intervals = self.default_steps().saturating_sub(1).max(1);
+        if self.integrator.method.is_fixed_step() {
+            let max_step = self.integrator.max_step;
+            if max_step.is_finite() && max_step > 0.0 {
+                let needed = (duration / max_step).ceil();
+                if !needed.is_finite() || needed > usize::MAX as f64 {
+                    return Err(LeibnizError::validation(
+                        "finite burn fixed-step lattice size is not finite and representable",
+                    ));
+                }
+                let needed = (needed as usize).max(1);
+                if needed > self.integrator.max_steps {
+                    return Err(LeibnizError::validation(format!(
+                        "finite burn duration {duration} s at max_step {max_step} s requires \
+                         {needed} fixed steps, exceeding integrator max_steps {}",
+                        self.integrator.max_steps
+                    )));
+                }
+                total_intervals = total_intervals.max(needed);
+            }
+        }
+        let sample_count = total_intervals.checked_add(1).ok_or_else(|| {
+            LeibnizError::validation("finite burn lattice sample count overflowed")
+        })?;
+        if sample_count > integrators::budget::MAX_INTEGRATION_OUTPUT_POINTS {
+            return Err(LeibnizError::validation(format!(
+                "finite burn lattice has {sample_count} points, exceeding ceiling {}",
+                integrators::budget::MAX_INTEGRATION_OUTPUT_POINTS
+            )));
+        }
         let step = duration / total_intervals as f64;
-        let mut grid = Vec::with_capacity(self.default_steps());
+        let mut grid = Vec::with_capacity(sample_count);
         grid.push(burn_start);
         for index in 1..total_intervals {
-            let epoch = burn_start + index as f64 * step;
-            grid.push(epoch);
+            grid.push(burn_start + index as f64 * step);
         }
         grid.push(burn_end);
-        grid
+        Ok(grid)
     }
 
     fn validate_execution_interval(t_start: f64, deadline: f64) -> LeibnizResult<()> {
@@ -767,6 +802,83 @@ mod tests {
         assert!(segment.completed);
         assert_eq!(segment.end_epoch, 0.0);
         assert_eq!(segment.result.times, vec![0.0]);
+    }
+
+    #[test]
+    fn fixed_step_burn_wide_lattice_honors_max_step_across_long_burns() {
+        let runtime = PreparedFiniteRuntime {
+            command_index: 0,
+            trigger: super::super::service::PreparedBurnTrigger::Epoch(0.0),
+            duration: PreparedFiniteBurnDuration::FixedSeconds(200.0),
+            dynamics: PreparedDynamics {
+                model: Box::new(ConstantMassModel),
+            },
+            dry_mass_kg: 5.0,
+            effective_exhaust_velocity_mps: 1_000.0,
+        };
+        let integrator = IntegratorConfig {
+            method: IntegratorMethod::Fixed,
+            order: 4,
+            rtol: 1.0e-9,
+            atol: 1.0e-12,
+            max_step: 1.0,
+            min_step: 1.0e-12,
+            max_steps: 1_000,
+        };
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
+
+        let segment = executor
+            .execute(
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+                0.0,
+                200.0,
+                runtime.dynamics.model.as_ref(),
+            )
+            .expect("long fixed-step burn should build a max_step lattice");
+
+        assert_eq!(segment.result.times.len(), 201);
+        assert!((segment.result.times[1] - segment.result.times[0] - 1.0).abs() < 1.0e-12);
+        assert!(
+            segment.result.times.len() > MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT,
+            "fixed-step burns must not inherit the adaptive output-floor cap as their RK lattice"
+        );
+    }
+
+    #[test]
+    fn fixed_step_burn_wide_lattice_rejects_max_steps_starvation() {
+        let runtime = PreparedFiniteRuntime {
+            command_index: 0,
+            trigger: super::super::service::PreparedBurnTrigger::Epoch(0.0),
+            duration: PreparedFiniteBurnDuration::FixedSeconds(200.0),
+            dynamics: PreparedDynamics {
+                model: Box::new(ConstantMassModel),
+            },
+            dry_mass_kg: 5.0,
+            effective_exhaust_velocity_mps: 1_000.0,
+        };
+        let integrator = IntegratorConfig {
+            method: IntegratorMethod::Fixed,
+            order: 4,
+            rtol: 1.0e-9,
+            atol: 1.0e-12,
+            max_step: 1.0,
+            min_step: 1.0e-12,
+            max_steps: 64,
+        };
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
+
+        let error = executor
+            .execute(
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+                0.0,
+                200.0,
+                runtime.dynamics.model.as_ref(),
+            )
+            .expect_err("max_step lattices that exceed max_steps must fail closed");
+
+        assert!(error.to_string().contains("max_steps"));
     }
 
     #[test]
