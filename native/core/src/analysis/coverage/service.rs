@@ -528,10 +528,13 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
         }
     };
 
-    // Unlike the coverage-grid path, this path has always subtracted the
-    // reference body whenever it is not the environment origin, regardless
-    // of the trajectory origin.
-    let subtract_reference = !reference_body_is_environment_origin(environment, reference_body);
+    // Match the coverage-grid path: only subtract the reference body when the
+    // trajectory origin still needs an origin shift. SameAsReference trajectories
+    // are already reference-relative, so subtracting again would double-count
+    // the reference ephemeris (e.g. lunar orbiter tracks under an Earth-central
+    // scenario).
+    let subtract_reference = reference_origin.is_some()
+        && !reference_body_is_environment_origin(environment, reference_body);
 
     (0..trajectory.n_points())
         .map(|index| {
@@ -1488,6 +1491,35 @@ mod tests {
 
         assert_eq!(grid.cells.len(), 1);
         assert_eq!(grid.cells[0].num_passes, 1);
+    }
+
+    #[test]
+    fn ground_track_skips_reference_subtraction_for_same_as_reference_trajectories() {
+        // Earth-central scenario + moon-centered trajectory + moon reference:
+        // the states are already moon-relative. Subtracting the lunar ephemeris
+        // again would shift a 7000 km equatorial point by ~100_000 km.
+        let ctx = offset_moon_context();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: moon_centered_trajectory(),
+            reference_body: Some(body("moon")),
+        };
+
+        let track = CoverageService::ground_track(&request, ctx).expect(
+            "moon-centered ground track under an Earth-central scenario should compute",
+        );
+
+        assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
+        assert!(
+            track.sc_lat[0].abs() < 1.0e-6,
+            "expected equatorial latitude for a moon-relative +X state, got {}",
+            track.sc_lat[0]
+        );
+        assert!(
+            (track.sc_r[0] - 7000.0).abs() < 1.0e-6,
+            "expected moon-relative radius 7000 km, got {} (double-subtracted ephemeris?)",
+            track.sc_r[0]
+        );
     }
 
     #[test]
