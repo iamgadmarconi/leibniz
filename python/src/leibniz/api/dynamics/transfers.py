@@ -74,11 +74,19 @@ class MgaOptimizeConfig:
 
     def tof_upper_seconds(self, sequence_len: int) -> float:
         """Maximum TOF in seconds, used for ephemeris table construction."""
-        if self.total_tof_bounds_days is not None:
+        default_upper = 365.25 * 86_400.0 * (sequence_len - 1)
+        if (
+            self.total_tof_bounds_days is not None
+            and len(self.total_tof_bounds_days) == 2
+        ):
             return self.total_tof_bounds_days[1] * 86_400.0
-        if self.tof_bounds_per_leg_days is not None:
+        if self.tof_bounds_per_leg_days and all(
+            len(bounds) == 2 for bounds in self.tof_bounds_per_leg_days
+        ):
             return sum(b[1] for b in self.tof_bounds_per_leg_days) * 86_400.0
-        return 365.25 * 86_400.0 * (sequence_len - 1)
+        # Malformed-but-present bounds must reach native validation instead of
+        # failing here while deriving the independent ephemeris coverage span.
+        return default_upper
 
     def to_native_kwargs(self, sequence_len: int) -> dict:
         """Build bounds, constraint, and algorithm kwargs for native MGA transfer solving."""
@@ -419,7 +427,13 @@ class Transfer:
             if flyby_candidates is None
             else flyby_candidates
         )
-        _native._validate_mga_sequence_enumeration(len(candidates), max_flybys)
+        _native._validate_mga_sequence_enumeration(
+            self._dep_key,
+            self._arr_key,
+            [candidate.strip().lower() for candidate in candidates],
+            max_flybys,
+            allow_resonant,
+        )
 
         raw = _native.enumerate_mga_sequences_native(
             departure_body=self._dep_key,

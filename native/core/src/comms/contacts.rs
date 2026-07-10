@@ -1080,6 +1080,7 @@ mod tests {
 
         let config = AccessConfig {
             brent_tol_s: 1e-9,
+            tca_max_iter: 64,
             ..AccessConfig::default()
         };
 

@@ -123,10 +123,25 @@ fn validate_transfer_tisserand_grid(
 }
 
 #[pyfunction(name = "_validate_mga_sequence_enumeration")]
-fn validate_mga_sequence_enumeration(candidate_count: usize, max_flybys: usize) -> PyResult<()> {
-    TransferWorkBudget::default()
-        .checked_sequence_result_upper_bound(candidate_count, max_flybys)
-        .map_err(to_py_err)?;
+#[pyo3(signature = (departure_body, arrival_body, flyby_candidates, max_flybys, allow_resonant=false))]
+fn validate_mga_sequence_enumeration(
+    departure_body: String,
+    arrival_body: String,
+    flyby_candidates: Vec<String>,
+    max_flybys: usize,
+    allow_resonant: bool,
+) -> PyResult<()> {
+    let departure_body = body_key(&departure_body, "departure_body")?;
+    let arrival_body = body_key(&arrival_body, "arrival_body")?;
+    let flyby_candidates = body_keys(flyby_candidates, "flyby_candidates")?;
+    TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
+        departure_body,
+        arrival_body,
+        flyby_candidates,
+        max_flybys,
+        allow_resonant,
+    ))
+    .map_err(to_py_err)?;
     Ok(())
 }
 
@@ -724,7 +739,6 @@ fn enumerate_mga_sequences_native(
     allow_resonant: bool,
     ctx: &PyContext,
 ) -> PyResult<MgaSequenceEnumResult> {
-    validate_mga_sequence_enumeration(flyby_candidates.len(), max_flybys)?;
     let departure_body = body_key(&departure_body, "departure_body")?;
     let arrival_body = body_key(&arrival_body, "arrival_body")?;
     let flyby_candidates = body_keys(flyby_candidates, "flyby_candidates")?;

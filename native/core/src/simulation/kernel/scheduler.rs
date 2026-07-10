@@ -229,6 +229,7 @@ mod tests {
             trajectory::{Trajectory, TrajectoryMetadata},
         },
         environment::frames::Frame,
+        mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
         simulation::SimulatedObjectId,
     };
 
@@ -1254,6 +1255,116 @@ mod tests {
         }
     }
 
+    /// Trajectory probe whose only truth advancement occurs in `finalize`, as
+    /// when a terminal event lies after the last shared scheduler sample.
+    struct FinalAdvanceTrajectoryProbe {
+        contract: ComponentContract,
+        terminal_time_s: f64,
+    }
+
+    impl FinalAdvanceTrajectoryProbe {
+        fn new(terminal_time_s: f64) -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "final-advance-trajectory",
+                    ComponentKind::Trajectory,
+                    SimulationPhase::Integrate,
+                    ComponentCadence::OutputSample,
+                    Vec::new(),
+                    vec![
+                        StatePort::object_state("final-advance-trajectory"),
+                        StatePort::trajectory_sample("final-advance-trajectory"),
+                    ],
+                ),
+                terminal_time_s,
+            }
+        }
+    }
+
+    impl SimulationComponent for FinalAdvanceTrajectoryProbe {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            _context: SimulationTickContext<'_>,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<ComponentTickOutcome> {
+            Ok(ComponentTickOutcome::Continue)
+        }
+
+        fn finalize(
+            self: Box<Self>,
+            _state: ComponentStateReader<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            let state = SpacecraftState::translational(
+                TimeTag::EphemerisTime(self.terminal_time_s),
+                FrameSpec::physical("J2000"),
+                [7_000.0, 0.0, 0.0],
+                [0.0, 7.5, 0.0],
+            )?;
+            writes.put_dynamics_state_sample(1, self.terminal_time_s, state);
+            Ok(())
+        }
+    }
+
+    struct FinalizeEpochProbe {
+        contract: ComponentContract,
+    }
+
+    impl FinalizeEpochProbe {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "finalize-epoch-probe",
+                    ComponentKind::Adcs,
+                    SimulationPhase::Control,
+                    ComponentCadence::OutputSample,
+                    vec![StateReadDependency::new(StatePort::object_state(
+                        "final-advance-trajectory",
+                    ))],
+                    vec![StatePort::actuator_command("finalize-epoch-probe")],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for FinalizeEpochProbe {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            _context: SimulationTickContext<'_>,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<ComponentTickOutcome> {
+            Ok(ComponentTickOutcome::Continue)
+        }
+
+        fn finalize(
+            self: Box<Self>,
+            state: ComponentStateReader<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            let final_truth = state
+                .latest_object_state_sample("final-advance-trajectory")?
+                .ok_or_else(|| {
+                    LeibnizError::runtime("finalize epoch probe found no trajectory truth")
+                })?;
+            put_probe_sample(
+                writes,
+                self.contract.id(),
+                usize::MAX,
+                final_truth.time_s,
+                vec![final_truth.time_s],
+            );
+            Ok(())
+        }
+    }
+
     /// Integrate-phase observer for the terminal command probe. A positive
     /// value represents live force/mass-flow input; zero represents explicit
     /// cessation. It records every tick so a stale nonzero ZOH is visible.
@@ -1922,6 +2033,38 @@ mod tests {
                     .is_some_and(|time_s| time_s <= lane.state.valid_until_s().unwrap())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn final_trajectory_advance_seals_lane_and_sibling_finalizers_at_terminal_epoch()
+    -> LeibnizResult<()> {
+        let terminal_time_s = 2.5;
+        let mut lane = test_lane_with_components(
+            0,
+            "final-advance-lane",
+            vec![
+                Box::new(FinalizeEpochProbe::new()),
+                Box::new(FinalAdvanceTrajectoryProbe::new(terminal_time_s)),
+            ],
+        )?;
+
+        lane.finalize_components(4.0)?;
+
+        assert_eq!(lane.state.valid_until_s(), Some(terminal_time_s));
+        let final_command = lane
+            .state
+            .actuator_command_samples("finalize-epoch-probe")
+            .into_iter()
+            .next()
+            .expect("sibling finalization should publish its terminal-epoch record");
+        assert_eq!(final_command.time_s, terminal_time_s);
+        let record = lane
+            .state
+            .history(&StateKey::actuator_command("finalize-epoch-probe"))
+            .and_then(|records| records.first())
+            .expect("sibling finalize record should be retained");
+        assert_eq!(record.provenance().time_s, Some(terminal_time_s));
         Ok(())
     }
 }

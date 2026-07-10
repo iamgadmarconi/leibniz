@@ -8,6 +8,7 @@ from leibniz.api.analysis.coverage import (
     AnalysisBudget,
     CoverageAnalyzer,
     CoverageGridConfig,
+    _validate_explicit_sample_grid,
 )
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.runtime.context import Context
@@ -498,6 +499,12 @@ def test_native_raw_series_bindings_apply_an_explicit_lower_budget(function_name
                 6378.137,
                 budget=budget,
             )
+
+
+def test_explicit_sample_grid_normalizes_integral_ratio_rounding(monkeypatch):
+    monkeypatch.setattr(_native, "MAX_ANALYSIS_SAMPLES", 250_000)
+
+    _validate_explicit_sample_grid((0.0, 9999.960000000001), 0.04)
 
 
 def test_footprint_series_rejects_cardinality_mismatch_before_native_conversion():

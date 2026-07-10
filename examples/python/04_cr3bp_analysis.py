@@ -17,7 +17,7 @@ init_spice()
 from leibniz.api import Context, CR3BP
 from leibniz.api.dynamics.cr3bp import CR3BPManifoldConfig
 
-ctx = Context()
+ctx = Context.spice()
 
 # ---------------------------------------------------------------------------
 # 1. Set up the Earth-Moon CR3BP system

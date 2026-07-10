@@ -184,14 +184,18 @@ fn preflight_symplectic_shape(
         )));
     }
     let step_count = output_points.checked_sub(1).ok_or_else(|| {
-        PyValueError::new_err("symplectic time grid must contain at least two points")
+        PyValueError::new_err("symplectic time grid must contain at least one point")
     })?;
     order.checked_stage_work(step_count).map_err(to_py_err)?;
+    // The shared validator models a positive maximum-step allowance. A
+    // one-point symplectic grid performs zero steps but still retains its
+    // initial row, so reserve the validator's minimum allowance for that case.
+    let budgeted_step_count = step_count.max(1);
     integrators::budget::IntegrationWorkBudget
         .validate_shape(
             dimension,
             output_points,
-            step_count,
+            budgeted_step_count,
             order.stages_per_step(),
             has_event,
             false,
@@ -608,7 +612,12 @@ fn integrate_symplectic<'py>(
         integrators::budget::MAX_INTEGRATION_DIMENSION,
     )?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
-    validate_time_array(&t_vec, "t_eval")?;
+    // A one-point symplectic request returns the validated initial state and
+    // performs no integration step. Multi-point requests retain the shared
+    // strictly-increasing propagation-grid contract.
+    if t_vec.len() > 1 {
+        validate_time_array(&t_vec, "t_eval")?;
+    }
 
     let jac_data = extract_jac_h(jac_h)?;
     let clmo_data = extract_clmo_h(clmo_h)?;
@@ -780,5 +789,14 @@ mod tests {
         )
         .expect_err("aggregate symplectic stage work at limit + 1 must fail");
         assert!(error.to_string().contains("recursive stages"));
+    }
+
+    #[test]
+    fn symplectic_preflight_accepts_one_point_initial_state_grid() {
+        Python::initialize();
+        let order = SymplecticOrder::new(2).expect("minimum symplectic order should validate");
+
+        preflight_symplectic_shape(order, polynomial::POLYNOMIAL_VARIABLE_COUNT, 1, false)
+            .expect("one-point symplectic grids return the initial state without stepping");
     }
 }

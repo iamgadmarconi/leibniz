@@ -77,21 +77,24 @@ pub(crate) fn build_zonal(
     config: GravityConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    if providers.rotation.is_none() {
-        return Err(LeibnizError::validation(format!(
-            "zonal_harmonics perturbation for body '{}' requires a resolved \
-             scenario-to-body-fixed rotation provider",
-            config.body
-        )));
-    }
     let field = Box::new(ZonalFieldModel::new(
         config.body_mu.raw(),
         config.body_radius.raw(),
         config.j_coeffs,
     )?);
+    let local_providers = if providers.rotation.is_some() {
+        providers.clone()
+    } else {
+        PerturbationProviders {
+            rotation: Some(Arc::new(RotationProvider::from_pole_vector(
+                config.pole_unit_inertial,
+            )?)),
+            ..providers.clone()
+        }
+    };
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        providers,
+        &local_providers,
         "gravity.zonal",
     )))
 }

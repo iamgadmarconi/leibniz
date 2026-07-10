@@ -1196,6 +1196,43 @@ mod tests {
     }
 
     #[test]
+    fn default_simulation_grid_and_integrator_budget_admit_one_maneuver() {
+        let estimate = ManeuverPlanWorkBudget
+            .estimate_epoch_impulsive_execution(1, 999)
+            .expect("default simulation maneuver shape should validate");
+
+        ManeuverPlanWorkBudget
+            .validate_execution(estimate, 100_000)
+            .expect("public simulation defaults must fit the maneuver work ceiling");
+    }
+
+    #[test]
+    fn default_simulation_grid_and_integrator_budget_admit_one_event_maneuver() {
+        let plan = ManeuverPlan {
+            commands: vec![ManeuverCommand::Impulsive(
+                ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::Periapsis,
+                        occurrence: 1,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.001, 0.0],
+                    BurnFrame::Inertial,
+                ),
+            )],
+        };
+        let estimate = plan
+            .execution_estimate(999)
+            .expect("default event-maneuver shape should validate");
+
+        assert_eq!(estimate.integration_repetition_count(), 1_002);
+        ManeuverPlanWorkBudget
+            .validate_execution(estimate, 100_000)
+            .expect("public simulation defaults must fit one event-triggered maneuver");
+    }
+
+    #[test]
     fn event_search_is_one_retained_tick_span_plus_one_command_refinement() {
         let plan = ManeuverPlan {
             commands: vec![ManeuverCommand::Impulsive(

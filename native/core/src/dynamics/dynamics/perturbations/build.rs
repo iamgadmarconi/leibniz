@@ -26,6 +26,7 @@ where
             body_mu,
             body_radius,
             j_coeffs,
+            pole_unit_inertial,
         } => {
             let providers = PerturbationProviders::from_providers(env, &body);
             gravity::build_zonal(
@@ -34,6 +35,7 @@ where
                     body_mu,
                     body_radius,
                     j_coeffs,
+                    pole_unit_inertial,
                 },
                 &providers,
             )
@@ -179,6 +181,7 @@ mod tests {
             body_mu: earth_mu(),
             body_radius: BodyRadiusKm::new(6378.137),
             j_coeffs: vec![1.08262668e-3],
+            pole_unit_inertial: [1.0, 0.0, 0.0],
         }
     }
 
@@ -235,8 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn build_many_rejects_zonal_gravity_without_scenario_rotation() {
-        let error = build_many(
+    fn build_many_uses_catalog_pole_when_zonal_rotation_is_unavailable() {
+        let perturbations = build_many(
             &[zonal_config()],
             &ResolvedEnvironment::new(
                 ResolvedDynamicsData::TwoBody { mu: earth_mu() },
@@ -247,14 +250,9 @@ mod tests {
                 None,
             ),
         )
-        .err()
-        .expect("missing scenario-to-body-fixed rotation must fail zonal construction");
+        .expect("axisymmetric zonal gravity can use its catalog pole without SPICE rotation");
 
-        assert!(
-            error
-                .to_string()
-                .contains("scenario-to-body-fixed rotation provider")
-        );
+        assert_eq!(perturbations.len(), 1);
     }
 
     #[test]

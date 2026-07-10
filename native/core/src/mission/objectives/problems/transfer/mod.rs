@@ -693,11 +693,24 @@ mod tests {
 
         let result = solve_escape(&ctx, c3, Some(asymptote)).unwrap();
         let (r_post, v_post) = split_pos_vel(&result.final_state);
-        let (_, actual_incoming_v_inf) = bplane_from_state(r_post, v_post, MU_MARS).unwrap();
-        let expected_incoming_v_inf = scale3(asymptote, -c3.sqrt());
+        let h_hat = normalize3(cross3(r_post, v_post)).expect("escape angular momentum");
+        let e_vec = sub3(
+            scale3(cross3(v_post, cross3(r_post, v_post)), 1.0 / MU_MARS),
+            normalize3(r_post).expect("escape radius"),
+        );
+        let eccentricity = norm3(e_vec);
+        let e_hat = normalize3(e_vec).expect("escape eccentricity vector");
+        let p_hat = cross3(h_hat, e_hat);
+        let cos_nu_inf = -1.0 / eccentricity;
+        let sin_nu_inf = (1.0 - cos_nu_inf * cos_nu_inf).sqrt();
+        let actual_outgoing_v_inf = scale3(
+            add3(scale3(e_hat, cos_nu_inf), scale3(p_hat, sin_nu_inf)),
+            c3.sqrt(),
+        );
+        let expected_outgoing_v_inf = scale3(asymptote, c3.sqrt());
 
         assert!(
-            norm3(sub3(actual_incoming_v_inf, expected_incoming_v_inf)) < 1.0e-10,
+            norm3(sub3(actual_outgoing_v_inf, expected_outgoing_v_inf)) < 1.0e-10,
             "resulting hyperbola does not match the requested outbound asymptote"
         );
     }

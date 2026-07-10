@@ -22,6 +22,9 @@ use crate::{
     },
 };
 
+/// Floating-point slack for provider-bound containment checks, seconds.
+const PROVIDER_CONTAINMENT_TOL_S: f64 = 1.0e-6;
+
 // ---------------------------------------------------------------------------
 // Trait
 // ---------------------------------------------------------------------------
@@ -83,18 +86,7 @@ impl<'a> AlignedStateProvider<'a> {
     ) -> LeibnizResult<Self> {
         let role = role.into();
         let source_frame = provider.frame();
-        for (side, frame) in [("source", &source_frame), ("target", &target_frame)] {
-            if matches!(frame.axes, FrameAxes::Unknown | FrameAxes::LocalOrbital(_)) {
-                return Err(LeibnizError::validation(format!(
-                    "access {role} {side} frame '{frame}' does not declare exact reusable axes"
-                )));
-            }
-            if source_frame != target_frame && matches!(frame.origin, FrameOrigin::Opaque(_)) {
-                return Err(LeibnizError::validation(format!(
-                    "access {role} {side} frame '{frame}' has an opaque origin and cannot be transformed to '{target_frame}'"
-                )));
-            }
-        }
+        validate_frame_alignment(&role, &source_frame, &target_frame)?;
         Ok(Self {
             role,
             provider,
@@ -106,25 +98,14 @@ impl<'a> AlignedStateProvider<'a> {
 
 impl StateProvider for AlignedStateProvider<'_> {
     fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
-        let state = self.provider.state_at(epoch_et, ctx).map_err(|error| {
-            LeibnizError::runtime(format!(
-                "access {} state provider failed at epoch {epoch_et}: {error}",
-                self.role
-            ))
-        })?;
-        require_finite_provider_state(&self.role, epoch_et, &state)?;
-        if self.source_frame == self.target_frame {
-            return Ok(state);
-        }
-        let transform = FrameTransformService::new(ctx).compute(
+        evaluate_aligned_provider_state(
+            &self.role,
+            self.provider,
             &self.source_frame,
             &self.target_frame,
             epoch_et,
-            None,
-        )?;
-        let aligned = transform.apply(&state);
-        require_finite_provider_state(&self.role, epoch_et, &aligned)?;
-        Ok(aligned)
+            ctx,
+        )
     }
 
     fn frame(&self) -> Frame {
@@ -134,6 +115,59 @@ impl StateProvider for AlignedStateProvider<'_> {
     fn time_bounds(&self) -> (f64, f64) {
         self.provider.time_bounds()
     }
+}
+
+fn validate_frame_alignment(role: &str, source: &Frame, target: &Frame) -> LeibnizResult<()> {
+    for (side, frame) in [("source", source), ("target", target)] {
+        if matches!(frame.axes, FrameAxes::Unknown | FrameAxes::LocalOrbital(_)) {
+            return Err(LeibnizError::validation(format!(
+                "access {role} {side} frame '{frame}' does not declare exact reusable axes"
+            )));
+        }
+        if source != target && matches!(frame.origin, FrameOrigin::Opaque(_)) {
+            return Err(LeibnizError::validation(format!(
+                "access {role} {side} frame '{frame}' has an opaque origin and cannot be transformed to '{target}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate one provider in an explicitly selected access coordinate system.
+pub(crate) fn aligned_provider_state_at(
+    role: &str,
+    provider: &dyn StateProvider,
+    source_frame: &Frame,
+    target_frame: &Frame,
+    epoch_et: f64,
+    ctx: &Context<'_>,
+) -> LeibnizResult<[f64; 6]> {
+    validate_frame_alignment(role, source_frame, target_frame)?;
+    evaluate_aligned_provider_state(role, provider, source_frame, target_frame, epoch_et, ctx)
+}
+
+fn evaluate_aligned_provider_state(
+    role: &str,
+    provider: &dyn StateProvider,
+    source_frame: &Frame,
+    target_frame: &Frame,
+    epoch_et: f64,
+    ctx: &Context<'_>,
+) -> LeibnizResult<[f64; 6]> {
+    let state = provider.state_at(epoch_et, ctx).map_err(|error| {
+        LeibnizError::runtime(format!(
+            "access {role} state provider failed at epoch {epoch_et}: {error}"
+        ))
+    })?;
+    require_finite_provider_state(role, epoch_et, &state)?;
+    if source_frame == target_frame {
+        return Ok(state);
+    }
+    let transform =
+        FrameTransformService::new(ctx).compute(source_frame, target_frame, epoch_et, None)?;
+    let aligned = transform.apply(&state);
+    require_finite_provider_state(role, epoch_et, &aligned)?;
+    Ok(aligned)
 }
 
 /// Reject a requested interval outside a provider's declared validity before
@@ -154,7 +188,9 @@ pub(crate) fn validate_provider_time_span(
             "access {role} state provider returned invalid time bounds ({lower}, {upper})"
         )));
     }
-    if requested.0 < lower || requested.1 > upper {
+    if requested.0 < lower - PROVIDER_CONTAINMENT_TOL_S
+        || requested.1 > upper + PROVIDER_CONTAINMENT_TOL_S
+    {
         return Err(LeibnizError::validation(format!(
             "access time span ({}, {}) must be contained in {role} provider bounds ({lower}, {upper}); out-of-range state evaluation or endpoint clamping is forbidden",
             requested.0, requested.1
@@ -742,6 +778,19 @@ mod tests {
         let (t0, t1) = traj.time_bounds();
         assert!((t0 - 1000.0).abs() < 1e-12);
         assert!((t1 - 1100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn provider_time_span_accepts_endpoints_within_comms_tolerance() {
+        let trajectory = test_trajectory();
+
+        let result =
+            validate_provider_time_span("trajectory", &trajectory, (-0.5e-6, 100.0 + 0.5e-6));
+
+        assert!(
+            result.is_ok(),
+            "within-tolerance span was rejected: {result:?}"
+        );
     }
 
     #[test]

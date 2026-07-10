@@ -36,6 +36,7 @@ use crate::{
 pub struct Context<'a> {
     spice: SpiceHandle<'a>,
     bodies: ResourceHandle<'a, BodyRegistry>,
+    identity: Arc<()>,
 }
 
 enum SpiceHandle<'a> {
@@ -225,6 +226,7 @@ impl<'a> Context<'a> {
         Self {
             spice: SpiceHandle::Borrowed(spice),
             bodies: ResourceHandle::Borrowed(bodies),
+            identity: Arc::new(()),
         }
     }
 
@@ -233,6 +235,7 @@ impl<'a> Context<'a> {
         Self {
             spice: SpiceHandle::Borrowed(spice),
             bodies: ResourceHandle::Owned(bodies),
+            identity: Arc::new(()),
         }
     }
 
@@ -241,6 +244,7 @@ impl<'a> Context<'a> {
         Self {
             spice: SpiceHandle::Owned(spice),
             bodies: ResourceHandle::Borrowed(bodies),
+            identity: Arc::new(()),
         }
     }
 
@@ -253,6 +257,7 @@ impl<'a> Context<'a> {
         Self {
             spice: self.spice.clone(),
             bodies: ResourceHandle::Owned(bodies),
+            identity: Arc::clone(&self.identity),
         }
     }
 
@@ -279,6 +284,14 @@ impl<'a> Context<'a> {
             ResourceHandle::Borrowed(value) => Arc::new((*value).clone()),
             ResourceHandle::Owned(value) => Arc::clone(value),
         }
+    }
+
+    pub(crate) fn identity_token(&self) -> Arc<()> {
+        Arc::clone(&self.identity)
+    }
+
+    pub(crate) fn matches_identity_token(&self, identity: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.identity, identity)
     }
 
     /// Runtime operations genuinely supported by this context's backend.
@@ -316,6 +329,7 @@ impl Context<'static> {
         Self {
             spice: SpiceHandle::Owned(spice),
             bodies: ResourceHandle::Owned(bodies),
+            identity: Arc::new(()),
         }
     }
 }

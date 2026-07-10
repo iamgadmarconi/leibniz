@@ -117,9 +117,20 @@ impl OptimizationWorkBudget {
             .ok_or_else(|| {
                 LeibnizError::validation("SQP finite-difference work arithmetic overflowed")
             })?;
+        let accepted_equality_jacobian_evaluations = variables
+            .checked_mul(equality_constraints)
+            .and_then(|value| value.checked_mul(2))
+            .ok_or_else(|| {
+                LeibnizError::validation(
+                    "SQP accepted equality-Jacobian work arithmetic overflowed",
+                )
+            })?;
         let evaluations_per_iteration = finite_difference_evaluations
             .checked_add(line_search_steps)
-            .and_then(|value| value.checked_add(2))
+            // One accepted-candidate evaluation precedes the new objective
+            // gradient and the equality-Jacobian pass used by BFGS.
+            .and_then(|value| value.checked_add(1))
+            .and_then(|value| value.checked_add(accepted_equality_jacobian_evaluations))
             .ok_or_else(|| {
                 LeibnizError::validation("SQP per-iteration work arithmetic overflowed")
             })?;
@@ -241,4 +252,18 @@ fn validate_evaluations(label: &str, evaluations: usize) -> LeibnizResult<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqp_work_charges_accepted_equality_jacobian_pass() {
+        let work = OptimizationWorkBudget
+            .sqp_work(1, 1, 0, 1, 1)
+            .expect("bounded one-iteration SQP work should validate");
+
+        assert_eq!(work.evaluations(), 11);
+    }
 }

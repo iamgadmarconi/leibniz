@@ -1552,7 +1552,10 @@ mod tests {
     #[test]
     fn access_rejects_explicit_small_sample_budget() {
         let mut spec = access_spec();
-        spec["time_span_et_s"] = json!([0.0, 250_000.0]);
+        spec["time_span_et_s"] = json!([
+            0.0,
+            native_core::analysis::budget::MAX_ANALYSIS_SAMPLES as f64
+        ]);
         spec["sample_step_s"] = json!(1.0);
         spec["budget"] = json!({ "max_samples": 250_000 });
         let err = validate("access", spec)

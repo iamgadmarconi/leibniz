@@ -22,8 +22,7 @@ pub const MAX_ANALYSIS_WORK: usize = 1_000_000_000_000;
 pub const MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE: usize = 4_000;
 /// Maximum selected occluders retained by one access/comms request.
 ///
-/// One leaf is reserved for the sibling link-closure constraint so a complete
-/// maximum-size crosslink grid remains within [`MAX_ANALYSIS_WORK`].
+/// One leaf is reserved for the sibling link-closure constraint.
 pub const MAX_OCCLUSION_BODIES: usize = MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE - 1;
 /// Maximum iterations accepted for one access refinement control.
 pub const MAX_ACCESS_REFINEMENT_ITERATIONS: usize = 10_000;
@@ -399,4 +398,24 @@ fn axis_count(
         )));
     }
     Ok(count as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analysis_and_comms_share_the_same_sample_ceiling() {
+        assert_eq!(
+            MAX_ANALYSIS_SAMPLES,
+            crate::comms::link::MAX_LINK_BUDGET_SAMPLES
+        );
+    }
+
+    #[test]
+    fn sample_grid_accepts_a_comms_request_above_the_old_ceiling() {
+        let grid = SampleGrid::new((0.0, 250_000.0), 1.0).unwrap();
+
+        assert_eq!(grid.sample_count(), 250_001);
+    }
 }

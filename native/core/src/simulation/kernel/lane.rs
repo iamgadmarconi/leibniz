@@ -385,17 +385,37 @@ impl<'ctx> SpacecraftLane<'ctx> {
         &mut self,
         run_end_s: f64,
     ) -> LeibnizResult<()> {
-        // A terminated lane is already sealed at its refined terminal epoch.
-        // Finalize records belong to that epoch, never the later global run
-        // boundary. Continuing lanes finalize at the global boundary and are
-        // sealed there after their terminal writes commit.
-        let final_time_s = self.state.valid_until_s().unwrap_or(run_end_s);
-        for component in &mut self.components {
+        // The trajectory's final advance can discover a terminal event that
+        // was not reached by the shared scheduler grid. Commit trajectory
+        // truth first so it can determine the lane's authoritative endpoint
+        // before any remaining component publishes its finalize records.
+        let trajectory_finalize_time_s = self.state.valid_until_s().unwrap_or(run_end_s);
+        for component in self
+            .components
+            .iter_mut()
+            .filter(|component| component.contract().kind() == ComponentKind::Trajectory)
+        {
+            component.finalize_once(&mut self.state, trajectory_finalize_time_s)?;
+        }
+
+        // A previously terminated lane keeps its refined boundary. Otherwise
+        // the last trajectory sample is the truth epoch reached by the final
+        // advance (the run endpoint for a full-span propagation, or the exact
+        // event epoch for a newly discovered terminal event).
+        let final_time_s = self.state.valid_until_s().unwrap_or_else(|| {
+            self.state
+                .latest_trajectory_sample()
+                .map_or(run_end_s, |sample| sample.time_s)
+        });
+        self.state.seal_valid_until_s(final_time_s)?;
+
+        for component in self
+            .components
+            .iter_mut()
+            .filter(|component| component.contract().kind() != ComponentKind::Trajectory)
+        {
             component.finalize_once(&mut self.state, final_time_s)?;
         }
-        // Continuing lanes are valid through the run boundary. The state
-        // store keeps an earlier terminal boundary if one was already sealed.
-        self.state.seal_valid_until_s(final_time_s)?;
         Ok(())
     }
 

@@ -1187,8 +1187,9 @@ impl BodyRegistry {
     }
 
     /// Resolve SOI for a body by looking up its orbital parent in the registry.
-    /// A body with no parent has no SOI value; unknown bodies and dangling
-    /// parent identities are errors.
+    /// A body with no parent, or without the physical metadata needed to
+    /// calculate an SOI, has no SOI value. Unknown bodies and dangling parent
+    /// identities are errors.
     pub fn soi_km(&self, name: impl IntoBodyRegistryKey) -> LeibnizResult<Option<f64>> {
         let key = name.into_body_registry_key();
         let body = self.get_by_key(&key).ok_or_else(|| {
@@ -1204,6 +1205,23 @@ impl BodyRegistry {
                 body.key,
             ))
         })?;
+        let explicitly_massless = body.mu_km3_s2 == 0.0
+            && matches!(
+                &body.ephemeris,
+                EphemerisSource::Keplerian(_) | EphemerisSource::Tle(_)
+            );
+        if explicitly_massless {
+            return body.soi_km(parent).map(Some);
+        }
+        if !body.physical.semi_major_axis_km.is_finite()
+            || body.physical.semi_major_axis_km <= 0.0
+            || !body.mu_km3_s2.is_finite()
+            || body.mu_km3_s2 <= 0.0
+            || !parent.mu_km3_s2.is_finite()
+            || parent.mu_km3_s2 <= 0.0
+        {
+            return Ok(None);
+        }
         body.soi_km(parent).map(Some)
     }
 
@@ -1513,6 +1531,68 @@ mod tests {
     fn soi_sun_is_absent() {
         let reg = test_registry();
         assert_eq!(reg.soi_km("sun").expect("Sun lookup should succeed"), None,);
+    }
+
+    #[test]
+    fn soi_catalog_body_without_orbital_size_is_absent() {
+        let reg = test_registry();
+        assert_eq!(
+            reg.soi_km("ceres")
+                .expect("missing optional SOI metadata should not be an error"),
+            None,
+        );
+    }
+
+    #[test]
+    fn soi_catalog_body_without_gravitational_parameter_is_absent() {
+        let reg = test_registry();
+        assert_eq!(
+            reg.soi_km("halley")
+                .expect("missing optional SOI metadata should not be an error"),
+            None,
+        );
+    }
+
+    #[test]
+    fn soi_explicitly_massless_keplerian_body_is_zero() {
+        let mut registry = test_registry();
+        let elements = MeanOrbitalElements::new(2.2e8, 0.1, 0.05, 0.2, 0.3, 0.4)
+            .expect("test elements should validate");
+        let key = registry
+            .register_keplerian(
+                "2024 YF4",
+                None,
+                0.0,
+                0.05,
+                elements,
+                0.0,
+                "sun",
+                RegistrationPolicy::RejectExisting,
+            )
+            .expect("massless Keplerian body should register");
+        assert_eq!(registry.soi_km(key).unwrap(), Some(0.0));
+    }
+
+    #[test]
+    fn soi_explicitly_massless_tle_body_is_zero_without_orbital_size_metadata() {
+        let mut registry = test_registry();
+        let source = TleSource::from_lines(
+            "1 25544U 98067A   24061.54890046  .00016717  00000-0  30777-3 0  9998",
+            "2 25544  51.6392 199.3855 0005730  92.6265 267.5387 15.49926727441574",
+            None,
+        )
+        .expect("TLE should parse");
+        let key = registry
+            .register_tle(
+                "iss",
+                None,
+                0.0,
+                0.0,
+                source,
+                RegistrationPolicy::RejectExisting,
+            )
+            .expect("massless TLE body should register");
+        assert_eq!(registry.soi_km(key).unwrap(), Some(0.0));
     }
 
     #[test]

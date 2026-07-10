@@ -44,7 +44,10 @@ impl BodyEphemerisTable {
             times.len(),
             1,
         )?;
-        require_positive_finite(mu, "body ephemeris mu")?;
+        // Catalog targets can legitimately have unknown gravity represented by
+        // zero. Roles that use gravity validate a positive value when the
+        // complete MGA problem is assembled.
+        require_nonnegative_finite(mu, "body ephemeris mu")?;
         require_positive_finite(radius_km, "body ephemeris radius_km")?;
         require_nonnegative_finite(
             min_flyby_altitude_km,
@@ -216,5 +219,26 @@ mod tests {
             table.state_at(15.0).expect("interior interpolation"),
             [2.0, 3.0, 4.0, 7.0, 8.0, 9.0]
         );
+    }
+
+    #[test]
+    fn permits_unknown_target_gravity_but_rejects_negative_gravity() {
+        let build = |mu| {
+            BodyEphemerisTable::new(
+                BodyRegistryKey::new("ast_1").expect("test body key"),
+                mu,
+                1.0,
+                0.0,
+                vec![0.0, 1.0],
+                vec![0.0; 6],
+                vec![0.0; 6],
+            )
+        };
+
+        assert!(
+            build(0.0).is_ok(),
+            "unknown catalog gravity must be representable"
+        );
+        assert!(build(-1.0).is_err(), "negative gravity remains invalid");
     }
 }

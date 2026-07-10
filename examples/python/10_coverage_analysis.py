@@ -28,7 +28,7 @@ from leibniz.api.mission.instruments.instrument import Instrument
 from leibniz.api.analysis.coverage import CoverageAnalyzer
 from leibniz.api.mission.ground_stations import get_ground_station
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 

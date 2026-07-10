@@ -1037,11 +1037,7 @@ impl ObjectStateLayoutDescriptor {
                 mass_index: Some(6),
                 ..Self::offsets_none("translational_mass7", 7)
             },
-            StateLayout::Hamiltonian6 => Self {
-                position_offset: Some(0),
-                velocity_offset: Some(3),
-                ..Self::offsets_none("hamiltonian6", 6)
-            },
+            StateLayout::Hamiltonian6 => Self::offsets_none("hamiltonian6", 6),
             StateLayout::Variational42 => Self {
                 position_offset: Some(36),
                 velocity_offset: Some(39),
@@ -2302,6 +2298,16 @@ mod tests {
     }
 
     #[test]
+    fn hamiltonian_layout_does_not_advertise_translational_offsets() {
+        let descriptor = ObjectStateLayoutDescriptor::from_layout(StateLayout::Hamiltonian6, 6);
+
+        assert_eq!(
+            (descriptor.position_offset(), descriptor.velocity_offset()),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn pure_two_body_simulation_needs_no_backend_capability_or_invocation() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
@@ -2321,7 +2327,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_dependent_simulation_defers_provider_resolution_until_execution() {
+    fn analytic_zonal_simulation_needs_no_backend_capability_or_invocation() {
         let spec = SimulationSpec::new(earth_j2_scenario(), vec![spacecraft("sat-1")], options())
             .expect("simulation spec should validate");
         let calls = AtomicUsize::new(0);
@@ -2333,10 +2339,33 @@ mod tests {
         assert_eq!(prepared.spacecraft_count(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let error = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
-            .expect_err("J2 simulation execution must require frame transforms");
+        Simulation::validate(spec.clone(), Context::new(&spice, &bodies))
+            .expect("analytic zonal validation must use the catalog pole fallback");
+        let run = Simulation::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect("analytic zonal execution must use the catalog pole fallback");
 
-        assert!(error.to_string().contains("frame transforms"));
+        assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn executable_validation_resolves_required_runtime_providers() {
+        let spec = SimulationSpec::new(
+            earth_moon_nbody_scenario(Vec::new()),
+            vec![spacecraft("sat-1")],
+            options(),
+        )
+        .expect("simulation spec should validate");
+        let calls = AtomicUsize::new(0);
+        let spice = CountingNoneSpice { calls: &calls };
+        let bodies = BodyRegistry::default_solar_system();
+
+        Simulation::prepare(spec.clone(), Context::new(&spice, &bodies))
+            .expect("structural preparation must remain provider-resolution-free");
+        let error = Simulation::validate(spec, Context::new(&spice, &bodies))
+            .expect_err("executable validation must reject unavailable ephemeris providers");
+
+        assert!(error.to_string().contains("ephemeris states"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

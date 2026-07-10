@@ -157,9 +157,9 @@ impl Runtime {
         // Prepare every SPICE-backed registration before the first backend
         // operation or registry mutation. This makes the capability set an
         // authoritative fail-closed boundary for the whole environment.
-        let prepared_spice = {
+        let validated_spice = {
             let context = self.context();
-            setup
+            let prepared_spice = setup
                 .custom_bodies
                 .iter()
                 .map(|body| {
@@ -184,18 +184,12 @@ impl Runtime {
                         .map(Some)
                         .map_err(|error| CliError::config(format!("custom body '{name}': {error}")))
                 })
-                .collect::<Result<Vec<_>, CliError>>()?
-        };
+                .collect::<Result<Vec<_>, CliError>>()?;
 
-        let loaded_kernels = {
-            let context = self.context();
-            context
+            let loaded_kernels = context
                 .load_kernel_paths(&setup.kernels)
-                .map_err(|error| CliError::config(error.to_string()))?
-        };
+                .map_err(|error| CliError::config(error.to_string()))?;
 
-        let validated_spice = {
-            let context = self.context();
             prepared_spice
                 .into_iter()
                 .zip(&setup.custom_bodies)

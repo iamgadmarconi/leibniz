@@ -92,6 +92,24 @@ def test_symplectic_binding_accepts_maximum_supported_order_preflight():
     assert result[1].shape == (2, 6)
 
 
+def test_symplectic_binding_accepts_one_point_initial_state_grid():
+    jac_h = [[np.zeros(1, dtype=np.float64)] for _ in range(6)]
+    clmo_h = [np.array([0], dtype=np.uint32)]
+    initial_state = np.arange(6, dtype=np.float64)
+
+    result = _native.integrate_symplectic(
+        jac_h,
+        clmo_h,
+        initial_state,
+        np.array([42.0]),
+        2,
+        1.0,
+    )
+
+    assert result[0].tolist() == [42.0]
+    assert result[1].tolist() == [initial_state.tolist()]
+
+
 def _ctx() -> Context:
     return Context()
 

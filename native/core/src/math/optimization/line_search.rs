@@ -122,15 +122,17 @@ pub(crate) fn backtracking_line_search(
         let c_ineq_trial = c_ineq_fn(&x_trial);
         f_evals += 1;
 
+        if c_eq_trial.len() != expected_eq || c_ineq_trial.len() != expected_ineq {
+            return (None, f_evals);
+        }
         if !f_trial.is_finite()
-            || c_eq_trial.len() != expected_eq
-            || c_ineq_trial.len() != expected_ineq
             || c_eq_trial
                 .iter()
                 .chain(&c_ineq_trial)
                 .any(|value| !value.is_finite())
         {
-            return (None, f_evals);
+            alpha *= 0.5;
+            continue;
         }
 
         let merit_trial = l1_merit(f_trial, &c_eq_trial, &c_ineq_trial, sigma);
@@ -264,5 +266,30 @@ mod tests {
 
         assert!(alpha.is_none());
         assert_eq!(evals, 5);
+    }
+
+    #[test]
+    fn backtracking_recovers_after_non_finite_trial_leaves_objective_domain() {
+        let mut f = |x: &[f64]| if x[0] >= -0.1 { x[0] * x[0] } else { f64::NAN };
+        let mut c_eq = |_: &[f64]| Vec::<f64>::new();
+        let mut c_ineq = |_: &[f64]| Vec::<f64>::new();
+
+        let (alpha, evals) = backtracking_line_search(
+            &[1.0],
+            &[-2.0],
+            1.0,
+            -4.0,
+            1.0,
+            1.0e-4,
+            5,
+            None,
+            0,
+            0,
+            &mut f,
+            &mut c_eq,
+            &mut c_ineq,
+        );
+
+        assert_eq!((alpha, evals), (Some(0.5), 2));
     }
 }

@@ -216,8 +216,7 @@ where
                     body.as_str()
                 )));
             }
-            PerturbationConfig::ZonalHarmonics { body, .. }
-            | PerturbationConfig::Drag { body, .. }
+            PerturbationConfig::Drag { body, .. }
             | PerturbationConfig::SphericalHarmonics { body, .. }
                 if env.rotation_provider(body).is_none() =>
             {
@@ -250,7 +249,7 @@ pub(crate) fn validate_perturbations(
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {
                 validate_addressable_body(env, spec.body_id(), "gravity perturbation body")?;
-                if env.rotation_provider(spec.body_id()).is_none() {
+                if spec.requires_rotation() && env.rotation_provider(spec.body_id()).is_none() {
                     return Err(LeibnizError::validation(format!(
                         "gravity perturbation body '{}' is missing a resolved \
                          scenario-to-body-fixed rotation provider",
@@ -348,6 +347,16 @@ mod tests {
             occulting_body_radius_km: BodyRadiusKm::new(6378.137),
             sun_radius_km: BodyRadiusKm::new(696_340.0),
             eclipse_model: EclipseModel::Cylindrical,
+        }
+    }
+
+    fn zonal_config() -> PerturbationConfig {
+        PerturbationConfig::ZonalHarmonics {
+            body: BodyRegistryKey::new("earth").expect("body id"),
+            body_mu: grav(398600.4418),
+            body_radius: BodyRadiusKm::new(6378.137),
+            j_coeffs: vec![1.08262668e-3],
+            pole_unit_inertial: [0.0, 0.0, 1.0],
         }
     }
 
@@ -499,6 +508,17 @@ mod tests {
         };
 
         assert!(validate_requested_perturbations(&env, &[]).is_ok());
+    }
+
+    #[test]
+    fn validate_requested_zonal_gravity_accepts_catalog_pole_without_rotation_provider() {
+        let env = MockProviderEnv {
+            earth: Arc::new(zero_provider()),
+            sun: None,
+        };
+
+        validate_requested_perturbations(&env, &[zonal_config()])
+            .expect("analytic zonal gravity should not require SPICE frame transforms");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! `FiniteBurnExecutor` encapsulates thrust guidance, fuel tracking, burn
 //! duration management, and depletion detection for finite-burn maneuvers.
 
-use super::{event_dispatch::segment_output_grid, events::EventOptions, options::OutputSampling};
+use super::{events::EventOptions, options::OutputSampling};
 use crate::{
     dynamics::{
         dynamics::PreparedDynamics,
@@ -189,11 +189,10 @@ impl PartialEq for FiniteBurnSegment {
 /// thrust guidance, fuel tracking, and depletion detection into a focused,
 /// independently-testable unit.
 ///
-/// The dynamics model is passed per-call (not stored on the executor) because
-/// it may be recomposed between burn segments when thrust perturbations change
-/// the force model. Guidance is already owned by the prepared command and its
-/// thrust dynamics; carrying a second unused reference would create a false
-/// execution authority.
+/// The dynamics model is passed per-call (not stored on the executor). One
+/// execution produces the immutable burn-wide solution used for scheduler
+/// playback; guidance remains owned by the prepared command and its thrust
+/// dynamics.
 pub(crate) struct FiniteBurnExecutor<'a> {
     command: &'a PreparedFiniteRuntime,
     integrator: &'a IntegratorConfig,
@@ -220,36 +219,14 @@ impl<'a> FiniteBurnExecutor<'a> {
     /// segments when thrust perturbations change the force model.
     /// No event parameters -- the executor is not responsible for user
     /// event detection.
-    #[cfg(test)]
     pub(crate) fn execute(
         &self,
         state: &[f64],
-        t_start: f64,
-        deadline: f64,
-        dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-    ) -> LeibnizResult<FiniteBurnSegment> {
-        self.execute_chunk(state, t_start, t_start, deadline, dynamics)
-    }
-
-    /// Execute one resumable chunk of a finite burn.
-    ///
-    /// `burn_start` is stable across chunks, while `chunk_start` advances at
-    /// scheduler boundaries. Fixed-duration completion is therefore measured
-    /// from the command's original start instead of being reset on every tick.
-    pub(crate) fn execute_chunk(
-        &self,
-        state: &[f64],
         burn_start: f64,
-        chunk_start: f64,
-        deadline: f64,
+        execution_end: f64,
         dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
     ) -> LeibnizResult<FiniteBurnSegment> {
-        if !burn_start.is_finite() || burn_start > chunk_start {
-            return Err(LeibnizError::validation(format!(
-                "finite burn start epoch {burn_start} must be finite and no later than chunk start {chunk_start}"
-            )));
-        }
-        Self::validate_execution_interval(chunk_start, deadline)?;
+        Self::validate_execution_interval(burn_start, execution_end)?;
         Self::validate_mass_state(state)?;
         let command = self.command;
         let (leg, completed) = match &command.duration {
@@ -265,17 +242,11 @@ impl<'a> FiniteBurnExecutor<'a> {
                         "finite burn natural end epoch must be finite",
                     ));
                 }
-                let finite_end = natural_end.min(deadline);
+                let finite_end = natural_end.min(execution_end);
+                let t_eval = self.burn_wide_grid(burn_start, finite_end);
                 (
-                    self.integrate_span(
-                        state,
-                        chunk_start,
-                        finite_end,
-                        dynamics,
-                        None,
-                        &EventOptions::default(),
-                    )?,
-                    natural_end <= deadline,
+                    self.integrate_grid(state, &t_eval, dynamics, None, &EventOptions::default())?,
+                    natural_end <= execution_end,
                 )
             }
             PreparedFiniteBurnDuration::UntilEvent(condition) => {
@@ -287,14 +258,9 @@ impl<'a> FiniteBurnExecutor<'a> {
                     gtol: 1.0e-12,
                 };
                 let mut event = EventFn::Custom(&mut *built.func);
-                let leg = self.integrate_span(
-                    state,
-                    chunk_start,
-                    deadline,
-                    dynamics,
-                    Some(&mut event),
-                    &options,
-                )?;
+                let t_eval = self.burn_wide_grid(burn_start, execution_end);
+                let leg =
+                    self.integrate_grid(state, &t_eval, dynamics, Some(&mut event), &options)?;
                 let completed = leg.event.is_some();
                 (leg, completed)
             }
@@ -323,14 +289,9 @@ impl<'a> FiniteBurnExecutor<'a> {
                     xtol: 1.0e-12,
                     gtol: 1.0e-12,
                 };
-                let leg = self.integrate_span(
-                    state,
-                    chunk_start,
-                    deadline,
-                    dynamics,
-                    Some(&mut event),
-                    &options,
-                )?;
+                let t_eval = self.burn_wide_grid(burn_start, execution_end);
+                let leg =
+                    self.integrate_grid(state, &t_eval, dynamics, Some(&mut event), &options)?;
                 let completed = leg.event.is_some();
                 (leg, completed)
             }
@@ -338,9 +299,9 @@ impl<'a> FiniteBurnExecutor<'a> {
         let finite_end = leg.times.last().copied().ok_or_else(|| {
             LeibnizError::integration("finite burn integration produced no time samples")
         })?;
-        if !finite_end.is_finite() || finite_end < chunk_start || finite_end > deadline {
+        if !finite_end.is_finite() || finite_end < burn_start || finite_end > execution_end {
             return Err(LeibnizError::integration(format!(
-                "finite burn end epoch {finite_end} lies outside request interval [{chunk_start}, {deadline}]"
+                "finite burn end epoch {finite_end} lies outside request interval [{burn_start}, {execution_end}]"
             )));
         }
 
@@ -366,10 +327,10 @@ impl<'a> FiniteBurnExecutor<'a> {
             .iter()
             .copied()
             .enumerate()
-            .find(|(_, time)| !time.is_finite() || *time < chunk_start || *time > deadline)
+            .find(|(_, time)| !time.is_finite() || *time < burn_start || *time > execution_end)
         {
             return Err(LeibnizError::integration(format!(
-                "finite burn sample {index} at epoch {time} lies outside request interval [{chunk_start}, {deadline}]"
+                "finite burn sample {index} at epoch {time} lies outside request interval [{burn_start}, {execution_end}]"
             )));
         }
         if let Some((index, value)) = leg
@@ -437,20 +398,18 @@ impl<'a> FiniteBurnExecutor<'a> {
         Ok(())
     }
 
-    fn integrate_span(
+    fn integrate_grid(
         &self,
         state: &[f64],
-        start_time: f64,
-        end_time: f64,
+        t_eval: &[f64],
         dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
         event: Option<&mut EventFn<'_>>,
         event_options: &EventOptions,
     ) -> LeibnizResult<SegmentResult> {
-        let t_eval = segment_output_grid(&[], start_time, end_time, self.default_steps());
         propagate_segment(
             dynamics,
             state,
-            &t_eval,
+            t_eval,
             *self.integrator,
             event,
             event_options,
@@ -463,6 +422,20 @@ impl<'a> FiniteBurnExecutor<'a> {
             .max_steps
             .min(MAX_FINITE_BURN_DENSE_ROWS_PER_SEGMENT)
             .max(2)
+    }
+
+    fn burn_wide_grid(&self, burn_start: f64, burn_end: f64) -> Vec<f64> {
+        let total_intervals = self.default_steps().saturating_sub(1).max(1);
+        let duration = burn_end - burn_start;
+        let step = duration / total_intervals as f64;
+        let mut grid = Vec::with_capacity(self.default_steps());
+        grid.push(burn_start);
+        for index in 1..total_intervals {
+            let epoch = burn_start + index as f64 * step;
+            grid.push(epoch);
+        }
+        grid.push(burn_end);
+        grid
     }
 
     fn validate_execution_interval(t_start: f64, deadline: f64) -> LeibnizResult<()> {
@@ -776,6 +749,27 @@ mod tests {
     }
 
     #[test]
+    fn execute_until_depletion_accepts_initial_dry_mass_surface() {
+        let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
+        let integrator = test_integrator();
+        let executor =
+            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
+
+        let segment = executor
+            .execute(
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0],
+                0.0,
+                10.0,
+                runtime.dynamics.model.as_ref(),
+            )
+            .expect("an already depleted burn should complete at its initial surface");
+
+        assert!(segment.completed);
+        assert_eq!(segment.end_epoch, 0.0);
+        assert_eq!(segment.result.times, vec![0.0]);
+    }
+
+    #[test]
     fn until_event_burn_integrates_each_span_once() {
         let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
             frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.4418),
@@ -1004,43 +998,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn chunked_finite_burn_delta_v_matches_direct_mass_ratio_accounting() {
-        let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(4.0));
-        let integrator = test_integrator();
-        let executor =
-            FiniteBurnExecutor::new(&runtime, &integrator, OutputSampling::RequestedGrid);
-        let initial_state = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0];
-        let direct = executor
-            .execute(&initial_state, 0.0, 10.0, runtime.dynamics.model.as_ref())
-            .expect("direct finite burn should execute");
-        let first = executor
-            .execute_chunk(
-                &initial_state,
-                0.0,
-                0.0,
-                2.0,
-                runtime.dynamics.model.as_ref(),
-            )
-            .expect("first finite-burn chunk should execute");
-        let midpoint = first
-            .result
-            .states_flat
-            .chunks_exact(first.result.dim)
-            .next_back()
-            .expect("first finite-burn chunk should retain a final state");
-        let second = executor
-            .execute_chunk(midpoint, 0.0, 2.0, 10.0, runtime.dynamics.model.as_ref())
-            .expect("second finite-burn chunk should execute");
-
-        assert!(
-            (direct.executed_delta_v_mps
-                - (first.executed_delta_v_mps + second.executed_delta_v_mps))
-                .abs()
-                < 1.0e-9
-        );
     }
 
     #[test]

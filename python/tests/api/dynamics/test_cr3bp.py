@@ -15,6 +15,13 @@ def test_search_config_rejects_removed_phantom_worker_field() -> None:
         cr3bp_module.CR3BPSearchConfig(n_workers=2)
 
 
+def test_default_manifold_step_budget_covers_default_branch_duration() -> None:
+    config = cr3bp_module.CR3BPManifoldConfig()
+    required_steps = config.integration_fraction * 2.0 * 3.141592653589793 / config.dt
+
+    assert config.propagation_steps >= required_steps
+
+
 class TestCR3BPContext:
     def test_create_cr3bp_without_hidden_context(self):
         model = CR3BP("earth_moon")

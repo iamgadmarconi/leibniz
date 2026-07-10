@@ -65,7 +65,7 @@ class CR3BPManifoldConfig:
     dt: float = 1e-3
     method: str = "adaptive"
     order: int = 8
-    propagation_steps: int = 1000
+    propagation_steps: int = 10_000
 
 
 @dataclass

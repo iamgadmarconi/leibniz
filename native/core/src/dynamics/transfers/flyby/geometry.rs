@@ -191,17 +191,21 @@ pub fn bplane_from_state(r: [f64; 3], v: [f64; 3], mu: f64) -> LeibnizResult<(BP
     let p_hat = cross3(h_hat, e_hat);
     let cos_nu_inf = (-1.0 / e).clamp(-1.0, 1.0);
     let sin_nu_inf = (1.0 - cos_nu_inf * cos_nu_inf).max(0.0).sqrt();
-    let outgoing_asymptote = [
-        e_hat[0] * cos_nu_inf + p_hat[0] * sin_nu_inf,
-        e_hat[1] * cos_nu_inf + p_hat[1] * sin_nu_inf,
-        e_hat[2] * cos_nu_inf + p_hat[2] * sin_nu_inf,
+    // At the incoming asymptote the velocity points toward the body, while
+    // the radius points in the opposite direction. For the periapsis basis
+    // this is S_in = (-cos(nu_inf)) e_hat + sin(nu_inf) p_hat. Negating the
+    // outgoing radius asymptote would erase the physical turning angle.
+    let incoming_asymptote = [
+        -e_hat[0] * cos_nu_inf + p_hat[0] * sin_nu_inf,
+        -e_hat[1] * cos_nu_inf + p_hat[1] * sin_nu_inf,
+        -e_hat[2] * cos_nu_inf + p_hat[2] * sin_nu_inf,
     ];
-    let v_inf_in = scale3(outgoing_asymptote, -v_inf);
+    let v_inf_in = scale3(incoming_asymptote, v_inf);
     let (_, t_hat, r_hat_bp) = bplane_frame(v_inf_in)?;
 
     let a_abs = mu / (v_inf * v_inf);
     let b_mag = a_abs * (e * e - 1.0).max(0.0).sqrt();
-    let sxh_hat = normalize3(cross3(outgoing_asymptote, h)).ok_or_else(|| {
+    let sxh_hat = normalize3(cross3(incoming_asymptote, h)).ok_or_else(|| {
         LeibnizError::validation("asymptote and angular momentum yield degenerate B-plane geometry")
     })?;
     let b_vec = scale3(sxh_hat, b_mag);

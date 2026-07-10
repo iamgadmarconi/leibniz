@@ -532,8 +532,8 @@ fn hyperbolic_periapsis_state(
         scale3(t_axis, beta_rad.cos()),
         scale3(r_axis, beta_rad.sin()),
     );
-    let outgoing_asymptote = scale3(inbound_v_inf, -1.0 / v_inf_mag);
-    let angular_momentum_hat = cross3(b_hat, outgoing_asymptote);
+    let inbound_asymptote = scale3(inbound_v_inf, 1.0 / v_inf_mag);
+    let angular_momentum_hat = cross3(b_hat, inbound_asymptote);
     let angular_momentum_mag = norm3(angular_momentum_hat);
     if !angular_momentum_mag.is_finite() || angular_momentum_mag <= 1.0e-12 {
         return Err(LeibnizError::validation(
@@ -545,12 +545,12 @@ fn hyperbolic_periapsis_state(
     let cos_nu_inf = -1.0 / eccentricity;
     let sin_nu_inf = (1.0 - cos_nu_inf * cos_nu_inf).sqrt();
     let e_hat = add3(
-        scale3(outgoing_asymptote, cos_nu_inf),
+        scale3(inbound_asymptote, -cos_nu_inf),
         scale3(b_hat, sin_nu_inf),
     );
     let p_hat = add3(
-        scale3(outgoing_asymptote, sin_nu_inf),
-        scale3(b_hat, -cos_nu_inf),
+        scale3(inbound_asymptote, sin_nu_inf),
+        scale3(b_hat, cos_nu_inf),
     );
     let periapsis_speed = (v_inf_mag * v_inf_mag + 2.0 * body_mu / periapsis_km).sqrt();
     let position = scale3(e_hat, periapsis_km);
@@ -1930,13 +1930,43 @@ impl PreparedPlanningContext {
 #[cfg(test)]
 mod architecture_tests {
     use super::{
-        ArrivalType, C3OrVinf, DepartureDirection, ElementRepr, ElementTarget,
+        ArrivalType, C3OrVinf, DepartureDirection, ElementRepr, ElementTarget, EncounterTarget,
         MAX_OBJECTIVE_ELEMENT_TARGETS, MAX_OBJECTIVE_SOLVER_WORK, MAX_OBJECTIVE_TREE_DEPTH,
         MAX_OBJECTIVE_TREE_ELEMENT_TARGETS, MAX_OBJECTIVE_TREE_NODES, ManeuverObjective,
         ObjectiveConstraints, ObjectiveTreeBudget, OrbitalElement, SolverStrategy, TimeWindow,
         TourLeg, WaitCondition,
     };
     use crate::dynamics::maneuvers::types::EventCondition;
+
+    #[test]
+    fn hyperbolic_handoff_uses_the_inbound_periapsis_velocity_branch() {
+        let inbound_v_inf = [5.0, 0.0, 0.0];
+        let target = EncounterTarget::hyperbolic_periapsis(
+            crate::environment::bodies::BodyRegistryKey::from_static("earth"),
+            0.0,
+            [0.0; 6],
+            inbound_v_inf,
+            7_000.0,
+            0.0,
+            398_600.4418,
+            6_378.0,
+        )
+        .expect("physical Earth encounter should construct");
+        let state = target.handoff_state();
+        let (_, recovered_v_inf) = crate::dynamics::transfers::flyby::bplane_from_state(
+            [state[0], state[1], state[2]],
+            [state[3], state[4], state[5]],
+            398_600.4418,
+        )
+        .expect("constructed handoff should remain hyperbolic");
+
+        assert!(
+            crate::math::numerics::math::norm3(crate::math::numerics::math::sub3(
+                recovered_v_inf,
+                inbound_v_inf,
+            )) < 1.0e-8
+        );
+    }
 
     #[test]
     fn prepared_planning_context_binds_erased_environment_model_and_center_identity() {

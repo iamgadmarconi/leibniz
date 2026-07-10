@@ -22,11 +22,18 @@ const ECCENTRICITY_THRESHOLD: f64 = 1.0;
 /// Rodrigues rotation shortcut is used instead of ic2par/par2ic round-trip.
 const NEAR_CIRCULAR_TOL: f64 = 1e-6;
 
-/// Residual tolerance for accepting a Kepler-equation root.
-const ANOMALY_RESIDUAL_TOL: f64 = 1e-12;
-/// Maximum bisection iterations for elliptic Kepler solves.
+/// Relative residual tolerance for accepting a Kepler-equation root.
+///
+/// A residual alone is not an error bound when `e` is close to one because
+/// the derivative of Kepler's equation can be arbitrarily small near
+/// periapsis. Every accepted root must also have a machine-precision anomaly
+/// bracket (see [`anomaly_bracket_is_converged`]).
+const ANOMALY_RESIDUAL_TOL: f64 = 512.0 * f64::EPSILON;
+/// Relative width tolerance for the safeguarded anomaly bracket.
+const ANOMALY_BRACKET_TOL: f64 = 8.0 * f64::EPSILON;
+/// Maximum safeguarded Newton iterations for elliptic Kepler solves.
 const ELLIPTIC_MAX_ITERS: usize = 100;
-/// Maximum bisection iterations for hyperbolic Kepler solves.
+/// Maximum safeguarded Newton iterations for hyperbolic Kepler solves.
 const HYPERBOLIC_MAX_ITERS: usize = 500;
 /// Generic zero threshold for semi-major axis / propagation time checks.
 const ZERO_TOL: f64 = 1e-15;
@@ -433,6 +440,42 @@ fn anomaly_residual_is_acceptable(residual: f64, mean_anomaly: f64) -> bool {
     residual.is_finite() && residual.abs() <= ANOMALY_RESIDUAL_TOL * mean_anomaly.abs().max(1.0)
 }
 
+fn anomaly_bracket_is_converged(lower: f64, upper: f64, anomaly: f64) -> bool {
+    let width = upper - lower;
+    width.is_finite() && width >= 0.0 && width <= ANOMALY_BRACKET_TOL * anomaly.abs().max(1.0)
+}
+
+/// Evaluate `x - sin(x)` without losing the cubic term near zero.
+fn x_minus_sin_x(x: f64) -> f64 {
+    if x.abs() < 1.0e-1 {
+        let x2 = x * x;
+        x * x2 * (1.0 / 6.0 + x2 * (-1.0 / 120.0 + x2 * (1.0 / 5_040.0 - x2 / 362_880.0)))
+    } else {
+        x - x.sin()
+    }
+}
+
+/// Evaluate `sinh(x) - x` without cancellation near zero.
+fn sinh_x_minus_x(x: f64) -> f64 {
+    if x.abs() < 1.0e-1 {
+        let x2 = x * x;
+        x * x2 * (1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (1.0 / 5_040.0 + x2 / 362_880.0)))
+    } else {
+        x.sinh() - x
+    }
+}
+
+fn elliptic_kepler_residual(anomaly: f64, eccentricity: f64, target: f64) -> f64 {
+    // E - e sin(E) = (1 - e) sin(E) + (E - sin(E)); the latter form
+    // preserves the small cubic term for high-eccentricity periapses.
+    (1.0 - eccentricity) * anomaly.sin() + x_minus_sin_x(anomaly) - target
+}
+
+fn hyperbolic_kepler_residual(anomaly: f64, eccentricity: f64, target: f64) -> f64 {
+    // e sinh(H) - H = (e - 1) sinh(H) + (sinh(H) - H).
+    (eccentricity - 1.0) * anomaly.sinh() + sinh_x_minus_x(anomaly) - target
+}
+
 fn mean_to_eccentric_with_limit(m: f64, e: f64, max_iters: usize) -> LeibnizResult<f64> {
     if !m.is_finite() || !e.is_finite() {
         return Err(LeibnizError::validation(format!(
@@ -455,19 +498,35 @@ fn mean_to_eccentric_with_limit(m: f64, e: f64, max_iters: usize) -> LeibnizResu
         if m == 0.0 {
             return Ok(0.0);
         }
+        // Solve only [0, pi]. The complementary root for M > pi is
+        // `2*pi - E`, which avoids subtracting nearly equal values close to
+        // the upper periodic boundary.
+        let reflected = m > PI;
+        let target = if reflected { TAU - m } else { m };
         let mut lower = 0.0;
-        let mut upper = TAU;
+        let mut upper = PI;
+        let mut anomaly = if e < 0.8 { target } else { PI / 2.0 };
         for _ in 0..max_iters {
-            let anomaly = 0.5 * (lower + upper);
-            let residual = anomaly - e * anomaly.sin() - m;
-            if anomaly_residual_is_acceptable(residual, m) {
-                return Ok(anomaly);
-            }
+            let residual = elliptic_kepler_residual(anomaly, e, target);
             if residual < 0.0 {
                 lower = anomaly;
             } else {
                 upper = anomaly;
             }
+            if anomaly_bracket_is_converged(lower, upper, anomaly)
+                && anomaly_residual_is_acceptable(residual, target)
+            {
+                return Ok(if reflected { TAU - anomaly } else { anomaly });
+            }
+
+            let derivative = 1.0 - e * anomaly.cos();
+            let newton = anomaly - residual / derivative;
+            let guard = 0.1 * (upper - lower);
+            anomaly = if newton.is_finite() && newton > lower + guard && newton < upper - guard {
+                newton
+            } else {
+                0.5 * (lower + upper)
+            };
         }
         return Err(LeibnizError::runtime(format!(
             "elliptic Kepler anomaly solve did not converge for M = {m}, e = {e} within {max_iters} iterations"
@@ -484,7 +543,7 @@ fn mean_to_eccentric_with_limit(m: f64, e: f64, max_iters: usize) -> LeibnizResu
     }
     let mut lower = 0.0;
     let mut upper = (target / e).asinh() + 1.0;
-    let mut upper_residual = e * upper.sinh() - upper - target;
+    let mut upper_residual = hyperbolic_kepler_residual(upper, e, target);
     while upper_residual < 0.0 {
         upper *= 2.0;
         if !upper.is_finite() {
@@ -492,20 +551,31 @@ fn mean_to_eccentric_with_limit(m: f64, e: f64, max_iters: usize) -> LeibnizResu
                 "could not bracket hyperbolic Kepler anomaly for M = {m}, e = {e}"
             )));
         }
-        upper_residual = e * upper.sinh() - upper - target;
+        upper_residual = hyperbolic_kepler_residual(upper, e, target);
     }
 
+    let mut anomaly = (target / e).asinh().clamp(lower, upper);
     for _ in 0..max_iters {
-        let anomaly = 0.5 * (lower + upper);
-        let residual = e * anomaly.sinh() - anomaly - target;
-        if anomaly_residual_is_acceptable(residual, target) {
-            return Ok(sign * anomaly);
-        }
+        let residual = hyperbolic_kepler_residual(anomaly, e, target);
         if residual < 0.0 {
             lower = anomaly;
         } else {
             upper = anomaly;
         }
+        if anomaly_bracket_is_converged(lower, upper, anomaly)
+            && anomaly_residual_is_acceptable(residual, target)
+        {
+            return Ok(sign * anomaly);
+        }
+
+        let derivative = e * anomaly.cosh() - 1.0;
+        let newton = anomaly - residual / derivative;
+        let guard = 0.1 * (upper - lower);
+        anomaly = if newton.is_finite() && newton > lower + guard && newton < upper - guard {
+            newton
+        } else {
+            0.5 * (lower + upper)
+        };
     }
 
     Err(LeibnizError::runtime(format!(
@@ -1130,6 +1200,64 @@ mod tests {
             .expect_err("an exhausted iteration budget must be explicit");
 
         assert!(error.to_string().contains("did not converge"));
+    }
+
+    #[test]
+    fn high_eccentricity_root_is_bounded_by_cartesian_state_error() {
+        let eccentricity: f64 = 0.999_999_999;
+        let exact_anomaly: f64 = 1.0e-3;
+        let mean_anomaly =
+            (1.0 - eccentricity) * exact_anomaly.sin() + x_minus_sin_x(exact_anomaly);
+        let solved_anomaly = mean_to_eccentric(mean_anomaly, eccentricity)
+            .expect("high-eccentricity periapsis must converge");
+
+        assert!(
+            (solved_anomaly - exact_anomaly).abs() <= 8.0 * f64::EPSILON,
+            "anomaly error {} rad exceeds a machine-precision bracket",
+            solved_anomaly - exact_anomaly,
+        );
+
+        let exact = par2ic(
+            OrbitalElements::new(100_000_000.0, eccentricity, 0.3, 0.2, 0.4, exact_anomaly),
+            MU_SUN,
+        )
+        .expect("exact elements should convert");
+        let solved = par2ic(
+            OrbitalElements::new(100_000_000.0, eccentricity, 0.3, 0.2, 0.4, solved_anomaly),
+            MU_SUN,
+        )
+        .expect("solved elements should convert");
+        let position_error_km = norm3([
+            solved.0[0] - exact.0[0],
+            solved.0[1] - exact.0[1],
+            solved.0[2] - exact.0[2],
+        ]);
+        assert!(
+            position_error_km < 1.0e-6,
+            "large-orbit state error must remain sub-millimetre, got {position_error_km} km",
+        );
+    }
+
+    #[test]
+    fn near_parabolic_hyperbola_does_not_accept_a_large_position_error() {
+        let eccentricity = 1.000_000_01;
+        let periapsis_km = 700_000.0;
+        let periapsis_speed = (MU_SUN * (1.0 + eccentricity) / periapsis_km).sqrt();
+        let initial_position = [periapsis_km, 0.0, 0.0];
+        let initial_velocity = [0.0, periapsis_speed, 0.0];
+
+        let (position, _) = propagate_kep(initial_position, initial_velocity, 1.0, MU_SUN)
+            .expect("conditioned near-parabolic propagation should converge");
+        let displacement = norm3([
+            position[0] - initial_position[0],
+            position[1] - initial_position[1],
+            position[2] - initial_position[2],
+        ]);
+
+        assert!(
+            displacement < 1_000.0,
+            "one second near periapsis cannot move {displacement} km",
+        );
     }
 
     #[test]

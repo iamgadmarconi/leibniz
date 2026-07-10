@@ -25,8 +25,12 @@ use crate::{
         gravity::{
             EnvVarGravityCoeffPathResolver, GravityCoeffPathResolver, SphericalHarmonicTruncation,
         },
+        spice::SpiceCapability,
     },
-    math::numerics::cmp::{eq_f64, eq_f64_array, eq_f64_slice},
+    math::numerics::{
+        cmp::{eq_f64, eq_f64_array, eq_f64_slice},
+        math::norm3,
+    },
     mission::{
         scenario::{
             AtmosphereModelId, BodyRegistryKey, DynamicsSpec, PerturbationSpec, ScenarioSpec,
@@ -92,6 +96,7 @@ fn eq_atmosphere(lhs: &AtmosphereConfig, rhs: &AtmosphereConfig) -> bool {
 pub(crate) enum GravityModel {
     Zonal {
         j_coeffs: Vec<f64>,
+        pole_unit_inertial: [f64; 3],
     },
     SphericalHarmonics {
         coefficients_file: String,
@@ -105,11 +110,13 @@ impl PartialEq for GravityModel {
             (
                 Self::Zonal {
                     j_coeffs: lhs_j_coeffs,
+                    pole_unit_inertial: lhs_pole,
                 },
                 Self::Zonal {
                     j_coeffs: rhs_j_coeffs,
+                    pole_unit_inertial: rhs_pole,
                 },
-            ) => eq_f64_slice(lhs_j_coeffs, rhs_j_coeffs),
+            ) => eq_f64_slice(lhs_j_coeffs, rhs_j_coeffs) && eq_f64_slice(lhs_pole, rhs_pole),
             (
                 Self::SphericalHarmonics {
                     coefficients_file: lhs_coefficients_file,
@@ -149,6 +156,10 @@ impl Eq for GravityPerturbationSpec {}
 impl GravityPerturbationSpec {
     pub(crate) fn body_id(&self) -> &BodyRegistryKey {
         &self.body
+    }
+
+    pub(crate) fn requires_rotation(&self) -> bool {
+        matches!(&self.model, GravityModel::SphericalHarmonics { .. })
     }
 }
 
@@ -229,11 +240,15 @@ impl ResolvedPerturbationSpec {
     fn to_config(&self, spacecraft: &Spacecraft) -> PerturbationConfig {
         match self {
             Self::Gravity(spec) => match &spec.model {
-                GravityModel::Zonal { j_coeffs } => PerturbationConfig::ZonalHarmonics {
+                GravityModel::Zonal {
+                    j_coeffs,
+                    pole_unit_inertial,
+                } => PerturbationConfig::ZonalHarmonics {
                     body: spec.body.clone(),
                     body_mu: spec.body_mu,
                     body_radius: spec.body_radius,
                     j_coeffs: j_coeffs.clone(),
+                    pole_unit_inertial: *pole_unit_inertial,
                 },
                 GravityModel::SphericalHarmonics {
                     coefficients_file,
@@ -985,7 +1000,12 @@ pub(crate) fn resolve_environment_with_requirements(
     ctx: &Context<'_>,
     requirements: &EnvironmentResolutionRequirements,
 ) -> LeibnizResult<ResolvedEnvironment> {
-    let perturbation_requirements = PerturbationRequirements::from_scenario(scenario, requirements);
+    let perturbation_requirements = PerturbationRequirements::from_scenario(
+        scenario,
+        requirements,
+        ctx.capabilities()
+            .contains(SpiceCapability::FrameTransforms),
+    );
     validate_environment_body_sample_work_for_requirements(
         scenario,
         t_eval,
@@ -1104,7 +1124,7 @@ pub(crate) fn validate_environment_body_sample_work(
     t_eval: &[f64],
     requirements: &EnvironmentResolutionRequirements,
 ) -> LeibnizResult<usize> {
-    let requirements = PerturbationRequirements::from_scenario(scenario, requirements);
+    let requirements = PerturbationRequirements::from_scenario(scenario, requirements, true);
     validate_environment_body_sample_work_for_requirements(scenario, t_eval, &requirements)
 }
 
@@ -1334,11 +1354,20 @@ fn resolve_perturbation(
         PerturbationSpec::ZonalGravity(decl) => {
             let body = resolve_body(&decl.body, ctx)?;
             let j_coeffs = zonal_coefficients(&body, decl.degree)?;
+            let scenario_axes = scenario_axes.ok_or_else(|| {
+                LeibnizError::runtime(
+                    "internal environment resolution lost zonal-gravity scenario axes",
+                )
+            })?;
+            let pole_unit_inertial = zonal_pole_in_axes(&body, scenario_axes)?;
             Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
                 body: decl.body.clone(),
                 body_mu: GravitationalParameterKm3S2::new(body.mu_km3_s2)?,
                 body_radius: crate::runtime::units::BodyRadiusKm::new(body.radius_km),
-                model: GravityModel::Zonal { j_coeffs },
+                model: GravityModel::Zonal {
+                    j_coeffs,
+                    pole_unit_inertial,
+                },
             }))
         }
         PerturbationSpec::SphericalHarmonics(decl) => {
@@ -1387,6 +1416,30 @@ fn resolve_perturbation(
             }))
         }
     }
+}
+
+fn zonal_pole_in_axes(
+    body: &CelestialBody,
+    scenario_axes: InertialAxes,
+) -> LeibnizResult<[f64; 3]> {
+    let ra = body.physical.pole_ra_deg.to_radians();
+    let dec = body.physical.pole_dec_deg.to_radians();
+    if !ra.is_finite() || !dec.is_finite() {
+        return Err(LeibnizError::validation(format!(
+            "body '{}' requires finite catalog pole coordinates for analytic zonal gravity",
+            body.key
+        )));
+    }
+    let pole_j2000 = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
+    let pole = rotate_inertial_vector("J2000", scenario_axes.spice_name(), pole_j2000)?;
+    let norm = norm3(pole);
+    if !norm.is_finite() || norm <= 1.0e-12 {
+        return Err(LeibnizError::validation(format!(
+            "body '{}' catalog pole does not define a usable zonal axis",
+            body.key
+        )));
+    }
+    Ok(std::array::from_fn(|index| pole[index] / norm))
 }
 
 /// Resolve the catalog's IAU/WGCCRE J2000-equatorial pole into the axes used
@@ -1738,6 +1791,7 @@ impl PerturbationRequirements {
     fn from_scenario(
         scenario: &ScenarioSpec,
         extra_requirements: &EnvironmentResolutionRequirements,
+        resolve_zonal_rotations: bool,
     ) -> Self {
         let mut requirements = Self::default();
         let sun = BodyRegistryKey::new("sun").expect("static body ids should always be valid");
@@ -1775,7 +1829,9 @@ impl PerturbationRequirements {
                 }
                 PerturbationSpec::ZonalGravity(spec) => {
                     requirements.vector_bodies.insert(spec.body.clone());
-                    requirements.rotation_bodies.insert(spec.body.clone());
+                    if resolve_zonal_rotations {
+                        requirements.rotation_bodies.insert(spec.body.clone());
+                    }
                 }
                 PerturbationSpec::SphericalHarmonics(spec) => {
                     requirements.vector_bodies.insert(spec.body.clone());
@@ -2785,11 +2841,40 @@ mod tests {
                 assert!((spec.body_mu.raw() - 398600.435507).abs() < 1.0e-9);
                 assert!((spec.body_radius.raw() - 6378.137).abs() < 1.0e-9);
                 match &spec.model {
-                    GravityModel::Zonal { j_coeffs } => assert_eq!(j_coeffs.len(), 3),
+                    GravityModel::Zonal {
+                        j_coeffs,
+                        pole_unit_inertial,
+                    } => {
+                        assert_eq!(j_coeffs.len(), 3);
+                        assert!((pole_unit_inertial[2] - 1.0).abs() < 1.0e-3);
+                    }
                     other => panic!("expected zonal model, got {other:?}"),
                 }
             }
             other => panic!("expected resolved gravity perturbation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_environment_preserves_unavailable_catalog_soi_as_none() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let sun = BodyRegistryKey::from_static("sun");
+        let ceres = BodyRegistryKey::from_static("ceres");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(sun.clone()),
+            vec![sun, ceres.clone()],
+            Vec::new(),
+        )
+        .expect("Ceres scenario should build");
+
+        let environment = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("optional Ceres SOI metadata must not block environment resolution");
+
+        assert_eq!(environment.soi_radius_km(&ceres), None);
     }
 }

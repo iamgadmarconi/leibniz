@@ -19,7 +19,7 @@ use crate::{
         sampled::validate_sampled_series_len,
     },
     math::numerics::{
-        math::{is_finite_vec3, mul_mat3_vec3, transpose3},
+        math::{cross3, is_finite_vec3, mul_mat3_vec3, norm3, scale3, transpose3},
         quaternion::{Quat, quat_from_dcm, quat_slerp, quat_to_dcm},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -205,6 +205,37 @@ impl RotationProvider {
                 CacheScope::Propagation,
             )),
         })
+    }
+
+    /// Construct a constant pole-aligned frame for an axisymmetric field.
+    pub(crate) fn from_pole_vector(pole_unit_inertial: [f64; 3]) -> LeibnizResult<Self> {
+        if !is_finite_vec3(pole_unit_inertial) {
+            return Err(LeibnizError::validation(
+                "zonal-gravity pole vector must contain only finite values",
+            ));
+        }
+        let pole_norm = norm3(pole_unit_inertial);
+        if !pole_norm.is_finite() || pole_norm <= 1.0e-12 {
+            return Err(LeibnizError::validation(
+                "zonal-gravity pole vector must be non-zero",
+            ));
+        }
+        let k = scale3(pole_unit_inertial, 1.0 / pole_norm);
+        let reference_axis = if k[2].abs() > 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let i_raw = cross3(reference_axis, k);
+        let i_norm = norm3(i_raw);
+        if !i_norm.is_finite() || i_norm <= 1.0e-12 {
+            return Err(LeibnizError::validation(
+                "zonal-gravity pole vector could not define a transverse axis",
+            ));
+        }
+        let i = scale3(i_raw, 1.0 / i_norm);
+        let j = cross3(k, i);
+        Self::new_constant([i, j, k])
     }
 
     pub fn new_sampled(matrices: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {

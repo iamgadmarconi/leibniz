@@ -437,6 +437,7 @@ mod tests {
             body_mu: grav(398600.4418),
             body_radius: BodyRadiusKm::new(6378.137),
             j_coeffs: vec![1.08262668e-3],
+            pole_unit_inertial: [0.0, 0.0, 1.0],
         }
     }
 

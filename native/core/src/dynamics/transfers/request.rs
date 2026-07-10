@@ -460,8 +460,13 @@ impl MgaNamedSequenceRequest {
 
 impl MgaSequenceEnumerationRequest {
     fn validate(&self) -> LeibnizResult<()> {
-        TransferWorkBudget::default()
-            .checked_sequence_result_upper_bound(self.flyby_candidates.len(), self.max_flybys)?;
+        TransferWorkBudget::default().checked_sequence_result_upper_bound(
+            &self.departure_body,
+            &self.arrival_body,
+            &self.flyby_candidates,
+            self.max_flybys,
+            self.allow_resonant,
+        )?;
         Ok(())
     }
 }
@@ -768,8 +773,13 @@ impl TransferRequest {
                     max_flybys,
                     allow_resonant,
                 } => {
-                    TransferWorkBudget::default()
-                        .checked_sequence_result_upper_bound(flyby_candidates.len(), max_flybys)?;
+                    TransferWorkBudget::default().checked_sequence_result_upper_bound(
+                        &departure_body,
+                        &arrival_body,
+                        &flyby_candidates,
+                        max_flybys,
+                        allow_resonant,
+                    )?;
                     PreparedTransferRequest::MgaSequenceEnumeration(MgaSequenceEnumerationRequest {
                         departure_body,
                         arrival_body,
@@ -1004,7 +1014,7 @@ mod tests {
         );
         assert!(
             budget
-                .checked_sequence_result_upper_bound(usize::MAX, usize::MAX)
+                .checked_sequence_result_upper_bound(&0, &1, &[2, 3], usize::MAX, false)
                 .is_err()
         );
     }

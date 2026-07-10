@@ -277,7 +277,7 @@ pub struct ManifoldConfig {
 #[pymethods]
 impl ManifoldConfig {
     #[new]
-    #[pyo3(signature = (stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=1000))]
+    #[pyo3(signature = (stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=10_000))]
     #[expect(
         clippy::too_many_arguments,
         reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."

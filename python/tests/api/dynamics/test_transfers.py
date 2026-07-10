@@ -480,19 +480,21 @@ class TestTransferContext:
         assert result.count == 1
 
     def test_mga_config_preserves_explicit_empty_bounds(self):
-        kwargs = MgaOptimizeConfig(
+        config = MgaOptimizeConfig(
             tof_bounds_days=[],
             alpha_bounds_per_leg=[],
             rp_bounds_per_flyby=[],
             gamma_bounds_per_flyby=[],
             total_tof_bounds_days=[],
-        ).to_native_kwargs(sequence_len=3)
+        )
+        kwargs = config.to_native_kwargs(sequence_len=3)
 
         assert kwargs["tof_bounds_days"] == []
         assert kwargs["alpha_bounds_per_leg"] == []
         assert kwargs["rp_bounds_per_flyby"] == []
         assert kwargs["gamma_bounds_per_flyby"] == []
         assert kwargs["total_tof_bounds_days"] == []
+        assert config.tof_upper_seconds(sequence_len=3) == 2 * 365.25 * 86_400.0
 
     def test_mga_config_defaults_and_mbh_hop_transport_match_core(self):
         config = MgaOptimizeConfig()

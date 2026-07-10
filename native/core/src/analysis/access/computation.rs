@@ -20,7 +20,8 @@ use crate::{
     analysis::{
         access::{
             AccessCharacterization, AccessConstraint, AccessPass, ConstraintWork, StateProvider,
-            constraint::checked_constraint_value, switching::find_switching_windows,
+            constraint::{FramedEndpointStates, checked_constraint_value_in_frame},
+            switching::find_switching_windows,
         },
         budget::{AnalysisBudget, SampleGrid},
         interval::EphemerisInterval,
@@ -232,11 +233,20 @@ pub fn compute_access_with_budget(
     // axes semantics cannot diverge between coarse sampling and refinement.
     let access_frame = observer.frame();
     let observer = AlignedStateProvider::new("observer", observer, access_frame.clone())?;
-    let target = AlignedStateProvider::new("target", target, access_frame)?;
+    let target = AlignedStateProvider::new("target", target, access_frame.clone())?;
     find_switching_windows(
         sample_grid,
         &config,
-        |point| evaluate_access_g(point.epoch_et(), &observer, &target, constraints, ctx),
+        |point| {
+            evaluate_access_g(
+                point.epoch_et(),
+                &observer,
+                &target,
+                constraints,
+                &access_frame,
+                ctx,
+            )
+        },
         |interval| characterize_window(interval, &observer, &target, &config, ctx),
     )
 }
@@ -250,6 +260,7 @@ fn evaluate_access_g(
     observer: &dyn StateProvider,
     target: &dyn StateProvider,
     constraints: &[&dyn AccessConstraint],
+    access_frame: &crate::environment::frames::Frame,
     ctx: &Context<'_>,
 ) -> LeibnizResult<f64> {
     let observer_state = observer.state_at(epoch_et, ctx).map_err(|error| {
@@ -268,13 +279,12 @@ fn evaluate_access_g(
         .iter()
         .enumerate()
         .try_fold(-f64::MAX, |g, (index, constraint)| {
-            checked_constraint_value(
+            checked_constraint_value_in_frame(
                 *constraint,
                 index,
                 "access constraint",
                 epoch_et,
-                &observer_state,
-                &target_state,
+                FramedEndpointStates::new(&observer_state, &target_state, access_frame),
                 ctx,
             )
             .map(|constraint_g| g.max(constraint_g))
@@ -356,8 +366,12 @@ mod tests {
     use super::*;
     use crate::{
         analysis::{
-            access::constraint::{CompositeConstraint, RangeConstraint},
+            access::constraint::{
+                AngularSeparationConstraint, CompositeConstraint, IlluminationConstraint,
+                RangeConstraint,
+            },
             budget::MAX_ANALYSIS_SAMPLES,
+            coverage::sensor::IlluminationRequirement,
         },
         environment::{
             bodies::BodyRegistry,
@@ -575,6 +589,55 @@ mod tests {
                     "unexpected ephemeris target {target}"
                 ))),
             }
+        }
+    }
+
+    struct QuarterTurnAxesSpice;
+
+    impl SpiceBackend for QuarterTurnAxesSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::FrameTransforms,
+            )
+        }
+
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(&self, from: &str, to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            if (from, to) != ("ECLIPJ2000", "J2000") {
+                return Err(LeibnizError::runtime(format!(
+                    "unexpected frame transform {from} -> {to}"
+                )));
+            }
+            Ok([
+                [0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(LeibnizError::runtime("unexpected ephemeris query"))
         }
     }
 
@@ -1364,6 +1427,90 @@ mod tests {
             windows.is_empty(),
             "the Mars-centered target is 1000 km from the Earth-centered observer and must fail a 500 km range gate"
         );
+    }
+
+    #[test]
+    fn angular_separation_provider_is_aligned_to_the_access_frame() {
+        let spice = QuarterTurnAxesSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let ecliptic = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let observer = FramedFixedProvider {
+            state: [0.0; 6],
+            frame: ecliptic.clone(),
+        };
+        let target = FramedFixedProvider {
+            state: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            frame: ecliptic,
+        };
+        let exclusion_body = FramedFixedProvider {
+            state: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            frame: Frame::body_j2000("earth"),
+        };
+        let separation =
+            AngularSeparationConstraint::new(Box::new(exclusion_body), 30.0_f64.to_radians())
+                .unwrap();
+        let constraints: [&dyn AccessConstraint; 1] = [&separation];
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 10.0),
+            1.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(windows.len(), 1);
+    }
+
+    #[test]
+    fn illumination_provider_is_aligned_to_the_access_frame() {
+        let spice = QuarterTurnAxesSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let ecliptic = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let observer = FramedFixedProvider {
+            state: [0.0; 6],
+            frame: ecliptic.clone(),
+        };
+        let target = FramedFixedProvider {
+            state: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            frame: ecliptic,
+        };
+        let sun = FramedFixedProvider {
+            state: [0.0, 10.0, 0.0, 0.0, 0.0, 0.0],
+            frame: Frame::body_j2000("earth"),
+        };
+        let illumination =
+            IlluminationConstraint::new(IlluminationRequirement::Sunlit, Box::new(sun));
+        let composite = CompositeConstraint::and(vec![
+            Box::new(illumination),
+            Box::new(RangeConstraint::new(2.0).unwrap()),
+        ])
+        .unwrap();
+        let constraints: [&dyn AccessConstraint; 1] = [&composite];
+
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 10.0),
+            1.0,
+            &AccessConfig::default(),
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(windows.len(), 1);
     }
 
     #[test]

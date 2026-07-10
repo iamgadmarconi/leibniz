@@ -132,7 +132,7 @@ def plot_visibility_case(
         )
 
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 
 scenario = (

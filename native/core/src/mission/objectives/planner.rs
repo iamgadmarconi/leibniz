@@ -22,6 +22,7 @@ use crate::{
     dynamics::dynamics::{DynamicsModel, ModelFactory, PropagationDynamics},
     dynamics::integrators::IntegratorConfig,
     dynamics::maneuvers::{
+        event_conditions::build_event_fn,
         primer::propagate_plan_response,
         types::{BurnTrigger, ManeuverCommand, ManeuverPlan},
     },
@@ -705,7 +706,7 @@ pub(crate) fn finalize_planning_result(
 
     let replayed_steps = canonical_replay_steps(ctx, &result.report.steps_completed)?;
     let replayed_plan = merge_steps(replayed_steps.clone(), &result.report.recipe_used)?.plan;
-    validate_result_constraints(&replayed_plan, &replayed_steps, constraints)?;
+    validate_result_constraints(&replayed_plan, &replayed_steps, constraints, ctx)?;
 
     result.plan = replayed_plan;
     result.report.steps_completed = replayed_steps;
@@ -846,6 +847,7 @@ fn validate_result_constraints(
     plan: &ManeuverPlan,
     steps: &[StepResult],
     constraints: &ObjectiveConstraints,
+    ctx: &PreparedPlanningContext,
 ) -> LeibnizResult<()> {
     if let Some(max_burns) = constraints.max_burns
         && plan.len() > max_burns as usize
@@ -882,15 +884,30 @@ fn validate_result_constraints(
                     "burn_timing=AtEvent cannot be satisfied by a plan with no burns",
                 ));
             }
-            for command in plan.commands() {
-                match command_trigger(command) {
-                    BurnTrigger::Event(trigger) if trigger.condition == *expected => {}
-                    _ => {
+            let mut boundary_epoch = ctx.epoch;
+            let mut boundary_state = ctx.state;
+            for step in steps {
+                for command in step.plan.commands() {
+                    let satisfies = match command_trigger(command) {
+                        BurnTrigger::Event(trigger) => trigger.condition == *expected,
+                        BurnTrigger::Epoch(epoch) => {
+                            (*epoch - boundary_epoch).abs() <= REPLAY_EPOCH_TOLERANCE_S
+                                && state_satisfies_event(
+                                    expected,
+                                    boundary_epoch,
+                                    &boundary_state,
+                                    ctx,
+                                )?
+                        }
+                    };
+                    if !satisfies {
                         return Err(LeibnizError::runtime(
                             "planning result contains a burn that does not satisfy burn_timing=AtEvent",
                         ));
                     }
                 }
+                boundary_epoch = step.final_epoch;
+                boundary_state = step.final_state;
             }
         }
         BurnTimingHint::NearEpoch { epoch, tolerance_s } => {
@@ -928,6 +945,43 @@ fn validate_result_constraints(
     }
 
     Ok(())
+}
+
+fn state_satisfies_event(
+    expected: &crate::dynamics::maneuvers::types::EventCondition,
+    epoch: f64,
+    state: &[f64; 6],
+    ctx: &PreparedPlanningContext,
+) -> LeibnizResult<bool> {
+    const EVENT_SURFACE_TOLERANCE: f64 = 1.0e-6;
+    const DIRECTION_PROBE_SECONDS: f64 = 1.0e-3;
+
+    let prepared = expected.prepare(ctx.environment())?;
+    let mut built = build_event_fn(&prepared);
+    let direction = built.direction;
+    let model_epoch = epoch - ctx.time_origin_epoch();
+    let surface_value = (built.func)(model_epoch, state)?;
+    if surface_value.abs() > EVENT_SURFACE_TOLERANCE {
+        return Ok(false);
+    }
+
+    let model = build_dynamics_model(ctx)?;
+    let mut derivative = vec![0.0; model.dim()];
+    model.rhs(model_epoch, state, &mut derivative)?;
+    let probe_state: Vec<f64> = state
+        .iter()
+        .zip(&derivative)
+        .map(|(value, rate)| value + DIRECTION_PROBE_SECONDS * rate)
+        .collect();
+    let probe_value = (built.func)(model_epoch + DIRECTION_PROBE_SECONDS, &probe_state)?;
+
+    Ok(match direction {
+        crate::dynamics::events::CrossingDirection::Either => {
+            (probe_value - surface_value).abs() > f64::EPSILON
+        }
+        crate::dynamics::events::CrossingDirection::Ascending => probe_value > surface_value,
+        crate::dynamics::events::CrossingDirection::Descending => probe_value < surface_value,
+    })
 }
 
 fn command_trigger(command: &ManeuverCommand) -> &BurnTrigger {
@@ -1160,7 +1214,7 @@ mod tests {
     use super::{
         accept_primer_replacement, build_dynamics_model, ensure_solver_supported, execute_coast,
         execute_step, finalize_planning_result, merge_steps, propagate_planning_plan,
-        refine_with_primer,
+        refine_with_primer, validate_result_constraints,
     };
     use crate::{
         dynamics::{
@@ -1603,6 +1657,33 @@ mod tests {
         .expect_err("planner output should reject non-monotone fixed epochs");
 
         assert!(err.to_string().contains("out of order"));
+    }
+
+    #[test]
+    fn at_event_accepts_fixed_epoch_burn_after_authoritative_event_coast() {
+        let context = sun_mars_nbody_context_at_epoch(0.0);
+        let event_coast = StepResult {
+            label: "Coast to Apoapsis".to_string(),
+            plan: ManeuverPlan::default(),
+            delta_v: 0.0,
+            final_state: context.state,
+            final_epoch: 10.0,
+            metadata: None,
+        };
+        let burn = step_result(
+            "Burn at apoapsis",
+            [ImpulsiveBurnSpec::new(10.0, [0.0, 0.01, 0.0])],
+            10.0,
+        );
+        let merged = merge_steps(vec![event_coast.clone(), burn.clone()], "event timing")
+            .expect("event-coast recipe result should merge");
+        let constraints = ObjectiveConstraints {
+            burn_timing: BurnTimingHint::AtEvent(EventCondition::Apoapsis),
+            ..ObjectiveConstraints::default()
+        };
+
+        validate_result_constraints(&merged.plan, &[event_coast, burn], &constraints, &context)
+            .expect("a fixed-epoch burn at the coasted event must retain AtEvent semantics");
     }
 
     #[test]

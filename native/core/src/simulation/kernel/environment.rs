@@ -74,7 +74,7 @@ impl<'ctx> SimulationEnvironmentPlan<'ctx> {
         Ok(())
     }
 
-    /// Resolve one coherent run world after `Simulation::run` begins and
+    /// Resolve one coherent run world for executable validation or execution,
     /// before any component runtime initializes.
     pub(in crate::simulation::kernel) fn resolve(
         self,

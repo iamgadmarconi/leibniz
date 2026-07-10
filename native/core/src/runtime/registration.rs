@@ -5,6 +5,8 @@
 //! until capability checks, optional kernel loading, and coverage validation
 //! have all succeeded.
 
+use std::sync::Arc;
+
 use crate::{
     environment::{
         bodies::{BodyRegistry, BodyRegistryKey, CustomBody, EphemerisSource, RegistrationPolicy},
@@ -51,6 +53,7 @@ pub struct PreparedSpiceBodyRegistration {
 #[must_use]
 pub struct LoadedKernelPaths {
     kernel_paths: Vec<String>,
+    context_identity: Arc<()>,
 }
 
 /// A SPICE-backed body registration that is safe to apply to a registry.
@@ -105,6 +108,7 @@ impl Context<'_> {
         }
         Ok(LoadedKernelPaths {
             kernel_paths: kernel_paths.to_vec(),
+            context_identity: self.identity_token(),
         })
     }
 }
@@ -128,6 +132,11 @@ impl PreparedSpiceBodyRegistration {
         context: &Context<'_>,
         loaded: &LoadedKernelPaths,
     ) -> LeibnizResult<ValidatedSpiceBodyRegistration> {
+        if !context.matches_identity_token(&loaded.context_identity) {
+            return Err(LeibnizError::validation(
+                "loaded kernel paths belong to a different runtime context",
+            ));
+        }
         if self.kernel_paths != loaded.kernel_paths {
             return Err(LeibnizError::validation(
                 "loaded kernel paths do not match the prepared SPICE-body registration",
@@ -373,6 +382,30 @@ mod tests {
 
         assert!(error.to_string().contains("do not match"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn registration_rejects_loaded_kernel_proof_from_another_context() {
+        let (loading_context, loading_calls) =
+            context(SpiceCapabilities::ALL, CoverageResult::Present);
+        let (registration_context, registration_calls) =
+            context(SpiceCapabilities::ALL, CoverageResult::Present);
+        let kernels = vec!["probe.bsp".to_string()];
+        let loaded = loading_context
+            .load_kernel_paths(&kernels)
+            .expect("kernel set should load on its originating context");
+        let prepared = registration_context
+            .prepare_spice_body_registration(request(&kernels))
+            .expect("equivalent registration should prepare on the second context");
+
+        let error = prepared
+            .validate_loaded_kernel_coverage(&registration_context, &loaded)
+            .err()
+            .expect("a load proof must not cross runtime-context boundaries");
+
+        assert!(error.to_string().contains("different runtime context"));
+        assert_eq!(loading_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(registration_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::{collections::HashMap, hash::Hash};
+
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Maximum samples accepted on any one transfer grid or propagation axis.
@@ -119,23 +121,80 @@ impl TransferWorkBudget {
         Ok(evaluations)
     }
 
-    /// Compute a conservative sequence-count bound before recursive
-    /// enumeration. Filtering can reduce this count but can never increase it.
-    pub fn checked_sequence_result_upper_bound(
+    /// Compute the exact retained sequence count before recursive enumeration.
+    ///
+    /// Candidate multiplicity is preserved to match the enumerator. Arrival
+    /// candidates are always pruned, departure is pruned only at the first
+    /// non-resonant level, and later non-resonant levels exclude the previous
+    /// identity. Frequency-counted dynamic programming keeps preflight linear
+    /// in candidate count and bounded by recursion depth thereafter.
+    pub fn checked_sequence_result_upper_bound<T: Eq + Hash>(
         self,
-        candidate_count: usize,
+        departure: &T,
+        arrival: &T,
+        candidates: &[T],
         max_flybys: usize,
+        allow_resonant: bool,
     ) -> LeibnizResult<usize> {
-        self.validate_axis_count("MGA flyby candidate count", candidate_count, 0)?;
+        self.validate_axis_count("MGA flyby candidate count", candidates.len(), 0)?;
         self.validate_recursion_depth("MGA flyby recursion depth", max_flybys)?;
 
+        let mut frequencies = HashMap::<&T, usize>::new();
+        for candidate in candidates.iter().filter(|candidate| *candidate != arrival) {
+            let count = frequencies.entry(candidate).or_default();
+            *count = count.checked_add(1).ok_or_else(|| {
+                LeibnizError::validation("MGA candidate multiplicity arithmetic overflowed")
+            })?;
+        }
+        let classes = frequencies.into_iter().collect::<Vec<_>>();
+        let mut ways = classes
+            .iter()
+            .map(|(candidate, multiplicity)| {
+                if !allow_resonant && *candidate == departure {
+                    0
+                } else {
+                    *multiplicity
+                }
+            })
+            .collect::<Vec<_>>();
         let mut total = 1usize;
-        let mut level = 1usize;
-        for _ in 0..max_flybys {
-            level = level.checked_mul(candidate_count).ok_or_else(|| {
-                LeibnizError::validation(
-                    "MGA sequence result-count arithmetic overflow during preflight",
-                )
+        self.validate_result_count("MGA sequence result count", total)?;
+        for depth in 0..max_flybys {
+            if depth > 0 {
+                let previous_total = ways.iter().try_fold(0usize, |sum, count| {
+                    sum.checked_add(*count).ok_or_else(|| {
+                        LeibnizError::validation(
+                            "MGA sequence level-count arithmetic overflow during preflight",
+                        )
+                    })
+                })?;
+                ways = classes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, multiplicity))| {
+                        let predecessor_count = if allow_resonant {
+                            previous_total
+                        } else {
+                            previous_total.checked_sub(ways[index]).ok_or_else(|| {
+                                LeibnizError::runtime(
+                                    "MGA sequence dynamic-programming count underflowed",
+                                )
+                            })?
+                        };
+                        multiplicity.checked_mul(predecessor_count).ok_or_else(|| {
+                            LeibnizError::validation(
+                                "MGA sequence result-count arithmetic overflow during preflight",
+                            )
+                        })
+                    })
+                    .collect::<LeibnizResult<Vec<_>>>()?;
+            }
+            let level = ways.iter().try_fold(0usize, |sum, count| {
+                sum.checked_add(*count).ok_or_else(|| {
+                    LeibnizError::validation(
+                        "MGA sequence level-count arithmetic overflow during preflight",
+                    )
+                })
             })?;
             total = total.checked_add(level).ok_or_else(|| {
                 LeibnizError::validation(
@@ -319,5 +378,16 @@ mod tests {
                 .validate_result_count("results", budget.max_results() + 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sequence_preflight_checks_raw_axis_before_arrival_pruning() {
+        let candidates = vec![1usize; MAX_TRANSFER_AXIS_SAMPLES + 1];
+
+        let error = TransferWorkBudget::default()
+            .checked_sequence_result_upper_bound(&0, &1, &candidates, 16, false)
+            .expect_err("an oversized raw candidate axis must not disappear through pruning");
+
+        assert!(error.to_string().contains("flyby candidate count"));
     }
 }

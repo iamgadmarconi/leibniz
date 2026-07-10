@@ -59,6 +59,12 @@ impl CompiledSimulation<'_> {
     pub(in crate::simulation) fn spacecraft_count(&self) -> usize {
         self.lanes.len()
     }
+
+    /// Resolve the exact run-scoped provider world without initializing a
+    /// component or advancing simulation time.
+    pub(in crate::simulation) fn validate_runtime_providers(self) -> LeibnizResult<()> {
+        self.environment.resolve().map(drop)
+    }
 }
 
 /// Compile-time front end for the simulation kernel.

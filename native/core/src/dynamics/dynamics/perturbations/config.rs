@@ -37,6 +37,8 @@ pub struct GravityConfig {
     pub body_mu: GravitationalParameterKm3S2,
     pub body_radius: BodyRadiusKm,
     pub j_coeffs: Vec<f64>,
+    /// Body north-pole unit vector expressed in the propagated inertial axes.
+    pub pole_unit_inertial: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +74,7 @@ pub enum PerturbationConfig {
         body_mu: GravitationalParameterKm3S2,
         body_radius: BodyRadiusKm,
         j_coeffs: Vec<f64>,
+        pole_unit_inertial: [f64; 3],
     },
     SphericalHarmonics {
         body: BodyRegistryKey,

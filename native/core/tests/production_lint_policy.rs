@@ -145,11 +145,11 @@ fn expected_inventory() -> BTreeMap<(String, String), usize> {
     [
         (("allow", "large_enum_variant"), 1),
         (("allow", "new_without_default"), 4),
-        (("allow", "too_many_arguments"), 32),
+        (("allow", "too_many_arguments"), 34),
         (("allow", "type_complexity"), 2),
         (("expect", "large_enum_variant"), 2),
         (("expect", "neg_cmp_op_on_partial_ord"), 1),
-        (("expect", "too_many_arguments"), 61),
+        (("expect", "too_many_arguments"), 63),
         (("expect", "upper_case_acronyms"), 2),
     ]
     .into_iter()

@@ -318,19 +318,18 @@ fn parse_source_table<R: BufRead>(
                 format!("order m must satisfy m <= n, got n={n}, m={m}"),
             ));
         }
-        if m > EGM2008_SOURCE_MAX_ORDER {
+        let c = parse_fortran_float(c_token, path, line_no, "C")?;
+        let s = parse_fortran_float(s_token, path, line_no, "S")?;
+        if m > EGM2008_SOURCE_MAX_ORDER && (c != 0.0 || s != 0.0) {
             return Err(malformed(
                 path,
                 line_no,
                 format!(
                     "order m must not exceed EGM2008 source order \
-                     {EGM2008_SOURCE_MAX_ORDER}, got {m}",
+                     {EGM2008_SOURCE_MAX_ORDER} unless the row is zero padding, got {m}",
                 ),
             ));
         }
-
-        let c = parse_fortran_float(c_token, path, line_no, "C")?;
-        let s = parse_fortran_float(s_token, path, line_no, "S")?;
         if let Some(previous) = previous {
             if (n, m) == previous {
                 return Err(malformed(
@@ -457,6 +456,14 @@ mod tests {
             "# normalized coefficients\n2 0 -4.84D-4 0.0\n2 1 1.0e-9 2.0e-9\n2 2 3.0e-6 -2.0e-6\n",
         )
         .expect("complete coefficient data should parse");
+    }
+
+    #[test]
+    fn coefficient_loader_accepts_standard_egm2008_zero_padded_tail() {
+        parse(
+            "2 0 -4.84e-4 0.0\n2 1 1.0e-9 2.0e-9\n2 2 3.0e-6 -2.0e-6\n2160 2160 0.0 0.0\n2190 2190 -0.0 0.0\n",
+        )
+        .expect("zero rows beyond the nominal source order are standard EGM2008 padding");
     }
 
     #[test]

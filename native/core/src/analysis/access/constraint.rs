@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 
 use crate::{
     analysis::{
-        access::StateProvider,
+        access::{StateProvider, provider::aligned_provider_state_at},
         budget::{MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE, validate_occluder_count},
         coverage::{
             sensor::{
@@ -209,7 +209,7 @@ pub trait AccessConstraint: Send + Sync {
     /// Evaluate the switching function.
     ///
     /// `observer` and `target` are `[x, y, z, vx, vy, vz]` state vectors
-    /// in J2000 equatorial coordinates (km, km/s).
+    /// in one common coordinate system (km, km/s).
     fn g(
         &self,
         epoch_et: f64,
@@ -217,6 +217,24 @@ pub trait AccessConstraint: Send + Sync {
         target: &[f64; 6],
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64>;
+
+    /// Evaluate the switching function when endpoint states have been aligned
+    /// to `input_frame`.
+    ///
+    /// Constraints backed only by the supplied endpoint states are frame
+    /// agnostic and use [`Self::g`]. Constraints with additional state
+    /// providers override this method so every position participates in the
+    /// same coordinate system.
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        _input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        self.g(epoch_et, observer, target, ctx)
+    }
 
     /// Human-readable name for reporting.
     fn name(&self) -> &str;
@@ -239,6 +257,53 @@ pub(crate) fn checked_constraint_value(
     ctx: &Context<'_>,
 ) -> LeibnizResult<f64> {
     let value = constraint.g(epoch_et, observer, target, ctx)?;
+    if !value.is_finite() {
+        return Err(LeibnizError::runtime(format!(
+            "{context} {index} ('{}') returned non-finite switching value {value} at epoch {epoch_et}",
+            constraint.name()
+        )));
+    }
+    Ok(value)
+}
+
+/// Observer and target states expressed in one explicit frame.
+pub(crate) struct FramedEndpointStates<'a> {
+    observer: &'a [f64; 6],
+    target: &'a [f64; 6],
+    input_frame: &'a Frame,
+}
+
+impl<'a> FramedEndpointStates<'a> {
+    pub(crate) const fn new(
+        observer: &'a [f64; 6],
+        target: &'a [f64; 6],
+        input_frame: &'a Frame,
+    ) -> Self {
+        Self {
+            observer,
+            target,
+            input_frame,
+        }
+    }
+}
+
+/// Evaluate one constraint in an explicit endpoint frame while enforcing the
+/// finite switching-value contract.
+pub(crate) fn checked_constraint_value_in_frame(
+    constraint: &dyn AccessConstraint,
+    index: usize,
+    context: &str,
+    epoch_et: f64,
+    endpoints: FramedEndpointStates<'_>,
+    ctx: &Context<'_>,
+) -> LeibnizResult<f64> {
+    let value = constraint.g_in_frame(
+        epoch_et,
+        endpoints.observer,
+        endpoints.target,
+        endpoints.input_frame,
+        ctx,
+    )?;
     if !value.is_finite() {
         return Err(LeibnizError::runtime(format!(
             "{context} {index} ('{}') returned non-finite switching value {value} at epoch {epoch_et}",
@@ -315,6 +380,50 @@ impl CompositeConstraint {
             mode: CompositeMode::Not,
         }
     }
+
+    fn evaluate(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: Option<&Frame>,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        let checked_child = |child: &dyn AccessConstraint, index, context| match input_frame {
+            Some(frame) => checked_constraint_value_in_frame(
+                child,
+                index,
+                context,
+                epoch_et,
+                FramedEndpointStates::new(observer, target, frame),
+                ctx,
+            ),
+            None => {
+                checked_constraint_value(child, index, context, epoch_et, observer, target, ctx)
+            }
+        };
+        match self.mode {
+            CompositeMode::And => self.children.iter().enumerate().try_fold(
+                ALWAYS_SATISFIED_G,
+                |g, (index, child)| {
+                    checked_child(child.as_ref(), index, "composite(AND) child")
+                        .map(|child_g| g.max(child_g))
+                },
+            ),
+            CompositeMode::Or => {
+                self.children
+                    .iter()
+                    .enumerate()
+                    .try_fold(ALWAYS_VIOLATED_G, |g, (index, child)| {
+                        checked_child(child.as_ref(), index, "composite(OR) child")
+                            .map(|child_g| g.min(child_g))
+                    })
+            }
+            CompositeMode::Not => {
+                checked_child(self.children[0].as_ref(), 0, "composite(NOT) child").map(|g| -g)
+            }
+        }
+    }
 }
 
 impl AccessConstraint for CompositeConstraint {
@@ -325,57 +434,18 @@ impl AccessConstraint for CompositeConstraint {
         target: &[f64; 6],
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64> {
-        match self.mode {
-            CompositeMode::And => {
-                // max(g_i): positive (violated) when ANY child is positive
-                self.children.iter().enumerate().try_fold(
-                    ALWAYS_SATISFIED_G,
-                    |g, (index, child)| {
-                        checked_constraint_value(
-                            child.as_ref(),
-                            index,
-                            "composite(AND) child",
-                            epoch_et,
-                            observer,
-                            target,
-                            ctx,
-                        )
-                        .map(|child_g| g.max(child_g))
-                    },
-                )
-            }
-            CompositeMode::Or => {
-                // min(g_i): negative (satisfied) when ANY child is negative
-                self.children
-                    .iter()
-                    .enumerate()
-                    .try_fold(ALWAYS_VIOLATED_G, |g, (index, child)| {
-                        checked_constraint_value(
-                            child.as_ref(),
-                            index,
-                            "composite(OR) child",
-                            epoch_et,
-                            observer,
-                            target,
-                            ctx,
-                        )
-                        .map(|child_g| g.min(child_g))
-                    })
-            }
-            CompositeMode::Not => {
-                // Negate the single child
-                checked_constraint_value(
-                    self.children[0].as_ref(),
-                    0,
-                    "composite(NOT) child",
-                    epoch_et,
-                    observer,
-                    target,
-                    ctx,
-                )
-                .map(|g| -g)
-            }
-        }
+        self.evaluate(epoch_et, observer, target, None, ctx)
+    }
+
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        self.evaluate(epoch_et, observer, target, Some(input_frame), ctx)
     }
 
     fn name(&self) -> &str {
@@ -950,6 +1020,7 @@ impl AccessConstraint for RangeConstraint {
 /// `g = min_separation - angle` (negative when separation exceeds minimum = access).
 pub struct AngularSeparationConstraint {
     body_provider: Box<dyn StateProvider>,
+    body_frame: Frame,
     min_separation_rad: f64,
 }
 
@@ -968,10 +1039,35 @@ impl AngularSeparationConstraint {
                 "AngularSeparationConstraint min_separation_rad must be finite and in (0, PI)",
             ));
         }
+        let body_frame = body_provider.frame();
         Ok(Self {
             body_provider,
+            body_frame,
             min_separation_rad,
         })
+    }
+
+    fn g_with_body_position(
+        &self,
+        body_pos: [f64; 3],
+        observer: &[f64; 6],
+        target: &[f64; 6],
+    ) -> f64 {
+        let obs_pos = [observer[0], observer[1], observer[2]];
+        let tgt_pos = [target[0], target[1], target[2]];
+
+        let to_target = sub3(tgt_pos, obs_pos);
+        let to_body = sub3(body_pos, obs_pos);
+
+        let norm_target = norm3(to_target);
+        let norm_body = norm3(to_body);
+        if norm_target < 1e-15 || norm_body < 1e-15 {
+            return ALWAYS_VIOLATED_G;
+        }
+
+        let cos_angle = (dot3(to_target, to_body) / (norm_target * norm_body)).clamp(-1.0, 1.0);
+        let angle = cos_angle.acos();
+        self.min_separation_rad - angle
     }
 }
 
@@ -984,28 +1080,26 @@ impl AccessConstraint for AngularSeparationConstraint {
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64> {
         let body_pos = self.body_provider.position_at(epoch_et, ctx)?;
+        Ok(self.g_with_body_position(body_pos, observer, target))
+    }
 
-        let obs_pos = [observer[0], observer[1], observer[2]];
-        let tgt_pos = [target[0], target[1], target[2]];
-
-        // Direction vectors from observer to target and from observer to body
-        let to_target = sub3(tgt_pos, obs_pos);
-        let to_body = sub3(body_pos, obs_pos);
-
-        let norm_target = norm3(to_target);
-        let norm_body = norm3(to_body);
-
-        // Guard against zero-length direction vectors
-        if norm_target < 1e-15 || norm_body < 1e-15 {
-            return Ok(ALWAYS_VIOLATED_G);
-        }
-
-        // cos(angle) = (to_target . to_body) / (|to_target| * |to_body|)
-        let cos_angle = (dot3(to_target, to_body) / (norm_target * norm_body)).clamp(-1.0, 1.0);
-        let angle = cos_angle.acos();
-
-        // g < 0 when angle > min_separation (sufficient separation = access)
-        Ok(self.min_separation_rad - angle)
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        let body = aligned_provider_state_at(
+            "angular-separation body",
+            self.body_provider.as_ref(),
+            &self.body_frame,
+            input_frame,
+            epoch_et,
+            ctx,
+        )?;
+        Ok(self.g_with_body_position([body[0], body[1], body[2]], observer, target))
     }
 
     fn name(&self) -> &str {
@@ -1034,6 +1128,7 @@ impl AccessConstraint for AngularSeparationConstraint {
 pub struct IlluminationConstraint {
     requirement: IlluminationRequirement,
     sun_provider: Box<dyn StateProvider>,
+    sun_frame: Frame,
 }
 
 impl IlluminationConstraint {
@@ -1043,9 +1138,29 @@ impl IlluminationConstraint {
     /// - `sun_provider`: J2000 position of the Sun relative to the same origin
     ///   as the observer/target states (the central body's center).
     pub fn new(requirement: IlluminationRequirement, sun_provider: Box<dyn StateProvider>) -> Self {
+        let sun_frame = sun_provider.frame();
         Self {
             requirement,
             sun_provider,
+            sun_frame,
+        }
+    }
+
+    fn g_with_sun_position(&self, sun_pos: [f64; 3], target: &[f64; 6]) -> f64 {
+        let tgt_pos = [target[0], target[1], target[2]];
+        let tgt_norm = norm3(tgt_pos);
+        let to_sun = sub3(sun_pos, tgt_pos);
+        let sun_range = norm3(to_sun);
+
+        if tgt_norm < 1e-15 || sun_range < 1e-15 {
+            return ALWAYS_VIOLATED_G;
+        }
+
+        let sin_solar_elevation = dot3(tgt_pos, to_sun) / (tgt_norm * sun_range);
+        match self.requirement {
+            IlluminationRequirement::Sunlit => -sin_solar_elevation,
+            IlluminationRequirement::Dark => sin_solar_elevation,
+            IlluminationRequirement::Any => ALWAYS_SATISFIED_G,
         }
     }
 }
@@ -1063,22 +1178,30 @@ impl AccessConstraint for IlluminationConstraint {
         }
 
         let sun_pos = self.sun_provider.position_at(epoch_et, ctx)?;
+        Ok(self.g_with_sun_position(sun_pos, target))
+    }
 
-        let tgt_pos = [target[0], target[1], target[2]];
-        let tgt_norm = norm3(tgt_pos);
-        let to_sun = sub3(sun_pos, tgt_pos);
-        let sun_range = norm3(to_sun);
-
-        if tgt_norm < 1e-15 || sun_range < 1e-15 {
-            return Ok(ALWAYS_VIOLATED_G);
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        _observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        if self.requirement == IlluminationRequirement::Any {
+            return Ok(ALWAYS_SATISFIED_G);
         }
 
-        let sin_solar_elevation = dot3(tgt_pos, to_sun) / (tgt_norm * sun_range);
-        Ok(match self.requirement {
-            IlluminationRequirement::Sunlit => -sin_solar_elevation,
-            IlluminationRequirement::Dark => sin_solar_elevation,
-            IlluminationRequirement::Any => ALWAYS_SATISFIED_G,
-        })
+        let sun = aligned_provider_state_at(
+            "illumination Sun",
+            self.sun_provider.as_ref(),
+            &self.sun_frame,
+            input_frame,
+            epoch_et,
+            ctx,
+        )?;
+        Ok(self.g_with_sun_position([sun[0], sun[1], sun[2]], target))
     }
 
     fn name(&self) -> &str {

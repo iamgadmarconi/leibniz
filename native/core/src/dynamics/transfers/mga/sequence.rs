@@ -50,8 +50,13 @@ pub struct EnumerationConfig {
 ///
 /// Returns a list of `SequenceSpec` for each candidate sequence.
 pub fn enumerate_sequences(config: &EnumerationConfig) -> LeibnizResult<Vec<SequenceSpec>> {
-    let result_upper_bound = TransferWorkBudget::default()
-        .checked_sequence_result_upper_bound(config.flyby_candidates.len(), config.max_flybys)?;
+    let result_upper_bound = TransferWorkBudget::default().checked_sequence_result_upper_bound(
+        &config.departure_idx,
+        &config.arrival_idx,
+        &config.flyby_candidates,
+        config.max_flybys,
+        config.allow_resonant,
+    )?;
     let mut results = Vec::with_capacity(result_upper_bound);
 
     // Direct transfer (no flybys)
@@ -59,15 +64,32 @@ pub fn enumerate_sequences(config: &EnumerationConfig) -> LeibnizResult<Vec<Sequ
         body_indices: vec![config.departure_idx, config.arrival_idx],
     });
 
+    // Arrival candidates are never legal flybys. Filter them once so an
+    // accepted request with a large pruned tail cannot multiply raw-axis
+    // scans at every recursive node.
+    let recurrent_candidates = config
+        .flyby_candidates
+        .iter()
+        .copied()
+        .filter(|candidate| *candidate != config.arrival_idx)
+        .collect::<Vec<_>>();
+
     // Enumerate sequences with 1..max_flybys flybys
     let mut current = Vec::new();
-    enumerate_recursive(config, &mut current, config.max_flybys, &mut results);
+    enumerate_recursive(
+        config,
+        &recurrent_candidates,
+        &mut current,
+        config.max_flybys,
+        &mut results,
+    );
 
     Ok(results)
 }
 
 fn enumerate_recursive(
     config: &EnumerationConfig,
+    candidates: &[usize],
     current: &mut Vec<usize>,
     remaining: usize,
     results: &mut Vec<SequenceSpec>,
@@ -76,7 +98,7 @@ fn enumerate_recursive(
         return;
     }
 
-    for &candidate in &config.flyby_candidates {
+    for &candidate in candidates {
         // Skip consecutive identical flybys unless resonant is allowed
         if !config.allow_resonant {
             if let Some(&last) = current.last()
@@ -87,11 +109,6 @@ fn enumerate_recursive(
             if current.is_empty() && candidate == config.departure_idx {
                 continue;
             }
-        }
-
-        // Skip if flyby body is the same as the arrival body (last leg handles that)
-        if candidate == config.arrival_idx {
-            continue;
         }
 
         current.push(candidate);
@@ -105,7 +122,7 @@ fn enumerate_recursive(
 
         // Recurse for more flybys
         if remaining > 1 {
-            enumerate_recursive(config, current, remaining - 1, results);
+            enumerate_recursive(config, candidates, current, remaining - 1, results);
         }
 
         current.pop();
@@ -190,5 +207,49 @@ mod tests {
         // 1 flyby: E-V-J = 1
         // 2 flybys: E-V-V-J = 1
         assert_eq!(seqs.len(), 3);
+    }
+
+    #[test]
+    fn non_resonant_preflight_accounts_for_alternating_sequences() {
+        let seqs = enumerate_sequences(&EnumerationConfig {
+            departure_idx: 0,
+            arrival_idx: 3,
+            flyby_candidates: vec![1, 2],
+            max_flybys: 16,
+            allow_resonant: false,
+        })
+        .expect("two non-resonant candidates have only alternating sequences");
+
+        assert_eq!(seqs.len(), 33);
+    }
+
+    #[test]
+    fn preflight_accounts_for_departure_and_arrival_pruning() {
+        let seqs = enumerate_sequences(&EnumerationConfig {
+            departure_idx: 0,
+            arrival_idx: 2,
+            flyby_candidates: vec![0, 1, 2],
+            max_flybys: 16,
+            allow_resonant: false,
+        })
+        .expect("pruned candidates leave one alternating sequence per depth");
+
+        assert_eq!(seqs.len(), 17);
+    }
+
+    #[test]
+    fn multiplicity_aware_preflight_does_not_exponentiate_worst_case_fanout() {
+        let mut candidates = vec![1];
+        candidates.extend(std::iter::repeat_n(2, 100));
+        let seqs = enumerate_sequences(&EnumerationConfig {
+            departure_idx: 9,
+            arrival_idx: 10,
+            flyby_candidates: candidates,
+            max_flybys: 3,
+            allow_resonant: false,
+        })
+        .expect("frequency-aware dynamic programming should match retained duplicate sequences");
+
+        assert_eq!(seqs.len(), 10_402);
     }
 }

@@ -41,9 +41,10 @@ impl<'ctx> PreparedSimulation<'ctx> {
 
 /// Sole public service for preparing, validating, and running simulations.
 ///
-/// All three operations enter through the same kernel compiler. `prepare` and
-/// `validate` stop before scheduling; `run` prepares once and then hands the
-/// opaque plan to the private scheduler.
+/// All three operations enter through the same kernel compiler. `prepare`
+/// performs structural compilation, `validate` additionally resolves every
+/// runtime provider required for execution, and `run` hands the opaque plan to
+/// the private scheduler.
 ///
 /// # Examples
 ///
@@ -89,10 +90,12 @@ impl Simulation {
         })
     }
 
-    /// Run all static preparation/compiler gates without runtime provider
-    /// resolution, stateful pipeline initialization, or integration.
+    /// Validate an executable simulation, including runtime provider
+    /// resolution, without stateful pipeline initialization or integration.
     pub fn validate(spec: Validated<SimulationSpec>, context: Context<'_>) -> LeibnizResult<()> {
-        Self::prepare(spec, context).map(drop)
+        Self::prepare(spec, context)?
+            .into_compiled()
+            .validate_runtime_providers()
     }
 
     /// Prepare and execute a simulation using the requested lane parallelism.

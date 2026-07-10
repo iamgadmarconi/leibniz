@@ -28,7 +28,10 @@ use crate::{
             },
         },
         events::SurfaceEvent,
-        integrators::{EventFn, IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
+        integrators::{
+            EventFn, IntegrationResult, IntegratorConfig, IntegratorMethod,
+            utils::hermite_eval_dense, validate_steps, validate_tol,
+        },
         maneuvers::{
             event_conditions::{
                 PreparedEventCondition, PreparedFrameResolver, prepare_frame_resolver,
@@ -44,6 +47,7 @@ use crate::{
         trajectory::{Trajectory, TrajectoryMetadata},
     },
     environment::frames::{FrameOrigin, InertialAxes},
+    math::numerics::interpolation::hermite_derivative_scalar,
     mission::spacecraft::SpacecraftState,
     runtime::{
         context::Context,
@@ -1260,6 +1264,16 @@ impl<'a> IncrementalPropagationLane<'a> {
                 "propagation lane cannot apply live impulse after a terminal propagation event",
             ));
         }
+        if self.maneuver_execution.as_ref().is_some_and(|execution| {
+            matches!(
+                execution.active.as_ref(),
+                Some(IncrementalCommandState::FiniteBurn { .. })
+            )
+        }) {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "propagation lane cannot apply a live impulse while a finite-burn solution is active",
+            ));
+        }
         if self.current_state.len() < 6 {
             return Err(crate::runtime::errors::LeibnizError::validation(format!(
                 "live translational impulse requires at least 6 state entries, got {}",
@@ -1466,7 +1480,159 @@ enum IncrementalCommandState {
     FiniteBurn {
         start_epoch_s: f64,
         start_state: Vec<f64>,
+        solution: Option<FiniteBurnSegment>,
+        steps_reported: bool,
     },
+}
+
+fn sample_integration_result(
+    result: &IntegrationResult,
+    epoch_s: f64,
+) -> LeibnizResult<(Vec<f64>, Vec<f64>)> {
+    const TIME_TOLERANCE_S: f64 = 1.0e-12;
+
+    let first = result.times.first().copied().ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback requires at least one solution sample",
+        )
+    })?;
+    let last = result.times.last().copied().ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback requires at least one solution sample",
+        )
+    })?;
+    if !epoch_s.is_finite()
+        || epoch_s < first - TIME_TOLERANCE_S
+        || epoch_s > last + TIME_TOLERANCE_S
+    {
+        return Err(crate::runtime::errors::LeibnizError::integration(format!(
+            "finite-burn playback epoch {epoch_s} lies outside solution interval [{first}, {last}]"
+        )));
+    }
+    let epoch_s = epoch_s.clamp(first, last);
+    let insertion = result
+        .times
+        .partition_point(|time| *time < epoch_s - TIME_TOLERANCE_S);
+    let exact_index = [insertion.checked_sub(1), Some(insertion)]
+        .into_iter()
+        .flatten()
+        .find(|index| {
+            result
+                .times
+                .get(*index)
+                .is_some_and(|time| (*time - epoch_s).abs() <= TIME_TOLERANCE_S)
+        });
+    if let Some(index) = exact_index {
+        let offset = index * result.dim;
+        return Ok((
+            result.states_flat[offset..offset + result.dim].to_vec(),
+            result.derivatives_flat[offset..offset + result.dim].to_vec(),
+        ));
+    }
+
+    let upper = result.times.partition_point(|time| *time < epoch_s);
+    if upper == 0 || upper >= result.times.len() {
+        return Err(crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback could not bracket an interior epoch",
+        ));
+    }
+    let lower = upper - 1;
+    let t0 = result.times[lower];
+    let t1 = result.times[upper];
+    let dt = t1 - t0;
+    let fraction = (epoch_s - t0) / dt;
+    let lower_offset = lower * result.dim;
+    let upper_offset = upper * result.dim;
+    let y0 = &result.states_flat[lower_offset..lower_offset + result.dim];
+    let y1 = &result.states_flat[upper_offset..upper_offset + result.dim];
+    let dy0 = &result.derivatives_flat[lower_offset..lower_offset + result.dim];
+    let dy1 = &result.derivatives_flat[upper_offset..upper_offset + result.dim];
+    let mut state = vec![0.0; result.dim];
+    hermite_eval_dense(y0, dy0, y1, dy1, fraction, dt, &mut state);
+    let derivative = (0..result.dim)
+        .map(|index| {
+            hermite_derivative_scalar(fraction, y0[index], y1[index], dy0[index], dy1[index], dt)
+                / dt
+        })
+        .collect();
+    Ok((state, derivative))
+}
+
+fn slice_finite_burn_solution(
+    solution: &IntegrationResult,
+    start_epoch_s: f64,
+    end_epoch_s: f64,
+    report_steps: bool,
+) -> LeibnizResult<IntegrationResult> {
+    if !start_epoch_s.is_finite() || !end_epoch_s.is_finite() || end_epoch_s < start_epoch_s {
+        return Err(crate::runtime::errors::LeibnizError::integration(format!(
+            "finite-burn playback interval must be finite and nondecreasing, got [{start_epoch_s}, {end_epoch_s}]"
+        )));
+    }
+
+    let zero_span = (end_epoch_s - start_epoch_s).abs() <= 1.0e-12;
+    let interior_start = solution
+        .times
+        .partition_point(|time| *time <= start_epoch_s + 1.0e-12);
+    let interior_end = solution
+        .times
+        .partition_point(|time| *time < end_epoch_s - 1.0e-12);
+    let interior_count = interior_end.saturating_sub(interior_start);
+    let sample_count = if zero_span {
+        1
+    } else {
+        interior_count.checked_add(2).ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "finite-burn playback sample count overflowed",
+            )
+        })?
+    };
+    let value_count = sample_count.checked_mul(solution.dim).ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback history size overflowed",
+        )
+    })?;
+    let mut times = Vec::with_capacity(sample_count);
+    let mut states_flat = Vec::with_capacity(value_count);
+    let mut derivatives_flat = Vec::with_capacity(value_count);
+
+    let mut push_sample = |time: f64, state: &[f64], derivative: &[f64]| {
+        times.push(time);
+        states_flat.extend_from_slice(state);
+        derivatives_flat.extend_from_slice(derivative);
+    };
+    let (start_state, start_derivative) = sample_integration_result(solution, start_epoch_s)?;
+    push_sample(start_epoch_s, &start_state, &start_derivative);
+    if !zero_span {
+        for index in interior_start..interior_end {
+            let offset = index * solution.dim;
+            push_sample(
+                solution.times[index],
+                &solution.states_flat[offset..offset + solution.dim],
+                &solution.derivatives_flat[offset..offset + solution.dim],
+            );
+        }
+        let (end_state, end_derivative) = sample_integration_result(solution, end_epoch_s)?;
+        push_sample(end_epoch_s, &end_state, &end_derivative);
+    }
+
+    let reaches_solution_end = solution
+        .times
+        .last()
+        .is_some_and(|last| (*last - end_epoch_s).abs() <= 1.0e-12);
+    Ok(IntegrationResult {
+        dim: solution.dim,
+        times,
+        states_flat,
+        derivatives_flat,
+        internal_times: None,
+        internal_states_flat: None,
+        accepted_steps: report_steps.then_some(solution.accepted_steps).unwrap_or(0),
+        rejected_steps: report_steps.then_some(solution.rejected_steps).unwrap_or(0),
+        event: reaches_solution_end
+            .then(|| solution.event.clone())
+            .flatten(),
+    })
 }
 
 impl IncrementalManeuverExecution {
@@ -1554,15 +1720,26 @@ impl IncrementalManeuverExecution {
                 IncrementalCommandState::FiniteBurn {
                     start_epoch_s,
                     start_state,
+                    solution,
+                    steps_reported,
                 } => {
                     if target_time_s <= lane.current_time_s + 1.0e-12 {
                         self.active = Some(IncrementalCommandState::FiniteBurn {
                             start_epoch_s,
                             start_state,
+                            solution,
+                            steps_reported,
                         });
                         break;
                     }
-                    self.advance_finite_burn(lane, target_time_s, start_epoch_s, start_state)?;
+                    self.advance_finite_burn(
+                        lane,
+                        target_time_s,
+                        start_epoch_s,
+                        start_state,
+                        solution,
+                        steps_reported,
+                    )?;
                     if self.active.is_some() {
                         break;
                     }
@@ -1771,6 +1948,8 @@ impl IncrementalManeuverExecution {
                 self.active = Some(IncrementalCommandState::FiniteBurn {
                     start_epoch_s,
                     start_state: lane.current_state.clone(),
+                    solution: None,
+                    steps_reported: false,
                 });
             }
         }
@@ -1783,6 +1962,8 @@ impl IncrementalManeuverExecution {
         target_time_s: f64,
         start_epoch_s: f64,
         start_state: Vec<f64>,
+        solution: Option<FiniteBurnSegment>,
+        steps_reported: bool,
     ) -> LeibnizResult<()> {
         let PreparedRuntimeCommand::Finite(command) =
             &self.plan.commands()[self.next_command_position]
@@ -1797,32 +1978,47 @@ impl IncrementalManeuverExecution {
                  burn completion and propagation termination require competing event authorities",
             ));
         }
-        let integrator = lane.next_integrator()?;
-        let executor = FiniteBurnExecutor::new(command, &integrator, lane.output_sampling);
         let effective_exhaust_velocity_mps = command.effective_exhaust_velocity_mps;
-        let chunk = executor.execute_chunk(
-            &lane.current_state,
-            start_epoch_s,
+        // Integrate the physical burn once on a run-wide lattice. Scheduler
+        // boundaries are sampled from that immutable solution and therefore
+        // cannot add RK steps or feed interpolated output back into dynamics.
+        let solution = match solution {
+            Some(solution) => solution,
+            None => {
+                let integrator = lane.next_integrator()?;
+                FiniteBurnExecutor::new(command, &integrator, lane.output_sampling).execute(
+                    &start_state,
+                    start_epoch_s,
+                    lane.t_end_s,
+                    command.dynamics.model.as_ref(),
+                )?
+            }
+        };
+        let chunk_end_s = target_time_s.min(solution.end_epoch);
+        let chunk = slice_finite_burn_solution(
+            &solution.result,
             lane.current_time_s,
-            target_time_s,
-            command.dynamics.model.as_ref(),
+            chunk_end_s,
+            !steps_reported,
         )?;
-        lane.charge_integration_result(&chunk.result)?;
-        Self::commit_integrated_span(lane, chunk.result, true)?;
-        if (lane.current_time_s - chunk.end_epoch).abs() > 1.0e-12 {
+        lane.charge_integration_result(&chunk)?;
+        Self::commit_integrated_span(lane, chunk, true)?;
+        if (lane.current_time_s - chunk_end_s).abs() > 1.0e-12 {
             return Err(crate::runtime::errors::LeibnizError::integration(format!(
                 "finite burn result ended at {} but reported end epoch {}",
-                lane.current_time_s, chunk.end_epoch
+                lane.current_time_s, chunk_end_s
             )));
         }
 
-        if chunk.completed || lane.current_time_s >= lane.t_end_s - 1.0e-12 {
+        let completed =
+            solution.completed && (lane.current_time_s - solution.end_epoch).abs() <= 1.0e-12;
+        if completed || lane.current_time_s >= lane.t_end_s - 1.0e-12 {
             let outcome = Self::finite_outcome(
                 start_epoch_s,
                 &start_state,
                 lane.current_time_s,
                 &lane.current_state,
-                chunk.completed,
+                completed,
                 effective_exhaust_velocity_mps,
             )?;
             self.record_current(PreparedCommandOutcome::FiniteBurn(outcome));
@@ -1830,6 +2026,8 @@ impl IncrementalManeuverExecution {
             self.active = Some(IncrementalCommandState::FiniteBurn {
                 start_epoch_s,
                 start_state,
+                solution: Some(solution),
+                steps_reported: true,
             });
         }
         Ok(())
@@ -1968,6 +2166,7 @@ impl IncrementalManeuverExecution {
         if let Some(IncrementalCommandState::FiniteBurn {
             start_epoch_s,
             start_state,
+            ..
         }) = self.active.take()
         {
             let outcome = Self::finite_outcome(
@@ -2990,6 +3189,48 @@ impl<'a> PreparedPropagation<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finite_burn_playback_preserves_hermite_time_derivatives() {
+        let solution = super::IntegrationResult {
+            dim: 1,
+            times: vec![0.0, 2.0],
+            states_flat: vec![0.0, 8.0],
+            derivatives_flat: vec![0.0, 12.0],
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 1,
+            rejected_steps: 0,
+            event: None,
+        };
+
+        let (state, derivative) = super::sample_integration_result(&solution, 1.0)
+            .expect("interior Hermite sample should evaluate");
+
+        assert!((state[0] - 1.0).abs() < 1.0e-12);
+        assert!((derivative[0] - 3.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn finite_burn_playback_accepts_initial_surface_completion() {
+        let solution = super::IntegrationResult {
+            dim: 1,
+            times: vec![5.0],
+            states_flat: vec![2.0],
+            derivatives_flat: vec![0.0],
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 0,
+            rejected_steps: 0,
+            event: None,
+        };
+
+        let slice = super::slice_finite_burn_solution(&solution, 5.0, 5.0, true)
+            .expect("one-point completed burns should remain representable");
+
+        assert_eq!(slice.times, vec![5.0]);
+        assert_eq!(slice.states_flat, vec![2.0]);
+    }
+
     #[test]
     fn maneuver_outcome_is_executed_returns_true_for_executed_status() {
         let outcome = super::ManeuverOutcome {
@@ -4843,6 +5084,15 @@ mod armed_tick_event_k4_tests {
         t_eval: Vec<f64>,
         spacecraft: Spacecraft,
     ) -> PropagationRequest {
+        circular_request_with_spacecraft_and_integrator(maneuver_plan, t_eval, spacecraft, dop853())
+    }
+
+    fn circular_request_with_spacecraft_and_integrator(
+        maneuver_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+        spacecraft: Spacecraft,
+        integrator: IntegratorConfig,
+    ) -> PropagationRequest {
         let circular_speed = (earth_mu_km3_s2() / R0_KM).sqrt();
         let state = SpacecraftState::translational(
             TimeTag::EphemerisTime(0.0),
@@ -4853,7 +5103,7 @@ mod armed_tick_event_k4_tests {
         .expect("translational state should build");
         let options = PropagationOptions::new(
             t_eval,
-            dop853(),
+            integrator,
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             DiagnosticsOptions::default(),
         )
@@ -5162,6 +5412,98 @@ mod armed_tick_event_k4_tests {
             "chunked and direct finite-burn propulsion delta-v must agree: chunked={}, direct={}",
             report.executed_delta_v_mps,
             direct.executed_delta_v_mps
+        );
+    }
+
+    #[test]
+    fn cached_finite_burn_playback_does_not_recheck_an_exhausted_step_pool() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(20.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_spacecraft(
+                plan,
+                vec![0.0, 5.0, 10.0, 15.0, 20.0],
+                finite_burn_spacecraft(),
+            ),
+            context(),
+        )
+        .expect("finite-burn lane should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime.advance_to(0.0).expect("initial sample should emit");
+        runtime
+            .advance_interval_to(5.0)
+            .expect("the first slice should solve and cache the complete burn");
+
+        runtime.runtime.remaining_integration_steps = 0;
+        runtime
+            .advance_to(5.0)
+            .expect("first cached boundary should emit");
+        runtime
+            .advance_interval_to(10.0)
+            .expect("later cached playback must not request a new integrator budget");
+    }
+
+    #[test]
+    fn fixed_finite_burn_truth_is_independent_of_scheduler_cadence() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(60.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let fixed = IntegratorConfig {
+            method: IntegratorMethod::Fixed,
+            order: 4,
+            rtol: 1.0e-9,
+            atol: 1.0e-12,
+            max_step: 60.0,
+            min_step: 1.0e-12,
+            max_steps: 64,
+        };
+        let run = |grid| {
+            PropagationService::run(
+                PropagationService::prepare_with_context(
+                    circular_request_with_spacecraft_and_integrator(
+                        plan.clone(),
+                        grid,
+                        finite_burn_spacecraft(),
+                        fixed,
+                    ),
+                    context(),
+                )
+                .expect("finite-burn propagation should prepare"),
+            )
+            .expect("finite-burn propagation should run")
+        };
+
+        let coarse = run(vec![0.0, 60.0]);
+        let fine = run((0..=12).map(|tick| tick as f64 * 5.0).collect());
+        let coarse_final = coarse
+            .trajectory
+            .state_at_index(coarse.trajectory.n_points() - 1)
+            .expect("coarse final state should exist");
+        let fine_final = fine
+            .trajectory
+            .state_at_index(fine.trajectory.n_points() - 1)
+            .expect("fine final state should exist");
+
+        assert_eq!(
+            coarse_final, fine_final,
+            "scheduler output cadence must not alter fixed-step burn dynamics"
         );
     }
 

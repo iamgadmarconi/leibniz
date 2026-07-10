@@ -131,7 +131,7 @@ pub(crate) fn find_switching_windows<T>(
                         &mut objective,
                         t_left,
                         t_right,
-                        config.tca_tol_s(),
+                        config.brent_tol_s(),
                         config.tca_max_iter(),
                     )?
                     .ok_or_else(|| {
@@ -245,6 +245,20 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert!((windows[0].start_epoch_et() - 95.0).abs() < 0.01);
         assert!((windows[0].end_epoch_et() - 105.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn recovers_a_window_narrower_than_the_default_tca_tolerance() {
+        let g = |time: f64| (time - 39.0).abs() - 0.1;
+        let grid = SampleGrid::new((0.0, 80.0), 40.0).unwrap();
+        let config = AccessConfig::default().validate().unwrap();
+
+        let windows =
+            find_switching_windows(grid, &config, |point| Ok(g(point.epoch_et())), Ok).unwrap();
+
+        assert_eq!(windows.len(), 1);
+        assert!((windows[0].start_epoch_et() - 38.9).abs() < 0.01);
+        assert!((windows[0].end_epoch_et() - 39.1).abs() < 0.01);
     }
 
     #[test]
