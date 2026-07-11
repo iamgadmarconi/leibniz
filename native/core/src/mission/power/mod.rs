@@ -39,10 +39,13 @@
 //! one getter per field.
 
 use crate::{
-    mission::attitude::{
-        validate_finite_non_negative, validate_finite_positive, validate_name, validate_unit_vector,
+    mission::{
+        attitude::{
+            validate_finite_non_negative, validate_finite_positive, validate_name,
+            validate_unit_vector,
+        },
+        spacecraft::Spacecraft,
     },
-    mission::spacecraft::Spacecraft,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -397,10 +400,7 @@ impl PowerSubsystem {
             }
         }
         let soc_floor = self.battery.soc_floor();
-        if !self.initial_soc.is_finite()
-            || self.initial_soc > 1.0
-            || self.initial_soc < soc_floor
-        {
+        if !self.initial_soc.is_finite() || self.initial_soc > 1.0 || self.initial_soc < soc_floor {
             return Err(LeibnizError::validation(format!(
                 "initial_soc must be finite, <= 1, and >= the battery soc_floor {soc_floor}, \
                  got {}",

@@ -1,6 +1,7 @@
 from .adcs import AdcsResult, AdcsComponentSpec
 from .runtime.context import Context
 from .comms.analyzer import CommsAnalyzer
+from .power.analyzer import PowerAnalyzer
 from .dynamics.transfers import Transfer, lambert_from_trajectories
 from .dynamics.cr3bp import CR3BP
 from .dynamics.elements import KeplerianElements
@@ -62,4 +63,5 @@ __all__ = [
     "RpoComponentSpec",
     "RpoResult",
     "CommsAnalyzer",
+    "PowerAnalyzer",
 ]

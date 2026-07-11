@@ -15,23 +15,31 @@
 
 use std::sync::Arc;
 
-use crate::analysis::access::StateProvider;
-use crate::analysis::adcs::{ATTITUDE_CONTAINMENT_TOL_S, AttitudeSource};
-use crate::analysis::observability::run_observed;
-use crate::analysis::power::{LoadShedEvent, PowerLoadChannel, PowerTelemetry};
-use crate::analysis::{Context, LeibnizError, LeibnizResult, Validatable, Validated};
-use crate::environment::eclipse::EclipseModel;
-use crate::math::numerics::grid::sample_count;
-use crate::mission::power::{PowerModelFidelity, PowerSubsystem, resolve_power_subsystem};
-use crate::mission::spacecraft::Spacecraft;
-use crate::power::{
-    electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
-    eps::EpsModel,
-    geometry::{PanelArraySpec, PointingSource, SolarSampleGeometry},
-    loads::{LoadSource, LoadTimeline, MarchGrid},
-    simulation::flux::{default_panel_array, evaluate_solar_flux_sample},
-    simulation::march::{
-        ElectricalMarchInput, EnergyMarchInput, electrical_march, energy_balance_march,
+use crate::{
+    analysis::{
+        Context, LeibnizError, LeibnizResult, Validatable, Validated,
+        access::StateProvider,
+        adcs::{ATTITUDE_CONTAINMENT_TOL_S, AttitudeSource},
+        observability::run_observed,
+        power::{LoadShedEvent, PowerLoadChannel, PowerTelemetry},
+    },
+    environment::eclipse::EclipseModel,
+    math::numerics::grid::sample_count,
+    mission::{
+        power::{PowerModelFidelity, PowerSubsystem, resolve_power_subsystem},
+        spacecraft::Spacecraft,
+    },
+    power::{
+        electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
+        eps::EpsModel,
+        geometry::{PanelArraySpec, PointingSource, SolarSampleGeometry},
+        loads::{LoadSource, LoadTimeline, MarchGrid},
+        simulation::{
+            flux::{default_panel_array, evaluate_solar_flux_sample},
+            march::{
+                ElectricalMarchInput, EnergyMarchInput, electrical_march, energy_balance_march,
+            },
+        },
     },
 };
 
@@ -237,9 +245,7 @@ impl Validatable for PowerSimulationRequest {
         if let Some(attitude) = &self.attitude {
             let (attitude_start, attitude_end) = attitude.time_bounds();
             let last_sample = start + (n - 1) as f64 * self.step_s;
-            if start < attitude_start
-                || last_sample > attitude_end + ATTITUDE_CONTAINMENT_TOL_S
-            {
+            if start < attitude_start || last_sample > attitude_end + ATTITUDE_CONTAINMENT_TOL_S {
                 return Err(LeibnizError::validation(format!(
                     "power simulation march grid [{start}, {last_sample}] (last grid \
                      sample of time_span ({start}, {end}) at step_s {}) must be \
@@ -475,7 +481,8 @@ impl PowerSimulationService {
             // g_effective / solar_incident compositions, never
             // re-derived here): attitude errors PROPAGATE; degenerate
             // translational geometry fail-softs to the zeroed sample.
-            let flux = evaluate_solar_flux_sample(&panels, &pointing, eclipse_model, t_i, &geometry)?;
+            let flux =
+                evaluate_solar_flux_sample(&panels, &pointing, eclipse_model, t_i, &geometry)?;
             shadow_fraction.push(flux.illumination.shadow_fraction);
             // FROZEN definition: area-weighted mean incidence (equal to
             // the single panel's incidence up to one rounding for the
@@ -563,10 +570,14 @@ impl PowerSimulationService {
                     ));
                 };
                 // The P3 spec-to-model lowering single homes.
-                let array =
-                    SolarArrayModel::from_specs(electrical.solar_cell(), electrical.array_circuit())?;
-                let battery =
-                    BatteryPackModel::from_spec(electrical.battery_cell(), electrical.battery_pack())?;
+                let array = SolarArrayModel::from_specs(
+                    electrical.solar_cell(),
+                    electrical.array_circuit(),
+                )?;
+                let battery = BatteryPackModel::from_spec(
+                    electrical.battery_cell(),
+                    electrical.battery_pack(),
+                )?;
                 // The SoC-floor single home.
                 let eps = EpsModel::from_spec(electrical.eps(), subsystem.battery())?;
                 let thermal = electrical

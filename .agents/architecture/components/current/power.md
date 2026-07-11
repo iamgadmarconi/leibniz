@@ -100,11 +100,14 @@ public home. See "Coupled Comms Transmit-Gate Upgrade (P7)".
   group of `CommsTelemetry` (`battery_wh`, `solar_input_w`, `load_w`,
   `transmit_gated`, `transmit_gate_events`) and `TransmitGateEvent`
   (+ `from_flags`) in `native/core/src/analysis/comms/telemetry.rs`.
-- **Transport / python**: NO live power operation and NO python power
-  surface exists today — both arrive in P8. The live comms operations
-  are `comms-link-budget` / `comms-contacts` / `comms-schedule` only;
-  the old `simulate-comms` data-flow operation (which carried the C7
-  `power` block) is RETIRED, and
+- **Transport / python**: ~~no live power operation / python surface~~
+  — LANDED in P8: the `simulate-power` config operation, the CLI
+  `leibniz power` subcommand, the `_native` power bindings family, and
+  the `PowerAnalyzer` python facade (see "Transport and Python Surface
+  (P8)" below). The live comms operations remain
+  `comms-link-budget` / `comms-contacts` / `comms-schedule` only; the
+  old `simulate-comms` data-flow operation (which carried the C7
+  `power` block) stays RETIRED, and
   `python/tests/api/comms/test_simulation.py` asserts the retired
   python surface (`CommsAnalyzer.simulate`, `_native.simulate_comms`)
   stays absent.
@@ -701,11 +704,15 @@ strictly-above-floor gate rule, no special case).
 
 ### P3 deferrals (explicit)
 
-- NO transport/config and NO python power surface until P8. The plan's
-  existing-comms-config-roundtrip key test is discharged by the
-  `leibniz-config` suite staying green: the RETIRED `simulate-comms`
-  surface carried the old C7 `power` block and no live operation
-  carries one, so there is no config power block to roundtrip.
+- ~~NO transport/config and NO python power surface until P8~~ —
+  CLOSED in P8: the `simulate-power` operation, CLI subcommand,
+  bindings, and `PowerAnalyzer` facade landed (see "Transport and
+  Python Surface (P8)"). The plan's existing-comms-config-roundtrip
+  key test remains discharged by the `leibniz-config` suite staying
+  green: the RETIRED `simulate-comms` surface carried the old C7
+  `power` block and no comms operation carries one, so there is no
+  COMMS config power block to roundtrip — the power block now rides
+  the dedicated `simulate-power` spec instead.
 - ~~N4 per-node initial SoC~~ — CLOSED in P7:
   `NodePowerModel.initial_battery_wh` is now spec-driven through the
   mission single home `PowerSubsystem::initial_battery_wh()` and rule
@@ -1733,6 +1740,184 @@ renamed P3/N4 boundary tests (`explicit_electrical_tier_accepted_p7`,
 `validation/VALIDATION_MATRIX.md`, section "Coupled Comms
 Transmit-Gate Upgrade (P7) Native Cases".
 
+## Transport and Python Surface (P8)
+
+P8 landed the full user surface over the P6 standalone power service:
+the `simulate-power` config operation, the CLI `leibniz power`
+subcommand, the `_native` python bindings family, the `PowerAnalyzer`
+facade, example 20, and the cross-surface golden/parity artifacts.
+Guarded by `native/config/tests/power_transport_p8.rs`,
+`native/config/tests/power_python_parity_p8.rs`, the in-module
+bindings tests (`native/bindings/src/types/power/`,
+`native/bindings/src/types/mod.rs`), and
+`python/tests/api/power/` (`test_specs.py`, `test_simulation.py`,
+`test_golden.py`) — matrix section "Power Transport and Python
+Surface (P8) Cases".
+
+### The `simulate-power` operation (`native/config`)
+
+- **DTO block map** (`dto/power.rs`, `SimulatePowerDto`,
+  `deny_unknown_fields`): `propagation` (the shared
+  `AnalysisPropagationDto` propagate-then-analyze block), `power`
+  (`PowerSubsystemDto` — legacy `solar_array` / `battery` / `loads`
+  plus optional `electrical`, optional `fidelity` string, optional
+  `initial_soc`), optional `panels` (body-frame unit normals),
+  optional `attitude` (REUSES the comms C9 `AttitudeTelemetryDto`
+  single home from `dto/comms.rs` — deliberately no second attitude
+  DTO), optional `eclipse_model` string (default `cylindrical`),
+  optional `loads` (the P5 source list: `base` / `mode_schedule` /
+  `comms_transmit` / `payload_duty`; absent = the service default
+  single base source; an EXPLICIT empty list is a legal zero-load
+  timeline), optional `time_span_et_s` (default: the propagated
+  trajectory's absolute span), `sample_step_s` (default 10.0), and
+  optional `orbit_period_s`.
+- **Lowering order** (`operations/power.rs`, run/validate parity):
+  the Context-free blocks lower FIRST — power (before loads: the
+  `comms_transmit` source resolves its wattage in the lowered
+  subsystem's `LoadSpec`), panels, attitude
+  (`TelemetryAttitudeSource::from_samples`), eclipse, loads, then the
+  numeric checks (`sample_step_s`, `time_span_et_s`,
+  `orbit_period_s`) — so `run` rejects everything `validate` rejects,
+  identically, pre-propagation. Then propagation, the frozen
+  central-body-origin let-else guard, the span default, and
+  `PowerSimulationService::simulate`. Documented run-only checks: the
+  SPICE gate, the propagation itself, the frame-origin guard, the
+  body-registry lookups, and the core span-containment rules.
+- **FROZEN NDJSON row column set** (one row per march sample):
+  `t_et_s` / `soc` / `battery_v` / `battery_i_a` / `bus_v` /
+  `shunt_p_w` / `array_p_w` / `solar_incident_w` / `load_p_w` /
+  `loads` (map of FROZEN P5 channel names `base` / `modes` /
+  `comms:x` / `payload:y` to that sample's requested draw — the same
+  key set on every row) / `shadow_fraction` / `incidence` / `shed`.
+  The four electrical columns serialize as EXPLICIT nulls on the
+  `EnergyBalance` tier (fixed self-describing column set, no
+  `skip_serializing_if` — the comms `LinkBudgetRowDto` convention).
+- **Summary = the P6 metrics, verbatim**: every summary number is
+  computed by the `analysis/power/metrics` single homes — transport
+  adds NO arithmetic (`summary_matches_analysis_metrics_exactly`,
+  `to_bits` 0). Blocks: `min_soc` (soc/epoch/index), `dod_margin`
+  (via `BatterySpec::soc_floor`), `battery_throughput_fec`,
+  `worst_eclipse` (null when the span never enters shadow),
+  `energy_shares`, `shed_events` + `shed_step_count`, and `per_orbit`
+  — present ONLY when the spec carries `orbit_period_s`. Top-level
+  json carries `ok: true`, `operation`, `fidelity`, `sample_count`,
+  `time_span_et_s`.
+- **Registry entry** (`registry.rs`): domain `power`,
+  `needs_spice: true`, `implemented: true`;
+  `require_full_backend` runs FIRST in the handler (the operation
+  resolves the real sun ephemeris; the analytic backend rejects at
+  `/spec` with an actionable message). Roundtrip example: the full
+  electrical-tier LEO envelope (schema_version "1") picked up by the
+  `roundtrip_examples.rs` auto-test.
+- **CLI**: `leibniz power <spec.json>` (`native/cli/src/main.rs`,
+  `Command::Power`) wraps the raw spec into the `simulate-power`
+  envelope via `envelope_from_spec`; NDJSON/JSON output through the
+  standard `render_ndjson` framing.
+
+### Bindings (`native/bindings`)
+
+- **The 15 FROZEN python DTO names** (locked by
+  `register_exports_power_dtos` in `types/mod.rs`): `SolarArray`,
+  `Battery`, `PowerLoads`, `SolarCell`, `ArrayCircuit`,
+  `ArrayThermal`, `BatteryCell`, `BatteryPack`, `Eps`,
+  `ElectricalPower`, `PowerSubsystem`, `Panel`, `PanelArray`,
+  `PowerLoad` (staticmethods `base` / `mode_schedule` /
+  `comms_transmit` / `payload_duty`; plain construction rejects), and
+  the frozen result class `PowerSimulationResult` (numpy channel
+  getters, `None` electrical channels on the `EnergyBalance` tier,
+  `load_channel(name)` by FROZEN P5 channel name, the P6 metric
+  scalars cached at construction).
+- **`compute_power_simulation`**
+  (`modules/power/compute.rs`, frozen signature): positional
+  `(trajectory, power, ctx)` then keyword-only `attitude=None`,
+  `panels=None`, `eclipse_model="cylindrical"`, `loads=None`,
+  `time_span=None` (absolute TDB et; default = trajectory span),
+  `sample_step_s=10.0`. Clones inputs, runs
+  `PowerSimulationService::simulate` inside `py.detach` (GIL
+  released), maps errors via `to_py_err`; the attitude argument is
+  the comms C9 `AttitudeTelemetry` spec class (single python home).
+
+### Python facade (`python/src/leibniz/api/power/`)
+
+- `PowerAnalyzer.simulate(trajectory, power, *, ctx, attitude=None,
+  panels=None, eclipse_model="cylindrical", loads=None,
+  time_span=None, sample_step_s=10.0)` — the stateless
+  `CommsAnalyzer`-shaped orchestrator delegating to
+  `_native.compute_power_simulation`; exported through
+  `leibniz.api`. Spec dataclasses in `specs.py` (frozen, kw_only,
+  `to_native()`); `AttitudeTelemetry` is RE-EXPORTED from the comms
+  specs module, never redefined.
+- **Example**: `examples/python/20_power_budget.py` — the canonical
+  electrical-tier 550 km LEO march (conical eclipse, base +
+  idle/imaging mode schedule + two `x-tx` transmit passes, 30 s
+  grid). Every numeric literal is part of the FROZEN golden case.
+
+### Golden and parity artifacts
+
+- **Python golden**:
+  `validation/baselines/power_p8_python_golden.json` — the exact
+  example-20 configuration through `PowerAnalyzer.simulate`; a `case`
+  block echoing the full config-op spec blocks (so the Rust parity
+  test rebuilds the envelope verbatim, including the exact f64
+  initial-state components), pinned channel samples at the
+  deterministic first/second/quarter/half/last indices (the comms
+  `pinned_indices` idiom), the P6 summary scalars, and the FROZEN
+  tolerances block: times 1e-9 s abs, soc 1e-12, powers 1e-9 W, volts
+  1e-9 V, amps 1e-9 A, fractions 1e-12, counts/indices/flags exact.
+  Regenerate ONLY after an intended behavior change via
+  `LEIBNIZ_REGEN_GOLDEN=1 .venv/bin/pytest
+  python/tests/api/power/test_golden.py`. Back-to-back in-process
+  runs are asserted BITWISE identical (no RNG).
+- **python-vs-CLI parity**: `test_parity_python_vs_cli` (env-gated on
+  `LEIBNIZ_CLI` + `LEIBNIZ_CSPICE`, marked `external`; skipped =
+  recorded deferral) drives the built `leibniz power` binary on the
+  golden envelope and compares every per-sample NDJSON channel.
+- **python-vs-config-op parity (the in-process fallback)**:
+  `native/config/tests/power_python_parity_p8.rs`
+  (`config_op_matches_committed_python_baseline`) auto-discovers
+  libcspice from the repo `.venv` (or `LEIBNIZ_CSPICE`) and the
+  conftest kernel set from `data/kernels`, rebuilds the envelope from
+  the artifact's `case` block, and asserts the stored python-surface
+  numbers — closing the systematic-lowering-divergence gap between
+  the bindings path and the config path on the SAME fixture.
+  DOCUMENTED cross-surface residue: the python surface propagates
+  through the unified `SimulationKernel` (incremental trajectory
+  lane) while config analysis ops use
+  `PropagationService::propagate` (one continuous adaptive pass); the
+  step sequences differ at integrator roundoff (~1.2e-8 km on this
+  fixture), which the conical-penumbra flux samples amplify to
+  ~2.2e-12 of SoC — the SoC-derived comparisons therefore hold a
+  documented cross-surface bound of 1e-11 (module docs) while every
+  other channel holds the artifact tolerances verbatim. Erasing the
+  residue requires making the two core propagation paths
+  bit-identical (out of P8 scope).
+
+### P8 deferrals (explicit)
+
+- **ADCS-actuator load source is NOT exposed on the transport/python
+  surface (v1)**: the core `AdcsActuators` P5 source (channel
+  `adcs_actuators`) consumes an `AdcsTelemetryView` plus an
+  `MtqDipoleSeries` that neither a config JSON spec nor the python
+  `PowerLoad` DTOs can carry today — exposing it needs telemetry
+  plumbing across the boundary. Run the unified simulation and
+  compose the source on the CORE surface instead.
+- **Per-orbit energy balance is CLI/config-only**: the `per_orbit`
+  summary block rides `simulate-power` (gated by `orbit_period_s`);
+  the python `PowerSimulationResult` does NOT carry it — python
+  callers call the `analysis/power` metric through their own means
+  or read the op output.
+- **`CommsAnalyzer.simulate` remains RETIRED**: the master plan's P8
+  line "`CommsAnalyzer.simulate(power=...)` keeps working" is STALE —
+  that surface was retired with the `simulate-comms` operation before
+  the power plan started, `test_comms_analyzer_surface_unchanged`
+  asserts it stays absent, and P8 deliberately did NOT resurrect it.
+  The coupled comms gate remains a CORE seam (`TransmitPowerModel`,
+  P7).
+- **Attitude input is inline sample arrays only**: both transport and
+  python accept attitude as explicit `(times, q_bi)` telemetry
+  samples (the comms C9 deferral mirrored) — no run-artifact or
+  file-based attitude source on this surface yet.
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -1834,7 +2019,7 @@ it), load composition, and march infrastructure.
 | P5 | Load timeline composition — **COMPLETE** | `power/loads/`: `LoadTimeline` — per-source named channels + exact left-to-right total on an explicit `MarchGrid`; `Base`, `ModeScheduleSpec`, `CommsTransmit` (schedule or `CommsTelemetry`-derived energy intervals), `AdcsActuators` (wheel `\|τ·ω\|/η + idle` with momentum-derived ω + MTQ `(m/k)²·R` from the explicit `MtqDipoleSeries`), `PayloadDuty` (`from_payload` params-present rule); new optional electrical params on `ReactionWheelSpec` / `MagnetorquerSpec` / `PayloadSpec` (back-compat); grid trio relocated to `math/numerics/grid.rs` — see "Load Timeline Composition (P5)" |
 | P6 | Standalone power service + analysis — **COMPLETE** | `power/simulation/` (`march.rs` + `service.rs`): the two-tier ZOH march — `energy_balance_march` (the bit-frozen C7 `battery_step_wh` recurrence) / `electrical_march` (per-sample P2 EPS solve, frozen thermal initial condition) — and `PowerSimulationService` with the FROZEN simulate order over a trajectory `StateProvider` (`resolve_power_subsystem` precedence, attitude-first pointing, P4 geometry, P5 loads, `MAX_POWER_SIM_SAMPLES`); `analysis/power/` (`telemetry.rs` + `metrics.rs`): `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, worst eclipse, energy shares, FEC throughput); the run bridge `SimulationRunPowerAdapter` (`simulation/power.rs`) + `SimulationRun::power_analysis()` — see "Standalone Power Service and Analysis Layer (P6)" |
 | P7 | Coupled comms gate upgrade — **COMPLETE** | `power/simulation/transmit.rs`: trait `TransmitPowerModel` (`sample_count` / `step(index, transmit_requested)` → `{transmit_allowed, sample}` / `final_sample`); `EnergyBalanceModel` (bit-identical — goldens prove) and `ElectricalModel` (P2 EPS wrap, frozen gate: strictly-above-floor AND projected at-least-floor AND no candidate shed) impls; comms flow consumes the trait (`run` keeps the `PowerFlowInput` adapter, `run_with_model` is the electrical entry); per-tier model selection in the comms service; the P0 re-export shim DELETED; optional `soc`/`bus_v` telemetry channels; N4 per-node initial-SoC upgrade + the DOCUMENTED electrical/trait network deferral — see "Coupled Comms Transmit-Gate Upgrade (P7)" |
-| P8 | Transport + python surface | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI subcommand); bindings + `PowerAnalyzer` python facade with numpy channels; python example |
+| P8 | Transport + python surface — **COMPLETE** | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI `leibniz power` subcommand); `_native` bindings family + `PowerAnalyzer` python facade with numpy channels; example `examples/python/20_power_budget.py`; python golden + cross-surface parity artifacts — see "Transport and Python Surface (P8)" |
 | P9 | Mission-life degradation | `power/degradation/`: array annual-loss / BOL–EOL factor on the current axis; battery calendar fade + full-equivalent-cycle fade; all parameters optional (absent = zero degradation, bit-identical to P6) |
 | P10 | Validation, goldens, docs | `VALIDATION_MATRIX.md` power rows; golden LEO eclipse-cycle scenario; cross-tier consistency bound; pending-external-comparison baselines (M12 policy); this page finalized |
 
@@ -1911,9 +2096,10 @@ P6 scope boundaries and gotchas (explicit):
   stored on `SimulationRun`, so `attitude_source` /
   `attitude_samples_to_source` take `epoch_et_s` explicitly; callers
   anchor the absolute TDB axis themselves.
-- **Transport / python surface is P8** — no config operation, CLI
-  subcommand, or python facade exists for the standalone power
-  simulation yet.
+- ~~Transport / python surface is P8~~ — CLOSED in P8: the
+  `simulate-power` config operation, the CLI `leibniz power`
+  subcommand, and the `PowerAnalyzer` python facade all drive the P6
+  service (see "Transport and Python Surface (P8)").
 
 ## Cross-References
 
@@ -1980,6 +2166,15 @@ P6 scope boundaries and gotchas (explicit):
   tests of `comms/simulation/flow.rs`, `analysis/comms/telemetry.rs`,
   and `comms/network/power.rs`, and the renamed boundary tests in
   `power_precedence_p3.rs` / `comms_network_service_n4.rs`)
+- P8 transport + python-surface guards:
+  `native/config/tests/power_transport_p8.rs`,
+  `native/config/tests/power_python_parity_p8.rs`,
+  `python/tests/api/power/test_specs.py` /
+  `test_simulation.py` / `test_golden.py`, the committed baseline
+  `validation/baselines/power_p8_python_golden.json`, and the
+  in-module bindings tests of `native/bindings/src/types/power/`
+  and `native/bindings/src/types/mod.rs`
+  (`register_exports_power_dtos`)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
@@ -1988,8 +2183,9 @@ P6 scope boundaries and gotchas (explicit):
   Cases", "Power Geometry: Panels, Attitude Incidence, Conical
   Eclipse (P4) Native Cases", "Power Load Timeline Composition
   (P5) Native Cases", "Standalone Power Service and Analysis
-  Layer (P6) Native Cases", and "Coupled Comms Transmit-Gate
-  Upgrade (P7) Native Cases"
+  Layer (P6) Native Cases", "Coupled Comms Transmit-Gate
+  Upgrade (P7) Native Cases", and "Power Transport and Python
+  Surface (P8) Cases"
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`

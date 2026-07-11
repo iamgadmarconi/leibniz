@@ -11,10 +11,12 @@
 //! Fully deterministic — no SPICE, no RNG; every lowering identity is
 //! asserted with `to_bits` (tolerance 0).
 
-use native_core::analysis::LeibnizError;
-use native_core::mission::power::{ArrayCircuitSpec, ArrayThermalSpec, SolarCellSpec};
-use native_core::power::electrical::{
-    ArrayCircuit, FlatPlateThermalModel, SolarArrayModel, SolarCellDatasheet, SolarCellModel,
+use native_core::{
+    analysis::LeibnizError,
+    mission::power::{ArrayCircuitSpec, ArrayThermalSpec, SolarCellSpec},
+    power::electrical::{
+        ArrayCircuit, FlatPlateThermalModel, SolarArrayModel, SolarCellDatasheet, SolarCellModel,
+    },
 };
 
 /// Known-good P1 reference triple-junction cell values (the exact
@@ -54,10 +56,7 @@ fn reference_datasheet() -> SolarCellDatasheet {
     }
 }
 
-fn assert_validation_err_naming<T: core::fmt::Debug>(
-    result: Result<T, LeibnizError>,
-    field: &str,
-) {
+fn assert_validation_err_naming<T: core::fmt::Debug>(result: Result<T, LeibnizError>, field: &str) {
     match result {
         Err(LeibnizError::Validation(msg)) => {
             assert!(
@@ -96,8 +95,7 @@ fn array_circuit_spec_getters_echo_inputs_exactly() {
 
 #[test]
 fn array_thermal_spec_getters_echo_inputs_exactly() {
-    let spec =
-        ArrayThermalSpec::new(0.9, 1.7, 3.0, 12000.0).expect("thermal spec must build");
+    let spec = ArrayThermalSpec::new(0.9, 1.7, 3.0, 12000.0).expect("thermal spec must build");
     assert_eq!(spec.absorptivity(), 0.9);
     assert_eq!(spec.emissivity_effective(), 1.7);
     assert_eq!(spec.sink_temperature_k(), 3.0);
@@ -165,10 +163,7 @@ fn solar_cell_spec_rejects_fill_factor_violation() {
     let mut values = REFERENCE_CELL_VALUES;
     values[2] = 1.0; // vmp_v
     values[3] = 0.1; // imp_a: 1.0/2.69 + 0.1/0.462 < 1
-    assert_validation_err_naming(
-        cell_spec_from_values(values),
-        "model fill-factor condition",
-    );
+    assert_validation_err_naming(cell_spec_from_values(values), "model fill-factor condition");
 }
 
 /// Negative temperature coefficients are physical (Voc drops with
@@ -204,8 +199,14 @@ fn array_circuit_spec_rejects_zero_counts_and_accepts_one_by_one() {
 #[test]
 fn array_thermal_spec_rule_sweep() {
     // Absorptivity: fraction in (0, 1] — 0.0 and 1.5 rejected.
-    assert_validation_err_naming(ArrayThermalSpec::new(0.0, 1.7, 3.0, 12000.0), "absorptivity");
-    assert_validation_err_naming(ArrayThermalSpec::new(1.5, 1.7, 3.0, 12000.0), "absorptivity");
+    assert_validation_err_naming(
+        ArrayThermalSpec::new(0.0, 1.7, 3.0, 12000.0),
+        "absorptivity",
+    );
+    assert_validation_err_naming(
+        ArrayThermalSpec::new(1.5, 1.7, 3.0, 12000.0),
+        "absorptivity",
+    );
 
     // Effective emissivity: finite, > 0, at most 2.0 (two faces).
     assert_validation_err_naming(

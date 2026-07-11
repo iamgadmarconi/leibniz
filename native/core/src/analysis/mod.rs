@@ -12,13 +12,6 @@ pub mod power;
 /// item, never a second home.
 pub use comms::CommsTelemetry;
 
-/// The analysis contracts (e.g. [`crate::analysis::adcs::AttitudeSource::attitude_at`])
-/// already carry `LeibnizResult` in their signatures; this re-export gives
-/// allow-listed downstream domains — specifically `power/`, whose frozen
-/// convention-7 import list excludes `crate::runtime` — a legal path to the
-/// ONE crate-wide error type. It is a re-export of the same items, never a
-/// second home.
-pub use crate::runtime::errors::{LeibnizError, LeibnizResult};
 /// Same rationale as the error re-export above: the frozen P0 layering
 /// audit (`power_domain_p0::p0_power_layering_source_audit`) restricts
 /// `power/` code to the crate roots `power`, `mission`, `environment`,
@@ -27,14 +20,21 @@ pub use crate::runtime::errors::{LeibnizError, LeibnizResult};
 /// crate-wide execution context. It is a re-export of the same item,
 /// never a second home.
 pub use crate::runtime::context::Context;
+/// The analysis contracts (e.g. [`crate::analysis::adcs::AttitudeSource::attitude_at`])
+/// already carry `LeibnizResult` in their signatures; this re-export gives
+/// allow-listed downstream domains — specifically `power/`, whose frozen
+/// convention-7 import list excludes `crate::runtime` — a legal path to the
+/// ONE crate-wide error type. It is a re-export of the same items, never a
+/// second home.
+pub use crate::runtime::errors::{LeibnizError, LeibnizResult};
+/// Deprecated location: the crate-wide telemetry facility lives in
+/// [`crate::runtime::observability`]. This re-export keeps the historical
+/// `analysis::observability` path compiling for external consumers
+/// (e.g. the Python bindings crate).
+pub use crate::runtime::observability;
 /// Same rationale as the error re-export above: the frozen P0 layering
 /// audit forbids `crate::runtime` inside `power/`, so the crate-wide
 /// validation contract is re-exported at the `analysis` root to give
 /// `power/simulation` (P6) a legal import path. It is a re-export of
 /// the same items, never a second home.
 pub use crate::runtime::validation::{Validatable, Validated};
-/// Deprecated location: the crate-wide telemetry facility lives in
-/// [`crate::runtime::observability`]. This re-export keeps the historical
-/// `analysis::observability` path compiling for external consumers
-/// (e.g. the Python bindings crate).
-pub use crate::runtime::observability;

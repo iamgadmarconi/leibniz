@@ -158,7 +158,10 @@ pub fn transmit_intervals_from_telemetry(
     // minimum, finite positive step, epoch-ulp-aware uniformity) and
     // the canonical span-averaged step both come from
     // `uniform_grid_step` — never re-derived here.
-    let step = uniform_grid_step(times, "transmit_intervals_from_telemetry: telemetry times_s")?;
+    let step = uniform_grid_step(
+        times,
+        "transmit_intervals_from_telemetry: telemetry times_s",
+    )?;
     // Defensive shape checks so this public function never indexes out
     // of bounds on unvalidated telemetry (from_telemetry runs the full
     // CommsTelemetry::validate first, which subsumes these).

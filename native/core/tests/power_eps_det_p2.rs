@@ -10,11 +10,13 @@
 //! 0.01 ohm cell resistance (pack Voc at SoC 0.7 about 22.96 V, pack
 //! resistance 0.035 ohm).
 
-use native_core::power::electrical::{
-    ArrayCircuit, BatteryCellModel, BatteryPackModel, SolarArrayModel, SolarCellDatasheet,
-    SolarCellModel, VocSocTable,
+use native_core::power::{
+    electrical::{
+        ArrayCircuit, BatteryCellModel, BatteryPackModel, SolarArrayModel, SolarCellDatasheet,
+        SolarCellModel, VocSocTable,
+    },
+    eps::det_operating_point,
 };
-use native_core::power::eps::det_operating_point;
 
 /// The deterministic sweep grids shared by tests (1) and (7).
 const SWEEP_G_W_M2: [f64; 3] = [200.0, 800.0, 1361.0];
@@ -161,7 +163,12 @@ fn det_bus_voltage_matches_half_sum_closed_form() {
         op.bus_v < battery.voc_v_at(soc),
         "discharging bus voltage must sag below the pack Voc"
     );
-    assert_rel(op.bus_v, expected, 1e-12, "discharging bus_v vs closed form");
+    assert_rel(
+        op.bus_v,
+        expected,
+        1e-12,
+        "discharging bus_v vs closed form",
+    );
 }
 
 /// (3) Eclipse behavior: zero irradiance gives exactly zero array
@@ -299,7 +306,11 @@ fn det_fail_soft_nonfinite_inputs() {
     ];
     for (soc, g, t_k, p_load, what) in cases {
         let op = det_operating_point(&array, &battery, soc, g, t_k, p_load);
-        assert!(op.bus_v.is_finite(), "{what}: bus_v {} not finite", op.bus_v);
+        assert!(
+            op.bus_v.is_finite(),
+            "{what}: bus_v {} not finite",
+            op.bus_v
+        );
         assert!(
             op.array_i_a.is_finite(),
             "{what}: array_i_a {} not finite",
@@ -402,8 +413,7 @@ fn det_seed_overshoot_recovers_node_intersection() {
 
     // Independent oracle: 200-halving test-side bisection of the node
     // KCL residual over the same bracket.
-    let node_residual =
-        |v: f64| array.current_a(v, g, t_k) - (v - v0) / r - p_load / v;
+    let node_residual = |v: f64| array.current_a(v, g, t_k) - (v - v0) / r - p_load / v;
     assert!(node_residual(v0) > 0.0, "bracket low side must be positive");
     assert!(
         node_residual(array_voc) < 0.0,

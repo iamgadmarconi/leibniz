@@ -9,7 +9,9 @@
 //!
 //! Run with: `cargo run --example 08_body_registry`
 
-use native_core::environment::bodies::{BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource};
+use native_core::environment::bodies::{
+    BodyPhysicalData, BodyRegistry, CelestialBody, EphemerisSource,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = BodyRegistry::default_solar_system();

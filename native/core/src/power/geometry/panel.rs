@@ -7,8 +7,10 @@
 //! private fields, `new(...)` returning `LeibnizResult<Self>` that
 //! calls `validate()`, one getter per field. No serde/PyO3.
 
-use crate::analysis::{LeibnizError, LeibnizResult};
-use crate::mission::attitude::{validate_finite_positive, validate_name, validate_unit_vector};
+use crate::{
+    analysis::{LeibnizError, LeibnizResult},
+    mission::attitude::{validate_finite_positive, validate_name, validate_unit_vector},
+};
 
 /// A single solar panel: name, body-frame unit normal, collecting area.
 ///
@@ -31,11 +33,7 @@ pub struct PanelSpec {
 
 impl PanelSpec {
     /// Build a validated panel spec.
-    pub fn new(
-        name: impl Into<String>,
-        normal_b: [f64; 3],
-        area_m2: f64,
-    ) -> LeibnizResult<Self> {
+    pub fn new(name: impl Into<String>, normal_b: [f64; 3], area_m2: f64) -> LeibnizResult<Self> {
         let spec = Self {
             name: name.into(),
             normal_b,

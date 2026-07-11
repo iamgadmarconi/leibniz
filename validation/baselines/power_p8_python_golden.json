@@ -1,0 +1,357 @@
+{
+  "description": "P8 python-side power golden baseline: the exact example-20 configuration (electrical-tier 550 km LEO, conical eclipse, base + mode-schedule + x-tx transmit loads) run through PowerAnalyzer.simulate on a 30 s ZOH grid over two orbits. Regenerate ONLY after an intended behavior change via LEIBNIZ_REGEN_GOLDEN=1 (see python/tests/api/power/test_golden.py).",
+  "determinism": "The power march uses no stochastic model - the P6 pipeline is deterministic by construction; back-to-back in-process runs are asserted bitwise-identical in test_golden.py.",
+  "status": "pending-external-comparison",
+  "status_note": "STK/GMAT-class cross-checks could not run in this environment; the Leibniz-side numbers are stored for later external comparison (the ADCS M12 policy analog).",
+  "case": {
+    "epoch_et_s": 0.0,
+    "orbit": {
+      "altitude_km": 550.0,
+      "inclination_deg": 51.6,
+      "earth_radius_km": 6378.137,
+      "earth_mu_km3_s2": 398600.435507,
+      "orbit_radius_km": 6928.137,
+      "circular_speed_km_s": 7.585088475283062,
+      "period_s": 5738.99286031766
+    },
+    "propagation": {
+      "spacecraft": {
+        "mass_kg": 500.0,
+        "area_m2": 10.0,
+        "cd": 2.2,
+        "cr": 1.2
+      },
+      "initial_state": {
+        "time": {
+          "type": "ephemeris_time",
+          "epoch_et_s": 0.0
+        },
+        "frame": {
+          "name": "J2000",
+          "semantics": "physical_cartesian"
+        },
+        "layout": {
+          "type": "translational",
+          "position_km": [
+            6928.137,
+            0.0,
+            0.0
+          ],
+          "velocity_kms": [
+            0.0,
+            4.711460869636666,
+            5.944384211316966
+          ]
+        }
+      },
+      "scenario": {
+        "dynamics": {
+          "type": "two_body"
+        },
+        "frame": "J2000",
+        "epoch_et_s": 0.0,
+        "central_body": "earth",
+        "body_ids": [
+          "earth"
+        ],
+        "perturbations": []
+      },
+      "options": {
+        "t_eval_s": {
+          "start": 0.0,
+          "stop": 11477.98572063532,
+          "num": 401
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-10,
+          "atol": 1e-12,
+          "max_step": 1e+300,
+          "min_step": 1e-15,
+          "max_steps": 10000000,
+          "order": 4
+        }
+      }
+    },
+    "power": {
+      "solar_array": {
+        "area_m2": 4.0,
+        "cell_efficiency": 0.3,
+        "pointing": {
+          "type": "sun_tracking"
+        }
+      },
+      "battery": {
+        "capacity_wh": 420.0,
+        "depth_of_discharge_limit": 0.8,
+        "charge_efficiency": 0.95,
+        "discharge_efficiency": 0.92
+      },
+      "loads": {
+        "base_load_w": 150.0,
+        "transmit_loads_w": [
+          {
+            "name": "x-tx",
+            "power_w": 80.0
+          }
+        ]
+      },
+      "electrical": {
+        "solar_cell": {
+          "voc_v": 2.7,
+          "isc_a": 0.52,
+          "vmp_v": 2.4,
+          "imp_a": 0.5,
+          "g_ref_w_m2": 1361.0,
+          "t_ref_k": 298.15,
+          "alpha_isc_a_per_k": 0.00032,
+          "beta_voc_v_per_k": -0.0062
+        },
+        "array_circuit": {
+          "cells_per_string": 20,
+          "strings": 8
+        },
+        "array_thermal": {
+          "absorptivity": 0.92,
+          "emissivity_effective": 0.85,
+          "sink_temperature_k": 3.0,
+          "areal_heat_capacity_j_per_m2_k": 9000.0
+        },
+        "battery_cell": {
+          "voc_points": [
+            [
+              0.0,
+              3.0
+            ],
+            [
+              0.25,
+              3.45
+            ],
+            [
+              0.5,
+              3.7
+            ],
+            [
+              0.75,
+              3.95
+            ],
+            [
+              1.0,
+              4.2
+            ]
+          ],
+          "r_int_ohm": 0.05,
+          "capacity_ah": 5.2,
+          "coulombic_efficiency": 0.99
+        },
+        "battery_pack": {
+          "series": 8,
+          "parallel": 3
+        },
+        "eps": {
+          "topology": {
+            "type": "peak_power_tracking",
+            "mppt_efficiency": 0.97
+          },
+          "harness_efficiency": 0.98,
+          "soc_taper_start": 0.9
+        }
+      }
+    },
+    "eclipse_model": "conical",
+    "loads": [
+      {
+        "type": "base",
+        "load_w": 150.0
+      },
+      {
+        "type": "mode_schedule",
+        "modes": [
+          {
+            "name": "idle",
+            "load_w": 10.0
+          },
+          {
+            "name": "imaging",
+            "load_w": 55.0
+          }
+        ],
+        "schedule": [
+          {
+            "mode": "idle",
+            "start_et_s": 0.0,
+            "end_et_s": 600.0
+          },
+          {
+            "mode": "imaging",
+            "start_et_s": 600.0,
+            "end_et_s": 1500.0
+          },
+          {
+            "mode": "idle",
+            "start_et_s": 1500.0,
+            "end_et_s": 6300.0
+          },
+          {
+            "mode": "imaging",
+            "start_et_s": 6300.0,
+            "end_et_s": 7200.0
+          },
+          {
+            "mode": "idle",
+            "start_et_s": 7200.0,
+            "end_et_s": 11400.0
+          }
+        ]
+      },
+      {
+        "type": "comms_transmit",
+        "transmitter": "x-tx",
+        "schedule": [
+          {
+            "start_et_s": 1800.0,
+            "end_et_s": 2400.0
+          },
+          {
+            "start_et_s": 7500.0,
+            "end_et_s": 8100.0
+          }
+        ]
+      }
+    ],
+    "sample_step_s": 30.0,
+    "evaluation": {
+      "time_span_et_s": null,
+      "sample_step_s": 30.0
+    },
+    "kernels": [
+      "naif0012.tls",
+      "gm_de440.tpc",
+      "pck00011.tpc",
+      "de440s.bsp",
+      "earth_2025_250826_2125_predict.bpc",
+      "earth_latest_high_prec.bpc"
+    ]
+  },
+  "sample_count": 383,
+  "pinned_samples": {
+    "indices": [
+      0,
+      1,
+      95,
+      191,
+      382
+    ],
+    "channels": {
+      "t_et_s": [
+        0.0,
+        30.0,
+        2850.0,
+        5730.0,
+        11460.0
+      ],
+      "soc": [
+        1.0,
+        0.9998679605693701,
+        0.7647182867363312,
+        0.7705259905935038,
+        0.5255506415387136
+      ],
+      "battery_v": [
+        33.56704295811478,
+        33.56598394951595,
+        31.843272915797755,
+        31.733889591760672,
+        29.81790711917803
+      ],
+      "bus_v": [
+        33.56704295811478,
+        33.56598394951595,
+        31.843272915797755,
+        31.733889591760672,
+        29.81790711917803
+      ],
+      "battery_i_a": [
+        -0.24717781413915832,
+        -0.24719801279254225,
+        0.9414496643032663,
+        -0.22738749740519912,
+        0.10126490151240847
+      ],
+      "array_p_w": [
+        154.96827781694694,
+        154.96786159270226,
+        193.24414471934406,
+        156.04941638524562,
+        156.08073191752564
+      ],
+      "load_p_w": [
+        160.0,
+        160.0,
+        160.0,
+        160.0,
+        150.0
+      ],
+      "shadow_fraction": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "incidence": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "shed": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  "summary": {
+    "min_soc": 0.5149132106978963,
+    "min_soc_epoch_et_s": 8400.0,
+    "min_soc_sample_index": 280,
+    "dod_margin": 0.31491321069789635,
+    "battery_throughput_fec": 0.2646810991497665,
+    "eclipse_count": 2,
+    "worst_eclipse_duration_s": 2040.0,
+    "worst_eclipse_depth": 1.0,
+    "worst_eclipse_start_et_s": 600.0,
+    "worst_eclipse_end_et_s": 2640.0,
+    "energy_shares": [
+      {
+        "name": "base",
+        "energy_wh": 477.5,
+        "fraction": 0.855223880597015
+      },
+      {
+        "name": "modes",
+        "energy_wh": 54.166666666666664,
+        "fraction": 0.09701492537313433
+      },
+      {
+        "name": "comms:x-tx",
+        "energy_wh": 26.666666666666668,
+        "fraction": 0.047761194029850754
+      }
+    ],
+    "shed_events": []
+  },
+  "tolerances": {
+    "t_et_s_abs_s": 1e-09,
+    "soc_abs": 1e-12,
+    "power_abs_w": 1e-09,
+    "volt_abs_v": 1e-09,
+    "amp_abs_a": 1e-09,
+    "fraction_abs": 1e-12,
+    "counts_indices_flags": "exact"
+  }
+}

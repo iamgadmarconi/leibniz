@@ -9,9 +9,13 @@
 //! LeibnizResult<Self>` constructors that call `validate()`, one getter
 //! per field. Pure validated configuration data — no serde/PyO3.
 
-use crate::mission::attitude::{validate_finite_non_negative, validate_finite_positive};
-use crate::mission::power::validate_fraction_in_unit_interval;
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    mission::{
+        attitude::{validate_finite_non_negative, validate_finite_positive},
+        power::validate_fraction_in_unit_interval,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// SINGLE HOME (P3) for the closed-form solar-cell datasheet bounds
 /// validation, shared verbatim between [`SolarCellSpec::validate`] and
@@ -112,7 +116,10 @@ pub(crate) fn validate_solar_cell_values(
 /// byte-frozen (P1 tests assert on them) — never duplicate a message
 /// string. The `cell_count` formula stays single-homed on
 /// `ArrayCircuit`, NOT here.
-pub(crate) fn validate_array_circuit_counts(cells_per_string: u32, strings: u32) -> LeibnizResult<()> {
+pub(crate) fn validate_array_circuit_counts(
+    cells_per_string: u32,
+    strings: u32,
+) -> LeibnizResult<()> {
     if cells_per_string == 0 {
         return Err(LeibnizError::validation(
             "array circuit cells_per_string must be at least 1 (got 0)",

@@ -131,8 +131,10 @@ use crate::{
     power::{
         energy::{PowerFlowInput, solar_input_w},
         geometry::{PointingSource, SolarSampleGeometry},
-        simulation::flux::{default_panel_array, evaluate_solar_flux_sample},
-        simulation::transmit::ElectricalModel,
+        simulation::{
+            flux::{default_panel_array, evaluate_solar_flux_sample},
+            transmit::ElectricalModel,
+        },
     },
     runtime::{
         context::Context,
@@ -426,9 +428,7 @@ impl Validatable for CommsDataFlowRequest {
         // ungated — the C6 path), while an EXPLICIT power block there
         // still hits the loud (f2)/(f3) rejections below.
         let power = match &source {
-            ContactSource::Ground(contact)
-                if contact.link.direction == LinkDirection::Downlink =>
-            {
+            ContactSource::Ground(contact) if contact.link.direction == LinkDirection::Downlink => {
                 resolve_power_subsystem(power.as_ref(), spacecraft.as_ref()).cloned()
             }
             _ => power,

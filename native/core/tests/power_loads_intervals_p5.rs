@@ -515,7 +515,9 @@ fn h_uniform_grid_step_rejects_genuinely_non_uniform_grid_naming_index() {
         .expect_err("non-uniform grid must be rejected");
     let message = err.to_string();
     assert!(
-        message.contains("uniform") && message.contains("times_s[2]") && message.contains("index 2"),
+        message.contains("uniform")
+            && message.contains("times_s[2]")
+            && message.contains("index 2"),
         "message must name the uniformity rule and the first offending index: {message}"
     );
 }
@@ -551,8 +553,10 @@ fn h_uniform_grid_step_accepts_product_rule_grid_at_fractional_et_epoch() {
         );
 
         let derived = uniform_grid_step(&times, "probe times_s").unwrap_or_else(|err| {
-            panic!("genuinely uniform product-rule grid at start {start} step {step} must be \
-                    accepted: {err}")
+            panic!(
+                "genuinely uniform product-rule grid at start {start} step {step} must be \
+                    accepted: {err}"
+            )
         });
         // The canonical step is the span average — orders of magnitude
         // closer to the true step than the ulp-polluted first

@@ -87,9 +87,10 @@
 //! home is `mission::power::validate_fraction_in_unit_interval`). Pure
 //! deterministic math — no RNG, no service plumbing.
 
-use crate::analysis::LeibnizResult;
-use crate::mission::power::solar::validate_flat_plate_thermal_values;
-use crate::mission::power::ArrayThermalSpec;
+use crate::{
+    analysis::LeibnizResult,
+    mission::power::{ArrayThermalSpec, solar::validate_flat_plate_thermal_values},
+};
 
 /// Stefan–Boltzmann constant, W m^-2 K^-4 (CODATA 2018 exact value).
 ///

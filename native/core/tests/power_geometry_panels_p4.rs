@@ -19,7 +19,10 @@ use native_core::power::geometry::{PanelArraySpec, PanelSpec};
 
 /// Assert `result` is a rejection whose message contains every needle
 /// (the `expect_rejects` idiom from `mission/power/mod.rs` tests).
-fn expect_rejects<T: std::fmt::Debug>(result: native_core::analysis::LeibnizResult<T>, needles: &[&str]) {
+fn expect_rejects<T: std::fmt::Debug>(
+    result: native_core::analysis::LeibnizResult<T>,
+    needles: &[&str],
+) {
     let err = result
         .expect_err("expected validation rejection")
         .to_string();
@@ -159,8 +162,9 @@ fn p4_panel_array_total_area_sum_exact() {
 #[test]
 fn p4_panel_reexports_reachable() {
     // PanelSpec across deep, geometry-root, and power-root paths.
-    let _: fn(native_core::power::geometry::panel::PanelSpec) -> native_core::power::geometry::PanelSpec =
-        |x| x;
+    let _: fn(
+        native_core::power::geometry::panel::PanelSpec,
+    ) -> native_core::power::geometry::PanelSpec = |x| x;
     let _: fn(native_core::power::geometry::panel::PanelSpec) -> native_core::power::PanelSpec =
         |x| x;
     let _: fn(native_core::power::geometry::PanelSpec) -> native_core::power::PanelSpec = |x| x;
@@ -172,9 +176,8 @@ fn p4_panel_reexports_reachable() {
     let _: fn(
         native_core::power::geometry::panel::PanelArraySpec,
     ) -> native_core::power::PanelArraySpec = |x| x;
-    let _: fn(
-        native_core::power::geometry::PanelArraySpec,
-    ) -> native_core::power::PanelArraySpec = |x| x;
+    let _: fn(native_core::power::geometry::PanelArraySpec) -> native_core::power::PanelArraySpec =
+        |x| x;
 
     // And the reachable types actually build.
     let panel = native_core::power::PanelSpec::new("px", [1.0, 0.0, 0.0], 1.0)

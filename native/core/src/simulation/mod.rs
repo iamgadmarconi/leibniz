@@ -21,7 +21,6 @@ pub mod rpo;
 pub mod trajectory;
 pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig};
 pub use comms::SimulationRunCommsAdapter;
-pub use power::SimulationRunPowerAdapter;
 pub use kernel::{
     ActuatorCommandSample, ClockPlan, ComponentCadence, ComponentContract, ComponentKind,
     ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,
@@ -33,6 +32,7 @@ pub use kernel::{
     TranslationalCommandSample,
 };
 pub use lane_dynamics::{LaneDynamicsModel, LaneDynamicsSpec};
+pub use power::SimulationRunPowerAdapter;
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 pub use trajectory::TrajectoryComponentConfig;
 

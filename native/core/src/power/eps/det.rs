@@ -97,8 +97,10 @@
 //! `det_seed_overshoot_recovers_node_intersection` against an
 //! independent test-side bisection.
 
-use crate::math::numerics::rootfinding::amsterdam;
-use crate::power::electrical::{BatteryPackModel, SolarArrayModel};
+use crate::{
+    math::numerics::rootfinding::amsterdam,
+    power::electrical::{BatteryPackModel, SolarArrayModel},
+};
 
 /// Absolute bus-voltage bracket tolerance for the step-(g2) overshoot
 /// node solve, V.

@@ -261,7 +261,9 @@ pub fn compute_access(
             if eval_g(t_min) < 0.0 {
                 let t_start = refine_crossing(&eval_g, times[i - 1], t_min, config);
                 let t_end = refine_crossing(&eval_g, t_min, times[i + 1], config);
-                windows.push(characterize_window(t_start, t_end, observer, target, config, ctx));
+                windows.push(characterize_window(
+                    t_start, t_end, observer, target, config, ctx,
+                ));
                 // Advance until the next probe bracket starts at or after
                 // this window's end. A flat plateau (g_curr == g_next) would
                 // otherwise re-detect the same dip from the neighboring

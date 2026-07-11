@@ -17,12 +17,15 @@
 //! subsystem-level rules and component happy paths.
 
 use native_core::{
-    mission::power::{
-        resolve_power_subsystem, ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec,
-        BatteryPackSpec, BatterySpec, ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec,
-        PowerModelFidelity, PowerSubsystem, SolarArrayPointing, SolarArraySpec, SolarCellSpec,
+    mission::{
+        power::{
+            ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
+            ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerModelFidelity,
+            PowerSubsystem, SolarArrayPointing, SolarArraySpec, SolarCellSpec,
+            resolve_power_subsystem,
+        },
+        spacecraft::{PhysicalProperties, Spacecraft},
     },
-    mission::spacecraft::{PhysicalProperties, Spacecraft},
     runtime::errors::LeibnizResult,
 };
 
@@ -304,8 +307,8 @@ fn soc_floor_oracle_and_floor_wh_consistency() {
     );
 
     // dod exactly 1.0 -> soc_floor exactly 0.0 (1.0 - 1.0 is exact).
-    let full_dod = BatterySpec::new(100.0, 1.0, 0.95, 0.9)
-        .expect("battery with DoD limit 1.0 should build");
+    let full_dod =
+        BatterySpec::new(100.0, 1.0, 0.95, 0.9).expect("battery with DoD limit 1.0 should build");
     assert_eq!(full_dod.soc_floor(), 0.0);
 
     // Consistency with the Wh twin: capacity_wh * soc_floor equals

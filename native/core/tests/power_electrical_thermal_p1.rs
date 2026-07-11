@@ -8,8 +8,10 @@
 //! Test names are frozen for the P1 docs matrix rows. Fully
 //! deterministic: no RNG, no SPICE, no Context.
 
-use native_core::analysis::LeibnizError;
-use native_core::power::electrical::{FlatPlateThermalModel, STEFAN_BOLTZMANN_W_M2_K4};
+use native_core::{
+    analysis::LeibnizError,
+    power::electrical::{FlatPlateThermalModel, STEFAN_BOLTZMANN_W_M2_K4},
+};
 
 /// Reference parameters shared by the P1 thermal tests.
 const ABSORPTIVITY: f64 = 0.92;
@@ -394,17 +396,15 @@ fn time_constant_matches_hand_formula() {
 /// (absorptivity 1.0, emissivity 2.0, sink 0.0) construct fine.
 #[test]
 fn validation_rejections() {
-    let assert_validation_names = |result: Result<FlatPlateThermalModel, LeibnizError>,
-                                   field: &str,
-                                   case: &str| {
-        match result {
+    let assert_validation_names =
+        |result: Result<FlatPlateThermalModel, LeibnizError>, field: &str, case: &str| match result
+        {
             Err(LeibnizError::Validation(msg)) => assert!(
                 msg.contains(field),
                 "validation message for {case} must name '{field}', got: {msg}"
             ),
             other => panic!("{case} must fail validation, got {other:?}"),
-        }
-    };
+        };
 
     let ok_e = EMISSIVITY_EFFECTIVE;
     let ok_s = SINK_TEMPERATURE_K;

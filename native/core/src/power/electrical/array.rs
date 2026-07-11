@@ -88,10 +88,14 @@
 //! the datasheet/circuit bounds validation is single-homed in
 //! `mission::power::solar` and shared with the P3 spec types.
 
-use crate::analysis::{LeibnizError, LeibnizResult};
-use crate::math::numerics::rootfinding::{amsterdam, golden_section_max};
-use crate::mission::power::solar::{validate_array_circuit_counts, validate_solar_cell_values};
-use crate::mission::power::{ArrayCircuitSpec, SolarCellSpec};
+use crate::{
+    analysis::{LeibnizError, LeibnizResult},
+    math::numerics::rootfinding::{amsterdam, golden_section_max},
+    mission::power::{
+        ArrayCircuitSpec, SolarCellSpec,
+        solar::{validate_array_circuit_counts, validate_solar_cell_values},
+    },
+};
 
 /// Maximum iterations for the golden-section MPP voltage search.
 pub const MPP_GOLDEN_SECTION_MAX_ITER: usize = 200;

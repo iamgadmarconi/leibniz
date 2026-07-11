@@ -25,8 +25,8 @@ use native_core::{
     mission::{
         power::{
             ArrayCircuitSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec, ElectricalPowerSpec,
-            EpsSpec, EpsTopology, LoadSpec, PowerModelFidelity, PowerSubsystem,
-            SolarArrayPointing, SolarArraySpec, SolarCellSpec,
+            EpsSpec, EpsTopology, LoadSpec, PowerModelFidelity, PowerSubsystem, SolarArrayPointing,
+            SolarArraySpec, SolarCellSpec,
         },
         spacecraft::{PhysicalProperties, Spacecraft},
     },
@@ -204,8 +204,12 @@ const BASE_LOAD_W: f64 = 200.0;
 /// EnergyBalance-tier subsystem with the given battery capacity (Wh).
 fn energy_subsystem(capacity_wh: f64) -> PowerSubsystem {
     PowerSubsystem::new(
-        SolarArraySpec::new(ARRAY_AREA_M2, CELL_EFFICIENCY, SolarArrayPointing::SunTracking)
-            .expect("solar array spec"),
+        SolarArraySpec::new(
+            ARRAY_AREA_M2,
+            CELL_EFFICIENCY,
+            SolarArrayPointing::SunTracking,
+        )
+        .expect("solar array spec"),
         BatterySpec::new(capacity_wh, 0.8, 0.95, 0.9).expect("battery spec"),
         LoadSpec::new(BASE_LOAD_W, Vec::new()).expect("load spec"),
     )
@@ -309,11 +313,10 @@ fn service_sunlit_constant_load_steady_state_closed_form() {
     // Reproduce the service's g_effective bit-for-bit: analytic sun
     // tracking incidence is exactly 1.0 and the fixture is fully lit,
     // so g_effective == irradiance exactly.
-    let sun_range_km = norm3(sub3(SUN_POS_KM, [
-        SUNLIT_STATE[0],
-        SUNLIT_STATE[1],
-        SUNLIT_STATE[2],
-    ]));
+    let sun_range_km = norm3(sub3(
+        SUN_POS_KM,
+        [SUNLIT_STATE[0], SUNLIT_STATE[1], SUNLIT_STATE[2]],
+    ));
     let g_effective = solar_irradiance_w_m2(sun_range_km);
     let array = SolarArrayModel::from_specs(electrical.solar_cell(), electrical.array_circuit())
         .expect("array model");
@@ -583,10 +586,7 @@ fn service_precedence_explicit_power_wins_and_spacecraft_fallback() {
         .telemetry
         .soc;
     assert_eq!(
-        fallback_soc
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>(),
+        fallback_soc.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         explicit_b_soc
             .iter()
             .map(|x| x.to_bits())
@@ -751,10 +751,7 @@ fn service_rejects_missing_bodies() {
     // Central body name absent from the registry.
     let mut bad_central = base_request(Some(energy_subsystem(200.0)));
     bad_central.central_body = "not-a-body".to_string();
-    expect_rejects(
-        simulate(bad_central),
-        &["'not-a-body'", "body registry"],
-    );
+    expect_rejects(simulate(bad_central), &["'not-a-body'", "body registry"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -783,8 +780,8 @@ fn service_attitude_incidence_oracles() {
     }
 
     // A fixed 30-degree off-point about +z gives cos(30 deg).
-    let q_off = quat_from_axis_angle([0.0, 0.0, 1.0], 30.0_f64.to_radians())
-        .expect("off-point quaternion");
+    let q_off =
+        quat_from_axis_angle([0.0, 0.0, 1.0], 30.0_f64.to_radians()).expect("off-point quaternion");
     let mut off_pointed = base_request(Some(electrical_subsystem()));
     off_pointed.panels = Some(sunward_panels);
     off_pointed.attitude = Some(unbounded_attitude(q_off));
@@ -944,8 +941,8 @@ fn service_sample_cap_rejected() {
 
 #[test]
 fn service_response_telemetry_validates() {
-    let response = simulate(eclipsing_request(Some(electrical_subsystem())))
-        .expect("electrical run");
+    let response =
+        simulate(eclipsing_request(Some(electrical_subsystem()))).expect("electrical run");
     response
         .telemetry
         .validate()

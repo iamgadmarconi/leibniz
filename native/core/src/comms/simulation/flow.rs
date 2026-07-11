@@ -55,8 +55,10 @@
 use crate::{
     comms::simulation::profile::DataGenerationProfile,
     mission::comms::RecorderSpec,
-    power::energy::PowerFlowInput,
-    power::simulation::transmit::{EnergyBalanceModel, TransmitPowerModel},
+    power::{
+        energy::PowerFlowInput,
+        simulation::transmit::{EnergyBalanceModel, TransmitPowerModel},
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -1723,10 +1725,7 @@ mod tests {
         );
         // Whole-step ZOH suppression: the gated steps drain nothing;
         // the allowed wanting steps drain at the scheduled rate.
-        assert_eq!(
-            out.downlink_rate_bps,
-            vec![1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        );
+        assert_eq!(out.downlink_rate_bps, vec![1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 
         // All five power channels forwarded verbatim, bit-exact.
         assert_bits_identical(&out.battery_wh, &model.battery_wh, "battery_wh");

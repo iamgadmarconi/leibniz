@@ -6,10 +6,12 @@
 //! first-occurrence minimum exact (`assert_eq!`); final-sample
 //! invariance bit-identical via `f64::to_bits`.
 
-use native_core::analysis::LeibnizError;
-use native_core::analysis::power::{
-    PowerLoadChannel, PowerTelemetry, battery_throughput_fec, dod_margin, min_soc,
-    per_orbit_energy_balance, per_source_energy_shares, worst_eclipse,
+use native_core::analysis::{
+    LeibnizError,
+    power::{
+        PowerLoadChannel, PowerTelemetry, battery_throughput_fec, dod_margin, min_soc,
+        per_orbit_energy_balance, per_source_energy_shares, worst_eclipse,
+    },
 };
 
 const REL_TOL: f64 = 1e-12;
@@ -73,9 +75,18 @@ fn dod_margin_closed_form_and_rejections() {
     let margin = dod_margin(&telemetry, 0.2).expect("dod_margin on valid floor");
     assert_abs_close(margin, 0.45 - 0.2, "dod margin");
 
-    assert!(dod_margin(&telemetry, f64::NAN).is_err(), "NaN floor must be rejected");
-    assert!(dod_margin(&telemetry, 1.0).is_err(), "floor of 1.0 must be rejected");
-    assert!(dod_margin(&telemetry, -0.1).is_err(), "negative floor must be rejected");
+    assert!(
+        dod_margin(&telemetry, f64::NAN).is_err(),
+        "NaN floor must be rejected"
+    );
+    assert!(
+        dod_margin(&telemetry, 1.0).is_err(),
+        "floor of 1.0 must be rejected"
+    );
+    assert!(
+        dod_margin(&telemetry, -0.1).is_err(),
+        "negative floor must be rejected"
+    );
 }
 
 #[test]
@@ -187,9 +198,7 @@ fn worst_eclipse_closed_form() {
     // (nu = 0.0, indices 1..=3) and a LONGER 5-sample penumbral run
     // (nu = 0.6, indices 6..=10). Worst is the longer run.
     let times_s = uniform_grid(12, 10.0);
-    let shadow_fraction = vec![
-        1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.6, 0.6, 0.6, 0.6, 0.6, 1.0,
-    ];
+    let shadow_fraction = vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.6, 0.6, 0.6, 0.6, 0.6, 1.0];
     let telemetry = PowerTelemetry {
         times_s,
         shadow_fraction,

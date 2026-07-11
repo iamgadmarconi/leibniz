@@ -18,6 +18,7 @@ pub mod lane_dynamics;
 pub mod maneuvers;
 pub mod options;
 pub mod planning;
+pub mod power;
 pub mod rpo;
 pub mod scenario;
 pub mod simulation;

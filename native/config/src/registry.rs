@@ -127,7 +127,7 @@ fn run_dynamics(
 
 /// The full, authoritative catalog of operations.
 pub fn operations() -> &'static [OperationInfo] {
-    use crate::operations::{analysis, comms, cr3bp, dynamics, planning, transfers};
+    use crate::operations::{analysis, comms, cr3bp, dynamics, planning, power, transfers};
     #[cfg(feature = "schema")]
     use crate::schema::{
         TransferFlybySchema, TransferLambertSchema, TransferMgaEnumerationSchema,
@@ -467,6 +467,20 @@ pub fn operations() -> &'static [OperationInfo] {
             example: comms::example,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::comms::CommsScheduleDto>,
+        },
+        // Power
+        OperationInfo {
+            operation: "simulate-power",
+            domain: "power",
+            summary: "Simulate the spacecraft electrical power subsystem (solar array, \
+                      battery, EPS bus, load timeline) over a propagated trajectory",
+            needs_spice: true,
+            implemented: true,
+            run: power::run,
+            validate: power::validate,
+            example: power::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::power::SimulatePowerDto>,
         },
         // Planning / discovery
         OperationInfo {

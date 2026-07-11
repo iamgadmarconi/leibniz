@@ -114,7 +114,11 @@ fn require_times_non_empty(times_s: &[f64]) -> LeibnizResult<()> {
 }
 
 /// Reject a channel whose length differs from `times_s`, naming it.
-fn require_channel_parity(times_len: usize, channel_len: usize, channel: &str) -> LeibnizResult<()> {
+fn require_channel_parity(
+    times_len: usize,
+    channel_len: usize,
+    channel: &str,
+) -> LeibnizResult<()> {
     if channel_len != times_len {
         return Err(LeibnizError::validation(format!(
             "power metrics: telemetry channel `{channel}` has length {channel_len} \

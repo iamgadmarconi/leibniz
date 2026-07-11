@@ -25,8 +25,10 @@
 //! Fully deterministic: no RNG, no sleeping, no network, no SPICE (no
 //! Context is ever built here).
 
-use native_core::mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec};
-use native_core::power;
+use native_core::{
+    mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec},
+    power,
+};
 
 /// (1) The `power::` root and the `power::energy::` home name the SAME
 /// items. (The legacy `comms::simulation::power::` shim and its
@@ -345,8 +347,14 @@ fn power_layering_violations(source: &str) -> Vec<String> {
     /// `analysis/` contracts. NOT `comms`, NOT `dynamics`, NOT
     /// `runtime`, NOT `simulation` (`self` covers grouped
     /// `use crate::{self, ...}` forms).
-    const ALLOWED_CRATE_ROOTS: [&str; 6] =
-        ["power", "mission", "environment", "math", "analysis", "self"];
+    const ALLOWED_CRATE_ROOTS: [&str; 6] = [
+        "power",
+        "mission",
+        "environment",
+        "math",
+        "analysis",
+        "self",
+    ];
     const FORBIDDEN_IDENTS: [&str; 3] = ["comms", "serde", "pyo3"];
 
     fn is_ident_byte(b: u8) -> bool {
@@ -608,9 +616,7 @@ fn p0_power_single_home_doc_pointers() {
         let row = matrix
             .lines()
             .find(|line| line.starts_with(&marker))
-            .unwrap_or_else(|| {
-                panic!("VALIDATION_MATRIX.md has no case row for `{name}`")
-            });
+            .unwrap_or_else(|| panic!("VALIDATION_MATRIX.md has no case row for `{name}`"));
         assert!(
             row.contains(NEW_HOME),
             "VALIDATION_MATRIX row for `{name}` must cite {NEW_HOME}"
@@ -626,8 +632,7 @@ fn p0_power_single_home_doc_pointers() {
     // line anchor (`path:NN`) may land inside the shim; the page must
     // name the new home. Plain prose mentions of the legacy path (the
     // move history, the shim row itself) stay legal.
-    let comms_md =
-        read(&repo_root.join(".agents/architecture/components/current/comms.md"));
+    let comms_md = read(&repo_root.join(".agents/architecture/components/current/comms.md"));
     let mut from = 0;
     while let Some(pos) = comms_md[from..].find(LEGACY_PATH) {
         let abs = from + pos;
@@ -667,8 +672,7 @@ fn p0_power_single_home_doc_pointers() {
     // comms/network/power.rs cites the new home as the single home and
     // may mention the shim only as the still-reachable legacy path
     // (each mention sits beside a `power/energy.rs` citation).
-    let network_power =
-        read(&repo_root.join("native/core/src/comms/network/power.rs"));
+    let network_power = read(&repo_root.join("native/core/src/comms/network/power.rs"));
     assert!(
         network_power.contains(NEW_HOME),
         "comms/network/power.rs must cite the {NEW_HOME} single home"

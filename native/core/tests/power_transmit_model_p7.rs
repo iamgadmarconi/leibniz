@@ -18,19 +18,21 @@
 //!   the frozen P7 gate rule (strictly-above-floor AND projected
 //!   end-of-step at-least the floor AND no candidate shed/brownout).
 
-use native_core::analysis::LeibnizError;
-use native_core::mission::power::{
-    ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
-    ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerSubsystem, SolarArrayPointing,
-    SolarArraySpec, SolarCellSpec,
-};
-use native_core::power::{
-    ElectricalModel, EnergyBalanceModel, PowerFlowInput, TransmitPowerModel, TransmitPowerSample,
-    battery_step_wh,
-    electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
-    eps::EpsModel,
-    simulation::{ElectricalMarchInput, electrical_march},
-    transmit_gate_allows,
+use native_core::{
+    analysis::LeibnizError,
+    mission::power::{
+        ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
+        ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerSubsystem, SolarArrayPointing,
+        SolarArraySpec, SolarCellSpec,
+    },
+    power::{
+        ElectricalModel, EnergyBalanceModel, PowerFlowInput, TransmitPowerModel,
+        TransmitPowerSample, battery_step_wh,
+        electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
+        eps::EpsModel,
+        simulation::{ElectricalMarchInput, electrical_march},
+        transmit_gate_allows,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -560,8 +562,13 @@ fn closed_form_subsystem(
             SolarCellSpec::new(2.7, 0.52, 2.4, 0.5, 1361.0, 298.15, 0.0, 0.0).expect("cell spec"),
             ArrayCircuitSpec::new(1, 1).expect("circuit spec"),
             None,
-            BatteryCellSpec::new(vec![(0.0, v0_v), (1.0, v0_v)], r_cell_ohm, capacity_ah, None)
-                .expect("battery cell"),
+            BatteryCellSpec::new(
+                vec![(0.0, v0_v), (1.0, v0_v)],
+                r_cell_ohm,
+                capacity_ah,
+                None,
+            )
+            .expect("battery cell"),
             BatteryPackSpec::new(1, 1).expect("battery pack"),
             EpsSpec::new(
                 EpsTopology::PeakPowerTracking {

@@ -19,8 +19,10 @@
 //! - `LoadShedEvent::from_flags` mirrors the C7
 //!   `TransmitGateEvent::from_flags` algorithm VERBATIM.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use native_core::analysis::power::{LoadShedEvent, PowerLoadChannel, PowerTelemetry};
 
@@ -509,7 +511,10 @@ fn mentions_power_domain(stripped: &str) -> bool {
                 ));
         let starts_power = |t: &str| {
             t.starts_with("power")
-                && t["power".len()..].chars().next().is_none_or(|c| !is_ident_char(c))
+                && t["power".len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_ident_char(c))
         };
         if ends_with_crate {
             if let Some(next) = tokens.get(index + 1) {
@@ -521,9 +526,7 @@ fn mentions_power_domain(stripped: &str) -> bool {
                 }
             }
         }
-        if token.ends_with("crate::")
-            && tokens.get(index + 1).copied().is_some_and(starts_power)
-        {
+        if token.ends_with("crate::") && tokens.get(index + 1).copied().is_some_and(starts_power) {
             let prefix = &token[..token.len() - "crate::".len()];
             if prefix.chars().next_back().is_none_or(|c| !is_ident_char(c)) {
                 return true;
@@ -561,7 +564,9 @@ fn analysis_power_layering_source_audit() {
     assert!(!mentions_power_domain("use crate::runtime::errors::X;"));
     assert!(!mentions_power_domain("use other_crate::power::Y;"));
     assert!(!mentions_power_domain("crate::power_extras::Y"));
-    assert!(!mentions_power_domain("// crate::power (comment)".split("//").next().unwrap()));
+    assert!(!mentions_power_domain(
+        "// crate::power (comment)".split("//").next().unwrap()
+    ));
 
     for file in files {
         let source = fs::read_to_string(&file)

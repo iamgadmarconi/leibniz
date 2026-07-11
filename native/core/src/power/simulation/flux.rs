@@ -85,10 +85,7 @@ pub fn evaluate_solar_flux_sample(
     // gives exactly 0.0.
     let irradiance_w_m2 = solar_irradiance_w_m2(illumination.sun_range_km);
     // FROZEN mean-incidence definition (see the field doc).
-    let mean_incidence = f64::min(
-        1.0,
-        illumination.effective_area_m2 / panels.total_area_m2(),
-    );
+    let mean_incidence = f64::min(1.0, illumination.effective_area_m2 / panels.total_area_m2());
     // FROZEN left-to-right factor orders; the trailing max is the
     // never-NaN guard of `power::solar_input_w` step (e): an
     // overflowed leading product against a zero shadow fraction would

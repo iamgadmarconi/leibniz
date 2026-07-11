@@ -30,14 +30,16 @@
 //! machinery and imports only the frozen convention-7 allow-list crate
 //! roots (`power`, `mission`, `analysis`).
 
-use crate::analysis::{LeibnizError, LeibnizResult};
-use crate::mission::power::{PowerModelFidelity, PowerSubsystem};
-use crate::power::electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel};
-use crate::power::energy::{
-    PowerFlowInput, battery_delta_wh, battery_step_wh, transmit_gate_allows,
+use crate::{
+    analysis::{LeibnizError, LeibnizResult},
+    mission::power::{PowerModelFidelity, PowerSubsystem},
+    power::{
+        electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
+        energy::{PowerFlowInput, battery_delta_wh, battery_step_wh, transmit_gate_allows},
+        eps::{EpsModel, EpsStepInput},
+        simulation::march::array_temperature_series_k,
+    },
 };
-use crate::power::eps::{EpsModel, EpsStepInput};
-use crate::power::simulation::march::array_temperature_series_k;
 
 /// One per-sample power state emitted by a [`TransmitPowerModel`].
 ///
@@ -141,11 +143,7 @@ impl<'a> EnergyBalanceModel<'a> {
     ///   `transmit_load_w` each finite and at least `0.0`; the
     ///   `solar_input_w` length equal to `sample_count` with every
     ///   entry finite and at least `0.0` (the message names the index).
-    pub fn new(
-        input: PowerFlowInput<'a>,
-        step_s: f64,
-        sample_count: usize,
-    ) -> LeibnizResult<Self> {
+    pub fn new(input: PowerFlowInput<'a>, step_s: f64, sample_count: usize) -> LeibnizResult<Self> {
         if !step_s.is_finite() || step_s <= 0.0 {
             return Err(LeibnizError::validation(format!(
                 "transmit power model step_s must be finite and strictly positive, got {step_s}"
@@ -452,8 +450,10 @@ impl ElectricalModel {
         // The P3 spec-to-model lowering single homes — exactly the P6
         // service lowering (power/simulation/service.rs, Electrical
         // arm).
-        let array = SolarArrayModel::from_specs(electrical.solar_cell(), electrical.array_circuit())?;
-        let battery = BatteryPackModel::from_spec(electrical.battery_cell(), electrical.battery_pack())?;
+        let array =
+            SolarArrayModel::from_specs(electrical.solar_cell(), electrical.array_circuit())?;
+        let battery =
+            BatteryPackModel::from_spec(electrical.battery_cell(), electrical.battery_pack())?;
         // The SoC-floor single home.
         let eps = EpsModel::from_spec(electrical.eps(), subsystem.battery())?;
         let thermal = electrical

@@ -352,8 +352,11 @@ fn subsystem(
             .expect("solar array should build"),
         BatterySpec::new(capacity_wh, depth_of_discharge_limit, 1.0, 1.0)
             .expect("battery should build"),
-        LoadSpec::new(base_load_w, vec![(transmitter.to_string(), TRANSMIT_LOAD_W)])
-            .expect("loads should build"),
+        LoadSpec::new(
+            base_load_w,
+            vec![(transmitter.to_string(), TRANSMIT_LOAD_W)],
+        )
+        .expect("loads should build"),
     )
     .expect("power subsystem should build")
 }
@@ -599,7 +602,11 @@ fn assert_bits_identical(a: &[f64], b: &[f64], channel: &str) {
 /// bit-identical per sample (`to_bits` tolerance 0) and the gate events
 /// exact in both epochs.
 fn assert_power_group_identical(a: &CommsDataFlowResponse, b: &CommsDataFlowResponse) {
-    assert_bits_identical(&a.telemetry.battery_wh, &b.telemetry.battery_wh, "battery_wh");
+    assert_bits_identical(
+        &a.telemetry.battery_wh,
+        &b.telemetry.battery_wh,
+        "battery_wh",
+    );
     assert_bits_identical(&a.telemetry.load_w, &b.telemetry.load_w, "load_w");
     assert_eq!(
         a.telemetry.transmit_gated, b.telemetry.transmit_gated,
@@ -803,10 +810,7 @@ fn explicit_power_wins_over_spacecraft_fallback() {
 /// (f) rules and march.
 #[test]
 fn spacecraft_fallback_matches_explicit_power() {
-    let fallback = simulate_with_sun(downlink_request(
-        None,
-        Some(spacecraft_with(subsystem_a())),
-    ));
+    let fallback = simulate_with_sun(downlink_request(None, Some(spacecraft_with(subsystem_a()))));
     let explicit = simulate_with_sun(downlink_request(Some(subsystem_a()), None));
 
     // Subsystem A ran through the fallback (capacity 200, start full).
@@ -867,10 +871,7 @@ fn both_none_is_c6_bit_identical() {
 /// ungated N1 path.
 #[test]
 fn uplink_spacecraft_fallback_not_adopted() {
-    let response = simulate_c6_baseline(uplink_request(
-        None,
-        Some(spacecraft_with(subsystem_a())),
-    ));
+    let response = simulate_c6_baseline(uplink_request(None, Some(spacecraft_with(subsystem_a()))));
     assert_power_group_empty(&response);
     assert_eq!(response.windows.len(), 1, "the flyby is a single pass");
     assert!(
@@ -1173,7 +1174,11 @@ fn flow_level_initial_battery_guards() {
     };
 
     // Rejections name the field, the value, and both bounds.
-    for (bad, label) in [(f64::NAN, "NaN"), (95.0, "below floor"), (129.0, "above capacity")] {
+    for (bad, label) in [
+        (f64::NAN, "NaN"),
+        (95.0, "below floor"),
+        (129.0, "above capacity"),
+    ] {
         let err = run(bad)
             .expect_err(&format!("initial_battery_wh {label} must be rejected"))
             .to_string();

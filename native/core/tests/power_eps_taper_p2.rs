@@ -33,8 +33,13 @@ fn flat_pack(
     capacity_ah: f64,
     coulombic_efficiency: Option<f64>,
 ) -> BatteryPackModel {
-    let cell = BatteryCellModel::new(flat_table(voc_v), r_int_ohm, capacity_ah, coulombic_efficiency)
-        .expect("cell should build");
+    let cell = BatteryCellModel::new(
+        flat_table(voc_v),
+        r_int_ohm,
+        capacity_ah,
+        coulombic_efficiency,
+    )
+    .expect("cell should build");
     BatteryPackModel::new(cell, 1, 1).expect("pack should build")
 }
 

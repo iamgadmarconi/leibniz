@@ -255,8 +255,7 @@ pub fn array_temperature_series_k(
         Some(thermal) => {
             array_temp_k.push(thermal.equilibrium_temperature_k(g_effective_w_m2[0]));
             for i in 0..n - 1 {
-                let next =
-                    thermal.step_temperature_k(array_temp_k[i], g_effective_w_m2[i], step_s);
+                let next = thermal.step_temperature_k(array_temp_k[i], g_effective_w_m2[i], step_s);
                 array_temp_k.push(next);
             }
         }

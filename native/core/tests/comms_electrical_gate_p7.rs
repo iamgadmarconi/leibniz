@@ -78,9 +78,9 @@ use native_core::{
     },
     power::{
         ElectricalMarchInput, ElectricalModel, EpsModel, PointingSource, SolarSampleGeometry,
-        TransmitPowerModel,
+        TransmitPowerModel, default_panel_array,
         electrical::{BatteryPackModel, SolarArrayModel},
-        electrical_march, default_panel_array, evaluate_solar_flux_sample,
+        electrical_march, evaluate_solar_flux_sample,
     },
     runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
 };
@@ -630,8 +630,8 @@ fn reconstruct_g_effective(
     let earth = bodies.get("earth").expect("earth in registry");
     let sun = bodies.get("sun").expect("sun in registry");
     let pointing = PointingSource::attitude_first(None, subsystem.solar_array().pointing());
-    let panels = default_panel_array(subsystem.solar_array().area_m2())
-        .expect("panel array should build");
+    let panels =
+        default_panel_array(subsystem.solar_array().area_m2()).expect("panel array should build");
     let mut g_effective = Vec::with_capacity(N);
     for i in 0..N {
         // Grid time as the PRODUCT (the frozen grid rule).

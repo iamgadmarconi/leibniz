@@ -11,6 +11,7 @@ pub mod comms;
 pub mod cr3bp;
 pub mod dynamics;
 pub mod planning;
+pub mod power;
 pub(crate) mod rpo;
 pub mod simulate;
 pub mod transfers;

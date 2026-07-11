@@ -1643,6 +1643,83 @@ MANUAL maintenance-rule obligation (same as P4/P5/P6).
 | `node_initial_soc_lowers_to_march_start_state` | `comms_network_service_n4.rs` (`to_bits` tolerance 0): the P7 per-node initial-SoC upgrade — a per-node `initial_soc` of 0.75 is ACCEPTED and lowers to the march start state (the node's battery series starts bit-exactly at the mission single home `PowerSubsystem::initial_battery_wh()`, `0.75 · 64 = 48` Wh dyadic-exact), and a default-SoC (exactly 1.0) run stays bit-identical to the frozen pre-P7 start-FULL behavior across the battery, load, and suppression channels. |
 | `node_electrical_tier_rejected_documented_deferral` | `comms_network_service_n4.rs` (message-substring rejection): rule (i1') — a per-node `Electrical`-tier subsystem rejects loudly as a DOCUMENTED P7 deferral (the network march runs the bit-frozen `EnergyBalance` tier only; the N4 gate is per-node and LOAD-VALUED with post-routing load booking, `netflow.rs` `compute_gates` / `finish_step`, which the trait cannot express), and running the energy math would silently discard the node's `ElectricalPowerSpec`; the message tells the caller to downgrade explicitly via `with_fidelity`. |
 
+## Power Transport and Python Surface (P8) Cases
+
+These cases validate milestone P8 of the power master plan: the
+`simulate-power` config operation (`native/config/src/dto/power.rs` +
+`native/config/src/operations/power.rs` — registry entry with
+`needs_spice: true`, `require_full_backend` first, run/validate
+parity, one NDJSON row per march sample with the FROZEN column set
+`t_et_s` / `soc` / `battery_v` / `battery_i_a` / `bus_v` /
+`shunt_p_w` / `array_p_w` / `solar_incident_w` / `load_p_w` / `loads`
+map / `shadow_fraction` / `incidence` / `shed`, explicit nulls on the
+`EnergyBalance` tier, summary = the P6 `analysis/power/metrics`
+single homes); the CLI `leibniz power` subcommand
+(`native/cli/src/main.rs`); the python bindings family
+(`native/bindings/src/types/power/` specs + results,
+`modules/power/compute.rs` `compute_power_simulation`, the 15 FROZEN
+python DTO names registered in `types/mod.rs`); the python facade
+(`python/src/leibniz/api/power/` — `PowerAnalyzer.simulate`, spec
+dataclasses with `to_native()`); example
+`examples/python/20_power_budget.py` (the FROZEN golden case); and
+the cross-surface golden/parity artifacts
+(`validation/baselines/power_p8_python_golden.json` with its FROZEN
+tolerances block — times 1e-9 s, soc 1e-12, powers 1e-9 W, volts
+1e-9 V, amps 1e-9 A, fractions 1e-12, counts/indices/flags exact;
+regenerate ONLY after an intended behavior change via
+`LEIBNIZ_REGEN_GOLDEN=1 .venv/bin/pytest
+python/tests/api/power/test_golden.py`). The suites run via `cargo
+test -p leibniz-config --test power_transport_p8 --test
+power_python_parity_p8`, `cargo test -p native-python` (in-module
+bindings tests), and `.venv/bin/pytest python/tests/api/power`.
+DOCUMENTED cross-surface residue: the python surface propagates
+through the unified `SimulationKernel` while config analysis ops use
+`PropagationService::propagate`; the two adaptive step sequences
+differ at integrator roundoff (~1.2e-8 km on the golden fixture),
+which the conical-penumbra flux samples amplify to ~2.2e-12 of SoC —
+so the Rust parity test holds the SoC-derived comparisons at the
+documented cross-surface bound 1e-11 (module docs of
+`power_python_parity_p8.rs`) and every other channel at the artifact
+tolerances verbatim. P8 adds no `validation/cases/*.yml` case ids, so
+the python documentation guard is unaffected — keeping this section
+in sync with the test files is a MANUAL maintenance-rule obligation
+(same as P4–P7).
+
+| Case | What It Validates |
+| --- | --- |
+| `simulate_power_is_registered_with_spice_gate` | `power_transport_p8.rs` (exact): the catalog advertises `simulate-power` (domain `power`, `needs_spice: true`, `implemented: true`) and the analytic backend is rejected up front with a message naming the SPICE requirement, anchored at `/spec`. |
+| `simulate_power_example_validates` | `power_transport_p8.rs` (exact): the registry example envelope is present, carries `operation: simulate-power` and `schema_version: "1"`, and its spec passes `registry::validate` (belt-and-braces next to the `roundtrip_examples.rs` auto-test that covers every implemented op). |
+| `validate_rejects_unknown_eclipse_model` | `power_transport_p8.rs` (message-substring + run/validate parity): an unknown `eclipse_model` string rejects at `/spec/eclipse_model` naming the offender and both supported ids (`cylindrical`, `conical` — the `environment/eclipse` single home); `run` rejects the same spec with the identical message and path, pre-propagation. |
+| `validate_rejects_electrical_tier_without_electrical_block` | `power_transport_p8.rs` (message-substring + run/validate parity): `fidelity: "electrical"` without an `electrical` block rejects at `/spec/power/fidelity` through the core P3 tier rule (`Electrical` requires the component bundle). |
+| `validate_rejects_overlapping_mode_schedule` | `power_transport_p8.rs` (message-substring + run/validate parity): overlapping mode-schedule windows reject at `/spec/loads/0` through the core P5 disjointness rule (`mode schedule windows`, `disjoint`). |
+| `validate_rejects_bad_panel_normal` | `power_transport_p8.rs` (message-substring + run/validate parity): a non-unit panel `normal_b` rejects at `/spec/panels/0` through the core 1e-9 unit-vector rule. |
+| `validate_rejects_unknown_transmitter_load` | `power_transport_p8.rs` (message-substring + run/validate parity): a `comms_transmit` load source naming a transmitter absent from `loads.transmit_loads_w` rejects at `/spec/loads/0` naming the ghost transmitter and the single home. |
+| `validate_rejects_nonpositive_sample_step` | `power_transport_p8.rs` (message-substring + run/validate parity): `sample_step_s: 0.0` rejects at `/spec/sample_step_s` (`strictly positive`). |
+| `energy_tier_rows_carry_null_electrical_columns` | `power_transport_p8.rs` (exact): an `EnergyBalance`-tier run reports `fidelity: "energy_balance"` and EVERY row serializes the four electrical columns (`battery_v`, `battery_i_a`, `bus_v`, `shunt_p_w`) as EXPLICIT nulls (fixed self-describing column set, no `skip_serializing_if`) while the required channels stay finite. |
+| `rows_are_bit_identical_to_direct_service_run` | MILESTONE KEY TEST (`power_transport_p8.rs`, `to_bits` tolerance 0): the transport adds NO arithmetic — every f64 channel, the shed flag, and every entry of the FROZEN per-row `loads` map (channel names `base` / `comms:x-tx` / `payload:imager`) is bit-identical to a direct `PowerSimulationService` run of the same lowered electrical-tier request. |
+| `summary_matches_analysis_metrics_exactly` | `power_transport_p8.rs` (`to_bits` tolerance 0): every summary number equals the `analysis/power/metrics` single-home outputs exactly — `min_soc` (soc/epoch/index), `dod_margin` (via the `BatterySpec::soc_floor` single home), `battery_throughput_fec`, the `worst_eclipse` block, `energy_shares`, grid-quantized `shed_events` + `shed_step_count`, and the `per_orbit` block present ONLY because the spec carries `orbit_period_s`. |
+| `golden_simulate_power_pinned_constants` | MILESTONE KEY TEST (`power_transport_p8.rs`, abs tolerances: times 1e-9 s, soc 1e-12, powers 1e-9 W, volts 1e-9 V): the fixed electrical-tier LEO case against the mock fixed-sun backend reproduces the pinned `GOLDEN_*` constants (sample count exact, first/mid/last soc, mid battery_v, the mid-orbit umbra array power of exactly 0.0 W locking the eclipse geometry, min_soc); regenerate via the `--ignored regen_print_golden_constants` helper. |
+| `ndjson_json_carries_ok_true_and_counts` | `power_transport_p8.rs` (exact): the top-level json carries `ok: true` (the NDJSON framing requirement), `operation: simulate-power`, a `sample_count` equal to the row count, and the echoed `time_span_et_s`. |
+| `power_spec_constructors_delegate_validation_errors` | MILESTONE KEY TEST (in-module, `native/bindings/src/types/power/specs.rs`, message-substring): invalid spec inputs raise `ValueError` carrying the CORE field-naming message (validation delegated, never re-derived at the binding) — a zero charge efficiency (`battery charge_efficiency`), a non-monotone voc table (`voc table soc must be strictly increasing`), a non-unit panel normal (`panel normal_b`). |
+| `pointing_fidelity_topology_eclipse_strings_parse_exhaustively` | MILESTONE KEY TEST (in-module, `types/power/specs.rs`, message-substring): every accepted pointing / fidelity / topology / eclipse-model string constructs and every unknown string rejects listing ALL accepted values; the pairing rules hold both ways (`body_fixed_lvlh` requires / `sun_tracking` rejects `normal_lvlh`; `peak_power_tracking` requires / `direct_energy_transfer` rejects `mppt_efficiency`). |
+| `power_load_staticmethods_construct_and_reject` | MILESTONE KEY TEST (in-module, `types/power/specs.rs`, message-substring): all four `PowerLoad` staticmethods (`base` / `mode_schedule` / `comms_transmit` / `payload_duty`) construct; an overlapping mode schedule rejects through the core disjointness rule; plain `PowerLoad(...)` construction rejects directing to the staticmethods. |
+| `result_from_core_maps_channels_and_none_electrical_group` | MILESTONE KEY TEST (in-module, `native/bindings/src/types/power/results.rs`, `to_bits` tolerance 0): an absent electrical telemetry group maps to `None` getters (never empty arrays), every required channel and named load channel round-trips bitwise as numpy, an unknown load-channel name raises `ValueError` naming it, and every cached metric scalar equals a direct `analysis/power` metric call bit-exactly. |
+| `register_exports_power_dtos` | Scaffold lock (in-module, `native/bindings/src/types/mod.rs`, exact): `types::register` exports all 15 FROZEN P8 python names — `SolarArray`, `Battery`, `PowerLoads`, `SolarCell`, `ArrayCircuit`, `ArrayThermal`, `BatteryCell`, `BatteryPack`, `Eps`, `ElectricalPower`, `PowerSubsystem`, `Panel`, `PanelArray`, `PowerLoad`, `PowerSimulationResult`. |
+| `test_energy_tier_leo_run_channels` | MILESTONE KEY TEST (`python/tests/api/power/test_simulation.py`, exact): an `EnergyBalance`-tier LEO march through `PowerAnalyzer.simulate` carries every required channel at the sample count with float64/bool dtypes, keeps SoC inside `[0,1]` with `soc[0]` exactly the configured `initial_soc`, and the cylindrical eclipse channel is BINARY (exact 0.0 umbra dips plus exact 1.0 sunlit samples). |
+| `test_electrical_tier_leo_run_channels` | MILESTONE KEY TEST (`test_simulation.py`, exact sign checks): the electrical tier populates all four electrical channels (float64, positive battery voltage) and SoC marches with step-START ZOH semantics — non-increasing across full-shadow steps, non-decreasing across full-sun low-load steps. |
+| `test_energy_tier_electrical_channels_are_none` | `test_simulation.py` (exact): the `EnergyBalance` tier carries `None` for `battery_v` / `battery_i_a` / `bus_v` / `shunt_p_w` (never empty arrays — the empty-Vec-means-absent group mapped to python). |
+| `test_load_channels_sum_to_total` | MILESTONE KEY TEST (`test_simulation.py`, 1e-12 relative + exact): the FROZEN channel-name list is `base` / `modes` / `comms:x-tx` / `payload:imager`; the left-to-right channel sum equals an independently reconstructed requested total (half-open windows, ZOH) within 1e-12 relative and equals the served `load_p_w` EXACTLY (`np.array_equal`) on non-shed samples. |
+| `test_back_to_back_runs_bitwise_identical` | MILESTONE KEY TEST (`test_simulation.py`, bitwise): two identical `simulate` calls replay `np.array_equal`-identical on every channel (required, electrical, per-source loads), the shed events, and every metric scalar — no RNG anywhere in the march. |
+| `test_attitude_first_incidence` | MILESTONE KEY TEST (`test_simulation.py`, 1e-12 abs): the P4 oracle end-to-end — synthetic sun-tracking quaternion telemetry (`AttitudeTelemetry` + one-panel `PanelArray`) yields `incidence` exactly 1.0 within 1e-12 on every sunlit sample (`incidence = max(0, dot(R(q_bi) * normal_b, sun_dir_inertial))`). |
+| `test_comms_analyzer_surface_unchanged` | `test_simulation.py` (exact): the live comms surface stays intact (`link_budget` / `contacts` / `schedule`) and the RETIRED data-flow simulate surface stays absent (`CommsAnalyzer.simulate`, `_native.simulate_comms`). |
+| `test_specs_lower_to_native` | `python/tests/api/power/test_specs.py` (exact type checks): every power spec dataclass lowers via `to_native()` to its `_native` DTO on the canonical electrical numbers (both pointing modes, the full electrical bundle, subsystem with `initial_soc`, panels, all four load-source dataclasses), and `AttitudeTelemetry` IS the comms spec class (single python home, re-exported never redefined). |
+| `test_spec_validation_errors_raise_value_error` | `test_specs.py` (message-substring): invalid inputs raise `ValueError` carrying the CORE message naming the offending field — a DoD limit outside (0, 1], a non-unit panel normal, overlapping mode-schedule windows. |
+| `test_power_subsystem_tier_rules` | `test_specs.py` (exact): the P3 fidelity rules on the python surface — `fidelity="electrical"` without an electrical block rejects; the default tier is `energy_balance`; attaching the electrical block flips the `fidelity` getter to `electrical`; an explicit `energy_balance` downgrade sticks. |
+| `test_golden_reproduces_committed_baseline` | MILESTONE KEY TEST (`python/tests/api/power/test_golden.py`, the FROZEN artifact tolerances: times 1e-9 s abs, soc 1e-12, powers 1e-9 W, volts 1e-9 V, amps 1e-9 A, fractions 1e-12, counts/indices/flags exact): a fresh run of the FROZEN example-20 case reproduces `validation/baselines/power_p8_python_golden.json` — the echoed `case` block exactly, the pinned channel samples (first/second/quarter/half/last indices, the comms `pinned_indices` idiom) per-channel, and the P6 summary scalars; `LEIBNIZ_REGEN_GOLDEN=1` rewrites the artifact instead. |
+| `test_back_to_back_runs_are_bitwise_identical` | `test_golden.py` (bitwise): two back-to-back in-process runs of the golden case agree `np.array_equal`-identical on every channel, load channel, shed event, and metric scalar — the determinism invariant of the committed baseline. |
+| `test_parity_python_vs_cli` | `test_golden.py` (env-gated on `LEIBNIZ_CLI` + `LEIBNIZ_CSPICE`, marked `external`; the artifact tolerances — times 1e-9 s, soc 1e-12, W/V/A 1e-9, fractions 1e-12, shed exact): the equivalent `simulate-power` envelope through the built `leibniz power` binary reproduces every per-sample NDJSON channel against the in-process python result; when the env vars are absent the test SKIPS and python-vs-CLI parity is recorded as a deferral (the in-process Rust fallback below covers the same fixture). |
+| `config_op_matches_committed_python_baseline` | MILESTONE KEY TEST (`native/config/tests/power_python_parity_p8.rs`; artifact tolerances — times 1e-9 s, powers 1e-9 W, volts 1e-9 V, amps 1e-9 A, fractions 1e-12, counts/indices/shed exact — with the SoC-derived comparisons at the DOCUMENTED cross-surface bound 1e-11, see the module docs): the config-op transport lowering rebuilds the `simulate-power` envelope from the artifact's `case` block, runs it in-process against the real `NativeSpiceBackend` with the exact conftest kernel set, and reproduces the stored python-surface numbers — closing the systematic-lowering-divergence gap between the bindings path and the config path on the SAME fixture; skips with a printed note only when libcspice or the repo kernels are absent (tooling FALLBACK, not dependency). |
+
 ## Contact Scheduling and Station Contention (C8) Native Cases
 
 These cases validate the comms C8 contact-scheduling layer: the

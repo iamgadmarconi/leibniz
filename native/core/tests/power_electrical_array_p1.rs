@@ -7,9 +7,11 @@
 //! `native_core::power::electrical`, proving public reachability of the P1
 //! surface. Fully deterministic — no SPICE, no RNG.
 
-use native_core::analysis::LeibnizError;
-use native_core::power::electrical::{
-    ArrayCircuit, MppPoint, SolarArrayModel, SolarCellDatasheet, SolarCellModel,
+use native_core::{
+    analysis::LeibnizError,
+    power::electrical::{
+        ArrayCircuit, MppPoint, SolarArrayModel, SolarCellDatasheet, SolarCellModel,
+    },
 };
 
 /// Realistic triple-junction cell datasheet used by every P1 test.
@@ -180,10 +182,10 @@ fn dead_and_degenerate_inputs_fail_soft_to_zero() {
     assert_eq!(i_nan_v, 0.0, "current_a(NaN, g_ref, t_ref)");
 
     let cases: &[(f64, f64)] = &[
-        (0.0, ds.t_ref_k),           // zero irradiance
-        (-100.0, ds.t_ref_k),        // negative irradiance
-        (f64::NAN, ds.t_ref_k),      // NaN irradiance
-        (ds.g_ref_w_m2, f64::NAN),   // NaN temperature
+        (0.0, ds.t_ref_k),              // zero irradiance
+        (-100.0, ds.t_ref_k),           // negative irradiance
+        (f64::NAN, ds.t_ref_k),         // NaN irradiance
+        (ds.g_ref_w_m2, f64::NAN),      // NaN temperature
         (ds.g_ref_w_m2, dead_cold_t_k), // isc clamped to zero
     ];
     for &(g_w_m2, t_k) in cases {
@@ -269,7 +271,9 @@ fn array_circuit_scaling_matches_cell_mpp() {
 
     let v_array_v = 20.0 * cell_mpp.v_v;
     assert_eq!(
-        array.current_a(v_array_v, ds.g_ref_w_m2, ds.t_ref_k).to_bits(),
+        array
+            .current_a(v_array_v, ds.g_ref_w_m2, ds.t_ref_k)
+            .to_bits(),
         (4.0 * cell.current_a(v_array_v / 20.0, ds.g_ref_w_m2, ds.t_ref_k)).to_bits()
     );
 
@@ -385,8 +389,20 @@ fn mpp_is_bit_deterministic() {
     for &(g_w_m2, t_k) in conditions {
         let mpp_a = cell_a.mpp(g_w_m2, t_k);
         let mpp_b = cell_b.mpp(g_w_m2, t_k);
-        assert_eq!(mpp_a.v_v.to_bits(), mpp_b.v_v.to_bits(), "v at ({g_w_m2}, {t_k})");
-        assert_eq!(mpp_a.i_a.to_bits(), mpp_b.i_a.to_bits(), "i at ({g_w_m2}, {t_k})");
-        assert_eq!(mpp_a.p_w.to_bits(), mpp_b.p_w.to_bits(), "p at ({g_w_m2}, {t_k})");
+        assert_eq!(
+            mpp_a.v_v.to_bits(),
+            mpp_b.v_v.to_bits(),
+            "v at ({g_w_m2}, {t_k})"
+        );
+        assert_eq!(
+            mpp_a.i_a.to_bits(),
+            mpp_b.i_a.to_bits(),
+            "i at ({g_w_m2}, {t_k})"
+        );
+        assert_eq!(
+            mpp_a.p_w.to_bits(),
+            mpp_b.p_w.to_bits(),
+            "p at ({g_w_m2}, {t_k})"
+        );
     }
 }

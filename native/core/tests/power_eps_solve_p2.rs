@@ -10,14 +10,19 @@
 //! discharge as negative charge; shed decided at step START (convention
 //! 4) with the AT-OR-BELOW-floor rule.
 
-use native_core::analysis::LeibnizError;
-use native_core::power;
-use native_core::power::electrical::{
-    ArrayCircuit, BatteryCellModel, BatteryPackModel, SolarArrayModel, SolarCellDatasheet,
-    SolarCellModel, VocSocTable,
-};
-use native_core::power::eps::{
-    EpsModel, EpsStepInput, EpsStepResult, EpsTopology, charge_headroom_power_w, taper_factor,
+use native_core::{
+    analysis::LeibnizError,
+    power,
+    power::{
+        electrical::{
+            ArrayCircuit, BatteryCellModel, BatteryPackModel, SolarArrayModel, SolarCellDatasheet,
+            SolarCellModel, VocSocTable,
+        },
+        eps::{
+            EpsModel, EpsStepInput, EpsStepResult, EpsTopology, charge_headroom_power_w,
+            taper_factor,
+        },
+    },
 };
 
 /// The P1 reference cell in the 12s x 6p reference array.
@@ -445,7 +450,11 @@ fn soc_next_clamps_to_floor_and_one() {
         p_cap.to_bits(),
         "the bound charge power must be exactly the headroom cap"
     );
-    assert!(r.soc_next <= 1.0, "soc_next {} must not exceed 1", r.soc_next);
+    assert!(
+        r.soc_next <= 1.0,
+        "soc_next {} must not exceed 1",
+        r.soc_next
+    );
     assert!(
         (1.0 - r.soc_next).abs() <= 1e-12,
         "the binding cap must land soc_next within 1e-12 of 1.0, got {}",
@@ -749,15 +758,14 @@ fn det_step_seed_overshoot_charges_in_full_sun() {
 #[test]
 fn eps_model_validation_rejects_out_of_domain() {
     let det = EpsTopology::DirectEnergyTransfer;
-    let expect_validation = |result: Result<EpsModel, LeibnizError>, field: &str, what: &str| {
-        match result {
+    let expect_validation =
+        |result: Result<EpsModel, LeibnizError>, field: &str, what: &str| match result {
             Err(LeibnizError::Validation(message)) => assert!(
                 message.contains(field),
                 "{what}: validation message {message:?} must name {field:?}"
             ),
             other => panic!("{what}: expected a validation error, got {other:?}"),
-        }
-    };
+        };
 
     for bad in [0.0, 1.5, f64::NAN] {
         expect_validation(
@@ -835,8 +843,7 @@ fn eps_step_fail_soft_nonfinite_inputs() {
             mppt_efficiency: 0.93,
         },
     ] {
-        let model =
-            EpsModel::new(topology, 0.92, 0.8, 0.3).expect("fail-soft model should build");
+        let model = EpsModel::new(topology, 0.92, 0.8, 0.3).expect("fail-soft model should build");
         let nominal = EpsStepInput {
             array: &array,
             battery: &battery,

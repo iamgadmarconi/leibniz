@@ -144,8 +144,7 @@ pub fn evaluate_array_illumination(
     if panels.panels().len() > 1 {
         match pointing {
             PointingSource::TrueAttitude(_) => {}
-            PointingSource::AnalyticSunTracking
-            | PointingSource::AnalyticBodyFixedLvlh { .. } => {
+            PointingSource::AnalyticSunTracking | PointingSource::AnalyticBodyFixedLvlh { .. } => {
                 return Err(LeibnizError::validation(format!(
                     "a multi-panel array ({} panels) requires a true attitude source: the \
                      analytic pointing fallbacks reproduce the legacy single-effective-normal \
