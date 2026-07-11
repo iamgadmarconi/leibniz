@@ -50,10 +50,12 @@ use crate::{
 };
 
 pub(crate) mod battery;
+pub(crate) mod degradation;
 pub(crate) mod eps;
 pub(crate) mod solar;
 
 pub use battery::{BatteryCellSpec, BatteryPackSpec};
+pub use degradation::{ArrayDegradationSpec, BatteryDegradationSpec, DegradationSpec};
 pub use eps::{EpsSpec, EpsTopology};
 pub use solar::{ArrayCircuitSpec, ArrayThermalSpec, SolarCellSpec};
 
@@ -332,6 +334,7 @@ pub struct PowerSubsystem {
     fidelity: PowerModelFidelity,
     electrical: Option<ElectricalPowerSpec>,
     initial_soc: f64,
+    degradation: Option<DegradationSpec>,
 }
 
 impl PowerSubsystem {
@@ -353,6 +356,7 @@ impl PowerSubsystem {
             fidelity: PowerModelFidelity::EnergyBalance,
             electrical: None,
             initial_soc: 1.0,
+            degradation: None,
         };
         subsystem.validate()?;
         Ok(subsystem)
@@ -406,6 +410,27 @@ impl PowerSubsystem {
                  got {}",
                 self.initial_soc
             )));
+        }
+        // P9 rule 4: when degradation is present, cascade its own
+        // validate (the DegradationSpec rules are single-homed there).
+        if let Some(degradation) = &self.degradation {
+            degradation.validate()?;
+        }
+        // P9 rule 5: degradation is an Electrical-tier-only feature —
+        // exhaustive match on the closed fidelity enum, no wildcard.
+        match self.fidelity {
+            PowerModelFidelity::EnergyBalance => {
+                if self.degradation.is_some() {
+                    return Err(LeibnizError::validation(
+                        "mission-life degradation requires PowerModelFidelity::Electrical \
+                         (the EnergyBalance tier is the bit-frozen C7 path): attach an \
+                         electrical spec via with_electrical before with_degradation, or \
+                         drop the degradation block"
+                            .to_string(),
+                    ));
+                }
+            }
+            PowerModelFidelity::Electrical => {}
         }
         Ok(())
     }
@@ -483,6 +508,28 @@ impl PowerSubsystem {
     pub fn with_initial_soc(self, initial_soc: f64) -> LeibnizResult<Self> {
         let subsystem = Self {
             initial_soc,
+            ..self
+        };
+        subsystem.validate()?;
+        Ok(subsystem)
+    }
+
+    /// Optional P9 mission-life degradation spec (present iff
+    /// configured).
+    pub fn degradation(&self) -> Option<&DegradationSpec> {
+        self.degradation.as_ref()
+    }
+
+    /// Attach the P9 mission-life degradation spec, re-validating the
+    /// aggregate.
+    ///
+    /// Electrical tier only: `PowerModelFidelity::EnergyBalance` is
+    /// the bit-frozen C7 path, so [`Self::validate`] rejects a
+    /// degradation spec on that tier — attach an electrical spec via
+    /// [`Self::with_electrical`] first.
+    pub fn with_degradation(self, degradation: DegradationSpec) -> LeibnizResult<Self> {
+        let subsystem = Self {
+            degradation: Some(degradation),
             ..self
         };
         subsystem.validate()?;
@@ -989,6 +1036,7 @@ mod tests {
             fidelity: PowerModelFidelity::EnergyBalance,
             electrical: None,
             initial_soc: 1.0,
+            degradation: None,
         };
         expect_rejects(
             Spacecraft::new(physical)

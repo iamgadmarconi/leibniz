@@ -14,17 +14,23 @@
 //! no RNG anywhere in this domain.
 //!
 //! Submodules per the plan: `electrical/` landed in P1, `eps/` landed
-//! in P2, `geometry/` landed in P4, `loads/` landed in P5, and
+//! in P2, `geometry/` landed in P4, `loads/` landed in P5,
 //! `simulation/` landed in P6 (extended in P7 with the per-step
-//! transmit power coupling, `simulation/transmit.rs`); still future is
-//! `degradation/` (P9).
+//! transmit power coupling, `simulation/transmit.rs`), and
+//! `degradation/` landed in P9 (mission-life array/battery fade).
 
+pub mod degradation;
 pub mod electrical;
 pub mod energy;
 pub mod eps;
 pub mod geometry;
 pub mod loads;
 pub mod simulation;
+
+pub use degradation::{
+    ArrayDegradationModel, BatteryDegradationModel, DegradationModels, DegradationSnapshot,
+    MIN_BATTERY_CAPACITY_FACTOR, SECONDS_PER_JULIAN_YEAR, fec_from_soc_series, years_since,
+};
 
 pub use energy::{
     PowerFlowInput, SECONDS_PER_HOUR, SOLAR_CONSTANT_W_M2, battery_delta_wh, battery_step_wh,
@@ -48,9 +54,9 @@ pub use loads::{
     wheel_electrical_power_w, zoh_resample_index,
 };
 pub use simulation::{
-    ElectricalMarchInput, ElectricalMarchOutput, ElectricalModel, EnergyBalanceModel,
-    EnergyMarchInput, EnergyMarchOutput, MAX_POWER_SIM_SAMPLES, PowerSimulationRequest,
-    PowerSimulationResponse, PowerSimulationService, SolarFluxSample, TransmitPowerModel,
-    TransmitPowerSample, TransmitPowerStep, array_temperature_series_k, default_panel_array,
-    electrical_march, energy_balance_march, evaluate_solar_flux_sample,
+    DegradationMarchInput, ElectricalMarchInput, ElectricalMarchOutput, ElectricalModel,
+    EnergyBalanceModel, EnergyMarchInput, EnergyMarchOutput, MAX_POWER_SIM_SAMPLES,
+    PowerSimulationRequest, PowerSimulationResponse, PowerSimulationService, SolarFluxSample,
+    TransmitPowerModel, TransmitPowerSample, TransmitPowerStep, array_temperature_series_k,
+    default_panel_array, electrical_march, energy_balance_march, evaluate_solar_flux_sample,
 };

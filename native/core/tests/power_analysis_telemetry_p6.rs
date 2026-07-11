@@ -61,6 +61,10 @@ fn electrical_view() -> PowerTelemetry {
         incidence: vec![0.0, 0.0, 0.0, 0.875, 0.875],
         shed,
         shed_events,
+        // OPTIONAL P9 degradation group absent (empty-Vec-means-absent).
+        array_degradation_factor: Vec::new(),
+        battery_capacity_factor: Vec::new(),
+        battery_fec: Vec::new(),
     }
 }
 

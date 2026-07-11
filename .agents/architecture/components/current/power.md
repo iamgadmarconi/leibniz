@@ -17,11 +17,11 @@ module since P3, previously the single file `mission/power.rs`), the
 deterministic Wh energy-balance math (now `power/energy.rs` — moved in
 P0), the power-gated comms data-flow march, the N4 per-node network
 gating, and the optional power group of the comms telemetry contract.
-Later milestones add electrical-fidelity component models (IV-curve
+Later milestones added electrical-fidelity component models (IV-curve
 arrays, DET/PPT bus solve, equivalent-circuit battery), attitude-driven
 incidence, composed load timelines, a standalone power service +
 analysis layer, a transport/python surface, and mission-life
-degradation — see the Milestone Map below.
+degradation — ALL LANDED through P9; see the Milestone Map below.
 
 Everything under `native/core` is domain code: no serde, no PyO3, no
 bindings (those live in `native/config` and `native/bindings` only).
@@ -1918,6 +1918,327 @@ Surface (P8) Cases".
   samples (the comms C9 deferral mirrored) — no run-artifact or
   file-based attitude source on this surface yet.
 
+## Mission-Life Degradation (P9)
+
+P9 landed mission-life degradation: slow-timescale solar-array power
+fade and battery capacity fade, evolved PER STEP inside the Electrical
+march. The spec home is `native/core/src/mission/power/degradation.rs`
+(re-exported at the `mission::power` root), the factor-math home is
+`native/core/src/power/degradation/` (`mod.rs` + `array.rs` +
+`battery.rs`, re-exported at the `power` root), the march coupling
+lives in `power/simulation/march.rs` (`DegradationMarchInput`) +
+`power/simulation/service.rs`, the telemetry group in
+`analysis/power/telemetry.rs`, and the transport/python surface rides
+the P8 `simulate-power` operation and bindings family. ALL parameters
+are OPTIONAL: an absent component (or the whole block absent) means
+ZERO degradation and BIT-IDENTICAL behavior to a run that never
+mentioned degradation. Guarded by the four separate-crate integration
+files `native/core/tests/power_specs_degradation_p9.rs` /
+`power_degradation_models_p9.rs` / `power_degradation_march_p9.rs` /
+`power_degradation_service_p9.rs`, the in-module config tests
+(`native/config/src/operations/power.rs`), the in-module bindings
+tests (`types/power/specs.rs` / `results.rs` / `types/mod.rs`), and
+`python/tests/api/power/test_degradation.py` — matrix section
+"Mission-Life Degradation (P9) Native Cases".
+
+### The P9 architecture decision
+
+- **Slow-timescale factors, evolved per step INSIDE the Electrical
+  march** — never a second march loop, never a kernel component: the
+  frozen P0 analysis-layer decision extends unchanged. The march
+  evaluates the degradation state at every step START (frozen
+  convention 4) so multi-year spans see the factors genuinely move
+  within one run; `DegradationModels::snapshot_at(epoch, fec)` is the
+  mission-epoch evaluation helper for point queries outside a march.
+- **Electrical-tier-only in v1** — `PowerSubsystem::validate` (rule 5,
+  `mission/power/mod.rs`) rejects a degradation spec on
+  `PowerModelFidelity::EnergyBalance` (the bit-frozen C7 path; the
+  message tells the caller to attach an electrical spec via
+  `with_electrical` first), by EXHAUSTIVE match on the closed fidelity
+  enum. The comms-coupled path has its own SINGLE enforcement point:
+  `ElectricalModel::new` (`power/simulation/transmit.rs`) rejects a
+  degradation-carrying subsystem, directing degraded studies to the
+  standalone `PowerSimulationService` — protecting the comms data-flow
+  service and keeping the c7/c10 goldens meaningful (N4 network
+  degradation is deferred to v2 alongside it; see the deferred list).
+- **Bit-identity-when-absent is STRUCTURAL** — every march amendment
+  is guarded behind the `Option`: `degradation: None` executes EXACTLY
+  the pre-P9 float-operation sequence, never a times-`1.0`.
+
+### Spec surface (`mission/power/degradation.rs`)
+
+Pure validated configuration in the sibling `mission::power` style
+(private fields, `new(...) -> LeibnizResult<Self>` calling
+`validate()`, one getter per field; no serde/PyO3); the factor MATH
+never lives here.
+
+- **`ArrayDegradationSpec`** — a PUBLIC-FIELD closed enum (the
+  `EpsTopology` idiom): validation is owned by the single home
+  `validate_array_degradation` (pub(crate)), shared with the model
+  layer (`ArrayDegradationModel::from_spec` re-validates through the
+  SAME function, so an invalid value fails with a byte-identical
+  message through either constructor path — defense in depth).
+  Variants: `AnnualRate { rate_per_year }` (fractional power fade per
+  Julian year) and `BolEol { bol_factor, eol_factor, eol_years }`
+  (begin/end-of-life factor anchors).
+- **Validation windows**: fade rates (`rate_per_year`,
+  `calendar_fade_per_year`, `cycle_fade_per_fec`) live in the
+  HALF-OPEN window [0, 1) through the local `validate_fade_rate`
+  single home — `0.0` ACCEPTED (zero degradation), `1.0` REJECTED
+  (would zero the hardware within a year, breaking the
+  strictly-positive factor contract); a deliberately DIFFERENT window
+  from the (0, 1] fraction home. `bol_factor` / `eol_factor` are
+  (0, 1] fractions with `eol_factor <= bol_factor` (mission life is
+  monotone non-increasing; EQUAL accepted); `eol_years` finite
+  strictly positive; `initial_fec` finite non-negative;
+  `mission_start_et_s` finite.
+- **`BatteryDegradationSpec`** — private
+  `calendar_fade_per_year` / `cycle_fade_per_fec` / `initial_fec`;
+  `new(calendar, cycle, initial_fec: Option<f64>)`. An `initial_fec`
+  of `None` resolves to EXACTLY `0.0` (a fresh battery — the
+  `coulombic_efficiency` `Option` idiom); a `Some` value pre-loads
+  full-equivalent-cycle history accumulated BEFORE the simulated span.
+- **`DegradationSpec`** — `mission_start_et_s` (the absolute TDB
+  BEGIN-OF-LIFE epoch, seconds past J2000: elapsed mission life is
+  measured from it in Julian years) plus `Option`al array and battery
+  components. BOTH components `None` is LEGAL and equivalent to zero
+  degradation (the harmless-empty convention of the loads field).
+- **`PowerSubsystem` seam** — the private `degradation` field, the
+  `with_degradation(spec)` builder (re-validates the aggregate,
+  intended AFTER `with_electrical` — the tier rule above), the
+  `degradation()` getter returning `Option<&DegradationSpec>`; the
+  field participates in `Clone` / `PartialEq`.
+
+### `power/degradation/` — the factor-math single homes
+
+- **`SECONDS_PER_JULIAN_YEAR = 31_557_600.0`** (exactly 365.25 days of
+  86 400 s): the SINGLE home of the mission-year length — every
+  seconds-to-years conversion goes through `years_since`, never a
+  re-derived literal.
+- **`years_since(mission_start_et_s, epoch_et_s)`** — the FROZEN
+  formula `max(0.0, (epoch − start) / SECONDS_PER_JULIAN_YEAR)`:
+  epochs BEFORE mission start CLAMP to `0.0` years (begin-of-life
+  factors — a documented choice); non-finite inputs fail-soft to `0.0`
+  (the `solar_input_w` hot-path contract — NaN never leaks).
+- **`ArrayDegradationModel::factor_at_years`** — the returned factor
+  is a dimensionless multiplier in (0, 1]; fail-soft guard FIRST
+  (non-finite or negative years yields the years-0 factor). Frozen
+  formulas: `AnnualRate` is the COMPOUND `(1 − rate).powf(years)` (a
+  rate of exactly `0.0` gives EXACTLY `1.0` at every years value —
+  `1.0.powf(x)` is exact in IEEE 754); `BolEol` returns `bol_factor`
+  BIT-EXACTLY at years 0, `eol_factor` BIT-EXACTLY at and beyond
+  `eol_years` (HOLD beyond end-of-life — no extrapolation, a
+  documented modeling choice), and otherwise the frozen op order
+  `bol + (eol − bol) · (years / eol_years)`.
+- **`BatteryDegradationModel`** — calendar fade is COMPOUND annual
+  (`(1 − rate).powf(years)`, deliberately mirroring the array
+  `AnnualRate` convention; the plan text said "per-year fraction" and
+  the compound reading is PINNED in the module doc); cycle fade is
+  LINEAR in full equivalent cycles (`max(0, 1 − fade · fec)`, clamped
+  at `0.0`); the combined `capacity_factor(years, fec)` is the frozen
+  composition `max(MIN_BATTERY_CAPACITY_FACTOR, calendar · cycle)`.
+  `MIN_BATTERY_CAPACITY_FACTOR = 1e-9` is an arbitrary-but-FROZEN
+  fail-soft floor keeping the degraded pack capacity STRICTLY positive
+  so the coulomb-counting divisions downstream can never divide by
+  zero (unreachable for realistic rates).
+- **`fec_from_soc_series(soc)`** — the domain-side FEC single home:
+  `FEC = Σ |soc[i+1] − soc[i]| / 2` in PLAIN LEFT-TO-RIGHT order (one
+  FEC = one full discharge plus one full charge); empty/single-sample
+  series give `0.0`; non-finite deltas are SKIPPED (fail-soft). THE
+  DOCUMENTED MIRROR RELATIONSHIP: this is the bit-exact domain-side
+  twin of `analysis::power::metrics::battery_throughput_fec` — the P6
+  layering freeze (analysis never imports `power/`) FORBIDS sharing
+  the code, so the two implementations MUST keep the identical plain
+  left-to-right accumulation order; for all-finite input the results
+  are bit-identical.
+- **`DegradationModels::from_spec`** — the P9 spec-to-model lowering
+  SINGLE home (defense-in-depth aggregate re-validation, then the
+  per-component `from_spec` homes); `snapshot_at(epoch_et_s, fec)` →
+  `DegradationSnapshot { years, array_factor,
+  battery_calendar_factor, battery_cycle_factor,
+  battery_capacity_factor }` is the ONE composition home — absent
+  components contribute EXACTLY `1.0`; the march calls the same model
+  methods per step and produces identical numbers.
+
+### The CURRENT-AXIS statement (documented model choice)
+
+The degradation factor applies ON THE CURRENT AXIS — `Isc` and `Imp` —
+and is IMPLEMENTED as effective-irradiance scaling. This is EXACT for
+the P1 array model: the cell current at a fixed voltage is LINEAR in
+irradiance (`isc_a_at(g, t) = (isc_a + α·(t − t_ref)) · g / g_ref`,
+and the exponential voltage-shape bracket carries no irradiance
+dependence) while `Voc` carries no irradiance term at all — so
+multiplying `Isc`/`Imp` by the factor `f` is ALGEBRAICALLY IDENTICAL
+to multiplying the effective irradiance `g` by `f`:
+`I(v, f·g, t) = f · I(v, g, t)` at every voltage. The march therefore
+implements array degradation as a `g` multiplication, which scales the
+MPP current and the MPP power by exactly `f` and leaves the MPP
+VOLTAGE unchanged. The equivalence is asserted numerically against the
+P1 `SolarArrayModel` MPP in
+`degraded_mpp_monotone_decreasing_and_current_axis_equivalence`
+(module-doc home: `power/degradation/array.rs`).
+
+### March integration (`power/simulation/march.rs` + `service.rs`)
+
+`ElectricalMarchInput` grew `degradation:
+Option<DegradationMarchInput>` — the lowered `&DegradationModels` plus
+`grid_start_et_s`, the ABSOLUTE TDB epoch of grid sample 0 (validated
+finite when the coupling is attached).
+
+- **Step-START factor evaluation, product-rule grid time** — per step
+  `i`: `t_i = grid_start_et_s + i as f64 · step_s` (the frozen PRODUCT
+  rule, never accumulation), `years_i = years_since(mission_start,
+  t_i)`, factors from the model methods.
+- **Array side** — the factor multiplies the EPS irradiance input
+  (`step_g = g_effective[i] · factor_i` — the documented current-axis
+  application); an ABSENT array model leaves the irradiance UNTOUCHED
+  (structural bit-identity) and records `1.0` in the channel.
+- **Battery side** — the capacity fade is FOLDED INTO the pack:
+  `BatteryPackModel::with_capacity_factor(cap_factor_i)` rebuilds the
+  working pack at the step-START factor, and `capacity_ah()` returns
+  `cell capacity · parallel · capacity_factor` — so COULOMB COUNTING
+  (`delta_soc`) and the P2 charge-taper COULOMB HEADROOM both read
+  capacity through the SAME getter and stay MUTUALLY CONSISTENT
+  automatically (charging at exactly the headroom current still lands
+  SoC at exactly 1.0 under fade). `with_capacity_factor` takes `self`
+  BY VALUE and only replaces the factor field — the voc-table `Vec`
+  storage is MOVED, never cloned (ONE pack clone total, before the
+  loop; the per-step cost is zero allocations). The factor window is
+  finite, strictly above `0.0`, at most `1.0`. CAPACITY-ONLY in v1:
+  `voc_v_at`, `r_int_ohm`, the terminal voltage, and the
+  terminal-power quadratic are DELIBERATELY undegraded
+  (internal-resistance growth is the explicit deferred battery-aging
+  item).
+- **FEC accumulation** — the running counter seeds at the model's
+  `initial_fec` and accumulates `|soc_next − soc[i]| / 2` on every
+  NON-FINAL step (plain left-to-right, bit-mirroring
+  `fec_from_soc_series` and the analysis-side
+  `battery_throughput_fec`); the FINAL sample's DISCARDED `soc_next`
+  contributes NOTHING (the P6 final-sample convention).
+  `battery_fec[i]` records the STEP-START count the sample-`i`
+  capacity factor was computed from, so `battery_fec[0] ==
+  initial_fec` exactly.
+- **Temperature from UNDEGRADED flux** — the array temperature series
+  is computed from the UNDEGRADED `g_effective_w_m2` (a FROZEN P9
+  decision with a physical rationale: degradation reduces ELECTRICAL
+  CONVERSION, not the absorbed flux the thermal model sees;
+  `array_temp_k` is bit-identical between degraded and undegraded runs
+  of the same `g` series).
+- **Output channels** — `ElectricalMarchOutput` grew
+  `array_degradation_factor` / `battery_capacity_factor` /
+  `battery_fec`: exactly `n` entries when the coupling is attached
+  (exactly `1.0` / `1.0` / `0.0` per sample for an attached coupling
+  whose component model is absent), EMPTY when it is not.
+- **Service consumption** (`service.rs`, simulate step 7) — when
+  `subsystem.degradation()` is `Some` the spec is lowered ONCE through
+  `DegradationModels::from_spec` and threaded with
+  `grid_start_et_s = start` (the absolute span start IS grid sample
+  0); `None` threads `None`. P9 needs NO new request-level validation
+  rule: rule (e) re-validates the EFFECTIVE subsystem
+  (`PowerSubsystem::validate`), which already enforces the
+  Electrical-tier requirement — so the energy-tier arm's degradation
+  group is ALWAYS empty (a degradation-carrying EnergyBalance
+  subsystem is impossible). The march channels MOVE into the telemetry
+  fields, so the empty-Vec-means-absent group flows through unchanged.
+
+### The telemetry degradation group (`analysis/power/telemetry.rs`)
+
+`PowerTelemetry` grew the OPTIONAL P9 group
+`array_degradation_factor` / `battery_capacity_factor` / `battery_fec`
+— empty-Vec-means-absent, validated by rule 6 as an EXACT mirror of
+the electrical-group rule 3: if ANY of the three is non-empty then ALL
+THREE must carry `times_s.len()` entries (a partial group rejects
+naming the short channel); the two factor channels within [0, 1];
+`battery_fec` finite and at least `0.0`. The channels are STEP-START
+values (`battery_fec[0]` is the configured `initial_fec`;
+non-decreasing by construction). Deliberately NOT enforced: monotone
+non-decrease of `battery_fec` and its consistency with the `soc`
+channel — producer invariants tested at the march level, not shape
+invariants of this contract.
+
+### Transport and python surface (P9 rides P8)
+
+- **DTO block** (`dto/power.rs`): optional `degradation` on
+  `PowerSubsystemDto` — `DegradationDto { mission_start_et_s,
+  array: Option<ArrayDegradationDto>,
+  battery: Option<BatteryDegradationDto> }`, `deny_unknown_fields`, NO
+  unit conversion (all inputs already core units). The array selector
+  is the tagged enum `type: "annual_rate" | "bol_eol"`; the battery
+  block carries `calendar_fade_per_year` / `cycle_fade_per_fec` /
+  optional `initial_fec`.
+- **Lowering** (`operations/power.rs`, `degradation_into_core`): the
+  variant mapping is infallible field-by-field; validation happens
+  through the CORE model-layer single home
+  (`ArrayDegradationModel::from_spec`, byte-identical messages to the
+  `DegradationSpec::new` path) with errors ANCHORED at
+  `/spec/power/degradation/array` / `.../battery`;
+  `PowerSubsystem::with_degradation` runs LAST in
+  `power_subsystem_into_core` (after electrical / fidelity /
+  initial_soc — the tier is settled before the tier rule fires),
+  anchoring the Electrical-tier-only rejection at
+  `/spec/power/degradation`. Context-free, so run/validate parity
+  holds pre-propagation.
+- **Row columns** — the FROZEN P8 row set grew three columns:
+  `array_degradation_factor` / `battery_capacity_factor` /
+  `battery_fec`, serialized as EXPLICIT nulls whenever the run carried
+  no degradation spec (the fixed self-describing column-set
+  convention); the top-level json grew the `degradation_modeled`
+  boolean flag following the telemetry group presence.
+- **FROZEN python names** — the bindings register THREE new DTO
+  classes (`register_exports_power_dtos` now locks 18 names):
+  `ArrayDegradation` (keyword-only; EXACTLY ONE parameter group —
+  `rate_per_year` alone, or `bol_factor + eol_factor + eol_years`
+  together — a violation names both legal groups),
+  `BatteryDegradation` (`calendar_fade_per_year`, `cycle_fade_per_fec`,
+  optional `initial_fec`), and `PowerDegradation`
+  (`mission_start_et_s`, optional `array` / `battery`). The
+  `PowerSubsystem` DTO grew the keyword-only `degradation=None`
+  argument (threaded through `with_degradation` LAST). The
+  `PowerSimulationResult` grew the three getters
+  `array_degradation_factor` / `battery_capacity_factor` /
+  `battery_fec` — numpy float64 arrays on a degraded run, `None`
+  (never empty arrays) when the group is absent. The python facade
+  (`python/src/leibniz/api/power/specs.py`) mirrors the three
+  dataclasses (frozen, kw_only, `to_native()`) and the `degradation`
+  field on `PowerSubsystem`; `PowerAnalyzer.simulate` is UNCHANGED —
+  degradation rides the subsystem spec.
+
+### P9 deferrals (explicit)
+
+- **Comms-coupled transmit-gate degradation + N4 network
+  degradation** — the v1 guard in `ElectricalModel::new` rejects a
+  degradation-carrying subsystem on the comms-coupled path (run
+  degraded studies through the standalone `PowerSimulationService`);
+  the N4 network march defers alongside (it runs the bit-frozen
+  EnergyBalance tier only — the P7 deferral).
+- **Battery internal-resistance growth** — v1 fades CAPACITY only
+  (`BatteryPackModel::with_capacity_factor` → `capacity_ah`);
+  `voc_v(soc)` and `r_int` stay undegraded.
+- **Fluence-based radiation degradation** — the plan v2 deferral
+  (unchanged; the P9 models are rate/anchor parameterizations, not
+  environment-driven).
+
+### P9 key tests
+
+| Test | File | Oracle / tolerance |
+| --- | --- | --- |
+| `march_zero_degradation_bit_identity` | `power_degradation_march_p9.rs` | MILESTONE KEY: degradation `None` vs zero-rate spec vs both-components-absent — all shared channels bit-identical (`to_bits` tolerance 0); degraded runs carry all-exactly-1.0 factors |
+| `service_zero_degradation_bit_identical_to_p6` | `power_degradation_service_p9.rs` | MILESTONE KEY: the same three-way comparison through the whole service (`to_bits` tolerance 0); run (a) carries the group EMPTY |
+| `annual_rate_closed_form_over_synthetic_years` | `power_degradation_models_p9.rs` | MILESTONE KEY: `(1 − r)^years` closed form over the synthetic years sweep, 1e-12 relative (integer years also vs `powi`) |
+| `march_constant_rate_closed_forms_over_mission_years` | `power_degradation_march_p9.rs` | MILESTONE KEY: 10 Julian years / 501 samples — factor closed form 1e-12 relative, degraded `array_p_w = factor · undegraded` 1e-9 relative, calendar factor 1e-12 relative with SoC pinned |
+| `fec_on_dyadic_triangle_wave_is_exact` | `power_degradation_models_p9.rs` | MILESTONE KEY: N dyadic triangle cycles count EXACTLY N FEC (tolerance 0 — every half-delta dyadic) |
+| `degraded_mpp_monotone_decreasing_and_current_axis_equivalence` | `power_degradation_models_p9.rs` | MILESTONE KEY (property): degraded MPP power monotone non-increasing over the sweep + strictly decreasing per integer year; fixed-voltage current linearity 1e-12 relative; searched MPP current 2e-8 relative, MPP voltage unchanged within 1e-6 V |
+| `with_degradation_on_energy_balance_tier_is_rejected_naming_the_tier` | `power_specs_degradation_p9.rs` | message-substring: the Electrical-tier-only rule names the tier |
+| `pack_capacity_factor_unit_block` | `power_degradation_march_p9.rs` | default factor bit-inert (`to_bits` 0); factor 0.5 halves capacity / doubles `delta_soc` (1e-15 rel); headroom charge lands SoC at 1.0 (1e-12) |
+| `march_fec_evolution_mirrors_soc_series` | `power_degradation_march_p9.rs` | `battery_fec` bit-equals the inline mirror accumulation; 1e-12 vs `fec_from_soc_series` prefix; no final-step contribution |
+| `march_degradation_does_not_touch_absorbed_flux` | `power_degradation_march_p9.rs` | `array_temp_k` bit-identical degraded vs undegraded (`to_bits` 0) |
+| `march_balance_identity_survives_degradation` | `power_degradation_march_p9.rs` | frozen convention-3 balance identity at every step, 1e-12 relative, both degradations active |
+| `march_degraded_replay_bit_identical` / `service_degraded_replay_bit_identical` | march / service P9 files | determinism: two identical degraded runs bit-identical on every channel (`to_bits` 0) |
+| `service_initial_fec_passes_through_to_first_sample` | `power_degradation_service_p9.rs` | `battery_fec[0]` exactly the configured `initial_fec`; first-sample factor bit-equals `snapshot_at(span_start, initial_fec)` |
+| `transmit_electrical_model_rejects_degradation_carrying_subsystem` | `power_degradation_service_p9.rs` | message-substring: the comms-coupled v1 guard names degradation and points at `PowerSimulationService` |
+| `validate_accepts_degradation_block` | `native/config/src/operations/power.rs` | MILESTONE KEY (transport): both array variants pass the Context-free `validate` |
+| `test_degraded_run_exposes_degradation_channels` / `test_annual_rate_closed_form_at_last_sample` | `python/tests/api/power/test_degradation.py` | MILESTONE KEY (python): three numpy getters parallel to the grid, factors in (0, 1], `fec[0] == initial_fec`; last-sample factor closed form within 1e-12 |
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -2020,7 +2341,7 @@ it), load composition, and march infrastructure.
 | P6 | Standalone power service + analysis — **COMPLETE** | `power/simulation/` (`march.rs` + `service.rs`): the two-tier ZOH march — `energy_balance_march` (the bit-frozen C7 `battery_step_wh` recurrence) / `electrical_march` (per-sample P2 EPS solve, frozen thermal initial condition) — and `PowerSimulationService` with the FROZEN simulate order over a trajectory `StateProvider` (`resolve_power_subsystem` precedence, attitude-first pointing, P4 geometry, P5 loads, `MAX_POWER_SIM_SAMPLES`); `analysis/power/` (`telemetry.rs` + `metrics.rs`): `PowerTelemetry` SoA + `LoadShedEvent` + metrics (min SoC, DoD margin, per-orbit energy balance, worst eclipse, energy shares, FEC throughput); the run bridge `SimulationRunPowerAdapter` (`simulation/power.rs`) + `SimulationRun::power_analysis()` — see "Standalone Power Service and Analysis Layer (P6)" |
 | P7 | Coupled comms gate upgrade — **COMPLETE** | `power/simulation/transmit.rs`: trait `TransmitPowerModel` (`sample_count` / `step(index, transmit_requested)` → `{transmit_allowed, sample}` / `final_sample`); `EnergyBalanceModel` (bit-identical — goldens prove) and `ElectricalModel` (P2 EPS wrap, frozen gate: strictly-above-floor AND projected at-least-floor AND no candidate shed) impls; comms flow consumes the trait (`run` keeps the `PowerFlowInput` adapter, `run_with_model` is the electrical entry); per-tier model selection in the comms service; the P0 re-export shim DELETED; optional `soc`/`bus_v` telemetry channels; N4 per-node initial-SoC upgrade + the DOCUMENTED electrical/trait network deferral — see "Coupled Comms Transmit-Gate Upgrade (P7)" |
 | P8 | Transport + python surface — **COMPLETE** | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI `leibniz power` subcommand); `_native` bindings family + `PowerAnalyzer` python facade with numpy channels; example `examples/python/20_power_budget.py`; python golden + cross-surface parity artifacts — see "Transport and Python Surface (P8)" |
-| P9 | Mission-life degradation | `power/degradation/`: array annual-loss / BOL–EOL factor on the current axis; battery calendar fade + full-equivalent-cycle fade; all parameters optional (absent = zero degradation, bit-identical to P6) |
+| P9 | Mission-life degradation — **COMPLETE** | `mission/power/degradation.rs` specs (`ArrayDegradationSpec` / `BatteryDegradationSpec` / `DegradationSpec`, `mission_start_et_s` begin-of-life epoch) + `power/degradation/` factor math (`SECONDS_PER_JULIAN_YEAR`, `years_since`, compound `AnnualRate` / interpolated-and-held `BolEol` array factor on the CURRENT axis, battery calendar-compound × cycle-linear capacity factor with the `MIN_BATTERY_CAPACITY_FACTOR` floor, `fec_from_soc_series`); step-START per-step evolution inside `electrical_march` (`DegradationMarchInput`, capacity fade folded via `BatteryPackModel::with_capacity_factor`, temperature from UNDEGRADED flux); the optional three-channel telemetry group; DTO/bindings/python surface; all parameters optional (absent = zero degradation, bit-identical to P6); Electrical-tier-only v1 (`ElectricalModel::new` guards the comms-coupled path) — see "Mission-Life Degradation (P9)" |
 | P10 | Validation, goldens, docs | `VALIDATION_MATRIX.md` power rows; golden LEO eclipse-cycle scenario; cross-tier consistency bound; pending-external-comparison baselines (M12 policy); this page finalized |
 
 Sequencing is strictly serial P0 → P10; every milestone leaves the
@@ -2033,8 +2354,18 @@ Plan v2 deferrals (out of scope for P0–P10):
 - panel self-shadowing
 - thermal-subsystem coupling (array temperature stays parametric)
 - multi-body eclipse for power (central-body occultation only)
-- fluence-based radiation degradation
+- fluence-based radiation degradation (the P9 models are rate/anchor
+  parameterizations, not environment-driven)
 - battery aging beyond FEC + calendar fade
+- comms-coupled transmit-gate degradation and N4 network degradation —
+  the v1 guard in `ElectricalModel::new`
+  (`power/simulation/transmit.rs`) rejects a degradation-carrying
+  subsystem on the comms-coupled path; run degraded studies through
+  the standalone `PowerSimulationService` (see "Mission-Life
+  Degradation (P9)")
+- battery internal-resistance growth — P9 v1 fades CAPACITY only
+  (`BatteryPackModel::with_capacity_factor` → `capacity_ah`);
+  `voc_v(soc)` and `r_int` stay undegraded
 - sim-time FSW power (kernel-coupled load shedding)
 - marengo-viz power channel export
 

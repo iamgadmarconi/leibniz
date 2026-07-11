@@ -18,11 +18,13 @@
 
 use native_core::{
     mission::power::{
-        ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
+        ArrayCircuitSpec, ArrayDegradationSpec, ArrayThermalSpec, BatteryCellSpec,
+        BatteryDegradationSpec, BatteryPackSpec, BatterySpec, DegradationSpec,
         ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerModelFidelity,
         PowerSubsystem as CorePowerSubsystem, SolarArrayPointing, SolarArraySpec, SolarCellSpec,
     },
     power::{
+        degradation::ArrayDegradationModel,
         geometry::{PanelArraySpec, PanelSpec},
         loads::{ModeScheduleSpec, ModeWindow, PayloadDutySource, interval::TimeInterval},
     },
@@ -467,9 +469,12 @@ impl PowerSubsystem {
     /// tier to `Electrical` per P3), then `with_fidelity` when an
     /// explicit `fidelity` string (`'energy_balance'` or
     /// `'electrical'`) is given, then `with_initial_soc` when
-    /// `initial_soc` is given.
+    /// `initial_soc` is given, then `with_degradation` when the P9
+    /// `degradation` block is given (LAST — the tier is settled by
+    /// then, so the core Electrical-tier-only rule fires
+    /// deterministically).
     #[new]
-    #[pyo3(signature = (solar_array, battery, loads, *, electrical = None, fidelity = None, initial_soc = None))]
+    #[pyo3(signature = (solar_array, battery, loads, *, electrical = None, fidelity = None, initial_soc = None, degradation = None))]
     fn new(
         solar_array: SolarArray,
         battery: Battery,
@@ -477,6 +482,7 @@ impl PowerSubsystem {
         electrical: Option<ElectricalPower>,
         fidelity: Option<&str>,
         initial_soc: Option<f64>,
+        degradation: Option<PowerDegradation>,
     ) -> PyResult<Self> {
         let mut spec = CorePowerSubsystem::new(solar_array.spec, battery.spec, loads.spec)
             .map_err(to_py_err)?;
@@ -490,6 +496,11 @@ impl PowerSubsystem {
         }
         if let Some(initial_soc) = initial_soc {
             spec = spec.with_initial_soc(initial_soc).map_err(to_py_err)?;
+        }
+        if let Some(degradation) = degradation {
+            spec = spec
+                .with_degradation(degradation.spec)
+                .map_err(to_py_err)?;
         }
         Ok(Self { spec })
     }
@@ -506,6 +517,227 @@ impl PowerSubsystem {
 
     fn __repr__(&self) -> String {
         format!("PowerSubsystem(fidelity='{}')", self.fidelity())
+    }
+}
+
+/// P9 solar-array degradation model (wraps the core
+/// `mission::power::ArrayDegradationSpec`; factors are dimensionless
+/// multipliers, mission life in Julian years of 31 557 600 s).
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct ArrayDegradation {
+    pub(crate) spec: ArrayDegradationSpec,
+}
+
+#[pymethods]
+impl ArrayDegradation {
+    /// Keyword-only variant selection (the `Eps` topology-string
+    /// pattern of this file, on optionals instead of a tag string):
+    /// `rate_per_year` ALONE selects the `annual_rate` model (factor
+    /// `(1 - rate_per_year)^years`); `bol_factor` + `eol_factor` +
+    /// `eol_years` TOGETHER select the `bol_eol` model (linear on the
+    /// years axis, held at `eol_factor` past end-of-life). Any other
+    /// combination raises `ValueError` naming both legal groups.
+    ///
+    /// Parameter validation is delegated to the core single home
+    /// (`validate_array_degradation`, through the model-layer
+    /// defense-in-depth constructor) — messages surface unchanged.
+    #[new]
+    #[pyo3(signature = (*, rate_per_year = None, bol_factor = None, eol_factor = None, eol_years = None))]
+    fn new(
+        rate_per_year: Option<f64>,
+        bol_factor: Option<f64>,
+        eol_factor: Option<f64>,
+        eol_years: Option<f64>,
+    ) -> PyResult<Self> {
+        let spec = match (rate_per_year, bol_factor, eol_factor, eol_years) {
+            (Some(rate_per_year), None, None, None) => {
+                ArrayDegradationSpec::AnnualRate { rate_per_year }
+            }
+            (None, Some(bol_factor), Some(eol_factor), Some(eol_years)) => {
+                ArrayDegradationSpec::BolEol {
+                    bol_factor,
+                    eol_factor,
+                    eol_years,
+                }
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "ArrayDegradation requires exactly one parameter group: \
+                     rate_per_year alone (the annual-rate model), or bol_factor + \
+                     eol_factor + eol_years together (the BOL/EOL anchor model)",
+                ));
+            }
+        };
+        // Core validation (single home) — the model-layer constructor
+        // re-validates through `validate_array_degradation` with
+        // byte-identical messages; the lowered model is discarded.
+        ArrayDegradationModel::from_spec(&spec).map_err(to_py_err)?;
+        Ok(Self { spec })
+    }
+
+    /// Annual fractional power fade (dimensionless), or `None` on the
+    /// BOL/EOL variant — exhaustive match on the closed core enum.
+    #[getter]
+    fn rate_per_year(&self) -> Option<f64> {
+        match self.spec {
+            ArrayDegradationSpec::AnnualRate { rate_per_year } => Some(rate_per_year),
+            ArrayDegradationSpec::BolEol { .. } => None,
+        }
+    }
+
+    /// Begin-of-life power factor, or `None` on the annual-rate
+    /// variant.
+    #[getter]
+    fn bol_factor(&self) -> Option<f64> {
+        match self.spec {
+            ArrayDegradationSpec::AnnualRate { .. } => None,
+            ArrayDegradationSpec::BolEol { bol_factor, .. } => Some(bol_factor),
+        }
+    }
+
+    /// End-of-life power factor, or `None` on the annual-rate variant.
+    #[getter]
+    fn eol_factor(&self) -> Option<f64> {
+        match self.spec {
+            ArrayDegradationSpec::AnnualRate { .. } => None,
+            ArrayDegradationSpec::BolEol { eol_factor, .. } => Some(eol_factor),
+        }
+    }
+
+    /// Mission years at which `eol_factor` is reached (Julian years),
+    /// or `None` on the annual-rate variant.
+    #[getter]
+    fn eol_years(&self) -> Option<f64> {
+        match self.spec {
+            ArrayDegradationSpec::AnnualRate { .. } => None,
+            ArrayDegradationSpec::BolEol { eol_years, .. } => Some(eol_years),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ArrayDegradation({:?})", self.spec)
+    }
+}
+
+/// P9 battery degradation model (wraps the core
+/// `mission::power::BatteryDegradationSpec`; calendar fade per Julian
+/// year of 31 557 600 s, cycle fade per FEC — full equivalent cycle,
+/// SoC throughput over full capacity; both fractions in [0, 1)).
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct BatteryDegradation {
+    pub(crate) spec: BatteryDegradationSpec,
+}
+
+#[pymethods]
+impl BatteryDegradation {
+    /// An `initial_fec` of `None` resolves to `0.0` (a fresh battery);
+    /// a `Some` value pre-loads full-equivalent-cycle history
+    /// accumulated before the simulated span. All validation is the
+    /// core `BatteryDegradationSpec::new` — messages surface
+    /// unchanged.
+    #[new]
+    #[pyo3(signature = (calendar_fade_per_year, cycle_fade_per_fec, *, initial_fec = None))]
+    fn new(
+        calendar_fade_per_year: f64,
+        cycle_fade_per_fec: f64,
+        initial_fec: Option<f64>,
+    ) -> PyResult<Self> {
+        BatteryDegradationSpec::new(calendar_fade_per_year, cycle_fade_per_fec, initial_fec)
+            .map(|spec| Self { spec })
+            .map_err(to_py_err)
+    }
+
+    /// Fractional capacity fade per Julian year (dimensionless).
+    #[getter]
+    fn calendar_fade_per_year(&self) -> f64 {
+        self.spec.calendar_fade_per_year()
+    }
+
+    /// Fractional capacity fade per FEC (dimensionless).
+    #[getter]
+    fn cycle_fade_per_fec(&self) -> f64 {
+        self.spec.cycle_fade_per_fec()
+    }
+
+    /// FEC count already accumulated at mission start (a `None`
+    /// constructor argument reads back as exactly `0.0`).
+    #[getter]
+    fn initial_fec(&self) -> f64 {
+        self.spec.initial_fec()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BatteryDegradation(calendar_fade_per_year={})",
+            self.spec.calendar_fade_per_year()
+        )
+    }
+}
+
+/// P9 whole mission-life degradation block (wraps the core
+/// `mission::power::DegradationSpec`; `mission_start_et_s` is the
+/// hardware begin-of-life epoch, an absolute TDB epoch in seconds past
+/// J2000 — the frozen time convention).
+///
+/// BOTH components `None` is legal and equivalent to zero degradation
+/// (every factor exactly `1.0`). Mission-life degradation is an
+/// Electrical-tier-only feature: attaching it to an `energy_balance`
+/// `PowerSubsystem` (the bit-frozen C7 path) is a core validation
+/// error.
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PowerDegradation {
+    pub(crate) spec: DegradationSpec,
+}
+
+#[pymethods]
+impl PowerDegradation {
+    /// `mission_start_et_s` in absolute TDB seconds past J2000;
+    /// `array` / `battery` are the optional component models. All
+    /// validation is the core `DegradationSpec::new` — messages
+    /// surface unchanged.
+    #[new]
+    #[pyo3(signature = (mission_start_et_s, *, array = None, battery = None))]
+    fn new(
+        mission_start_et_s: f64,
+        array: Option<ArrayDegradation>,
+        battery: Option<BatteryDegradation>,
+    ) -> PyResult<Self> {
+        DegradationSpec::new(
+            mission_start_et_s,
+            array.map(|array| array.spec),
+            battery.map(|battery| battery.spec),
+        )
+        .map(|spec| Self { spec })
+        .map_err(to_py_err)
+    }
+
+    /// Hardware begin-of-life epoch, absolute TDB seconds past J2000.
+    #[getter]
+    fn mission_start_et_s(&self) -> f64 {
+        self.spec.mission_start_et_s()
+    }
+
+    /// Optional solar-array degradation model (present iff
+    /// configured).
+    #[getter]
+    fn array(&self) -> Option<ArrayDegradation> {
+        self.spec.array().map(|&spec| ArrayDegradation { spec })
+    }
+
+    /// Optional battery degradation model (present iff configured).
+    #[getter]
+    fn battery(&self) -> Option<BatteryDegradation> {
+        self.spec.battery().map(|&spec| BatteryDegradation { spec })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PowerDegradation(mission_start_et_s={})",
+            self.spec.mission_start_et_s()
+        )
     }
 }
 
@@ -700,8 +932,9 @@ mod tests {
     use pyo3::{prelude::*, types::PyTuple};
 
     use super::{
-        ArrayCircuit, Battery, BatteryCell, BatteryPack, Eps, Panel, PowerLoad, PowerLoadKind,
-        PowerLoads, PowerSubsystem, SolarArray, SolarCell,
+        ArrayCircuit, ArrayDegradation, Battery, BatteryCell, BatteryDegradation, BatteryPack,
+        Eps, Panel, PowerDegradation, PowerLoad, PowerLoadKind, PowerLoads, PowerSubsystem,
+        SolarArray, SolarCell,
     };
 
     /// Render a `PyErr` message (requires an attached interpreter).
@@ -809,6 +1042,7 @@ mod tests {
                 None,
                 Some("energy_balance"),
                 None,
+                None,
             )
             .expect("energy_balance fidelity should construct");
             assert_eq!(subsystem.fidelity(), "energy_balance");
@@ -819,13 +1053,21 @@ mod tests {
                 Some(electrical()),
                 Some("electrical"),
                 None,
+                None,
             )
             .expect("electrical fidelity should construct");
             assert_eq!(subsystem.fidelity(), "electrical");
             // Unknown fidelity lists both accepted values.
-            let err =
-                PowerSubsystem::new(solar_array(), battery(), loads(), None, Some("hi_fi"), None)
-                    .expect_err("unknown fidelity should reject");
+            let err = PowerSubsystem::new(
+                solar_array(),
+                battery(),
+                loads(),
+                None,
+                Some("hi_fi"),
+                None,
+                None,
+            )
+            .expect_err("unknown fidelity should reject");
             let message = err_message(py, err);
             assert_contains(&message, "energy_balance");
             assert_contains(&message, "electrical");
@@ -910,6 +1152,139 @@ mod tests {
             let err = PowerLoad::new(&args, None)
                 .expect_err("plain PowerLoad construction should reject");
             assert_contains(&err_message(py, err), "PowerLoad.base");
+        });
+    }
+
+    /// MILESTONE KEY TEST (P9 python DTOs): the array variant groups
+    /// are mutually exclusive (a violation names both legal groups),
+    /// invalid parameters reject with the CORE field-naming messages,
+    /// and the getters mirror the spec fields.
+    #[test]
+    fn degradation_specs_construct_select_variants_and_delegate_validation() {
+        Python::initialize();
+        Python::attach(|py| {
+            // rate_per_year alone selects the annual-rate variant.
+            let annual = ArrayDegradation::new(Some(0.02), None, None, None)
+                .expect("annual-rate variant should construct");
+            assert_eq!(annual.rate_per_year(), Some(0.02));
+            assert_eq!(annual.bol_factor(), None);
+
+            // The bol/eol trio selects the anchor variant.
+            let bol_eol = ArrayDegradation::new(None, Some(1.0), Some(0.85), Some(15.0))
+                .expect("bol/eol variant should construct");
+            assert_eq!(bol_eol.rate_per_year(), None);
+            assert_eq!(bol_eol.bol_factor(), Some(1.0));
+            assert_eq!(bol_eol.eol_factor(), Some(0.85));
+            assert_eq!(bol_eol.eol_years(), Some(15.0));
+
+            // NEITHER group, BOTH groups, and a partial trio each
+            // reject naming the two legal groups.
+            for (rate, bol, eol, years) in [
+                (None, None, None, None),
+                (Some(0.02), Some(1.0), Some(0.85), Some(15.0)),
+                (None, Some(1.0), None, None),
+            ] {
+                let err = ArrayDegradation::new(rate, bol, eol, years)
+                    .expect_err("an illegal parameter combination should reject");
+                let message = err_message(py, err);
+                assert_contains(&message, "rate_per_year alone");
+                assert_contains(&message, "bol_factor + eol_factor + eol_years");
+            }
+
+            // A fade rate of exactly 1.0 rejects with the CORE
+            // field-naming message (the half-open [0, 1) window).
+            let err = ArrayDegradation::new(Some(1.0), None, None, None)
+                .expect_err("a unit fade rate should reject");
+            assert_contains(&err_message(py, err), "rate_per_year");
+
+            // Battery: None initial_fec resolves to exactly 0.0; a
+            // negative one rejects naming the field.
+            let battery = BatteryDegradation::new(0.01, 5e-5, None)
+                .expect("battery degradation should construct");
+            assert_eq!(battery.calendar_fade_per_year(), 0.01);
+            assert_eq!(battery.cycle_fade_per_fec(), 5e-5);
+            assert_eq!(battery.initial_fec(), 0.0);
+            let err = BatteryDegradation::new(0.01, 5e-5, Some(-1.0))
+                .expect_err("a negative initial_fec should reject");
+            assert_contains(&err_message(py, err), "initial_fec");
+
+            // Whole block: getters mirror; a NaN mission start rejects
+            // naming the field; both components None is legal (zero
+            // degradation).
+            let block = PowerDegradation::new(
+                0.0,
+                Some(annual),
+                Some(BatteryDegradation::new(0.01, 5e-5, Some(120.0)).expect("battery")),
+            )
+            .expect("degradation block should construct");
+            assert_eq!(block.mission_start_et_s(), 0.0);
+            assert_eq!(
+                block.array().expect("array present").rate_per_year(),
+                Some(0.02)
+            );
+            assert_eq!(block.battery().expect("battery present").initial_fec(), 120.0);
+            let err = PowerDegradation::new(f64::NAN, None, None)
+                .expect_err("a NaN mission start should reject");
+            assert_contains(&err_message(py, err), "mission_start_et_s");
+            PowerDegradation::new(0.0, None, None)
+                .expect("both components None is legal (zero degradation)");
+        });
+    }
+
+    /// MILESTONE KEY TEST (P9 subsystem threading): the keyword-only
+    /// `degradation` block threads through `with_degradation` — it
+    /// rejects on the EnergyBalance tier with the core tier-rule
+    /// message and lowers on the Electrical tier.
+    #[test]
+    fn power_subsystem_threads_degradation_electrical_tier_only() {
+        Python::initialize();
+        Python::attach(|py| {
+            let degradation = || {
+                PowerDegradation::new(
+                    0.0,
+                    Some(
+                        ArrayDegradation::new(Some(0.02), None, None, None)
+                            .expect("array degradation"),
+                    ),
+                    None,
+                )
+                .expect("degradation block")
+            };
+
+            // EnergyBalance tier (no electrical block): the core
+            // Electrical-tier-only rule rejects.
+            let err = PowerSubsystem::new(
+                solar_array(),
+                battery(),
+                loads(),
+                None,
+                None,
+                None,
+                Some(degradation()),
+            )
+            .expect_err("degradation on the energy tier should reject");
+            assert_contains(
+                &err_message(py, err),
+                "mission-life degradation requires",
+            );
+
+            // Electrical tier: the block lowers and the core spec
+            // carries it.
+            let subsystem = PowerSubsystem::new(
+                solar_array(),
+                battery(),
+                loads(),
+                Some(electrical()),
+                None,
+                None,
+                Some(degradation()),
+            )
+            .expect("degraded electrical subsystem should construct");
+            assert_eq!(subsystem.fidelity(), "electrical");
+            assert!(
+                subsystem.spec.degradation().is_some(),
+                "the core spec must carry the degradation block"
+            );
         });
     }
 }

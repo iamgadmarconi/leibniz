@@ -94,6 +94,13 @@ pub struct PowerSubsystemDto {
     /// FULL capacity (defaults to 1.0 — battery starts full).
     #[serde(default)]
     pub initial_soc: Option<f64>,
+    /// Optional P9 mission-life degradation block. Absent means ZERO
+    /// degradation (bit-identical to a run that never mentioned
+    /// degradation). Requires the `Electrical` fidelity tier — the
+    /// core `PowerSubsystem` validation rejects a degradation block on
+    /// `energy_balance` (the bit-frozen C7 path).
+    #[serde(default)]
+    pub degradation: Option<DegradationDto>,
 }
 
 /// Mirror of [`native_core::mission::power::SolarArraySpec`].
@@ -296,6 +303,83 @@ pub enum EpsTopologyDto {
         /// MPPT converter efficiency, fraction in (0, 1].
         mppt_efficiency: f64,
     },
+}
+
+/// Mirror of [`native_core::mission::power::DegradationSpec`] (P9):
+/// the whole mission-life degradation block — the absolute mission
+/// begin-of-life epoch plus the optional array and battery fade
+/// models.
+///
+/// FROZEN P9 semantics: an absent component (or the whole block
+/// absent) means ZERO degradation; elapsed mission life is measured
+/// from `mission_start_et_s` in Julian years (31 557 600 s, single
+/// home `power/degradation`); degradation is an Electrical-tier-only
+/// feature — the core validates and rejects it on the bit-frozen
+/// `energy_balance` C7 path. NO unit conversion happens at this
+/// boundary (all inputs are already core units).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DegradationDto {
+    /// Hardware begin-of-life epoch, absolute TDB seconds past J2000
+    /// (the frozen time convention; UTC only at the SPICE boundary).
+    pub mission_start_et_s: f64,
+    /// Optional solar-array power fade model.
+    #[serde(default)]
+    pub array: Option<ArrayDegradationDto>,
+    /// Optional battery capacity fade model.
+    #[serde(default)]
+    pub battery: Option<BatteryDegradationDto>,
+}
+
+/// Mirror of [`native_core::mission::power::ArrayDegradationSpec`]
+/// (P9): the solar-array fade model selector.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArrayDegradationDto {
+    /// Constant fractional array-power fade per Julian year,
+    /// compounded: factor `(1 - rate_per_year)^years`.
+    AnnualRate {
+        /// Fractional power fade per Julian year (dimensionless), in
+        /// the half-open window [0, 1): `0.0` accepted (zero
+        /// degradation), `1.0` rejected.
+        rate_per_year: f64,
+    },
+    /// Begin-of-life / end-of-life factor pair reached at `eol_years`,
+    /// linearly interpolated on the years axis and HELD at
+    /// `eol_factor` beyond end-of-life (no extrapolation).
+    BolEol {
+        /// Begin-of-life power factor (dimensionless multiplier), in
+        /// (0, 1].
+        bol_factor: f64,
+        /// End-of-life power factor (dimensionless multiplier), in
+        /// (0, 1] and at most `bol_factor`.
+        eol_factor: f64,
+        /// Mission years at which `eol_factor` is reached (Julian
+        /// years), strictly positive.
+        eol_years: f64,
+    },
+}
+
+/// Mirror of [`native_core::mission::power::BatteryDegradationSpec`]
+/// (P9): calendar fade per Julian year plus cycle fade per FEC (full
+/// equivalent cycle, SoC throughput over full capacity).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BatteryDegradationDto {
+    /// Fractional capacity fade per Julian year (dimensionless), in
+    /// the half-open window [0, 1).
+    pub calendar_fade_per_year: f64,
+    /// Fractional capacity fade per FEC (dimensionless), in the
+    /// half-open window [0, 1).
+    pub cycle_fade_per_fec: f64,
+    /// Optional FEC count already accumulated at `mission_start_et_s`
+    /// (prior mission life); absent resolves to `0.0` (a fresh
+    /// battery).
+    #[serde(default)]
+    pub initial_fec: Option<f64>,
 }
 
 /// Mirror of `native_core::power::geometry::PanelSpec`: one solar

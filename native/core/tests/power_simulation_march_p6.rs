@@ -309,6 +309,7 @@ fn electrical_march_rectangular_eclipse_vs_hand_integrated() {
         load_w: &load_w,
         initial_soc,
         step_s,
+        degradation: None,
     })
     .expect("electrical eclipse march should run");
 
@@ -394,6 +395,7 @@ fn electrical_march_balance_identity_per_step_and_summed() {
         load_w: &load_w,
         initial_soc: 0.6,
         step_s: 120.0,
+        degradation: None,
     })
     .expect("DET balance march should run");
 
@@ -471,6 +473,7 @@ fn electrical_march_thermal_series_exact() {
         load_w: &load_w,
         initial_soc: 0.5,
         step_s,
+        degradation: None,
     })
     .expect("thermal march should run");
 
@@ -543,6 +546,7 @@ fn electrical_march_shed_onset_epoch_closed_form() {
         load_w: &load_w,
         initial_soc,
         step_s,
+        degradation: None,
     })
     .expect("shed-onset march should run");
 
@@ -612,6 +616,7 @@ fn electrical_march_final_sample_step_evaluated() {
             load_w: &load_w[..samples],
             initial_soc: 0.5,
             step_s: 60.0,
+            degradation: None,
         })
         .expect("final-sample march should run")
     };
@@ -712,6 +717,7 @@ fn march_determinism_bit_identical() {
             load_w: &loads,
             initial_soc: 0.6,
             step_s: 120.0,
+            degradation: None,
         })
         .expect("electrical determinism march should run")
     };
@@ -832,6 +838,7 @@ fn march_rejects_bad_inputs() {
             load_w,
             initial_soc,
             step_s,
+            degradation: None,
         })
         .map(|_| ())
     };

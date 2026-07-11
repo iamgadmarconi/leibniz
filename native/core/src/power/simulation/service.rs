@@ -30,6 +30,7 @@ use crate::{
         spacecraft::Spacecraft,
     },
     power::{
+        degradation::DegradationModels,
         electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
         eps::EpsModel,
         geometry::{PanelArraySpec, PointingSource, SolarSampleGeometry},
@@ -37,7 +38,8 @@ use crate::{
         simulation::{
             flux::{default_panel_array, evaluate_solar_flux_sample},
             march::{
-                ElectricalMarchInput, EnergyMarchInput, electrical_march, energy_balance_march,
+                DegradationMarchInput, ElectricalMarchInput, EnergyMarchInput, electrical_march,
+                energy_balance_march,
             },
         },
     },
@@ -359,20 +361,40 @@ impl PowerSimulationService {
     ///    [`BatteryPackModel::from_spec`], [`EpsModel::from_spec`] —
     ///    the SoC-floor single home — and
     ///    [`FlatPlateThermalModel::from_spec`]) and runs
-    ///    [`electrical_march`];
+    ///    [`electrical_march`]. P9: when
+    ///    `subsystem.degradation()` is `Some`, the spec is lowered
+    ///    ONCE through the P9 spec-to-model single home
+    ///    [`DegradationModels::from_spec`]
+    ///    (`power/degradation/mod.rs`) and threaded as a
+    ///    [`DegradationMarchInput`] with `grid_start_et_s = start` —
+    ///    the absolute span start, which IS grid sample 0; the march
+    ///    re-derives every `t_i` by the frozen PRODUCT rule — while
+    ///    `None` passes `None` (bit-identical to the pre-P9 march);
     /// 8. assemble [`PowerTelemetry`]: `times_s = grid.times()`;
     ///    `load_channels` cloned from the timeline. ENERGY tier: `soc`
     ///    from the march; the optional electrical group (`battery_v`,
     ///    `battery_i_a`, `bus_v`, `shunt_p_w`) absent (empty);
     ///    `array_p_w` the step-6 energy series; `load_p_w` the
     ///    timeline total (the energy tier always serves the load);
-    ///    `shed` all-false, `shed_events` empty. ELECTRICAL tier:
-    ///    `soc` / `battery_v` / `battery_i_a` / `bus_v` / `array_p_w`
-    ///    / `load_p_w` / `shunt_p_w` / `shed` from the march;
-    ///    `shed_events` via [`LoadShedEvent::from_flags`]. Both tiers:
-    ///    `solar_incident_w`, `shadow_fraction`, `incidence` from
-    ///    step 6;
+    ///    `shed` all-false, `shed_events` empty; the P9 degradation
+    ///    group all-empty (a degradation-carrying EnergyBalance
+    ///    subsystem is impossible — see the arm comment). ELECTRICAL
+    ///    tier: `soc` / `battery_v` / `battery_i_a` / `bus_v` /
+    ///    `array_p_w` / `load_p_w` / `shunt_p_w` / `shed` from the
+    ///    march; `shed_events` via [`LoadShedEvent::from_flags`]; the
+    ///    three P9 march degradation channels
+    ///    (`array_degradation_factor`, `battery_capacity_factor`,
+    ///    `battery_fec`) MOVED into the matching telemetry fields —
+    ///    they are empty when degradation was `None`, so the
+    ///    empty-Vec-means-absent group flows through unchanged. Both
+    ///    tiers: `solar_incident_w`, `shadow_fraction`, `incidence`
+    ///    from step 6;
     /// 9. `telemetry.validate()` (defense in depth), then respond.
+    ///
+    /// P9 needs NO new request-level validation rule: rule (e)
+    /// re-validates the EFFECTIVE subsystem
+    /// (`PowerSubsystem::validate`), which already enforces the
+    /// Electrical-tier requirement for a degradation spec.
     pub fn simulate(
         request: PowerSimulationRequest,
         ctx: Context<'_>,
@@ -558,6 +580,16 @@ impl PowerSimulationService {
                     incidence,
                     shed: vec![false; n],
                     shed_events: Vec::new(),
+                    // The P9 degradation group is always absent on the
+                    // energy tier: a degradation-carrying EnergyBalance
+                    // subsystem is impossible — PowerSubsystem::validate
+                    // rejects it (degradation is Electrical-tier-only),
+                    // and the service re-validates the effective
+                    // subsystem via rule (e) — so no dead rule is
+                    // needed here.
+                    array_degradation_factor: Vec::new(),
+                    battery_capacity_factor: Vec::new(),
+                    battery_fec: Vec::new(),
                 }
             }
             PowerModelFidelity::Electrical => {
@@ -584,6 +616,15 @@ impl PowerSimulationService {
                     .array_thermal()
                     .map(FlatPlateThermalModel::from_spec)
                     .transpose()?;
+                // P9: lower the optional degradation spec ONCE through
+                // the P9 spec-to-model single home
+                // (DegradationModels::from_spec,
+                // power/degradation/mod.rs); None threads None — the
+                // march is bit-identical to pre-P9.
+                let degradation_models = match subsystem.degradation() {
+                    Some(spec) => Some(DegradationModels::from_spec(spec)?),
+                    None => None,
+                };
                 let march = electrical_march(ElectricalMarchInput {
                     array: &array,
                     battery: &battery,
@@ -594,6 +635,15 @@ impl PowerSimulationService {
                     load_w: timeline.total_w(),
                     initial_soc: subsystem.initial_soc(),
                     step_s,
+                    // P9: grid_start_et_s is the absolute span start —
+                    // grid sample 0 (the march re-derives every t_i by
+                    // the frozen product rule).
+                    degradation: degradation_models.as_ref().map(|models| {
+                        DegradationMarchInput {
+                            models,
+                            grid_start_et_s: start,
+                        }
+                    }),
                 })?;
                 let shed_events = LoadShedEvent::from_flags(&times_s, &march.shed);
                 PowerTelemetry {
@@ -611,6 +661,13 @@ impl PowerSimulationService {
                     incidence,
                     shed: march.shed,
                     shed_events,
+                    // P9: the march degradation channels MOVE into the
+                    // telemetry group — empty when degradation was
+                    // None, so the empty-Vec-means-absent group flows
+                    // through unchanged.
+                    array_degradation_factor: march.array_degradation_factor,
+                    battery_capacity_factor: march.battery_capacity_factor,
+                    battery_fec: march.battery_fec,
                 }
             }
         };

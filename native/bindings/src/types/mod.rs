@@ -186,6 +186,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<power::specs::Panel>()?;
     m.add_class::<power::specs::PanelArray>()?;
     m.add_class::<power::specs::PowerLoad>()?;
+    m.add_class::<power::specs::ArrayDegradation>()?;
+    m.add_class::<power::specs::BatteryDegradation>()?;
+    m.add_class::<power::specs::PowerDegradation>()?;
     m.add_class::<power::results::PowerSimulationResult>()?;
     Ok(())
 }
@@ -297,6 +300,9 @@ mod tests {
             "Panel",
             "PanelArray",
             "PowerLoad",
+            "PowerDegradation",
+            "ArrayDegradation",
+            "BatteryDegradation",
             // results
             "PowerSimulationResult",
         ];

@@ -20,8 +20,8 @@ pub mod transmit;
 
 pub use flux::{SolarFluxSample, default_panel_array, evaluate_solar_flux_sample};
 pub use march::{
-    ElectricalMarchInput, ElectricalMarchOutput, EnergyMarchInput, EnergyMarchOutput,
-    array_temperature_series_k, electrical_march, energy_balance_march,
+    DegradationMarchInput, ElectricalMarchInput, ElectricalMarchOutput, EnergyMarchInput,
+    EnergyMarchOutput, array_temperature_series_k, electrical_march, energy_balance_march,
 };
 pub use service::{
     MAX_POWER_SIM_SAMPLES, PowerSimulationRequest, PowerSimulationResponse, PowerSimulationService,

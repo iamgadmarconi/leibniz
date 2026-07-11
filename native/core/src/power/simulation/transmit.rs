@@ -25,6 +25,16 @@
 //!   `comms_network_power_n4`, and `comms_golden_c10` goldens enforce
 //!   it forever); [`ElectricalModel`] is the P7 electrical tier (the
 //!   P2 EPS solve from `crate::power::eps`).
+//! - P9 SCOPED DEFERRAL: the comms-coupled transmit gate does NOT
+//!   consume mission-life degradation in v1 — [`ElectricalModel::new`]
+//!   rejects a degradation-carrying subsystem (the single enforcement
+//!   point protecting the comms data-flow service and keeping the
+//!   c7/c10 goldens meaningful); comms-coupled gate degradation and N4
+//!   network degradation are deferred to v2. Degraded studies run
+//!   through the standalone `PowerSimulationService`
+//!   (`power/simulation/service.rs`). `EnergyBalanceModel` needs no
+//!   guard: `PowerSubsystem::validate` already bars degradation from
+//!   the EnergyBalance tier.
 //!
 //! Layering: this file never touches serialization or binding
 //! machinery and imports only the frozen convention-7 allow-list crate
@@ -404,7 +414,13 @@ impl ElectricalModel {
     /// Rejects (loud validation naming the field) unless
     /// `subsystem.fidelity()` is [`PowerModelFidelity::Electrical`]
     /// (exhaustive match on the closed enum — no wildcard arm) AND
-    /// `subsystem.electrical()` is present. Lowers through the P3
+    /// `subsystem.electrical()` is present. P9: ALSO rejects a
+    /// degradation-carrying subsystem — the comms-coupled transmit
+    /// power model does not support mission-life degradation in v1
+    /// (the module-doc scoped deferral; the single enforcement point
+    /// for the comms data-flow path); degraded studies go through the
+    /// standalone `PowerSimulationService`
+    /// (`power/simulation/service.rs`). Lowers through the P3
     /// spec-to-model single homes exactly as the P6 service does
     /// (`power/simulation/service.rs`, Electrical arm):
     /// `SolarArrayModel::from_specs`, `BatteryPackModel::from_spec`,
@@ -447,6 +463,22 @@ impl ElectricalModel {
                     .to_string(),
             ));
         };
+        // P9 SCOPED DEFERRAL — the SINGLE enforcement point protecting
+        // the comms data-flow service (comms/simulation/service.rs
+        // builds ElectricalModel) and keeping the c7/c10 goldens
+        // meaningful: the comms-coupled gate does not consume
+        // mission-life degradation in v1 (N4 network degradation is
+        // deferred to v2 alongside it).
+        if subsystem.degradation().is_some() {
+            return Err(LeibnizError::validation(
+                "transmit power model subsystem carries a mission-life degradation spec: \
+                 the comms-coupled transmit power model does not support degradation in \
+                 v1 — run degraded studies through the standalone PowerSimulationService \
+                 (power/simulation/service.rs), or drop the degradation block for the \
+                 comms-coupled path"
+                    .to_string(),
+            ));
+        }
         // The P3 spec-to-model lowering single homes — exactly the P6
         // service lowering (power/simulation/service.rs, Electrical
         // arm).

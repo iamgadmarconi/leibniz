@@ -149,6 +149,13 @@ pub struct PowerLoadChannel {
 /// `CommsTelemetry` C7 power group). The EnergyBalance fidelity tier
 /// leaves all four empty; the group counts as PRESENT iff ANY of the
 /// four is non-empty, and then all four must be fully populated.
+///
+/// OPTIONAL P9 DEGRADATION GROUP: the three trailing fields
+/// `array_degradation_factor`, `battery_capacity_factor`, and
+/// `battery_fec` form a second empty-`Vec`-means-absent group
+/// (Electrical tier with a degradation spec only); the group counts as
+/// PRESENT iff ANY of the three is non-empty, and then all three must
+/// be fully populated.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PowerTelemetry {
     /// Sample epochs (TDB seconds past J2000).
@@ -185,6 +192,22 @@ pub struct PowerTelemetry {
     pub shed: Vec<bool>,
     /// Maximal contiguous shed intervals, grid-quantized.
     pub shed_events: Vec<LoadShedEvent>,
+    /// OPTIONAL P9 degradation group (empty-Vec-means-absent, the
+    /// electrical-group convention of this file): per-sample solar
+    /// array degradation factor — a dimensionless multiplicative
+    /// factor in the half-open interval (0, 1], evaluated at step
+    /// START.
+    pub array_degradation_factor: Vec<f64>,
+    /// OPTIONAL P9 degradation group (empty-Vec-means-absent):
+    /// per-sample combined battery capacity factor — a dimensionless
+    /// multiplicative factor in the half-open interval (0, 1],
+    /// evaluated at step START.
+    pub battery_capacity_factor: Vec<f64>,
+    /// OPTIONAL P9 degradation group (empty-Vec-means-absent):
+    /// per-sample accumulated full-equivalent-cycle count AT STEP
+    /// START (`battery_fec[0]` is the configured `initial_fec`);
+    /// non-decreasing by construction.
+    pub battery_fec: Vec<f64>,
 }
 
 impl PowerTelemetry {
@@ -217,13 +240,23 @@ impl PowerTelemetry {
     ///    disjoint (`events[k].start_et_s` strictly above
     ///    `events[k - 1].end_et_s`) — the exact `TransmitGateEvent`
     ///    rule set of `CommsTelemetry::validate`, mirrored.
+    /// 6. OPTIONAL P9 degradation group (mirrors rule 3 exactly): if
+    ///    ANY of `array_degradation_factor`,
+    ///    `battery_capacity_factor`, `battery_fec` is non-empty then
+    ///    ALL THREE must have `times_s.len()` entries (a partial group
+    ///    is rejected naming the short channel);
+    ///    `array_degradation_factor` and `battery_capacity_factor`
+    ///    each within `[0.0, 1.0]`; `battery_fec` finite and at least
+    ///    `0.0`.
     ///
     /// Deliberately NOT enforced: `shed_events` are not cross-checked
     /// against the `shed` flags, and `load_channels` are not summed
     /// against `load_p_w` (the channels carry REQUESTED loads while
     /// `load_p_w` is the SERVED load, so they legitimately disagree on
-    /// shed steps). Both are producer invariants tested at the power
-    /// march level, not shape invariants of this contract.
+    /// shed steps); `battery_fec` is not checked for monotone
+    /// non-decrease, nor cross-checked for consistency with the `soc`
+    /// channel. All are producer invariants tested at the power march
+    /// level, not shape invariants of this contract.
     pub fn validate(&self) -> LeibnizResult<()> {
         // (1) times_s: non-empty, finite, strictly increasing.
         let n = self.times_s.len();
@@ -345,6 +378,38 @@ impl PowerTelemetry {
                     )));
                 }
             }
+        }
+
+        // (6) OPTIONAL P9 degradation group (empty-Vec-means-absent,
+        // mirroring rule 3): present when ANY of the three fields is
+        // non-empty.
+        let degradation_present = !self.array_degradation_factor.is_empty()
+            || !self.battery_capacity_factor.is_empty()
+            || !self.battery_fec.is_empty();
+        if degradation_present {
+            check_channel_len(
+                "array_degradation_factor",
+                self.array_degradation_factor.len(),
+                n,
+            )?;
+            check_channel_len(
+                "battery_capacity_factor",
+                self.battery_capacity_factor.len(),
+                n,
+            )?;
+            check_channel_len("battery_fec", self.battery_fec.len(), n)?;
+
+            check_bounded_channel(
+                "array_degradation_factor",
+                &self.array_degradation_factor,
+                Some(1.0),
+            )?;
+            check_bounded_channel(
+                "battery_capacity_factor",
+                &self.battery_capacity_factor,
+                Some(1.0),
+            )?;
+            check_bounded_channel("battery_fec", &self.battery_fec, None)?;
         }
 
         Ok(())

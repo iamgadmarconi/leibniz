@@ -71,7 +71,7 @@
 //! shared with the P3 specs.
 
 use crate::{
-    analysis::LeibnizResult,
+    analysis::{LeibnizError, LeibnizResult},
     mission::{
         attitude::{validate_finite_non_negative, validate_finite_positive},
         power::{
@@ -339,11 +339,23 @@ impl BatteryCellModel {
 /// shares ONE SoC. Pack voltage scales by `series`, pack resistance by
 /// `series / parallel`, pack capacity by `parallel`; pack current and
 /// pack terminal power are pack-level quantities.
+///
+/// # P9 v1 degradation scope: CAPACITY ONLY
+///
+/// The P9 mission-life `capacity_factor` fades the pack CAPACITY only
+/// (through [`Self::capacity_ah`]); [`Self::voc_v_at`],
+/// [`Self::r_int_ohm`], the terminal voltage, and the terminal-power
+/// quadratic are DELIBERATELY unaffected by degradation —
+/// internal-resistance growth is the power plan's explicit deferred
+/// battery-aging item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatteryPackModel {
     cell: BatteryCellModel,
     series: u32,
     parallel: u32,
+    /// P9 mission-life capacity degradation factor (dimensionless
+    /// multiplier; the pre-P9 default of exactly `1.0` is bit-inert).
+    capacity_factor: f64,
 }
 
 impl BatteryPackModel {
@@ -351,12 +363,16 @@ impl BatteryPackModel {
     /// rules (and their frozen error messages) are single-homed in
     /// `mission::power::battery::validate_battery_pack_counts`, shared
     /// with the P3 `BatteryPackSpec`.
+    ///
+    /// The P9 `capacity_factor` defaults to exactly `1.0` (no
+    /// degradation); attach one via [`Self::with_capacity_factor`].
     pub fn new(cell: BatteryCellModel, series: u32, parallel: u32) -> LeibnizResult<Self> {
         validate_battery_pack_counts(series, parallel)?;
         Ok(Self {
             cell,
             series,
             parallel,
+            capacity_factor: 1.0,
         })
     }
 
@@ -389,6 +405,40 @@ impl BatteryPackModel {
         self.parallel
     }
 
+    /// P9 mission-life capacity degradation factor (dimensionless
+    /// multiplier; exactly `1.0` when no degradation is attached).
+    pub fn capacity_factor(&self) -> f64 {
+        self.capacity_factor
+    }
+
+    /// Set the P9 mission-life capacity degradation factor.
+    ///
+    /// The factor must be finite, strictly above `0.0` (the
+    /// `power/degradation` models guarantee a strictly positive factor
+    /// via `MIN_BATTERY_CAPACITY_FACTOR`, so downstream
+    /// coulomb-counting divisions through [`Self::capacity_ah`] never
+    /// divide by zero), and at most `1.0` (capacity never grows over
+    /// mission life).
+    ///
+    /// ALLOCATION-FREE PER-STEP CONTRACT: takes `self` BY VALUE and
+    /// returns `Self` with only the `capacity_factor` field replaced —
+    /// the voc table `Vec` storage is MOVED, never cloned or
+    /// reallocated. The P9 march re-derives the factor EVERY step
+    /// through this builder, so the per-step cost must stay zero
+    /// allocations; keep it a plain field-replacing move.
+    pub fn with_capacity_factor(self, capacity_factor: f64) -> LeibnizResult<Self> {
+        if !capacity_factor.is_finite() || capacity_factor <= 0.0 || capacity_factor > 1.0 {
+            return Err(LeibnizError::validation(format!(
+                "battery pack capacity_factor must be finite, strictly > 0, \
+                 and <= 1, got {capacity_factor}"
+            )));
+        }
+        Ok(Self {
+            capacity_factor,
+            ..self
+        })
+    }
+
     /// Pack open-circuit voltage at `soc`, V (frozen op order:
     /// `cell voc * series`).
     pub fn voc_v_at(&self, soc: f64) -> f64 {
@@ -401,9 +451,30 @@ impl BatteryPackModel {
         self.cell.r_int_ohm() * (self.series as f64) / (self.parallel as f64)
     }
 
-    /// Pack capacity, Ah (frozen op order: `cell capacity * parallel`).
+    /// Pack capacity, Ah (FROZEN P9 op order:
+    /// `cell capacity * parallel * capacity_factor` — the degradation
+    /// factor is appended LAST).
+    ///
+    /// # Pre-P9 bit-identity argument
+    ///
+    /// The default `capacity_factor` is exactly `1.0`, and IEEE 754
+    /// multiplication by exactly `1.0` is exact for every finite value,
+    /// so every pre-P9 caller (which never sets a factor) is
+    /// bit-identical to the pre-P9 `cell capacity * parallel` — the
+    /// `comms_power_c7` / `comms_network_power_n4` / `comms_golden_c10`
+    /// goldens and the full P1–P8 suites prove it.
+    ///
+    /// # Headroom-consistency invariant under fade
+    ///
+    /// This getter is the ONE capacity read: both the pack coulomb
+    /// counting ([`Self::delta_soc`]) and the P2 charge-taper headroom
+    /// cap (`power/eps/taper.rs::charge_headroom_current_a`) read the
+    /// pack capacity THROUGH it, so under a degraded factor the two
+    /// stay mutually consistent automatically — charging at exactly the
+    /// headroom current for one step still lands SoC at exactly `1.0`,
+    /// with no change to `taper.rs` or `solve.rs`.
     pub fn capacity_ah(&self) -> f64 {
-        self.cell.capacity_ah() * (self.parallel as f64)
+        self.cell.capacity_ah() * (self.parallel as f64) * self.capacity_factor
     }
 
     /// Pack terminal voltage at `soc` and pack current `i_a`

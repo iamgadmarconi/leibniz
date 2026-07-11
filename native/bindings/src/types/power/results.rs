@@ -175,6 +175,31 @@ impl PowerSimulationResult {
         self.optional_channel(py, &self.telemetry.shunt_p_w)
     }
 
+    /// P9 array degradation factor (dimensionless multiplier in (0,1],
+    /// evaluated at step START; numpy), or `None` when the run carried
+    /// no degradation spec (the empty-Vec-means-absent P9 group).
+    #[getter]
+    fn array_degradation_factor<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.optional_channel(py, &self.telemetry.array_degradation_factor)
+    }
+
+    /// P9 combined battery capacity factor (dimensionless multiplier
+    /// in (0,1], evaluated at step START; numpy), or `None` when the
+    /// run carried no degradation spec.
+    #[getter]
+    fn battery_capacity_factor<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.optional_channel(py, &self.telemetry.battery_capacity_factor)
+    }
+
+    /// P9 accumulated full-equivalent-cycle count at step START
+    /// (non-decreasing; `battery_fec[0]` is the configured
+    /// `initial_fec`; numpy), or `None` when the run carried no
+    /// degradation spec.
+    #[getter]
+    fn battery_fec<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.optional_channel(py, &self.telemetry.battery_fec)
+    }
+
     /// Maximal contiguous shed intervals as `(start_et_s, end_et_s)`
     /// tuples (grid-quantized, absolute TDB `et` seconds).
     #[getter]
@@ -362,6 +387,11 @@ mod tests {
             incidence: vec![1.0, 0.5, 1.0],
             shed: vec![false, true, false],
             shed_events: vec![],
+            // OPTIONAL P9 degradation group absent
+            // (empty-Vec-means-absent).
+            array_degradation_factor: vec![],
+            battery_capacity_factor: vec![],
+            battery_fec: vec![],
         }
     }
 
@@ -386,6 +416,21 @@ mod tests {
             );
             assert!(result.bus_v(py).is_none(), "bus_v should be None");
             assert!(result.shunt_p_w(py).is_none(), "shunt_p_w should be None");
+
+            // P9 degradation group absent -> None (never an empty
+            // array), mirroring the electrical group exactly.
+            assert!(
+                result.array_degradation_factor(py).is_none(),
+                "array_degradation_factor should be None"
+            );
+            assert!(
+                result.battery_capacity_factor(py).is_none(),
+                "battery_capacity_factor should be None"
+            );
+            assert!(
+                result.battery_fec(py).is_none(),
+                "battery_fec should be None"
+            );
 
             // Required channels round-trip EXACTLY.
             let check = |name: &str, expected: &[f64], actual: Bound<'_, numpy::PyArray1<f64>>| {
@@ -501,6 +546,43 @@ mod tests {
             let repr = result.__repr__();
             assert!(repr.contains("sample_count=3"), "repr '{repr}'");
             assert!(repr.contains("min_soc=0.5"), "repr '{repr}'");
+        });
+    }
+
+    /// MILESTONE KEY TEST (P9 result mapping): a populated degradation
+    /// group exposes all three getters as numpy arrays round-tripping
+    /// bitwise (core units, no conversion).
+    #[test]
+    fn result_maps_present_degradation_group_bitwise() {
+        let telemetry = PowerTelemetry {
+            array_degradation_factor: vec![1.0, 0.98, 0.97],
+            battery_capacity_factor: vec![1.0, 0.995, 0.99],
+            battery_fec: vec![120.0, 120.25, 120.5],
+            ..telemetry()
+        };
+        let result = PowerSimulationResult::from_core(telemetry.clone(), 0.2)
+            .expect("result should build");
+
+        Python::initialize();
+        Python::attach(|py| {
+            for (name, expected, actual) in [
+                (
+                    "array_degradation_factor",
+                    &telemetry.array_degradation_factor,
+                    result.array_degradation_factor(py),
+                ),
+                (
+                    "battery_capacity_factor",
+                    &telemetry.battery_capacity_factor,
+                    result.battery_capacity_factor(py),
+                ),
+                ("battery_fec", &telemetry.battery_fec, result.battery_fec(py)),
+            ] {
+                let array = actual.unwrap_or_else(|| panic!("{name} should be present"));
+                let readonly = array.readonly();
+                let slice = readonly.as_slice().expect("channel should be contiguous");
+                assert_bits_eq(slice, expected, name);
+            }
         });
     }
 }

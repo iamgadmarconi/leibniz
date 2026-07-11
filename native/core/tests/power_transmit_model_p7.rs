@@ -450,6 +450,7 @@ fn p7_electrical_model_matches_electrical_march_bit_identically() {
             load_w: &base_series,
             initial_soc: subsystem.initial_soc(),
             step_s: EL_STEP_S,
+            degradation: None,
         })
         .expect("march should run");
 
@@ -496,6 +497,7 @@ fn p7_electrical_model_matches_electrical_march_bit_identically() {
         load_w: &tx_series,
         initial_soc: subsystem.initial_soc(),
         step_s: EL_STEP_S,
+        degradation: None,
     })
     .expect("march should run");
 

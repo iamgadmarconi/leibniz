@@ -10,11 +10,34 @@
 //! march; shed decisions evaluated at step START. `EnergyBalance` is
 //! the exact existing C7 math, bit-frozen forever. Fully deterministic
 //! — no RNG.
+//!
+//! # P9 amendment: per-step mission-life degradation (Electrical tier)
+//!
+//! [`electrical_march`] optionally evolves the P9
+//! `power/degradation` factor models per step
+//! ([`ElectricalMarchInput::degradation`]). FROZEN P9 decisions:
+//!
+//! - Degradation reduces ELECTRICAL CONVERSION, not absorbed flux: the
+//!   step-(1) temperature series is UNCHANGED and computed from the
+//!   UNDEGRADED `g_effective_w_m2` — the parametric thermal model keeps
+//!   seeing the physical incident flux.
+//! - The array factor multiplies the EPS irradiance input (the
+//!   documented current-axis application — see the equivalence
+//!   statement in `power/degradation/array.rs`); the battery factor is
+//!   folded into the pack via
+//!   `BatteryPackModel::with_capacity_factor` (capacity only).
+//! - Every factor is evaluated on step-START state (frozen convention
+//!   4): grid time by the frozen PRODUCT rule
+//!   `t_i = grid_start_et_s + i as f64 * step_s`, FEC by the frozen
+//!   accumulation `|soc_next - soc[i]| / 2.0` per non-final step.
+//! - `degradation: None` executes EXACTLY the pre-P9 float-operation
+//!   sequence (structural bit-identity — never a times-`1.0`).
 
 use crate::{
     analysis::{LeibnizError, LeibnizResult},
     mission::power::BatterySpec,
     power::{
+        degradation::{DegradationModels, years_since},
         electrical::{BatteryPackModel, FlatPlateThermalModel, SolarArrayModel},
         energy::battery_step_wh,
         eps::{EpsModel, EpsStepInput},
@@ -51,6 +74,20 @@ pub struct EnergyMarchOutput {
     pub soc: Vec<f64>,
 }
 
+/// P9 degradation coupling for the Electrical-tier march: the lowered
+/// factor models plus the absolute epoch of grid sample 0.
+///
+/// `grid_start_et_s` is the absolute TDB epoch (`et` seconds past
+/// J2000, frozen time convention) of grid sample 0 — the march
+/// evaluates elapsed mission life from it per step.
+#[derive(Debug, Clone, Copy)]
+pub struct DegradationMarchInput<'a> {
+    /// Lowered P9 degradation factor models.
+    pub models: &'a DegradationModels,
+    /// Absolute TDB epoch (seconds past J2000) of grid sample 0.
+    pub grid_start_et_s: f64,
+}
+
 /// Inputs to the Electrical-tier march.
 ///
 /// `g_effective_w_m2` is the effective irradiance series (incidence
@@ -75,6 +112,9 @@ pub struct ElectricalMarchInput<'a> {
     pub initial_soc: f64,
     /// Grid step in seconds.
     pub step_s: f64,
+    /// Optional P9 mission-life degradation coupling (`None` is
+    /// bit-identical to the pre-P9 march).
+    pub degradation: Option<DegradationMarchInput<'a>>,
 }
 
 /// Outputs of the Electrical-tier march.
@@ -107,6 +147,27 @@ pub struct ElectricalMarchOutput {
     pub array_temp_k: Vec<f64>,
     /// Per-sample load-shed flags (decision at step START).
     pub shed: Vec<bool>,
+    /// P9 array degradation factor series (dimensionless; empty when
+    /// no degradation coupling is attached; exactly `1.0` at every
+    /// sample when the coupling is attached but its array model is
+    /// absent).
+    pub array_degradation_factor: Vec<f64>,
+    /// P9 combined battery capacity factor series (dimensionless;
+    /// empty when no degradation coupling is attached; exactly `1.0`
+    /// at every sample when the coupling is attached but its battery
+    /// model is absent).
+    pub battery_capacity_factor: Vec<f64>,
+    /// P9 accumulated full-equivalent-cycle series (empty when no
+    /// degradation coupling is attached; exactly `0.0` at every sample
+    /// when the coupling is attached but its battery model is absent).
+    ///
+    /// STEP-START semantics (frozen convention 4): `battery_fec[i]` is
+    /// the FEC count AT STEP START of sample `i` — the count the
+    /// sample-`i` capacity factor was computed from — so
+    /// `battery_fec[0]` equals the model's `initial_fec` and the final
+    /// sample's discarded `soc_next` contributes nothing (the P6
+    /// final-sample convention).
+    pub battery_fec: Vec<f64>,
 }
 
 /// Validate the march step duration: finite and strictly positive.
@@ -278,8 +339,32 @@ pub fn array_temperature_series_k(
 ///    equilibrium at the first sample's incident flux — and for `i` in
 ///    `0..n-1`: `array_temp_k[i+1] = thermal.step_temperature_k(
 ///    array_temp_k[i], g[i], step_s)`, the exact P1 exponential ZOH
-///    update (`power/electrical/thermal.rs`).
-/// 2. EPS series. `soc[0] = initial_soc`; for EVERY sample `i` in
+///    update (`power/electrical/thermal.rs`). P9: this step is
+///    UNCHANGED and computed from the UNDEGRADED `g_effective_w_m2` —
+///    FROZEN P9 decision: degradation reduces electrical conversion,
+///    not absorbed flux, so the parametric thermal model keeps seeing
+///    the physical incident flux.
+/// 2. (P9, only when `degradation` is `Some`) STEP-START degradation
+///    state for sample `i`: grid time by the frozen PRODUCT rule
+///    `t_i = grid_start_et_s + i as f64 * step_s` (never accumulated);
+///    `years_i = years_since(models.mission_start_et_s(), t_i)` — the
+///    `power/degradation` single home. Array side: when the array
+///    model is present, `factor_i = factor_at_years(years_i)` and the
+///    EPS input irradiance is `g_effective_w_m2[i] * factor_i` (the
+///    documented current-axis application — see the equivalence
+///    statement in `power/degradation/array.rs`); when absent the EPS
+///    input is `g_effective_w_m2[i]` UNTOUCHED (structural
+///    bit-identity, never a times-`1.0`). Battery side: when the
+///    battery model is present,
+///    `cap_factor_i = capacity_factor(years_i, fec)` with `fec` the
+///    running FEC counter BEFORE this step (seeded with the model's
+///    `initial_fec`); the working pack (ONE clone of `input.battery`
+///    before the loop) is rebuilt via
+///    `with_capacity_factor(cap_factor_i)` — a by-value,
+///    allocation-free move — and serves BOTH the EPS step and the
+///    `battery_v` recording (one pack per step, both uses); when
+///    absent `input.battery` is passed exactly as before P9.
+/// 3. EPS series. `soc[0] = initial_soc`; for EVERY sample `i` in
 ///    `0..n` the FROZEN P2 10-step solve `eps.step(...)`
 ///    (`power/eps/solve.rs`) runs on the step-START state (frozen
 ///    convention 4) and its channels are recorded;
@@ -287,7 +372,14 @@ pub fn array_temperature_series_k(
 ///    result.battery_i_a)` — the exact pack terminal voltage at the
 ///    booked current (for DET this can differ from `bus_v` by the
 ///    documented one-iteration approximation); for `i` strictly below
-///    `n-1`: `soc[i+1] = result.soc_next`.
+///    `n-1`: `soc[i+1] = result.soc_next`. P9: after the channels are
+///    recorded, for `i` strictly below `n-1` and the battery model
+///    present, `fec += (result.soc_next - soc[i]).abs() / 2.0` — the
+///    FROZEN FEC accumulation, bit-mirroring both
+///    `power/degradation::fec_from_soc_series` and the analysis-side
+///    `battery_throughput_fec` (plain left-to-right; the final
+///    sample's discarded `soc_next` contributes nothing, consistent
+///    with the P6 final-sample convention).
 ///
 /// FROZEN CONVENTION — final sample: the FINAL sample's step IS
 /// evaluated (its channels are recorded) but its `soc_next` is
@@ -295,10 +387,23 @@ pub fn array_temperature_series_k(
 /// describes the step-START solve at that sample; there is no state
 /// past the grid.
 ///
+/// P9 output channels: when `degradation` is `None` the three
+/// degradation channels stay EMPTY and the executed float operations
+/// are EXACTLY the pre-P9 sequence (structural bit-identity — the new
+/// work is guarded behind the `Option`). When `Some`, each has exactly
+/// `n` entries: `array_degradation_factor[i] = factor_i` (or exactly
+/// `1.0` when the array model is absent);
+/// `battery_capacity_factor[i] = cap_factor_i` (or exactly `1.0` when
+/// the battery model is absent); `battery_fec[i]` is the FEC count AT
+/// STEP START of sample `i` — the count the sample-`i` capacity factor
+/// was computed from, so `battery_fec[0]` equals `initial_fec` (or
+/// exactly `0.0` at every sample when the battery model is absent).
+///
 /// Validation (loud, naming fields): `g_effective_w_m2` and `load_w`
 /// of equal non-zero length with every entry finite and at least
 /// `0.0`; `step_s` finite strictly positive; `initial_soc` finite in
-/// `[0, 1]`; `t_ref_k` finite strictly positive.
+/// `[0, 1]`; `t_ref_k` finite strictly positive; (P9, only when
+/// `degradation` is `Some`) `grid_start_et_s` finite.
 pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<ElectricalMarchOutput> {
     validate_step_s(input.step_s)?;
     let n = validate_series_lengths(
@@ -321,9 +426,23 @@ pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<Electr
             input.t_ref_k
         )));
     }
+    // P9 validation (only when the degradation coupling is attached):
+    // the grid epoch must be a finite absolute TDB epoch.
+    if let Some(degradation) = &input.degradation {
+        if !degradation.grid_start_et_s.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "power march degradation grid_start_et_s must be a finite \
+                 TDB epoch (seconds past J2000), got {}",
+                degradation.grid_start_et_s
+            )));
+        }
+    }
 
     // (1) FROZEN temperature series first, through the single home
     // `array_temperature_series_k` (this file — never re-derived).
+    // P9 FROZEN decision: computed from the UNDEGRADED
+    // g_effective_w_m2 — degradation reduces electrical conversion,
+    // not absorbed flux (the module doc).
     let array_temp_k = array_temperature_series_k(
         input.thermal,
         input.t_ref_k,
@@ -331,9 +450,12 @@ pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<Electr
         input.step_s,
     );
 
-    // (2) FROZEN EPS series: one P2 10-step solve per sample on the
-    // step-START state; the final sample's step is evaluated (its
-    // channels recorded) but its soc_next is discarded.
+    // (2)+(3) FROZEN EPS series: one P2 10-step solve per sample on
+    // the step-START state; the final sample's step is evaluated (its
+    // channels recorded) but its soc_next is discarded. P9 BIT-IDENTITY
+    // STRUCTURE: every degradation amendment is guarded behind the
+    // Option, so with `degradation: None` the executed float
+    // operations are EXACTLY the pre-P9 sequence.
     let mut soc = Vec::with_capacity(n);
     let mut battery_v = Vec::with_capacity(n);
     let mut battery_i_a = Vec::with_capacity(n);
@@ -344,12 +466,85 @@ pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<Electr
     let mut loss_p_w = Vec::with_capacity(n);
     let mut battery_p_w = Vec::with_capacity(n);
     let mut shed = Vec::with_capacity(n);
+    // P9 output channels: exactly n entries when the coupling is
+    // attached, EMPTY when it is not.
+    let (mut array_degradation_factor, mut battery_capacity_factor, mut battery_fec) =
+        match &input.degradation {
+            Some(_) => (
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+    // P9 march state: the running FEC counter (seeded with the model's
+    // initial_fec when a battery model is present; 0.0 is irrelevant
+    // otherwise) and the working degraded pack (ONE clone of
+    // input.battery total, taken before the loop; per-step updates
+    // move it through the allocation-free with_capacity_factor).
+    let (mut fec, mut degraded_pack) = match &input.degradation {
+        Some(degradation) => match degradation.models.battery() {
+            Some(battery_model) => (battery_model.initial_fec(), Some(input.battery.clone())),
+            None => (0.0, None),
+        },
+        None => (0.0, None),
+    };
     soc.push(input.initial_soc);
     for i in 0..n {
+        // P9 step (2): step-START degradation state (guarded — the
+        // None path runs the pre-P9 operations untouched).
+        let mut step_g_w_m2 = input.g_effective_w_m2[i];
+        if let Some(degradation) = &input.degradation {
+            // Frozen PRODUCT rule for grid time — never accumulate.
+            let t_i = degradation.grid_start_et_s + i as f64 * input.step_s;
+            let years_i = years_since(degradation.models.mission_start_et_s(), t_i);
+            // Array side: the factor multiplies the EPS irradiance
+            // input (the documented current-axis application —
+            // power/degradation/array.rs); an absent array model
+            // leaves the irradiance UNTOUCHED (structural
+            // bit-identity, never a times-1.0).
+            match degradation.models.array() {
+                Some(array_model) => {
+                    let factor_i = array_model.factor_at_years(years_i);
+                    step_g_w_m2 = input.g_effective_w_m2[i] * factor_i;
+                    array_degradation_factor.push(factor_i);
+                }
+                None => array_degradation_factor.push(1.0),
+            }
+            // Battery side: rebuild the working pack at the capacity
+            // factor computed from the step-START FEC counter (the
+            // by-value, allocation-free with_capacity_factor move);
+            // battery_fec records the step-START count the sample-i
+            // factor was computed from.
+            match degradation.models.battery() {
+                Some(battery_model) => {
+                    let cap_factor_i = battery_model.capacity_factor(years_i, fec);
+                    let pack = degraded_pack
+                        .take()
+                        .expect("degraded pack is initialized when the battery model is present")
+                        .with_capacity_factor(cap_factor_i)?;
+                    degraded_pack = Some(pack);
+                    battery_capacity_factor.push(cap_factor_i);
+                    battery_fec.push(fec);
+                }
+                None => {
+                    battery_capacity_factor.push(1.0);
+                    battery_fec.push(0.0);
+                }
+            }
+        }
+        // ONE pack per step, both uses (the EPS solve and the
+        // battery_v recording): the degraded working pack when the
+        // battery model is present, input.battery exactly as pre-P9
+        // otherwise.
+        let step_battery: &BatteryPackModel = match &degraded_pack {
+            Some(pack) => pack,
+            None => input.battery,
+        };
         let result = input.eps.step(EpsStepInput {
             array: input.array,
-            battery: input.battery,
-            g_effective_w_m2: input.g_effective_w_m2[i],
+            battery: step_battery,
+            g_effective_w_m2: step_g_w_m2,
             array_temperature_k: array_temp_k[i],
             load_w: input.load_w[i],
             soc: soc[i],
@@ -366,8 +561,19 @@ pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<Electr
         // The exact pack terminal voltage at the booked current; for
         // DET this can differ from bus_v by the documented
         // one-iteration approximation.
-        battery_v.push(input.battery.terminal_voltage_v(soc[i], result.battery_i_a));
+        battery_v.push(step_battery.terminal_voltage_v(soc[i], result.battery_i_a));
         if i < n - 1 {
+            // P9 step (3): FROZEN FEC accumulation on the recorded
+            // step — plain left-to-right, bit-mirroring
+            // fec_from_soc_series and the analysis-side
+            // battery_throughput_fec; the final sample's discarded
+            // soc_next contributes nothing (P6 final-sample
+            // convention).
+            if let Some(degradation) = &input.degradation {
+                if degradation.models.battery().is_some() {
+                    fec += (result.soc_next - soc[i]).abs() / 2.0;
+                }
+            }
             soc.push(result.soc_next);
         }
     }
@@ -383,5 +589,8 @@ pub fn electrical_march(input: ElectricalMarchInput<'_>) -> LeibnizResult<Electr
         battery_p_w,
         array_temp_k,
         shed,
+        array_degradation_factor,
+        battery_capacity_factor,
+        battery_fec,
     })
 }

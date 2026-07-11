@@ -35,11 +35,13 @@ from ..comms.specs import AttitudeTelemetry
 
 __all__ = [
     "ArrayCircuit",
+    "ArrayDegradation",
     "ArrayThermal",
     "AttitudeTelemetry",
     "BaseLoad",
     "Battery",
     "BatteryCell",
+    "BatteryDegradation",
     "BatteryPack",
     "CommsTransmitLoad",
     "ElectricalPower",
@@ -49,6 +51,7 @@ __all__ = [
     "Panel",
     "PanelArray",
     "PayloadDutyLoad",
+    "PowerDegradation",
     "PowerSubsystem",
     "SolarArray",
     "SolarCell",
@@ -353,6 +356,120 @@ class ElectricalPower:
         )
 
 
+# ---------------------------------------------------------------------------
+# Mission-life degradation (P9)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class ArrayDegradation:
+    """Solar-array mission-life power fade model (P9).
+
+    Exactly ONE parameter group must be provided (the native
+    constructor owns the selection and all validation — fields pass
+    straight through):
+
+    - ``rate_per_year`` alone: constant fractional power fade per
+      Julian year (31 557 600 s), compounded — factor
+      ``(1 - rate_per_year)^years``, rate a fraction in [0, 1).
+    - ``bol_factor`` + ``eol_factor`` + ``eol_years`` together:
+      begin-of-life / end-of-life factor anchors, linearly
+      interpolated on the years axis and held at ``eol_factor`` past
+      end-of-life.
+
+    Mission-life degradation requires the ``electrical`` fidelity tier
+    (``energy_balance`` is the bit-frozen C7 path).
+
+    Attributes:
+        rate_per_year: Fractional power fade per Julian year
+            (dimensionless), in [0, 1); selects the annual-rate model.
+        bol_factor: Begin-of-life power factor (dimensionless), in
+            (0, 1].
+        eol_factor: End-of-life power factor (dimensionless), in
+            (0, 1] and at most ``bol_factor``.
+        eol_years: Mission years (Julian years) at which
+            ``eol_factor`` is reached, strictly positive.
+    """
+
+    rate_per_year: float | None = None
+    bol_factor: float | None = None
+    eol_factor: float | None = None
+    eol_years: float | None = None
+
+    def to_native(self):
+        """Lower to the ``leibniz._native.ArrayDegradation`` DTO."""
+        return _native.ArrayDegradation(
+            rate_per_year=self.rate_per_year,
+            bol_factor=self.bol_factor,
+            eol_factor=self.eol_factor,
+            eol_years=self.eol_years,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class BatteryDegradation:
+    """Battery mission-life capacity fade model (P9).
+
+    Combined fade: calendar fade compounded per Julian year
+    (31 557 600 s) times cycle fade booked per FEC (full equivalent
+    cycle — SoC throughput over FULL capacity). Requires the
+    ``electrical`` fidelity tier.
+
+    Attributes:
+        calendar_fade_per_year: Fractional capacity fade per Julian
+            year (dimensionless), in [0, 1).
+        cycle_fade_per_fec: Fractional capacity fade per FEC
+            (dimensionless), in [0, 1).
+        initial_fec: FEC count already accumulated at mission start
+            (prior mission life; finite, non-negative); ``None``
+            resolves to ``0.0`` (a fresh battery).
+    """
+
+    calendar_fade_per_year: float
+    cycle_fade_per_fec: float
+    initial_fec: float | None = None
+
+    def to_native(self):
+        """Lower to the ``leibniz._native.BatteryDegradation`` DTO."""
+        return _native.BatteryDegradation(
+            self.calendar_fade_per_year,
+            self.cycle_fade_per_fec,
+            initial_fec=self.initial_fec,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PowerDegradation:
+    """Whole mission-life degradation block (P9).
+
+    Both components ``None`` is legal and equivalent to zero
+    degradation (every factor exactly 1.0). Requires the
+    ``electrical`` fidelity tier on the enclosing
+    :class:`PowerSubsystem` — attaching it to the bit-frozen
+    ``energy_balance`` C7 path is a validation error.
+
+    Attributes:
+        mission_start_et_s: Hardware begin-of-life epoch, absolute TDB
+            ``et`` seconds past J2000 (elapsed mission life is measured
+            from it in Julian years of 31 557 600 s).
+        array: Optional :class:`ArrayDegradation` power fade model.
+        battery: Optional :class:`BatteryDegradation` capacity fade
+            model.
+    """
+
+    mission_start_et_s: float
+    array: ArrayDegradation | None = None
+    battery: BatteryDegradation | None = None
+
+    def to_native(self):
+        """Lower to the ``leibniz._native.PowerDegradation`` DTO."""
+        return _native.PowerDegradation(
+            self.mission_start_et_s,
+            array=None if self.array is None else self.array.to_native(),
+            battery=None if self.battery is None else self.battery.to_native(),
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class PowerSubsystem:
     """Whole power subsystem: array + battery + loads (+ electrical).
@@ -361,7 +478,9 @@ class PowerSubsystem:
     selects the ``electrical`` tier; an explicit
     ``fidelity="energy_balance"`` downgrade afterwards sticks (the
     electrical data is carried but ignored); ``fidelity="electrical"``
-    without an ``electrical`` block is a validation error.
+    without an ``electrical`` block is a validation error; a
+    ``degradation`` block requires the ``electrical`` tier
+    (``energy_balance`` is the bit-frozen C7 path).
 
     Attributes:
         solar_array: The :class:`SolarArray` spec.
@@ -372,6 +491,9 @@ class PowerSubsystem:
             ``"electrical"``; ``None`` keeps the tier implied above.
         initial_soc: SoC at march start, in [``soc_floor``, 1.0] over
             FULL capacity; ``None`` starts full (exactly 1.0).
+        degradation: Optional :class:`PowerDegradation` mission-life
+            block (P9); ``None`` means zero degradation, bit-identical
+            to a run that never mentioned degradation.
     """
 
     solar_array: SolarArray
@@ -380,6 +502,7 @@ class PowerSubsystem:
     electrical: ElectricalPower | None = None
     fidelity: str | None = None
     initial_soc: float | None = None
+    degradation: PowerDegradation | None = None
 
     def to_native(self):
         """Lower to the ``leibniz._native.PowerSubsystem`` DTO."""
@@ -390,6 +513,7 @@ class PowerSubsystem:
             electrical=None if self.electrical is None else self.electrical.to_native(),
             fidelity=self.fidelity,
             initial_soc=self.initial_soc,
+            degradation=None if self.degradation is None else self.degradation.to_native(),
         )
 
 

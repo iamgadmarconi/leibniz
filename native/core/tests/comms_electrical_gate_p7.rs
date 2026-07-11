@@ -871,6 +871,7 @@ fn p7_electrical_channels_bit_identical_to_electrical_march() {
         load_w: &telemetry.load_w,
         initial_soc: subsystem.initial_soc(),
         step_s: STEP_S,
+        degradation: None,
     })
     .expect("standalone electrical march");
 

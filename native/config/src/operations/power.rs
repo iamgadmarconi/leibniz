@@ -37,13 +37,15 @@ use native_core::{
     },
     environment::{eclipse::EclipseModel, frames::FrameOrigin},
     mission::power::{
-        ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
+        ArrayCircuitSpec, ArrayDegradationSpec, ArrayThermalSpec, BatteryCellSpec,
+        BatteryDegradationSpec, BatteryPackSpec, BatterySpec, DegradationSpec,
         ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerModelFidelity, PowerSubsystem,
         SolarArrayPointing, SolarArraySpec, SolarCellSpec,
     },
     power::{
-        CommsTransmitSource, LoadSource, ModeScheduleSpec, ModeWindow, PanelArraySpec, PanelSpec,
-        PayloadDutySource, PowerSimulationRequest, PowerSimulationService, TimeInterval,
+        ArrayDegradationModel, CommsTransmitSource, LoadSource, ModeScheduleSpec, ModeWindow,
+        PanelArraySpec, PanelSpec, PayloadDutySource, PowerSimulationRequest,
+        PowerSimulationService, TimeInterval,
     },
     runtime::context::Context,
 };
@@ -54,8 +56,9 @@ use crate::{
     dto::{
         comms::AttitudeTelemetryDto,
         power::{
-            ElectricalPowerDto, EpsTopologyDto, LoadSourceDto, PanelDto, PointingDto,
-            PowerSubsystemDto, SimulatePowerDto, TimeWindowDto,
+            ArrayDegradationDto, DegradationDto, ElectricalPowerDto, EpsTopologyDto,
+            LoadSourceDto, PanelDto, PointingDto, PowerSubsystemDto, SimulatePowerDto,
+            TimeWindowDto,
         },
     },
     error::CliError,
@@ -191,13 +194,71 @@ fn electrical_into_core(
     .map_err(|e| CliError::from(e).at(path))
 }
 
+/// Lower the P9 degradation block through the core validated
+/// constructors, threading per-component JSON-pointer paths:
+/// `{path}/array` for the array model, `{path}/battery` for the
+/// battery model, `{path}` for the aggregate (`mission_start_et_s`).
+///
+/// The [`ArrayDegradationDto`] variants map one-to-one onto the
+/// public-field [`ArrayDegradationSpec`] enum (infallible
+/// construction); the array parameters are then validated through the
+/// core model-layer single home ([`ArrayDegradationModel::from_spec`],
+/// byte-identical messages to the `DegradationSpec::new` path — the
+/// documented defense-in-depth constructor) so array errors anchor at
+/// the ARRAY pointer instead of the aggregate one.
+fn degradation_into_core(dto: DegradationDto, path: &str) -> Result<DegradationSpec, CliError> {
+    let array = dto
+        .array
+        .map(|array| {
+            let spec = match array {
+                ArrayDegradationDto::AnnualRate { rate_per_year } => {
+                    ArrayDegradationSpec::AnnualRate { rate_per_year }
+                }
+                ArrayDegradationDto::BolEol {
+                    bol_factor,
+                    eol_factor,
+                    eol_years,
+                } => ArrayDegradationSpec::BolEol {
+                    bol_factor,
+                    eol_factor,
+                    eol_years,
+                },
+            };
+            ArrayDegradationModel::from_spec(&spec)
+                .map_err(|e| CliError::from(e).at(&format!("{path}/array")))?;
+            Ok::<_, CliError>(spec)
+        })
+        .transpose()?;
+    let battery = dto
+        .battery
+        .map(|battery| {
+            BatteryDegradationSpec::new(
+                battery.calendar_fade_per_year,
+                battery.cycle_fade_per_fec,
+                battery.initial_fec,
+            )
+            .map_err(|e| CliError::from(e).at(&format!("{path}/battery")))
+        })
+        .transpose()?;
+    DegradationSpec::new(dto.mission_start_et_s, array, battery)
+        .map_err(|e| CliError::from(e).at(path))
+}
+
 /// Lower the power subsystem through the FROZEN builder order:
 /// `PowerSubsystem::new(solar_array, battery, loads)` (defaults to the
 /// `EnergyBalance` tier), then `.with_electrical` when the electrical
 /// block is present (switches the tier to `Electrical` per the P3
 /// rule), then `.with_fidelity` when the DTO carries an explicit
 /// fidelity string, then `.with_initial_soc` when `initial_soc` is
-/// present.
+/// present, then `.with_degradation` when the P9 degradation block is
+/// present (LAST — the tier is settled by then, so the core
+/// Electrical-tier-only rule fires deterministically).
+///
+/// VALIDATE-PARITY NOTE (P9): `validate` mirrors `run` through this
+/// same lowering chain (both call [`power_subsystem_into_core`]
+/// Context-free, before any propagation), so the degradation rules —
+/// parameter windows, the Electrical-tier requirement — reject
+/// identically in both with NO separate `validate` edit needed.
 fn power_subsystem_into_core(
     dto: PowerSubsystemDto,
     path: &str,
@@ -244,6 +305,16 @@ fn power_subsystem_into_core(
         subsystem = subsystem
             .with_initial_soc(initial_soc)
             .map_err(|e| CliError::from(e).at(&format!("{path}/initial_soc")))?;
+    }
+    if let Some(degradation) = dto.degradation {
+        let degradation_path = format!("{path}/degradation");
+        let spec = degradation_into_core(degradation, &degradation_path)?;
+        // The aggregate re-validation (which enforces the P9
+        // Electrical-tier-only rule) anchors at the degradation
+        // pointer.
+        subsystem = subsystem
+            .with_degradation(spec)
+            .map_err(|e| CliError::from(e).at(&degradation_path))?;
     }
     Ok(subsystem)
 }
@@ -517,7 +588,10 @@ fn validate_orbit_period(orbit_period_s: Option<f64>) -> Result<(), CliError> {
 /// `shunt_p_w`) serialize as EXPLICIT nulls on the `EnergyBalance` tier
 /// (no `skip_serializing_if`): rows stay self-describing with a fixed
 /// column set — the comms `LinkBudgetRowDto` convention, mirroring the
-/// telemetry's empty-Vec-means-absent electrical group.
+/// telemetry's empty-Vec-means-absent electrical group. The three P9
+/// degradation columns (`array_degradation_factor`,
+/// `battery_capacity_factor`, `battery_fec`) follow the same rule:
+/// EXPLICIT nulls whenever the run carried no degradation spec.
 #[derive(Debug, Serialize)]
 pub struct PowerRowDto {
     /// Sample time, absolute TDB seconds past J2000.
@@ -550,12 +624,30 @@ pub struct PowerRowDto {
     pub incidence: f64,
     /// Load-shed flag (decision at step START, ZOH).
     pub shed: bool,
+    /// P9 array degradation factor (dimensionless multiplier in
+    /// (0,1], evaluated at step START); null when the run carried no
+    /// degradation spec.
+    pub array_degradation_factor: Option<f64>,
+    /// P9 combined battery capacity factor (dimensionless multiplier
+    /// in (0,1], evaluated at step START); null when the run carried
+    /// no degradation spec.
+    pub battery_capacity_factor: Option<f64>,
+    /// P9 accumulated full-equivalent-cycle count at step START
+    /// (non-decreasing; `battery_fec[0]` is the configured
+    /// `initial_fec`); null when the run carried no degradation spec.
+    pub battery_fec: Option<f64>,
 }
 
-/// Build the row for sample `i`. `electrical_group` is the telemetry's
-/// empty-Vec-means-absent group presence (all four channels populated
-/// iff any is).
-fn power_row(telemetry: &PowerTelemetry, electrical_group: bool, i: usize) -> PowerRowDto {
+/// Build the row for sample `i`. `electrical_group` /
+/// `degradation_group` are the telemetry's empty-Vec-means-absent
+/// group presences (per group, all channels populated iff any is —
+/// the core validates all-or-none).
+fn power_row(
+    telemetry: &PowerTelemetry,
+    electrical_group: bool,
+    degradation_group: bool,
+    i: usize,
+) -> PowerRowDto {
     let mut loads = serde_json::Map::new();
     for channel in &telemetry.load_channels {
         loads.insert(channel.name.clone(), json!(channel.power_w[i]));
@@ -574,6 +666,10 @@ fn power_row(telemetry: &PowerTelemetry, electrical_group: bool, i: usize) -> Po
         shadow_fraction: telemetry.shadow_fraction[i],
         incidence: telemetry.incidence[i],
         shed: telemetry.shed[i],
+        array_degradation_factor: degradation_group
+            .then(|| telemetry.array_degradation_factor[i]),
+        battery_capacity_factor: degradation_group.then(|| telemetry.battery_capacity_factor[i]),
+        battery_fec: degradation_group.then(|| telemetry.battery_fec[i]),
     }
 }
 
@@ -590,12 +686,14 @@ fn build_simulate_power_output(
     telemetry: &PowerTelemetry,
 ) -> Result<OperationOutput, CliError> {
     let n = telemetry.times_s.len();
-    // Electrical-group presence per the empty-Vec-means-absent
-    // telemetry convention (validated all-or-none by the core).
+    // Group presences per the empty-Vec-means-absent telemetry
+    // convention (each group validated all-or-none by the core).
     let electrical_group = !telemetry.battery_v.is_empty();
+    let degradation_group = !telemetry.array_degradation_factor.is_empty();
     let rows: Vec<Value> = (0..n)
         .map(|i| {
-            serde_json::to_value(power_row(telemetry, electrical_group, i)).map_err(CliError::from)
+            serde_json::to_value(power_row(telemetry, electrical_group, degradation_group, i))
+                .map_err(CliError::from)
         })
         .collect::<Result<_, _>>()?;
 
@@ -670,6 +768,10 @@ fn build_simulate_power_output(
         "operation": "simulate-power",
         "fidelity": fidelity,
         "sample_count": n,
+        // P9 column-discovery flag for ndjson consumers: true iff the
+        // per-row degradation columns carry values (they serialize as
+        // explicit nulls otherwise).
+        "degradation_modeled": degradation_group,
         "time_span_et_s": [time_span.0, time_span.1],
         "summary": summary,
     });
@@ -1082,6 +1184,196 @@ mod tests {
             assert_eq!(err.kind, ErrorKind::Validation);
             assert_eq!(err.path.as_deref(), Some("/spec/loads/0"));
         }
+    }
+
+    // ── P9 degradation transport tests ──────────────────────────────────────
+
+    /// A full degradation block: mission start epoch, annual-rate
+    /// array fade, calendar+cycle battery fade with prior FEC history.
+    fn degradation_block() -> Value {
+        json!({
+            "mission_start_et_s": 0.0,
+            "array": { "type": "annual_rate", "rate_per_year": 0.02 },
+            "battery": {
+                "calendar_fade_per_year": 0.01,
+                "cycle_fade_per_fec": 5e-5,
+                "initial_fec": 120.0
+            }
+        })
+    }
+
+    /// MILESTONE KEY TEST (P9 transport): a full envelope spec with a
+    /// degradation block (on the electrical-tier example) passes the
+    /// Context-free `validate` — for both array model variants.
+    #[test]
+    fn validate_accepts_degradation_block() {
+        let mut spec = example_spec();
+        spec["power"]["degradation"] = degradation_block();
+        validate("simulate-power", spec).expect("degradation-carrying spec should validate");
+
+        // The bol/eol variant lowers through the same chain.
+        let mut spec = example_spec();
+        spec["power"]["degradation"] = json!({
+            "mission_start_et_s": 3.15576e8,
+            "array": {
+                "type": "bol_eol",
+                "bol_factor": 1.0,
+                "eol_factor": 0.85,
+                "eol_years": 15.0
+            }
+        });
+        validate("simulate-power", spec).expect("bol/eol degradation spec should validate");
+    }
+
+    #[test]
+    fn validate_rejects_unknown_degradation_field() {
+        let mut spec = example_spec();
+        let mut block = degradation_block();
+        block
+            .as_object_mut()
+            .expect("degradation block is an object")
+            .insert("bogus".to_string(), json!(1.0));
+        spec["power"]["degradation"] = block;
+        let err = validate("simulate-power", spec)
+            .expect_err("an unknown degradation field must be rejected (deny_unknown_fields)");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("bogus"),
+            "message must name the unknown field, got: {}",
+            err.message
+        );
+    }
+
+    /// An array fade rate of exactly 1.0 rejects (the core half-open
+    /// [0, 1) fade-rate window) ANCHORED at the array pointer — not
+    /// the aggregate degradation pointer.
+    #[test]
+    fn validate_rejects_unit_array_fade_rate_at_array_pointer() {
+        let mut spec = example_spec();
+        spec["power"]["degradation"] = json!({
+            "mission_start_et_s": 0.0,
+            "array": { "type": "annual_rate", "rate_per_year": 1.0 }
+        });
+        let err = validate("simulate-power", spec)
+            .expect_err("an array fade rate of 1.0 must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(
+            err.path.as_deref(),
+            Some("/spec/power/degradation/array")
+        );
+        assert!(
+            err.message.contains("rate_per_year"),
+            "message must name the field, got: {}",
+            err.message
+        );
+    }
+
+    /// Degradation on an EnergyBalance-tier subsystem rejects (the P9
+    /// Electrical-tier-only rule, enforced by the core
+    /// `PowerSubsystem::validate` through `with_degradation`) anchored
+    /// at the subsystem's degradation pointer. Because `validate`
+    /// mirrors `run` through the same Context-free
+    /// `power_subsystem_into_core` chain, `run` rejects this
+    /// identically BEFORE propagating.
+    #[test]
+    fn validate_rejects_degradation_on_energy_balance_tier() {
+        let mut spec = example_spec();
+        spec["power"]
+            .as_object_mut()
+            .expect("power block")
+            .remove("electrical");
+        spec["power"]["degradation"] = degradation_block();
+        let err = validate("simulate-power", spec)
+            .expect_err("degradation on the energy_balance tier must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/power/degradation"));
+        assert!(
+            err.message.contains("mission-life degradation requires"),
+            "message must state the tier rule, got: {}",
+            err.message
+        );
+    }
+
+    /// Battery degradation parameter errors anchor at the battery
+    /// pointer with the core field-naming message.
+    #[test]
+    fn validate_rejects_negative_initial_fec_at_battery_pointer() {
+        let mut spec = example_spec();
+        spec["power"]["degradation"] = json!({
+            "mission_start_et_s": 0.0,
+            "battery": {
+                "calendar_fade_per_year": 0.01,
+                "cycle_fade_per_fec": 5e-5,
+                "initial_fec": -1.0
+            }
+        });
+        let err = validate("simulate-power", spec)
+            .expect_err("a negative initial_fec must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(
+            err.path.as_deref(),
+            Some("/spec/power/degradation/battery")
+        );
+        assert!(
+            err.message.contains("initial_fec"),
+            "message must name the field, got: {}",
+            err.message
+        );
+    }
+
+    /// The P9 row columns and the `degradation_modeled` flag follow
+    /// the telemetry group presence: explicit nulls + `false` when the
+    /// group is absent, values + `true` when present.
+    #[test]
+    fn output_rows_carry_degradation_columns_by_group_presence() {
+        use native_core::analysis::power::PowerTelemetry;
+
+        let base = PowerTelemetry {
+            times_s: vec![0.0, 10.0],
+            soc: vec![1.0, 0.9],
+            array_p_w: vec![100.0, 100.0],
+            solar_incident_w: vec![400.0, 400.0],
+            load_p_w: vec![50.0, 50.0],
+            shadow_fraction: vec![1.0, 1.0],
+            incidence: vec![1.0, 1.0],
+            shed: vec![false, false],
+            ..PowerTelemetry::default()
+        };
+
+        // Group absent: explicit nulls, flag false.
+        let out = build_simulate_power_output("electrical", (0.0, 10.0), 0.2, None, &base)
+            .expect("output should build");
+        assert_eq!(out.json["degradation_modeled"], json!(false));
+        assert_eq!(out.json["ok"], json!(true), "ok framing stays untouched");
+        let rows = out.rows.expect("rows are always emitted");
+        for row in &rows {
+            for column in [
+                "array_degradation_factor",
+                "battery_capacity_factor",
+                "battery_fec",
+            ] {
+                assert!(
+                    row.get(column).expect("fixed column set").is_null(),
+                    "column {column} must be an explicit null when the group is absent"
+                );
+            }
+        }
+
+        // Group present: per-sample values, flag true.
+        let degraded = PowerTelemetry {
+            array_degradation_factor: vec![1.0, 0.98],
+            battery_capacity_factor: vec![1.0, 0.99],
+            battery_fec: vec![120.0, 120.5],
+            ..base
+        };
+        let out = build_simulate_power_output("electrical", (0.0, 10.0), 0.2, None, &degraded)
+            .expect("output should build");
+        assert_eq!(out.json["degradation_modeled"], json!(true));
+        let rows = out.rows.expect("rows are always emitted");
+        assert_eq!(rows[1]["array_degradation_factor"], json!(0.98));
+        assert_eq!(rows[1]["battery_capacity_factor"], json!(0.99));
+        assert_eq!(rows[1]["battery_fec"], json!(120.5));
     }
 
     #[test]

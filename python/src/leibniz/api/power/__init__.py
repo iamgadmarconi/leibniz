@@ -13,11 +13,13 @@ layer.
 from .analyzer import PowerAnalyzer
 from .specs import (
     ArrayCircuit,
+    ArrayDegradation,
     ArrayThermal,
     AttitudeTelemetry,
     BaseLoad,
     Battery,
     BatteryCell,
+    BatteryDegradation,
     BatteryPack,
     CommsTransmitLoad,
     ElectricalPower,
@@ -27,6 +29,7 @@ from .specs import (
     Panel,
     PanelArray,
     PayloadDutyLoad,
+    PowerDegradation,
     PowerSubsystem,
     SolarArray,
     SolarCell,
@@ -34,11 +37,13 @@ from .specs import (
 
 __all__ = [
     "ArrayCircuit",
+    "ArrayDegradation",
     "ArrayThermal",
     "AttitudeTelemetry",
     "BaseLoad",
     "Battery",
     "BatteryCell",
+    "BatteryDegradation",
     "BatteryPack",
     "CommsTransmitLoad",
     "ElectricalPower",
@@ -49,6 +54,7 @@ __all__ = [
     "PanelArray",
     "PayloadDutyLoad",
     "PowerAnalyzer",
+    "PowerDegradation",
     "PowerSubsystem",
     "SolarArray",
     "SolarCell",
