@@ -19,7 +19,8 @@ pub use achieved_access::{
 };
 pub use agility::{AgilityConfig, AgilityReport, SlewRecord, assess_agility};
 pub use attitude_source::{
-    AttitudeChannel, AttitudeSource, MAX_ATTITUDE_SOURCE_SAMPLES, TelemetryAttitudeSource,
+    ATTITUDE_CONTAINMENT_TOL_S, AttitudeChannel, AttitudeSource, MAX_ATTITUDE_SOURCE_SAMPLES,
+    TelemetryAttitudeSource,
 };
 pub use budgets::{
     BudgetReport, DesatSummary, WheelBudgetConfig, WheelBudgetReport, WheelPowerParams,

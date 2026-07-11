@@ -70,5 +70,5 @@ pub use scheduling::{
 };
 pub use simulation::{
     CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, CommsDataFlowSummary,
-    ContactSource, DataFlowSim, DataGenerationProfile, PowerFlowInput,
+    ContactSource, DataFlowSim, DataGenerationProfile,
 };

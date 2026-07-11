@@ -40,7 +40,7 @@
 //! the march; capacities are hand-lowered whole-bit grids honoring the
 //! P1 rule `bits[e][n-1] = 0`); solar series are hand-built (the
 //! application layer owns `Context`/SPICE — the P4 service builds real
-//! series through `comms/simulation/power.rs::solar_input_w`).
+//! series through `power/energy.rs::solar_input_w`).
 
 use std::collections::BTreeMap;
 
@@ -130,9 +130,15 @@ fn power_model(
     loads: &[(usize, f64)],
     solar_input_w: Vec<f64>,
 ) -> NodePowerModel {
+    let battery = dyadic_battery();
+    // The same battery's capacity as the P7 start state keeps every
+    // pinned golden output bit-identical to the frozen pre-P7
+    // start-FULL behavior.
+    let initial_battery_wh = battery.capacity_wh();
     NodePowerModel {
         node: node(name),
-        battery: dyadic_battery(),
+        battery,
+        initial_battery_wh,
         base_load_w,
         edge_transmit_loads_w: loads.to_vec(),
         solar_input_w,

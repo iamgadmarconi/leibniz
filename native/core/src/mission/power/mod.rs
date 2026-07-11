@@ -1,12 +1,33 @@
-//! Single home for spacecraft power hardware specs.
+//! Single home for spacecraft power hardware specs — the P3-extended
+//! spec surface.
+//!
+//! Since P3 this is a directory module: all pre-P3 content (the legacy
+//! [`SolarArraySpec`] / [`BatterySpec`] / [`LoadSpec`] /
+//! [`PowerSubsystem`] surface) lives verbatim in this file, and the P3
+//! electrical component specs live in submodules, each re-exported
+//! here so `mission::power::TYPE` is the single public path:
+//!
+//! - `solar` — [`SolarCellSpec`] (IV-curve reference points),
+//!   [`ArrayCircuitSpec`] (cells-per-string x strings),
+//!   [`ArrayThermalSpec`] (lumped array temperature parameters);
+//! - `battery` — [`BatteryCellSpec`] (voc(soc) curve, internal
+//!   resistance, capacity), [`BatteryPackSpec`] (series x parallel);
+//! - `eps` — [`EpsSpec`] and the closed [`EpsTopology`] enum.
+//!
+//! The P3 aggregate surface added in this file: the closed
+//! [`PowerModelFidelity`] tier enum, the [`ElectricalPowerSpec`]
+//! aggregate of the component specs, the [`PowerSubsystem`] tier /
+//! electrical / `initial_soc` fields, and the
+//! [`resolve_power_subsystem`] precedence helper.
 //!
 //! FROZEN conventions: power in W, energy in Wh, areas in m^2;
 //! efficiencies and the depth-of-discharge limit are dimensionless
 //! fractions in the half-open interval (0, 1] (1.0 accepted, 0.0
 //! rejected). The depth-of-discharge energy floor is single-homed in
 //! [`BatterySpec::floor_wh`]: `floor_wh = capacity_wh * (1.0 -
-//! depth_of_discharge_limit)` — consumers (`comms/simulation/power.rs`)
-//! call that getter and never re-derive the formula. The
+//! depth_of_discharge_limit)` — consumers (`power/energy.rs`, the P0
+//! energy-math home) call that getter and never re-derive the formula.
+//! The
 //! [`SolarArrayPointing::BodyFixedLvlh`] normal is expressed on LVLH
 //! axes following the frozen M4 RSW triad (x radial, y along-track,
 //! z orbit-normal). Time is TDB `et` seconds past J2000 at the
@@ -18,16 +39,35 @@
 //! one getter per field.
 
 use crate::{
-    mission::attitude::validate_name,
-    runtime::{
-        errors::{LeibnizError, LeibnizResult},
-        validation::{require_non_negative_finite, require_positive_finite, require_unit_vec3},
-    },
+    mission::{attitude::validate_name, spacecraft::Spacecraft},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
+
+/// Legal validation-helper path for `power/` domain code and this
+/// module's spec submodules: the frozen P0 layering audit
+/// (`power_domain_p0::p0_power_layering_source_audit`) excludes
+/// `crate::runtime` from `power/`, so the crate-wide validation
+/// helpers are re-exported here. A re-export of the same items, never
+/// a second home.
+pub(crate) use crate::runtime::validation::{
+    require_non_negative_finite, require_positive_finite, require_unit_vec3,
+};
+
+pub(crate) mod battery;
+pub(crate) mod degradation;
+pub(crate) mod eps;
+pub(crate) mod solar;
+
+pub use battery::{BatteryCellSpec, BatteryPackSpec};
+pub use degradation::{ArrayDegradationSpec, BatteryDegradationSpec, DegradationSpec};
+pub use eps::{EpsSpec, EpsTopology};
+pub use solar::{ArrayCircuitSpec, ArrayThermalSpec, SolarCellSpec};
 
 /// Validate a dimensionless fraction in the half-open interval (0, 1]:
 /// finite, strictly above `0.0`, at most `1.0` (boundary `1.0` accepted).
-fn validate_fraction_in_unit_interval(value: f64, what: &str) -> LeibnizResult<()> {
+// REUSE (P1): also consumed by `power/electrical` (thermal absorptivity,
+// battery coulombic efficiency) — the single fraction-validation home.
+pub(crate) fn validate_fraction_in_unit_interval(value: f64, what: &str) -> LeibnizResult<()> {
     if !value.is_finite() || value <= 0.0 || value > 1.0 {
         return Err(LeibnizError::validation(format!(
             "{what} must be finite, > 0, and <= 1, got {value}"
@@ -38,8 +78,10 @@ fn validate_fraction_in_unit_interval(value: f64, what: &str) -> LeibnizResult<(
 
 /// Solar-array pointing model: how the array normal is oriented.
 ///
-/// The incidence evaluation math lives in `comms/simulation/power.rs`,
-/// NOT here — this enum is pure configuration data.
+/// Since P4 the SunTracking / BodyFixedLvlh incidence single home is
+/// `power/geometry/incidence.rs` (`power/energy.rs` `solar_input_w`
+/// delegates its BodyFixedLvlh branch to `lvlh_incidence` there), NOT
+/// here — this enum remains pure configuration data.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SolarArrayPointing {
     /// Ideal sun tracking: incidence factor exactly 1.0 whenever sunlit.
@@ -152,13 +194,30 @@ impl BatterySpec {
     /// `capacity_wh` must be finite and strictly positive; the
     /// depth-of-discharge limit and both efficiencies must be finite
     /// fractions in (0, 1] (a limit of exactly `1.0` means the whole
-    /// capacity is usable, floor `0.0`).
+    /// capacity is usable, floor `0.0`). Additionally, the derived
+    /// [`Self::soc_floor`] (`1.0 - depth_of_discharge_limit`) must stay
+    /// STRICTLY below `1.0` after f64 rounding: a positive limit below
+    /// half an ulp of `1.0` (about 5.6e-17) rounds the floor to exactly
+    /// `1.0`, leaving no usable state-of-charge window — the transmit
+    /// gate could never open and the P3 `EpsModel::from_spec` lowering
+    /// (`validate_soc_window`, which requires the floor strictly below
+    /// `1.0`) would reject a derived field the user never set, so the
+    /// degenerate limit is rejected HERE, at configuration time.
     pub fn validate(&self) -> LeibnizResult<()> {
         require_positive_finite(self.capacity_wh, "battery capacity_wh")?;
         validate_fraction_in_unit_interval(
             self.depth_of_discharge_limit,
             "battery depth_of_discharge_limit",
         )?;
+        if self.soc_floor() >= 1.0 {
+            return Err(LeibnizError::validation(format!(
+                "battery depth_of_discharge_limit ({}) is too small: the derived \
+                 soc_floor (1 - depth_of_discharge_limit) rounds to exactly 1.0 in \
+                 f64 arithmetic, leaving no usable state-of-charge window (the \
+                 limit must exceed half an ulp of 1.0, about 5.6e-17)",
+                self.depth_of_discharge_limit
+            )));
+        }
         validate_fraction_in_unit_interval(self.charge_efficiency, "battery charge_efficiency")?;
         validate_fraction_in_unit_interval(
             self.discharge_efficiency,
@@ -191,11 +250,29 @@ impl BatterySpec {
     ///
     /// `floor_wh = capacity_wh * (1.0 - depth_of_discharge_limit)` —
     /// the ONLY home of the DoD floor formula
-    /// (`comms/simulation/power.rs` calls this getter and never
+    /// (`power/energy.rs` calls this getter and never
     /// re-derives it). A limit of exactly `1.0` means the whole
     /// capacity is usable (floor exactly `0.0`).
     pub fn floor_wh(&self) -> f64 {
         self.capacity_wh * (1.0 - self.depth_of_discharge_limit)
+    }
+
+    /// Minimum allowed state of charge, in [0, 1] over FULL capacity:
+    /// the SoC twin of [`BatterySpec::floor_wh`].
+    ///
+    /// `soc_floor = 1.0 - depth_of_discharge_limit` — the SINGLE home of
+    /// the SoC-floor formula (frozen convention 2: SoC in [0, 1] over
+    /// full capacity, usable floor `1 - depth_of_discharge_limit`).
+    /// `power/eps` (P3 `EpsSpec` lowering) consumes this getter and never
+    /// re-derives the formula. On a VALIDATED spec the floor is strictly
+    /// below `1.0`: [`Self::validate`] rejects a positive limit so small
+    /// that the subtraction rounds to exactly `1.0` (sub-5.6e-17), so
+    /// every validated battery lowers cleanly through
+    /// `EpsModel::from_spec` (`validate_soc_window` requires strictly
+    /// below `1.0`).
+    // Owner p3-subsystem-tier documents further; p3-eps-spec consumes.
+    pub fn soc_floor(&self) -> f64 {
+        1.0 - self.depth_of_discharge_limit
     }
 }
 
@@ -259,16 +336,26 @@ impl LoadSpec {
     }
 }
 
-/// Spacecraft power subsystem: solar array, battery, loads.
+/// Spacecraft power subsystem: solar array, battery, loads, plus the P3
+/// fidelity tier, the optional electrical spec, and the initial SoC.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerSubsystem {
     solar_array: SolarArraySpec,
     battery: BatterySpec,
     loads: LoadSpec,
+    fidelity: PowerModelFidelity,
+    electrical: Option<ElectricalPowerSpec>,
+    initial_soc: f64,
+    degradation: Option<DegradationSpec>,
 }
 
 impl PowerSubsystem {
     /// Build a validated power subsystem.
+    ///
+    /// The P3 defaults keep every pre-P3 caller bit-identical:
+    /// [`PowerModelFidelity::EnergyBalance`] (the exact C7 math), no
+    /// electrical spec, and an initial SoC of `1.0` (battery starts FULL
+    /// — the frozen v1 march start state).
     pub fn new(
         solar_array: SolarArraySpec,
         battery: BatterySpec,
@@ -278,16 +365,85 @@ impl PowerSubsystem {
             solar_array,
             battery,
             loads,
+            fidelity: PowerModelFidelity::EnergyBalance,
+            electrical: None,
+            initial_soc: 1.0,
+            degradation: None,
         };
         subsystem.validate()?;
         Ok(subsystem)
     }
 
-    /// Validate the subsystem: the cascade of the component validates.
+    /// Validate the subsystem: the pre-P3 component cascade, then the
+    /// P3 surface.
+    ///
+    /// P3 rules, in order:
+    ///
+    /// 1. when `electrical` is present, cascade
+    ///    [`ElectricalPowerSpec::validate`];
+    /// 2. fidelity/electrical consistency (exhaustive match on the
+    ///    closed [`PowerModelFidelity`] enum — no wildcard arm):
+    ///    [`PowerModelFidelity::Electrical`] requires `electrical` to
+    ///    be present; [`PowerModelFidelity::EnergyBalance`] with
+    ///    `electrical` present is LEGAL — the data is carried, the
+    ///    tier ignores it (e.g. after an explicit
+    ///    [`Self::with_fidelity`] downgrade);
+    /// 3. `initial_soc` window (frozen convention 2): finite, at most
+    ///    `1.0`, and at least [`BatterySpec::soc_floor`] (the getter is
+    ///    the single home — never re-derived here); both boundaries
+    ///    accept exactly.
     pub fn validate(&self) -> LeibnizResult<()> {
         self.solar_array.validate()?;
         self.battery.validate()?;
         self.loads.validate()?;
+        if let Some(electrical) = &self.electrical {
+            electrical.validate()?;
+        }
+        match self.fidelity {
+            PowerModelFidelity::EnergyBalance => {
+                // electrical present is legal: carried but ignored by
+                // the bit-frozen C7 tier.
+            }
+            PowerModelFidelity::Electrical => {
+                if self.electrical.is_none() {
+                    return Err(LeibnizError::validation(
+                        "fidelity is PowerModelFidelity::Electrical but electrical is None: \
+                         the electrical tier requires an ElectricalPowerSpec (attach one via \
+                         with_electrical, or select PowerModelFidelity::EnergyBalance)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        let soc_floor = self.battery.soc_floor();
+        if !self.initial_soc.is_finite() || self.initial_soc > 1.0 || self.initial_soc < soc_floor {
+            return Err(LeibnizError::validation(format!(
+                "initial_soc must be finite, <= 1, and >= the battery soc_floor {soc_floor}, \
+                 got {}",
+                self.initial_soc
+            )));
+        }
+        // P9 rule 4: when degradation is present, cascade its own
+        // validate (the DegradationSpec rules are single-homed there).
+        if let Some(degradation) = &self.degradation {
+            degradation.validate()?;
+        }
+        // P9 rule 5: degradation is an Electrical-tier-only feature —
+        // exhaustive match on the closed fidelity enum, no wildcard.
+        match self.fidelity {
+            PowerModelFidelity::EnergyBalance => {
+                if self.degradation.is_some() {
+                    return Err(LeibnizError::validation(
+                        "mission-life degradation requires PowerModelFidelity::Electrical \
+                         (the EnergyBalance tier is the bit-frozen C7 path): attach an \
+                         electrical spec via with_electrical before with_degradation, or \
+                         drop the degradation block"
+                            .to_string(),
+                    ));
+                }
+            }
+            PowerModelFidelity::Electrical => {}
+        }
         Ok(())
     }
 
@@ -305,6 +461,222 @@ impl PowerSubsystem {
     pub fn loads(&self) -> &LoadSpec {
         &self.loads
     }
+
+    /// Power-model fidelity tier (frozen convention 5).
+    pub fn fidelity(&self) -> PowerModelFidelity {
+        self.fidelity
+    }
+
+    /// Optional P3 electrical spec (present iff configured).
+    pub fn electrical(&self) -> Option<&ElectricalPowerSpec> {
+        self.electrical.as_ref()
+    }
+
+    /// Initial state of charge at march start, in [0, 1] over FULL
+    /// capacity (frozen convention 2).
+    ///
+    /// Closes the battery-start-state deferral from the old `power.md`
+    /// (the C7 march hard-coded a full battery). Valid window:
+    /// finite, at most `1.0`, at least [`BatterySpec::soc_floor`]
+    /// (both boundaries accepted exactly). The default of exactly
+    /// `1.0` reproduces the pre-P3 start-full behavior bit-identically
+    /// because IEEE multiplication of `capacity_wh` by exactly `1.0`
+    /// is exact — see [`Self::initial_battery_wh`].
+    pub fn initial_soc(&self) -> f64 {
+        self.initial_soc
+    }
+
+    /// Battery energy at march start, Wh: the SINGLE home of the
+    /// soc-to-Wh conversion (frozen convention 2:
+    /// `battery_wh = soc * capacity_wh`).
+    pub fn initial_battery_wh(&self) -> f64 {
+        self.initial_soc * self.battery.capacity_wh()
+    }
+
+    /// Set the power-model fidelity tier, re-validating the aggregate.
+    pub fn with_fidelity(self, fidelity: PowerModelFidelity) -> LeibnizResult<Self> {
+        let subsystem = Self { fidelity, ..self };
+        subsystem.validate()?;
+        Ok(subsystem)
+    }
+
+    /// Attach the P3 electrical spec, re-validating the aggregate.
+    ///
+    /// ALSO sets the fidelity to [`PowerModelFidelity::Electrical`] —
+    /// the plan's Electrical-is-default-for-new-specs rule: attaching an
+    /// electrical spec selects the electrical tier unless the caller
+    /// explicitly overrides via [`Self::with_fidelity`] afterwards.
+    pub fn with_electrical(self, electrical: ElectricalPowerSpec) -> LeibnizResult<Self> {
+        let subsystem = Self {
+            electrical: Some(electrical),
+            fidelity: PowerModelFidelity::Electrical,
+            ..self
+        };
+        subsystem.validate()?;
+        Ok(subsystem)
+    }
+
+    /// Set the initial state of charge, re-validating the aggregate.
+    pub fn with_initial_soc(self, initial_soc: f64) -> LeibnizResult<Self> {
+        let subsystem = Self {
+            initial_soc,
+            ..self
+        };
+        subsystem.validate()?;
+        Ok(subsystem)
+    }
+
+    /// Optional P9 mission-life degradation spec (present iff
+    /// configured).
+    pub fn degradation(&self) -> Option<&DegradationSpec> {
+        self.degradation.as_ref()
+    }
+
+    /// Attach the P9 mission-life degradation spec, re-validating the
+    /// aggregate.
+    ///
+    /// Electrical tier only: `PowerModelFidelity::EnergyBalance` is
+    /// the bit-frozen C7 path, so [`Self::validate`] rejects a
+    /// degradation spec on that tier — attach an electrical spec via
+    /// [`Self::with_electrical`] first.
+    pub fn with_degradation(self, degradation: DegradationSpec) -> LeibnizResult<Self> {
+        let subsystem = Self {
+            degradation: Some(degradation),
+            ..self
+        };
+        subsystem.validate()?;
+        Ok(subsystem)
+    }
+}
+
+/// Power-model fidelity tier (frozen convention 5): a CLOSED enum —
+/// consumers match exhaustively, never with a wildcard arm.
+///
+/// [`PowerModelFidelity::EnergyBalance`] is the exact existing C7 Wh
+/// energy-balance math in `power/energy.rs`, bit-frozen forever: the
+/// `comms_power_c7`, `comms_network_power_n4`, and `comms_golden_c10`
+/// goldens enforce it and must never change.
+/// [`PowerModelFidelity::Electrical`] selects the P1/P2 electrical
+/// component models (IV-curve array, equivalent-circuit battery, EPS
+/// bus solve), consumed by the P6 power march; it requires an
+/// [`ElectricalPowerSpec`] on the subsystem
+/// (see [`PowerSubsystem::validate`]).
+///
+/// [`PowerSubsystem::new`] defaults to `EnergyBalance` (zero behavior
+/// change for legacy callers); attaching an electrical spec via
+/// [`PowerSubsystem::with_electrical`] switches to `Electrical` (the
+/// plan's Electrical-is-default-for-new-specs rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerModelFidelity {
+    /// The exact existing C7 energy-balance math (bit-frozen forever).
+    EnergyBalance,
+    /// The P1/P2 electrical models (IV-curve array, equivalent-circuit
+    /// battery, EPS bus solve).
+    Electrical,
+}
+
+/// P3 electrical power spec: the mission-layer configuration of the
+/// P1/P2 electrical models (IV-curve solar cell/circuit, optional array
+/// thermal model, equivalent-circuit battery cell/pack, EPS bus).
+///
+/// Frozen units: power W, battery energy Wh, capacity Ah, voltage V,
+/// current A, temperature K.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElectricalPowerSpec {
+    solar_cell: SolarCellSpec,
+    array_circuit: ArrayCircuitSpec,
+    array_thermal: Option<ArrayThermalSpec>,
+    battery_cell: BatteryCellSpec,
+    battery_pack: BatteryPackSpec,
+    eps: EpsSpec,
+}
+
+impl ElectricalPowerSpec {
+    /// Build a validated electrical power spec.
+    pub fn new(
+        solar_cell: SolarCellSpec,
+        array_circuit: ArrayCircuitSpec,
+        array_thermal: Option<ArrayThermalSpec>,
+        battery_cell: BatteryCellSpec,
+        battery_pack: BatteryPackSpec,
+        eps: EpsSpec,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            solar_cell,
+            array_circuit,
+            array_thermal,
+            battery_cell,
+            battery_pack,
+            eps,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate the electrical spec: cascade every component validate —
+    /// `solar_cell`, `array_circuit`, `array_thermal` (when present),
+    /// `battery_cell`, `battery_pack`, `eps`. Each component rule is
+    /// single-homed in its own spec (`mission/power/{solar,battery,eps}.rs`),
+    /// never re-derived here.
+    ///
+    /// An absent `array_thermal` means the P6 march holds the array at
+    /// the cell reference temperature [`SolarCellSpec::t_ref_k`]
+    /// (scoped forward note — the P6 service implements it). Array
+    /// GEOMETRY (area, pointing) still comes from the legacy
+    /// [`SolarArraySpec`] until the P4 panels land.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        self.solar_cell.validate()?;
+        self.array_circuit.validate()?;
+        if let Some(array_thermal) = &self.array_thermal {
+            array_thermal.validate()?;
+        }
+        self.battery_cell.validate()?;
+        self.battery_pack.validate()?;
+        self.eps.validate()?;
+        Ok(())
+    }
+
+    /// Solar-cell IV-curve spec.
+    pub fn solar_cell(&self) -> &SolarCellSpec {
+        &self.solar_cell
+    }
+
+    /// Array circuit (series/parallel) spec.
+    pub fn array_circuit(&self) -> &ArrayCircuitSpec {
+        &self.array_circuit
+    }
+
+    /// Optional array thermal spec.
+    pub fn array_thermal(&self) -> Option<&ArrayThermalSpec> {
+        self.array_thermal.as_ref()
+    }
+
+    /// Battery cell (equivalent-circuit) spec.
+    pub fn battery_cell(&self) -> &BatteryCellSpec {
+        &self.battery_cell
+    }
+
+    /// Battery pack (series/parallel) spec.
+    pub fn battery_pack(&self) -> &BatteryPackSpec {
+        &self.battery_pack
+    }
+
+    /// EPS bus spec.
+    pub fn eps(&self) -> &EpsSpec {
+        &self.eps
+    }
+}
+
+/// Resolve the effective [`PowerSubsystem`] for one request: the SINGLE
+/// documented precedence home — the EXPLICIT request field wins; the
+/// spacecraft's own subsystem ([`Spacecraft::power`]) is the fallback.
+///
+/// Owner p3-comms-power-seam consumes (the comms data-flow service).
+pub fn resolve_power_subsystem<'a>(
+    explicit: Option<&'a PowerSubsystem>,
+    spacecraft: Option<&'a Spacecraft>,
+) -> Option<&'a PowerSubsystem> {
+    explicit.or_else(|| spacecraft.and_then(Spacecraft::power))
 }
 
 #[cfg(test)]
@@ -561,6 +933,36 @@ mod tests {
     }
 
     #[test]
+    fn sub_ulp_dod_limit_rejected_soc_floor_stays_below_one() {
+        // A positive DoD limit below half an ulp of 1.0 (~5.55e-17)
+        // rounds soc_floor = 1 - dod to exactly 1.0: no usable SoC
+        // window, and EpsModel::from_spec would reject the derived
+        // floor (strictly-below-1 window) on a spec the user never
+        // mis-set — rejected HERE at configuration time instead.
+        for bad in [1e-17, 5e-17, f64::MIN_POSITIVE] {
+            expect_rejects(
+                BatterySpec::new(100.0, bad, 0.95, 0.9),
+                &[
+                    "depth_of_discharge_limit",
+                    "soc_floor",
+                    "rounds to exactly 1.0",
+                ],
+            );
+        }
+
+        // Just above the rounding threshold: accepted, and the derived
+        // floor is strictly below 1.0 (the validated-spec guarantee the
+        // EpsModel::from_spec lowering relies on).
+        let tight = BatterySpec::new(100.0, 1e-16, 0.95, 0.9)
+            .expect("a representable tiny DoD limit should validate");
+        assert!(
+            tight.soc_floor() < 1.0,
+            "validated soc_floor {} must stay strictly below 1.0",
+            tight.soc_floor()
+        );
+    }
+
+    #[test]
     fn load_spec_rejections_name_field_and_bound() {
         // Negative / NaN / infinite base load.
         expect_rejects(LoadSpec::new(-1.0, Vec::new()), &["base_load_w", ">= 0"]);
@@ -657,6 +1059,10 @@ mod tests {
             },
             battery: battery(),
             loads: loads(),
+            fidelity: PowerModelFidelity::EnergyBalance,
+            electrical: None,
+            initial_soc: 1.0,
+            degradation: None,
         };
         expect_rejects(
             Spacecraft::new(physical)

@@ -1389,7 +1389,7 @@ fn surface_trajectory_carries_derivatives_on_requested_grid() {
         .map(|i| t_end_s * (i as f64) / ((n_points - 1) as f64))
         .collect();
     let options = PropagationOptions::new(
-        t_eval.clone(),
+        t_eval,
         IntegratorConfig {
             method: IntegratorMethod::Dop853,
             order: 8,

@@ -105,6 +105,7 @@ through the `LinkSample` seam). See the
 | `Context::new` | `native/core/src/runtime/context.rs` | Construct from SPICE backend and body registry |
 | `Context::spice` | `native/core/src/runtime/context.rs` | Access the capability-enforcing SPICE adapter |
 | `Context::bodies` | `native/core/src/runtime/context.rs` | Access the celestial body registry |
+| `AU_KM` | `native/core/src/environment/mod.rs` | Astronomical unit in km (`1.495978707e8`) — the single named au home (re-homed from `dynamics/dynamics/perturbations/srp.rs` in power P0, which re-exports it); shared by the SRP force/torque models and the `power/energy.rs` sun-flux math; never a second au literal in domain code |
 
 ### Internal Types
 | Type | Location | Description |

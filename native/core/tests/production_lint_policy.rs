@@ -144,12 +144,17 @@ pub fn stable_entrypoint() {}
 fn expected_inventory() -> BTreeMap<(String, String), usize> {
     [
         (("allow", "large_enum_variant"), 1),
+        // The power domain's frozen min/max ASSIGNMENT clamps (NaN
+        // lands on a bound instead of propagating — fail-soft).
+        (("allow", "manual_clamp"), 8),
+        // The power domain's frozen negated-comparison NaN guards.
+        (("allow", "neg_cmp_op_on_partial_ord"), 4),
         (("allow", "new_without_default"), 4),
         (("allow", "too_many_arguments"), 34),
         (("allow", "type_complexity"), 2),
         (("expect", "large_enum_variant"), 2),
         (("expect", "neg_cmp_op_on_partial_ord"), 1),
-        (("expect", "too_many_arguments"), 63),
+        (("expect", "too_many_arguments"), 67),
         (("expect", "upper_case_acronyms"), 2),
     ]
     .into_iter()

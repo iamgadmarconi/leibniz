@@ -11,8 +11,9 @@
 //! `power: None` every executed float op stays bit-identical to N3):
 //! 1. record state-at-sample for every `(node, dest)` buffer + the
 //!    cumulative channels; N4 power hook: record each powered node's
-//!    battery state-at-sample (`NodePowerSeries::battery_wh`, starting
-//!    FULL at sample 0);
+//!    battery state-at-sample (`NodePowerSeries::battery_wh`; sample 0
+//!    is the spec-driven `NodePowerModel::initial_battery_wh`, default
+//!    FULL — the P7 per-node initial-SoC upgrade);
 //! 2. FINAL sample: per-edge transferred = 0, generation volume never
 //!    evaluated, stop;
 //! 3. per-demand generation via `graph::generated_bits_for_step`
@@ -61,7 +62,8 @@
 //!    gate OFF AND `would_be_tx_load_w > 0` AND the node had
 //!    forwardable bits for some destination
 //!    (`transmit_gate_allows` / `battery_step_wh` come from
-//!    `comms/simulation/power.rs` — NEVER reimplemented).
+//!    `power/energy.rs`, the P0 energy-math home — NEVER
+//!    reimplemented).
 //!
 //! FROZEN N3 conventions restated: INTEGER BITS; `bits_per_step`
 //! (`comms/network/channel.rs`) is the SINGLE rounding point (per-step
@@ -119,11 +121,9 @@ use crate::{
                 validate_problem_shape,
             },
         },
-        simulation::{
-            flow::MAX_DATA_FLOW_SAMPLES,
-            power::{battery_step_wh, transmit_gate_allows},
-        },
+        simulation::flow::MAX_DATA_FLOW_SAMPLES,
     },
+    power::energy::{battery_step_wh, transmit_gate_allows},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -304,7 +304,8 @@ impl NetworkFlowSim {
             // (1) Record state-at-sample for every (node, dest) buffer
             // (the per-edge transfer channel is pushed by the step or
             // the final-sample rule below); N4 power hook: each powered
-            // node's battery state-at-sample (starts FULL at sample 0).
+            // node's battery state-at-sample (sample 0 is the
+            // spec-driven initial_battery_wh, default FULL).
             for (fills, queue) in pair_fills.iter_mut().zip(state.pairs.values()) {
                 fills.push(queue.fill_bits);
             }
@@ -389,8 +390,9 @@ struct NodePowerState<'a> {
     /// Positional index of the node in the topology (resolved once —
     /// registration is guaranteed by `NetworkPowerInput::validate`).
     node_index: usize,
-    /// Live battery state, Wh (starts FULL at `capacity_wh` — the
-    /// frozen C7 v1 convention).
+    /// Live battery state, Wh (starts at the spec-driven
+    /// `initial_battery_wh` — the P7 per-node initial-SoC upgrade;
+    /// default FULL).
     battery_wh: f64,
     /// The current step's transmit gate (the before-step-5 hook; held
     /// across the whole step — ZOH).
@@ -414,8 +416,16 @@ struct NodePowerState<'a> {
 /// these float ops — the bit-identical N3 regression invariant).
 ///
 /// The hooks reuse `transmit_gate_allows` / `battery_step_wh` from the
-/// C7 home `comms/simulation/power.rs` VERBATIM — this layer adds only
+/// C7 math's P0 home `power/energy.rs` VERBATIM — this layer adds only
 /// the per-node/per-edge bookkeeping (the frozen convention).
+///
+/// DOCUMENTED P7 DEFERRAL: electrical-tier network power and the
+/// trait-based (`TransmitPowerModel`) gate are deferred — the network
+/// gate is per-node and LOAD-VALUED (would-be load summed over closed
+/// declared Tx edges at step start; the booked load determined only
+/// AFTER routing in `finish_step`), which the single-spacecraft
+/// boolean-request trait cannot express. The march runs the bit-frozen
+/// EnergyBalance math only.
 struct PowerMarchState<'a> {
     /// One state per powered node, parallel to the power input's
     /// `nodes` (the output series order).
@@ -431,8 +441,12 @@ struct PowerMarchState<'a> {
 impl<'a> PowerMarchState<'a> {
     /// Validate the power input against the topology (the full
     /// `NetworkPowerInput::validate` rule list — ground nodes rejected,
-    /// Tx-edge/load/solar rules) and seed the live state: every battery
-    /// starts FULL (the frozen C7 v1 convention).
+    /// start state within `[floor_wh, capacity_wh]`, Tx-edge/load/solar
+    /// rules) and seed the live state: every battery starts at the
+    /// spec-driven `initial_battery_wh` (the P7 per-node initial-SoC
+    /// upgrade; default FULL — a model carrying `capacity_wh` is
+    /// bit-identical to the frozen pre-P7 start-FULL behavior). The
+    /// march re-guards nothing new — the value is validated above.
     fn new(power: &'a NetworkPowerInput, topology: &NetworkTopology) -> LeibnizResult<Self> {
         power.validate(topology, topology.sample_count)?;
         let n = topology.sample_count;
@@ -452,7 +466,7 @@ impl<'a> PowerMarchState<'a> {
                 Ok(NodePowerState {
                     model,
                     node_index,
-                    battery_wh: model.battery.capacity_wh(),
+                    battery_wh: model.initial_battery_wh,
                     gate_on: true,
                     would_be_tx_load_w: 0.0,
                     had_forwardable: false,
@@ -470,7 +484,7 @@ impl<'a> PowerMarchState<'a> {
 
     /// March step 1 power hook: battery state-at-sample (before any
     /// update — mirrors the buffer fill recording; sample 0 is the
-    /// FULL battery).
+    /// spec-driven `initial_battery_wh`, default FULL).
     fn record_sample(&mut self) {
         for node in &mut self.nodes {
             node.battery_series.push(node.battery_wh);
@@ -1965,9 +1979,14 @@ mod tests {
         solar_w: f64,
         n: usize,
     ) -> NodePowerModel {
+        let battery = dyadic_battery();
+        // Capacity start state: bit-identical to the frozen pre-P7
+        // start-FULL behavior, so every existing oracle is unchanged.
+        let initial_battery_wh = battery.capacity_wh();
         NodePowerModel {
             node: node(name),
-            battery: dyadic_battery(),
+            battery,
+            initial_battery_wh,
             base_load_w,
             edge_transmit_loads_w: loads.to_vec(),
             solar_input_w: vec![solar_w; n],

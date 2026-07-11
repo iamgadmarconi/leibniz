@@ -160,7 +160,10 @@ single home (`SolarArraySpec` with eclipse `shadow_fraction` +
 incidence, `BatterySpec` with the DoD-floor home `floor_wh`, `LoadSpec`
 base + named per-transmitter transmit loads, `PowerSubsystem`, and the
 `Spacecraft.power`/`with_power` sibling seam);
-`comms/simulation/power.rs` is the power-evaluation home
+`power/energy.rs` is the power-evaluation home (the math moved there
+from `comms/simulation/power.rs` in power-plan milestone P0; the legacy
+path was a pure re-export shim until power-plan milestone P7 DELETED it
+as scheduled, along with the comms-root re-exports)
 (`SOLAR_CONSTANT_W_M2`, `SECONDS_PER_HOUR`, `PowerFlowInput`,
 `solar_input_w` through the frozen CYLINDRICAL `environment/eclipse`
 shadow, `battery_delta_wh`/`battery_step_wh` with the min/max-assignment
@@ -175,6 +178,30 @@ optional `power` block, four optional power `step`-row columns, and the
 always-present `transmit_gate_event_count`/`transmit_gate_events`
 summary keys. The full component page is [power.md](power.md); this
 page carries the comms-side integration surface.
+
+Power-plan milestone P7 upgraded the C7 power hook IN PLACE (goldens
+byte-unchanged): the per-step power algorithm moved out of `flow.rs`
+into the `power/simulation/transmit.rs` single home behind the
+`TransmitPowerModel` trait — `DataFlowSim::run` keeps
+`DataFlowInput.power: Option<PowerFlowInput>` as the ergonomic
+energy-tier adapter (wrapping it in `EnergyBalanceModel`,
+bit-identical to the pre-P7 inline math), and the new
+`DataFlowSim::run_with_model` is the electrical-tier entry taking an
+externally built model. The comms service selects the model per
+fidelity tier (rule (f1') now accepts BOTH tiers of the closed
+`PowerModelFidelity` enum; the `Electrical` tier precomputes a
+`g_effective` series through the P7 flux single home
+`evaluate_solar_flux_sample` in `power/simulation/flux.rs` — analytic
+pointing only, ENFORCED by rule (f5): an Electrical-tier power block
+combined with a C9 contact attitude source rejects loudly rather than
+silently downgrading the array incidence to analytic pointing — and
+marches the P2 EPS solve via `ElectricalModel`). The telemetry
+power group gains two OPTIONAL electrical channels, `soc` and `bus_v`
+(populated on the electrical tier only). The legacy
+`comms/simulation/power.rs` shim and its comms-root re-exports are
+DELETED; `power/energy.rs` is the only public home of the energy
+math. Full P7 docs in [power.md](power.md), section "Coupled Comms
+Transmit-Gate Upgrade (P7)".
 
 C8 adds the contact-scheduling layer on top of C2–C7, with NO changes
 to the frozen chain order, the access engine, or the contact/relay
@@ -308,7 +335,10 @@ integral as the scheduled drain rate of the recorder march
 — the transmit power gate rides the same march through
 `PowerFlowInput`, consuming the `mission/power.rs` specs and the frozen
 `environment/eclipse` cylindrical shadow
-([power.md](power.md)). C9 is landed — attitude-driven off-boresight
+([power.md](power.md)); since power-plan P7 the march consumes the gate
+through the `TransmitPowerModel` trait (`PowerFlowInput` stays the
+ergonomic energy-tier adapter; `run_with_model` marches the electrical
+tier). C9 is landed — attitude-driven off-boresight
 angles inject through the same `LinkSample` seam without touching the
 frozen chain order: the ground contact gate and series consume the
 analysis-layer `AttitudeSource` seam, while the crosslink series and
@@ -521,7 +551,8 @@ are defects.
   RNG anywhere in C6; bit-identical replay of every f64 channel, gate
   flag, window epoch, and summary field is a test invariant at the flow,
   service, and integration levels (`to_bits` tolerance 0).
-- **Transmit power gate (C7)**: evaluated at step start and held across
+- **Transmit power gate (C7, trait-marched since P7)**: evaluated at
+  step start and held across
   the whole step (ZOH — the same grid quantization as the C6 closure
   gate); transmitting is allowed iff the battery is STRICTLY above its
   depth-of-discharge floor (at exactly the floor the gate is OFF) AND
@@ -529,7 +560,15 @@ are defects.
   not breach the floor (at-least comparison). A gated step suppresses
   the WHOLE step's drain; `transmit_gated[i] = true` means the link was
   closed and data was scheduled, power said no. The rule's single home
-  is `comms/simulation/power.rs::transmit_gate_allows`.
+  is `power/energy.rs::transmit_gate_allows` (moved from the comms
+  shim path in power-plan milestone P0). Since P7 the march consumes
+  the gate through the `TransmitPowerModel` trait
+  (`power/simulation/transmit.rs`): the `EnergyBalance` tier keeps
+  this exact rule bit-identically; the `Electrical` tier preserves its
+  SHAPE on SoC (step-start SoC strictly above the floor AND projected
+  end-of-step SoC at least the floor) plus a no-shed/brownout arm on
+  the with-transmit P2 EPS projection solve — see
+  [power.md](power.md).
 - **Start-full battery + exact clamp (C7)**: the battery starts FULL
   (at `capacity_wh`) at march start — the frozen v1 convention — and is
   clamped with the direct min/max ASSIGNMENT form to the closed
@@ -800,7 +839,11 @@ are defects.
   onboard data-generation profiles (`DataGenerationProfile` closed enum)
 - `native/core/src/comms/simulation/flow.rs` — C6 recorder fill/drain
   march core (`DataFlowSim` / `DataFlowInput` / `DataFlowOutput`,
-  `MAX_DATA_FLOW_SAMPLES`)
+  `MAX_DATA_FLOW_SAMPLES`); since P7 the power hook marches a
+  `TransmitPowerModel` (`power/simulation/transmit.rs`): `run` keeps
+  the `DataFlowInput.power` `PowerFlowInput` adapter (energy tier,
+  bit-identical), `run_with_model` is the electrical-tier entry, and
+  `DataFlowOutput` gains the OPTIONAL `soc` / `bus_v` channels
 - `native/core/src/comms/simulation/service.rs` — C6 application
   service: `CommsSimulationService` + `CommsSimulationRequest` /
   `CommsSimulationResponse` / `CommsSimulationSummary` / `ContactSource`
@@ -812,12 +855,19 @@ are defects.
   request field, validation rule (g), and the scheduled-∩-closed gate
   windows (step 5-pre); C9: the embedded ground `ContactRequest.attitude`
   field flows through unchanged (attitude-gated contact windows drive
-  the drain)
-- `native/core/src/comms/simulation/power.rs` — NEW (C7). The power
-  evaluation home for the data-flow march: `SOLAR_CONSTANT_W_M2`,
+  the drain); P7 adds the per-fidelity-tier transmit-power-model
+  selection (rule (f1') accepts both tiers; the `Electrical` tier
+  precomputes `g_effective` and runs `run_with_model`)
+- `native/core/src/comms/simulation/power.rs` — DELETED in power-plan
+  milestone P7 as scheduled. The file was NEW at C7 and, since
+  power-plan milestone P0, a pure re-export shim; the shim and its
+  comms-root re-exports are gone. The power-evaluation home is
+  `native/core/src/power/energy.rs`: `SOLAR_CONSTANT_W_M2`,
   `solar_irradiance_w_m2`, `SECONDS_PER_HOUR`, `PowerFlowInput`,
   `solar_input_w`, `battery_delta_wh` / `battery_step_wh`,
-  `transmit_gate_allows` (documented in [power.md](power.md))
+  `transmit_gate_allows` (documented in [power.md](power.md)); the
+  per-step transmit power models live in
+  `native/core/src/power/simulation/transmit.rs`
 - `native/core/src/mission/power.rs` — NEW (C7). The spacecraft power
   hardware spec single home: `SolarArrayPointing`, `SolarArraySpec`,
   `BatterySpec` (the `floor_wh` DoD-floor home), `LoadSpec`,
@@ -906,14 +956,17 @@ are defects.
 | `CommsSimulationSummary` | `native/core/src/comms/simulation/service.rs:155` | NEW (C6). Scalar run summary: `total_generated_bits` / `total_downlinked_bits` / `total_dropped_bits` (the LAST cumulative entries), `peak_fill_bits` (max fold over fill), `final_fill_bits`, `pass_count` (window count), `sample_count` |
 | `CommsSimulationResponse` | `native/core/src/comms/simulation/service.rs:175` | NEW (C6). Full response: the `CommsTelemetry` SoA ([comms-analysis.md](comms-analysis.md)), the RF-feasible contact `windows` (the C5 end-to-end windows for a relay source), and the scalar `summary` |
 | `CommsSimulationService` | `native/core/src/comms/simulation/service.rs:397` | NEW (C6). Application service: contact search → data-flow march → telemetry assembly (ideal pointing by default; since C9 the embedded ground `ContactRequest.attitude` flows through unchanged, making the drain windows attitude-aware; C7 adds the optional transmit power gate) |
-| `SOLAR_CONSTANT_W_M2` / `solar_irradiance_w_m2` | `native/core/src/comms/simulation/power.rs` | NEW (C7). Total solar irradiance at 1 au (`1361.0` W/m²) and the inverse-square irradiance at a spacecraft-to-sun range (`SOLAR_CONSTANT_W_M2 · (AU_KM · AU_KM) / (d · d)`, the frozen op order, sharing the SRP models' `AU_KM` home) — the single named homes; every consumer references them, never the literals |
-| `SECONDS_PER_HOUR` | `native/core/src/comms/simulation/power.rs:50` | NEW (C7). `3600.0` — the single named seconds-to-hours conversion for Wh math |
-| `PowerFlowInput` | `native/core/src/comms/simulation/power.rs:56` | NEW (C7). Borrowed power-model input to one data-flow march: `battery: &BatterySpec`, scalar `base_load_w` / `transmit_load_w` (W), per-sample `solar_input_w: &[f64]` parallel to the march grid; re-exported at `comms::` and `comms::simulation::` |
-| `DataFlowInput.power` | `native/core/src/comms/simulation/flow.rs:68` | NEW (C7). `Option<PowerFlowInput>` on the march input — `None` means ungated, the exact C6 behavior (regression-locked bit-identical float ops) |
-| `DataFlowOutput.battery_wh` / `.load_w` / `.transmit_gated` | `native/core/src/comms/simulation/flow.rs:94` / `:97` / `:101` | NEW (C7). The OPTIONAL march power group (empty when the run had no power input): battery Wh state-at-sample (before any update, mirroring `fill_bits`), total electrical load W (the final sample records the base load, ungated), and the per-sample gate-blocked flag |
-| `CommsSimulationRequest.power` | `native/core/src/comms/simulation/service.rs:150` | NEW (C7). `Option<PowerSubsystem>` gating the transmit (drain) side; v1 gates ground downlink sources only (rules (f1)–(f4)); `None` means ungated (C6, regression-locked) |
+| `SOLAR_CONSTANT_W_M2` / `solar_irradiance_w_m2` | `native/core/src/power/energy.rs` (P0 move; the legacy comms re-exports were deleted in P7) | NEW (C7). Total solar irradiance at 1 au (`1361.0` W/m²) and the inverse-square irradiance at a spacecraft-to-sun range (`SOLAR_CONSTANT_W_M2 · (AU_KM · AU_KM) / (d · d)`, the frozen op order, sharing the `environment::AU_KM` home) — the single named homes; every consumer references them, never the literals |
+| `SECONDS_PER_HOUR` | `native/core/src/power/energy.rs:72` (P0 move) | NEW (C7). `3600.0` — the single named seconds-to-hours conversion for Wh math |
+| `PowerFlowInput` | `native/core/src/power/energy.rs:78` (P0 move) | NEW (C7). Borrowed power-model input to one data-flow march: `battery: &BatterySpec`, scalar `base_load_w` / `transmit_load_w` (W), the P3 `initial_battery_wh`, per-sample `solar_input_w: &[f64]` parallel to the march grid; re-exported at `power::` and `power::energy::` ONLY (the `comms::` / `comms::simulation::` re-exports were deleted with the P7 shim) |
+| `DataFlowInput.power` | `native/core/src/comms/simulation/flow.rs:87` | NEW (C7). `Option<PowerFlowInput>` on the march input — `None` means ungated, the exact C6 behavior (regression-locked bit-identical float ops). Since P7 this is the ergonomic ENERGY-TIER adapter: `Some(p)` wraps `p` in `EnergyBalanceModel` and marches the trait (bit-identical, goldens prove) |
+| `DataFlowOutput.battery_wh` / `.load_w` / `.transmit_gated` | `native/core/src/comms/simulation/flow.rs:113` / `:116` / `:120` | NEW (C7). The OPTIONAL march power group (empty when the run had no power input): battery Wh state-at-sample (before any update, mirroring `fill_bits`), total electrical load W (the final sample records the base load, ungated), and the per-sample gate-blocked flag |
+| `DataFlowOutput.soc` / `.bus_v` | `native/core/src/comms/simulation/flow.rs:124` / `:128` | NEW (P7). The OPTIONAL electrical channels, forwarded verbatim from the marched `TransmitPowerModel`: state of charge in [0, 1] over FULL capacity and bus voltage V; EMPTY for the `PowerFlowInput` path (energy tier) and for `power: None` |
+| `DataFlowSim::run_with_model` | `native/core/src/comms/simulation/flow.rs:259` | NEW (P7). The electrical-tier march entry: takes an externally built `&mut dyn TransmitPowerModel` (`power/simulation/transmit.rs`); rejects `input.power: Some` as an ambiguous DOUBLE power source and a model `sample_count` disagreeing with the march grid (both loud, naming the homes/counts) |
+| `CommsSimulationRequest.power` | `native/core/src/comms/simulation/service.rs:240` | NEW (C7). `Option<PowerSubsystem>` gating the transmit (drain) side; v1 gates ground downlink sources only (rules (f1)–(f4)); `None` means ungated (C6, regression-locked). Since P3, `None` on a gate-ELIGIBLE request may be filled from the `spacecraft` fallback by validation rule (a3) — after validation this field carries the EFFECTIVE subsystem. Since P7 BOTH fidelity tiers are accepted (rule (f1')) and the service builds the matching `TransmitPowerModel` per tier |
+| `CommsDataFlowRequest.spacecraft` | `native/core/src/comms/simulation/service.rs:235` | NEW (P3). `Option<Spacecraft>` carrying the fallback power subsystem — the P3 precedence seam through the single home `mission::power::resolve_power_subsystem` (validation rule (a3): the explicit `power` field wins; the fallback is adopted ONLY for gate-eligible ground-downlink requests; relay/uplink requests never adopt it and simply run ungated, the exact C6 path). Full seam docs in [power.md](power.md) |
 | `TransmitGateEvent` | `native/core/src/analysis/comms/telemetry.rs:87` | NEW (C7). One grid-quantized maximal run of power-gated samples: `start_et_s` / `end_et_s` absolute TDB `et` seconds (a single-sample run has `start_et_s == end_et_s`); analysis-layer home, re-exported at `analysis::comms` |
-| `CommsTelemetry` power group | `native/core/src/analysis/comms/telemetry.rs:169`-`:181` | NEW (C7). The OPTIONAL five-field power group (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, `transmit_gate_events`) — empty-Vec-means-absent, the ONE exception to the C6 all-required rule; see [comms-analysis.md](comms-analysis.md) and [power.md](power.md) |
+| `CommsTelemetry` power group | `native/core/src/analysis/comms/telemetry.rs:207`-`:232` | NEW (C7, extended P7). The OPTIONAL power group — the five C7 fields (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, `transmit_gate_events`) plus the two P7 electrical channels (`soc` in [0, 1], `bus_v` in V; each independently optional within a present group, populated on the electrical tier only) — empty-Vec-means-absent, the ONE exception to the C6 all-required rule; a non-empty electrical channel alone marks the group present; see [comms-analysis.md](comms-analysis.md) and [power.md](power.md) |
 | `SolarArrayPointing` / `SolarArraySpec` / `BatterySpec` / `LoadSpec` / `PowerSubsystem` | `native/core/src/mission/power.rs:41` / `:56` / `:114` / `:194` / `:253` | NEW (C7). The power hardware spec single home consumed by `CommsSimulationRequest.power` — full rows in [power.md](power.md) |
 | `ContactOpportunity` | `native/core/src/comms/scheduling/opportunity.rs:14` | NEW (C8). One schedulable spacecraft–station contact candidate (pub fields): `spacecraft_id`, `station_id`, `start_et_s`/`end_et_s` (absolute TDB `et` s), `mean_rate_bps`/`peak_rate_bps` (the C4 achievable-rate statistics, bit/s), `priority` (higher schedules first — the first key of the frozen total order) |
 | `StationCapacity` | `native/core/src/comms/scheduling/scheduler.rs:23` | NEW (C8). Per-station scheduling capacity (pub fields): `station_id`, `antenna_count` (simultaneous contacts, 1..=`MAX_ANTENNA_COUNT`), `setup_s`/`teardown_s` busy gaps (s) |
@@ -1026,12 +1079,13 @@ are defects.
 | `DataFlowSim::run` | `native/core/src/comms/simulation/flow.rs:199` | NEW (C6). The FROZEN march (tests replay it bit-identically), per sample `i`: (1) record state-at-sample (fill + three cumulatives); (2) `gen_rate = profile.rate_bps(i · step_s)` — grid time as the PRODUCT, never repeated addition; (3) final sample records `downlink_rate_bps = 0.0` and stops, otherwise `generated = gen_rate · dt`; `scheduled = link_closed[i] ? drain_rate_bps[i] : 0`; `drained = min(scheduled · dt, fill + generated)` (never-negative fill; pass-through allowed); `dropped = max(fill + generated − drained − capacity, 0)` (drop-new AFTER the drain); achieved `downlink_rate_bps[i] = drained / dt`. Rejects loudly: invalid profile/recorder (defensive re-run), non-positive/non-finite `step_s`, zero samples, `link_closed` length mismatch, over `MAX_DATA_FLOW_SAMPLES`, non-finite or negative drain entries |
 | `CommsSimulationRequest::validate` (`Validatable` impl) | `native/core/src/comms/simulation/service.rs:213` | NEW (C6), in check order: (a) the embedded `ContactRequest` / `RelayContactRequest` passes its OWN `Validatable` boundary (the validated inner is re-wrapped); (b) the `DataGenerationProfile` validates; (c) the `RecorderSpec` validates (defense in depth — unconstructible invalid through its public API); (d) `sim_step_s` when `Some(dt)`: finite, strictly positive, and the derived count over the source span (single-home `sample_count`) at most `MAX_DATA_FLOW_SAMPLES` |
 | `CommsSimulationService::simulate` | `native/core/src/comms/simulation/service.rs:455` | NEW (C6). Wrapped in `run_observed("comms.simulate", …)`. Steps (FROZEN choices inline): validate + destructure; read source scalars BEFORE the move; run the engine (`ContactService::compute` with no extra constraints, or `RelayContactService::compute` whose `end_to_end_windows` become the response windows) — engine errors propagate loudly; build the sim grid `t_i = start + i·dt` with `dt = sim_step_s.unwrap_or(source_step)` via the single-home `sample_count` (defensive grid-contract checks: non-empty series; default-grid length equality); build per-sample margin / link-closed (window membership, BOTH endpoints inclusive) / scheduled-drain vectors (index-identical on the default grid, ZOH floor index on an explicit grid; modem achieved column else the raw-bit-rate fallback; relay always the path rate); march `DataFlowSim`; assemble `CommsTelemetry` and DEFENSIVELY re-validate it; reduce the summary; respond. Fully deterministic — bit-identical replay is a test invariant |
-| `solar_input_w` / `validated_solar_input_w` | `native/core/src/comms/simulation/power.rs` | C7/C11. `solar_input_w` retains its public signature, frozen factor order, valid-input bits, and legacy fail-soft behavior. Both comms services use only the crate-private fallible wrapper, which rejects non-finite or degenerate raw/derived geometry, undefined LVLH, and non-finite generation before series publication or a battery march; exact zero remains valid eclipse or non-illuminated incidence. Full contract in [power.md](power.md). |
-| `battery_delta_wh` / `battery_step_wh` | `native/core/src/comms/simulation/power.rs:169` / `:164` | NEW (C7). The frozen battery integration (net · dt / `SECONDS_PER_HOUR`, then · charge_eff or / discharge_eff) and its min/max-ASSIGNMENT clamp to `[floor_wh, capacity_wh]` (exact by construction) — full rows in [power.md](power.md) |
-| `transmit_gate_allows` | `native/core/src/comms/simulation/power.rs:220` | NEW (C7). The FROZEN transmit gate rule (step-start ZOH; STRICTLY above the floor AND the projected unclamped with-transmit state at least the floor) — full row in [power.md](power.md) |
-| `DataFlowSim::run` power extension | `native/core/src/comms/simulation/flow.rs:199` | NEW (C7). With `power: Some`: the battery starts FULL; state-at-sample pushes `battery_wh`; per step the gate decides at step start and a gated step zeroes the WHOLE step's drain; `load_w` = base + transmit while transmitting; `battery_step_wh` update with a loud per-sample overflow guard. With `power: None` the executed float ops are BIT-IDENTICAL to the C6 march (regression-locked) and the power channels stay empty |
-| `CommsSimulationRequest::validate` power rules | `native/core/src/comms/simulation/service.rs:271`-`:312` | NEW (C7). Rules (f1)–(f4): subsystem validates; ground sources only; downlink only; the loads spec must key the ground link's transmitter — see Validation Rules |
-| Comms service power steps | `native/core/src/comms/simulation/service.rs`, `native/core/src/comms/network/service.rs` | The simulation and network services both resolve each sample then call `validated_solar_input_w` before appending it. Failure returns no power series, battery march, or telemetry response. Complete validated series retain the frozen C7 `PowerFlowInput`/`NetworkPowerInput` march behavior. |
+| `solar_input_w` / `validated_solar_input_w` | `native/core/src/power/energy.rs` (P0 move; the legacy comms re-exports were deleted in P7) | C7/C11. Solar power at one sample, W: the FROZEN factor order `solar_irradiance_w_m2(d) · area · cell_efficiency · incidence · nu` (the inverse-square irradiance at the spacecraft-to-sun range `d`) with `nu` from the frozen `environment/eclipse` `cylindrical_shadow_fraction` (never re-derived); sun-tracking incidence exactly 1.0, body-fixed LVLH through the frozen RSW triad (`LocalOrbitalBasis::rsw`) clamped at 0.0. FALLIBLE (the C11 audit hardening): invalid raw or derived geometry is a loud error, never publishable darkness; valid-input bits and op order stay frozen. Both comms services use only the crate-private fallible wrapper `validated_solar_input_w`, which rejects non-finite or degenerate raw/derived geometry and undefined LVLH before series publication or a battery march; exact zero remains valid eclipse or non-illuminated incidence — full contract in [power.md](power.md) |
+| `battery_delta_wh` / `battery_step_wh` | `native/core/src/power/energy.rs:219` / `:237` (P0 move) | NEW (C7). The frozen battery integration (net · dt / `SECONDS_PER_HOUR`, then · charge_eff or / discharge_eff) and its min/max-ASSIGNMENT clamp to `[floor_wh, capacity_wh]` (exact by construction) — full rows in [power.md](power.md) |
+| `transmit_gate_allows` | `native/core/src/power/energy.rs:270` (P0 move) | NEW (C7). The FROZEN transmit gate rule (step-start ZOH; STRICTLY above the floor AND the projected unclamped with-transmit state at least the floor) — full row in [power.md](power.md) |
+| `DataFlowSim::run` power extension | `native/core/src/comms/simulation/flow.rs:218` | NEW (C7; trait-delegated since P7). With `power: Some`: the battery starts at `initial_battery_wh` (P3; default FULL); state-at-sample pushes `battery_wh`; per step the gate decides at step start and a gated step zeroes the WHOLE step's drain; `load_w` = base + transmit while transmitting; `battery_step_wh` update with a loud per-sample overflow guard. Since P7 these per-step ops execute inside `EnergyBalanceModel::step` (`power/simulation/transmit.rs`) — the same float operations in the same order, bit-identical (goldens prove); the five power validations moved into `EnergyBalanceModel::new` with byte-identical messages. With `power: None` the executed float ops are BIT-IDENTICAL to the C6 march (regression-locked) and the power channels stay empty |
+| `CommsSimulationRequest::validate` power rules | `native/core/src/comms/simulation/service.rs:469`-`:520` | NEW (C7, amended P7). Rules (f1)–(f4) plus the P7 (f1') tier rule: subsystem validates; both fidelity tiers accepted (exhaustive match on the closed enum); ground sources only; downlink only; the loads spec must key the ground link's transmitter — see Validation Rules |
+| `CommsSimulationService::simulate` power steps | `native/core/src/comms/simulation/service.rs:455` | NEW (C7, per-tier since P7). Step (2c): precompute the per-sample series on the sim grid from the request trajectory (`StateProvider::state_at`) and the SPICE-backed sun state relative to the trajectory frame's central body (the occulting body; cylindrical shadow) BEFORE the source moves into the engine — the bit-frozen C7 series through the fallible `validated_solar_input_w` boundary on the `EnergyBalance` tier; the `g_effective` + incident-W series through the P4/P7 flux single home `evaluate_solar_flux_sample` (analytic pointing only) on the `Electrical` tier; step (6): the march runs `DataFlowSim::run` with the `PowerFlowInput` bridge (`EnergyBalance` / `power: None`) or builds `ElectricalModel` and runs `run_with_model` (`Electrical`); step (7): the telemetry power fields fill from the march plus `TransmitGateEvent::from_flags` (empty when `power` is `None` — C6-identical); the `solar_input_w` channel is TIER-DEPENDENT (converted array W on the energy tier, incident-on-array W on the electrical tier) and `soc` / `bus_v` forward the electrical march channels |
+| Comms service power steps (network) | `native/core/src/comms/network/service.rs` | The network service resolves each sample then calls `validated_solar_input_w` before appending it (EnergyBalance tier only — rule (i1')). Failure returns no power series, battery march, or telemetry response. Complete validated series retain the frozen C7 `NetworkPowerInput` march behavior. |
 | `TransmitGateEvent::from_flags` | `native/core/src/analysis/comms/telemetry.rs:105` | NEW (C7). Collapse per-sample gate flags into grid-quantized maximal runs (deterministic, never panics; mismatched lengths truncate defensively) |
 | `Spacecraft::with_power` | `native/core/src/mission/spacecraft.rs:466` | NEW (C7). Builder: attach a `PowerSubsystem`; revalidates the spacecraft (the `with_comms` pattern) |
 | `Spacecraft::power` | `native/core/src/mission/spacecraft.rs:512` | NEW (C7). Getter: `Option<&PowerSubsystem>`; `None` when no power subsystem is configured |
@@ -1075,7 +1129,7 @@ are defects.
 | `validate_rate` | `native/core/src/comms/simulation/profile.rs:156` | NEW (C6), module-private. Shared profile rate rule: finite and at least 0.0, error naming the variant and field |
 | `ContactSource::time_span` / `sample_step_s` / `fallback_rate_bps` | `native/core/src/comms/simulation/service.rs:97` / `:107` / `:120` | NEW (C6), module-private. Source scalars read before the engine move: the absolute `(start, end)` span; the contact step (the FROZEN default march grid); the modem-absent fallback rate — the link's `bit_rate_bps` for ground sources, `legs()[0].bit_rate_bps` for relay sources (bit-equal across legs by `RelayPath` rule 8, the C5 one-end-to-end-rate freeze) |
 | `SourceSeries` | `native/core/src/comms/simulation/service.rs:328` | NEW (C6), module-private. Engine-produced per-sample series feeding the march's ZOH lookup: `Ground(Vec<ContactSamplePoint>)` / `Relay(Vec<RelayEndToEndSample>)`; both expose the margin column (`margin_db` `:347`), only ground series carry the C4 modem achieved-rate column (`scheduled_drain_rate_bps` `:362` — `achieved_info_rate_bps` else the fallback; relay always the fallback; the closure gate is NOT applied here, `DataFlowSim` gates on `link_closed`) |
-| `PowerPrecompute` | `native/core/src/comms/simulation/service.rs:482` | NEW (C7), function-local (inside `simulate`). The precomputed per-sample solar series plus the resolved transmit load, built at step (2c) before the source moves into the engine and consumed by the march bridge (step 6) and the telemetry assembly (step 7) |
+| `PowerPrecompute` | `native/core/src/comms/simulation/service.rs:779` | NEW (C7, extended P7), function-local (inside `simulate`). The precomputed per-sample series (the C7 solar series, plus the P7 electrical-tier `g_effective` series) and the resolved transmit load, built at step (2c) before the source moves into the engine and consumed by the march bridge (step 6) and the telemetry assembly (step 7) |
 | `busy_conflict` | `native/core/src/comms/scheduling/scheduler.rs:214` | NEW (C8), module-private. The FROZEN strict-overlap rule: `[s1, e1]` and `[s2, e2]` conflict iff `s1 < e2 && s2 < e1` (touching endpoints do NOT conflict) |
 | `insert_busy_sorted` | `native/core/src/comms/scheduling/scheduler.rs:221` | NEW (C8), module-private. Keep an antenna's occupancy list sorted by busy start (starts are unique on one antenna, so the plain `<` partition is deterministic) |
 | `nearest_to_midpoint` | `native/core/src/comms/scheduling/batch.rs:297` | NEW (C8), module-private. The series sample nearest a window midpoint; exact-distance ties resolve to the EARLIER sample (strict `<` over the time-ordered series); `None` only for an empty series |
@@ -1304,48 +1358,77 @@ are defects.
   over the source span (single-home `sample_count`) at most
   `MAX_DATA_FLOW_SAMPLES`; (e) `overhead_efficiency` finite, strictly
   positive, at most 1.0
+- `CommsDataFlowRequest` power-precedence rule (a3) (P3,
+  `native/core/src/comms/simulation/service.rs`): after the engine
+  checks and BEFORE the (f) power rules, a gate-ELIGIBLE request
+  (`ContactSource::Ground` with `LinkDirection::Downlink`) whose
+  `power` is `None` adopts `Spacecraft::power` from the `spacecraft`
+  field via the single home `mission::power::resolve_power_subsystem`,
+  so (f1)–(f4) police the RESOLVED subsystem; relay/uplink requests
+  never adopt the fallback (deliberate asymmetry) — full rules in
+  [power.md](power.md), Validation Rules
 - `CommsSimulationRequest` power rules (C7, rule (f), in check order,
-  `native/core/src/comms/simulation/service.rs:271`-`:312`), applied
+  `native/core/src/comms/simulation/service.rs:469`-`:520`), applied
   when `power` is `Some`: (f1) the `PowerSubsystem` validates (defense
   in depth — an invalid subsystem is unconstructible through its public
-  API, the recorder rule (c) precedent); (f2) the source must be
-  `ContactSource::Ground` — power gating v1 supports ground downlink
+  API, the recorder rule (c) precedent); (f1', since P7) the fidelity
+  tier is consumed with an exhaustive match on the closed
+  `PowerModelFidelity` enum — BOTH tiers are accepted and select the
+  transmit power model (pre-P7 the `Electrical` tier rejected here);
+  (f2) the source must be
+  `ContactSource::Ground` — power gating supports ground downlink
   sources only (relay-fed power gating is a documented deferral
   matching the C5 no-modem-on-relay precedent); (f3) the ground link's
   `direction` must be `LinkDirection::Downlink` (the spacecraft
-  transmits; an uplink-driven power gate is meaningless in v1); (f4)
+  transmits; an uplink-driven power gate is meaningless); (f4)
   the loads spec must carry a transmit-load entry keyed by the ground
-  link's `transmitter` name — every rejection names the field
-- Service solar-precompute resolution rules (C7/C11,
+  link's `transmitter` name — every rejection names the field; the
+  (f2)/(f3) rejections are tier-independent (P7-locked)
+- Service solar-precompute resolution rules (C7/C11; per-tier since P7,
+  step (2c) inside `simulate`,
   `native/core/src/comms/simulation/service.rs` and
   `native/core/src/comms/network/service.rs`): the
   trajectory frame origin must be `FrameOrigin::CentralBody`; the
   central body and `"sun"` must resolve in `ctx.bodies()`;
-  provider/SPICE state failures propagate loudly. The shared fallible
-  boundary then requires finite spacecraft, Sun, and occulting-body
-  vectors plus finite radius; finite non-degenerate spacecraft-to-Sun
-  range; defined finite RSW geometry for `BodyFixedLvlh`; and finite
-  nonnegative computed power. Rejection occurs before the frozen helper
-  can become a series sample, before either battery march, and before
-  telemetry or response assembly.
-- `DataFlowSim::run` power input rules (C7,
-  `native/core/src/comms/simulation/flow.rs:233`-`:262`): when `power`
-  is `Some(p)` — `p.battery` re-validated defensively; `p.base_load_w`
+  provider/SPICE state failures propagate loudly. On the
+  `EnergyBalance` tier the shared fallible boundary
+  (`validated_solar_input_w`, `native/core/src/power/energy.rs`) then
+  requires finite spacecraft, Sun, and occulting-body vectors plus
+  finite radius; finite non-degenerate spacecraft-to-Sun range; defined
+  finite RSW geometry for `BodyFixedLvlh`; and finite nonnegative
+  computed power. Rejection occurs before the frozen helper can become
+  a series sample, before either battery march, and before telemetry
+  or response assembly.
+- Data-flow power input rules (C7; single-homed since P7 in
+  `EnergyBalanceModel::new`,
+  `native/core/src/power/simulation/transmit.rs`, with the frozen
+  `data-flow power` message strings VERBATIM): when `power`
+  is `Some(p)` — `p.battery` re-validated defensively;
+  `p.initial_battery_wh` finite and within the closed
+  `[floor_wh, capacity_wh]` (P3); `p.base_load_w`
   and `p.transmit_load_w` finite and at least 0.0; `p.solar_input_w`
   length equal to the march sample count; every solar entry finite and
   at least 0.0 (rejections name the index); a battery update whose
   unclamped intermediate overflows f64 rejects loudly naming the
-  sample (`flow.rs:393`)
+  sample (raised inside the model's `step` since P7). P7 adds the
+  `run_with_model` guards: `input.power: Some` alongside an external
+  model is the ambiguous double-power-source rejection, and a model
+  `sample_count` disagreeing with the march grid rejects naming both
+  counts (`native/core/src/comms/simulation/flow.rs:259`)
 - Power spec validation windows (`SolarArraySpec` / `BatterySpec` /
   `LoadSpec` / `PowerSubsystem`, C7): documented on the power page —
   [power.md](power.md), Validation Rules
-- `CommsTelemetry` power-group shape rules (C7): the optional
-  five-field group's length/bounds/event rules
-  (`native/core/src/analysis/comms/telemetry.rs:293`-`:347`) — see
+- `CommsTelemetry` power-group shape rules (C7, extended P7): the
+  optional group's length/bounds/event rules — five C7 fields plus the
+  P7 electrical channels `soc` (length `n`, within [0, 1]) and `bus_v`
+  (length `n`, finite non-negative), each independently optional
+  within a present group, and a non-empty electrical channel alone
+  marks the group present
+  (`native/core/src/analysis/comms/telemetry.rs:286`) — see
   [power.md](power.md) and [comms-analysis.md](comms-analysis.md)
 - `CommsTelemetry` shape validation (C6): the service DEFENSIVELY
   re-validates the assembled telemetry
-  (`native/core/src/comms/simulation/service.rs:689`); the rules
+  (`native/core/src/comms/simulation/service.rs:1162`); the rules
   themselves live on the analysis page —
   [comms-analysis.md](comms-analysis.md), Validation Rules
 - `simulate-comms` transport rejections (C6,

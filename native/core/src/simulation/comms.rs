@@ -554,6 +554,7 @@ mod tests {
             sim_step_s: None,
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         };
         let request = run

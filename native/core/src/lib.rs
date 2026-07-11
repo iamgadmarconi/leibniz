@@ -5,5 +5,6 @@ pub mod dynamics;
 pub mod environment;
 pub mod math;
 pub mod mission;
+pub mod power;
 pub mod runtime;
 pub mod simulation;

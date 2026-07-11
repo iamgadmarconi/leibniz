@@ -17,6 +17,7 @@ pub mod comms;
 mod fsw;
 pub(crate) mod kernel;
 pub mod lane_dynamics;
+pub mod power;
 pub mod rpo;
 mod service;
 pub mod trajectory;
@@ -43,6 +44,7 @@ pub use kernel::{
     },
 };
 pub use lane_dynamics::{LaneDynamicsModel, LaneDynamicsSpec};
+pub use power::SimulationRunPowerAdapter;
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 #[cfg(test)]
 pub(crate) use service::Simulation as SimulationKernel;

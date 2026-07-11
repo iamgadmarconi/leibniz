@@ -7,19 +7,24 @@
 //! SCAFFOLD-FROZEN N4 shapes and semantics (owner:
 //! P2-network-power-gating; implementers MUST NOT diverge):
 //! - REUSE, never reimplement: `transmit_gate_allows` /
-//!   `battery_step_wh` / `battery_delta_wh` come from
-//!   `comms/simulation/power.rs` (C7) and [`BatterySpec`] from
-//!   `mission/power.rs` — this module adds ONLY the per-node/per-edge
-//!   bookkeeping.
+//!   `battery_step_wh` / `battery_delta_wh` come from the single home
+//!   `native/core/src/power/energy.rs` (the C7 math) and
+//!   [`BatterySpec`] from `mission/power.rs` — this module adds ONLY
+//!   the per-node/per-edge bookkeeping.
 //! - Ground Tx is UNGATED (the FROZEN plan convention): power models
 //!   attach to `NodeKind::Spacecraft` nodes ONLY —
 //!   [`NetworkPowerInput::validate`] rejects a Ground/Relay node
 //!   loudly.
-//! - The battery starts FULL (`capacity_wh`) at march start — the
-//!   frozen C7 v1 convention.
+//! - The battery starts at the spec-driven
+//!   [`NodePowerModel::initial_battery_wh`] (the P7 per-node
+//!   initial-SoC upgrade), validated into the closed interval
+//!   `[floor_wh, capacity_wh]`; the frozen pre-P7 behavior is exactly
+//!   `battery.capacity_wh()` (start FULL — the default
+//!   `initial_soc = 1.0` reproduces it bit-identically).
 //! - The solar series is PRECOMPUTED by the caller (the application
 //!   layer owns `Context`/SPICE — the C6 precedent; the P4 service
-//!   builds it via `comms/simulation/power.rs::solar_input_w` from the
+//!   builds it via the single home
+//!   `native/core/src/power/energy.rs::solar_input_w` from the
 //!   lowest-index incident edge's node-side trajectory) and is
 //!   parallel to the shared sim grid.
 //! - FROZEN march hooks (the exact step numbering lives in the
@@ -48,6 +53,18 @@
 //! - Errors via `LeibnizError::validation` naming the field, never
 //!   silent clamps; fully deterministic — bit-identical replay is a
 //!   REQUIRED test invariant.
+//!
+//! DOCUMENTED P7 DEFERRAL (a planner decision, not an oversight):
+//! electrical-tier network power AND the trait-based
+//! (`TransmitPowerModel`) network gate are DEFERRED. The N4 gate is
+//! per-node and LOAD-VALUED — the would-be transmit load is summed
+//! over the node's closed declared Tx edges at step start, and the
+//! booked load is determined only AFTER routing (the edges that
+//! actually moved bits — the `netflow.rs` `finish_step` hook), which
+//! the single-spacecraft boolean-request trait cannot express. The
+//! energy math stays the verbatim `power/energy.rs` single home
+//! (bit-frozen EnergyBalance tier only); the P4 service rejects an
+//! `Electrical`-tier node subsystem loudly at the request boundary.
 
 use crate::{
     comms::network::{
@@ -70,9 +87,16 @@ pub struct NodePowerModel {
     /// convention).
     pub node: NodeId,
     /// Battery spec (capacity Wh, DoD floor, efficiencies) — the
-    /// `mission/power.rs` single home, never reimplemented. Starts
-    /// FULL at march start (the frozen C7 v1 convention).
+    /// `mission/power.rs` single home, never reimplemented.
     pub battery: BatterySpec,
+    /// Battery energy at march start, Wh (the P7 per-node initial-SoC
+    /// upgrade): finite and within the closed interval
+    /// `[battery.floor_wh(), battery.capacity_wh()]` (both boundaries
+    /// accepted). The frozen pre-P7 behavior is exactly
+    /// `battery.capacity_wh()` (start FULL); the P4 service lowers the
+    /// mission single home `PowerSubsystem::initial_battery_wh()`
+    /// (`initial_soc * capacity_wh`) here.
+    pub initial_battery_wh: f64,
     /// Constant base (housekeeping) load, W (finite, >= 0).
     pub base_load_w: f64,
     /// Per-edge transmit loads `(edge_index, load_w)`: ONLY Tx edges
@@ -81,8 +105,9 @@ pub struct NodePowerModel {
     pub edge_transmit_loads_w: Vec<(usize, f64)>,
     /// Precomputed per-sample solar input, W, parallel to the shared
     /// sim grid (`sample_count` entries) — built by the caller through
-    /// the C7 single home `comms/simulation/power.rs::solar_input_w`
-    /// (the application layer owns `Context`/SPICE).
+    /// the C7 single home
+    /// `native/core/src/power/energy.rs::solar_input_w` (the
+    /// application layer owns `Context`/SPICE).
     pub solar_input_w: Vec<f64>,
 }
 
@@ -107,6 +132,11 @@ impl NetworkPowerInput {
     ///   `NodeKind::Spacecraft` (ground Tx is UNGATED by the frozen
     ///   convention — a ground node is rejected loudly);
     /// - at most one model per node (duplicates rejected);
+    /// - `initial_battery_wh` finite and within the CLOSED interval
+    ///   `[battery.floor_wh(), battery.capacity_wh()]` (both
+    ///   boundaries accepted; the single-home getters, never
+    ///   re-derived — the C6/C7 rule mirrored from the single-node
+    ///   march);
     /// - every `edge_transmit_loads_w` index is in range and the edge
     ///   is FROM the node (a Tx edge of this node); loads finite and
     ///   `>= 0`; at most one entry per edge;
@@ -161,6 +191,24 @@ impl NetworkPowerInput {
                     model.node
                 ))
             })?;
+            // (c') March start state within the closed battery interval
+            //      (both bounds through the single-home getters, never
+            //      re-derived; both boundaries accepted — starting
+            //      exactly at the floor simply leaves the first step
+            //      gated, the strictly-above-floor gate rule).
+            let floor_wh = model.battery.floor_wh();
+            let capacity_wh = model.battery.capacity_wh();
+            if !model.initial_battery_wh.is_finite()
+                || model.initial_battery_wh < floor_wh
+                || model.initial_battery_wh > capacity_wh
+            {
+                return Err(LeibnizError::validation(format!(
+                    "network power nodes[{k}].initial_battery_wh must be finite and \
+                     within [floor_wh = {floor_wh}, capacity_wh = {capacity_wh}], \
+                     got {}",
+                    model.initial_battery_wh
+                )));
+            }
             // (d) Scalar base load.
             if !model.base_load_w.is_finite() || model.base_load_w < 0.0 {
                 return Err(LeibnizError::validation(format!(
@@ -236,8 +284,8 @@ pub struct NodePowerSeries {
     /// The powered node.
     pub node: NodeId,
     /// Battery energy at each sim sample, Wh (state-at-sample — the
-    /// march step 1 record; `battery_wh[0] == capacity_wh`, the
-    /// starts-FULL convention).
+    /// march step 1 record; `battery_wh[0] == initial_battery_wh`, the
+    /// spec-driven start state, default FULL).
     pub battery_wh: Vec<f64>,
     /// Actual total load drawn during each step, W (`base_load_w` plus
     /// the loads of Tx edges that moved > 0 bits; the final sample is
@@ -314,9 +362,14 @@ mod tests {
     }
 
     fn model(name: &str, loads: &[(usize, f64)], n: usize) -> NodePowerModel {
+        let battery = battery();
+        // The same battery's capacity keeps every existing oracle
+        // bit-identical to the frozen pre-P7 start-FULL behavior.
+        let initial_battery_wh = battery.capacity_wh();
         NodePowerModel {
             node: node(name),
-            battery: battery(),
+            battery,
+            initial_battery_wh,
             base_load_w: 5.0,
             edge_transmit_loads_w: loads.to_vec(),
             solar_input_w: vec![0.0; n],
@@ -392,6 +445,38 @@ mod tests {
             .validate(&topology, 4),
             &["nodes[1].node", "sat-a", "nodes[0]", "at most one"],
         );
+    }
+
+    /// Rule (c'): the P7 march start state must be finite and within
+    /// the CLOSED battery interval `[floor_wh, capacity_wh]` (getters,
+    /// never re-derived) — below-floor, above-capacity, and non-finite
+    /// values each reject naming `nodes[k].initial_battery_wh` and the
+    /// bounds; both exact boundaries are ACCEPTED (mirroring the C6/C7
+    /// single-node rule).
+    #[test]
+    fn initial_battery_wh_bounds_rejected() {
+        let topology = topology(4);
+        // battery(): capacity 100 Wh, DoD 0.5 -> floor exactly 50 Wh.
+        for bad in [49.0, 101.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut m = model("sat-a", &[], 4);
+            m.initial_battery_wh = bad;
+            expect_validation_error(
+                NetworkPowerInput { nodes: vec![m] }.validate(&topology, 4),
+                &[
+                    "nodes[0].initial_battery_wh",
+                    "floor_wh = 50",
+                    "capacity_wh = 100",
+                ],
+            );
+        }
+        // Both closed-interval boundaries are accepted exactly.
+        for boundary in [50.0, 100.0] {
+            let mut m = model("sat-a", &[], 4);
+            m.initial_battery_wh = boundary;
+            NetworkPowerInput { nodes: vec![m] }
+                .validate(&topology, 4)
+                .expect("an exact-boundary initial_battery_wh is accepted");
+        }
     }
 
     /// Rule (d): non-finite / negative base load rejected.

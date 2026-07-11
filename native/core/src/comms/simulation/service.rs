@@ -119,12 +119,23 @@ use crate::{
         relay::{RelayContactRequest, RelayContactService, RelayEndToEndSample},
         simulation::{
             flow::{DataFlowInput, DataFlowSim, MAX_DATA_FLOW_SAMPLES},
-            power::{PowerFlowInput, validated_solar_input_w},
             profile::DataGenerationProfile,
         },
     },
-    environment::frames::FrameOrigin,
-    mission::{comms::RecorderSpec, power::PowerSubsystem},
+    environment::{eclipse::EclipseModel, frames::FrameOrigin},
+    mission::{
+        comms::RecorderSpec,
+        power::{PowerModelFidelity, PowerSubsystem, resolve_power_subsystem},
+        spacecraft::Spacecraft,
+    },
+    power::{
+        energy::{PowerFlowInput, validated_solar_input_w},
+        geometry::{PointingSource, SolarSampleGeometry},
+        simulation::{
+            flux::{default_panel_array, evaluate_solar_flux_sample},
+            transmit::ElectricalModel,
+        },
+    },
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -213,8 +224,27 @@ pub struct CommsDataFlowRequest {
     pub overhead_efficiency: f64,
     /// Optional C7 power subsystem gating the transmit (drain) side; v1
     /// gates only ground downlink sources. `None` means ungated — the
-    /// exact C6 behavior (regression-locked).
+    /// exact C6 behavior (regression-locked) — UNLESS the request is
+    /// gate-eligible (ground downlink) and `spacecraft` carries a power
+    /// subsystem: validation rule (a3) then adopts the spacecraft's
+    /// subsystem here (the documented P3 precedence — after validation
+    /// this field carries the EFFECTIVE subsystem). Since P7 BOTH
+    /// fidelity tiers run: `EnergyBalance` marches the bit-frozen C7
+    /// energy math; `Electrical` marches the P7
+    /// [`crate::power::simulation::transmit::ElectricalModel`] and
+    /// additionally populates the telemetry `soc` / `bus_v` channels.
+    /// The march starts the battery at the subsystem's
+    /// `initial_battery_wh()` (`initial_soc * capacity_wh`; the default
+    /// `1.0` reproduces the frozen pre-P3 start-full behavior
+    /// bit-identically).
     pub power: Option<PowerSubsystem>,
+    /// Optional spacecraft carrying a fallback power subsystem — the P3
+    /// precedence seam (validation rule (a3), through the single home
+    /// `mission::power::resolve_power_subsystem`): the explicit `power`
+    /// field wins; the fallback is adopted ONLY for gate-eligible
+    /// (ground downlink) requests. Relay/uplink requests never adopt it
+    /// and simply run ungated (the exact C6 path).
+    pub spacecraft: Option<Spacecraft>,
     /// Optional C8 schedule intervals, absolute `et` seconds
     /// `(start, end)`: when present the recorder drains only over
     /// scheduled INTERSECT link-closed intervals (the frozen throughput
@@ -279,6 +309,27 @@ impl Validatable for CommsDataFlowRequest {
     ///   most `2^53` (checked through [`buffer_spec_from_recorder`] —
     ///   rejected loudly, never rounded). Downlink and relay sources
     ///   keep the float-bit C6 path and are NOT subject to this rule;
+    /// - (a3) P3 power precedence (a documented NORMALIZATION rule, not
+    ///   a silent fallback): when `power` is `None` and the request is
+    ///   gate-ELIGIBLE — a [`ContactSource::Ground`] source with
+    ///   `link.direction` = [`LinkDirection::Downlink`] — the
+    ///   spacecraft's own subsystem ([`Spacecraft::power`]) is adopted
+    ///   into the `power` slot through the SINGLE precedence home
+    ///   [`resolve_power_subsystem`], so the (f) rules below apply
+    ///   unchanged to the RESOLVED subsystem and, after validation,
+    ///   `power` carries the effective subsystem. The EXPLICIT `power`
+    ///   field always wins. Eligibility ASYMMETRY (deliberate): an
+    ///   EXPLICIT `power` field on a relay or uplink request keeps the
+    ///   loud (f2)/(f3) rejections below (regression-locked), but the
+    ///   `Spacecraft.power` FALLBACK is intentionally NOT adopted for
+    ///   relay/uplink requests — a spacecraft that owns a power
+    ///   subsystem (e.g. for the P6 standalone power sim) must not make
+    ///   its non-gateable comms requests invalid; such requests simply
+    ///   run ungated, exactly the C6 path. The N4 network path
+    ///   (`comms/network`) is explicitly OUT of this rule's scope:
+    ///   per-node initial SoC and network-side `Spacecraft` precedence
+    ///   are a documented P7 deferral (`NodePowerModel` is
+    ///   scaffold-frozen);
     /// - (b) the [`DataGenerationProfile`] validates;
     /// - (c) the [`RecorderSpec`] validates (defense in depth: an
     ///   invalid spec is unconstructible through its public API);
@@ -290,7 +341,21 @@ impl Validatable for CommsDataFlowRequest {
     ///   most `1.0`;
     /// - (f) `power`, when `Some`: (f1) the [`PowerSubsystem`] validates
     ///   (defense in depth: an invalid subsystem is unconstructible
-    ///   through its public API); (f2) the source is
+    ///   through its public API); (f1') the subsystem's fidelity tier is
+    ///   consumed with an exhaustive match on the closed convention-5
+    ///   enum (no wildcard arm — a new tier fails to compile until
+    ///   handled) and BOTH tiers are ACCEPTED since P7:
+    ///   [`PowerModelFidelity::EnergyBalance`] runs the bit-frozen C7
+    ///   energy-balance math and [`PowerModelFidelity::Electrical`] runs
+    ///   the P7 electrical model
+    ///   ([`crate::power::simulation::transmit::ElectricalModel`]; the
+    ///   per-tier selection lives at steps (2c)/(6) of
+    ///   [`CommsDataFlowService::simulate`]). The Electrical arm needs
+    ///   no extra presence check: [`PowerSubsystem::validate`] (rule
+    ///   (f1) above) already guarantees an
+    ///   [`crate::mission::power::ElectricalPowerSpec`] is configured
+    ///   for that tier;
+    ///   (f2) the source is
     ///   [`ContactSource::Ground`] — power gating v1 supports ground
     ///   downlink sources only (relay-fed power gating is a documented
     ///   deferral, matching the C5 no-modem-on-relay precedent);
@@ -298,7 +363,17 @@ impl Validatable for CommsDataFlowRequest {
     ///   [`LinkDirection::Downlink`] (the spacecraft transmits; an
     ///   uplink-driven power gate is meaningless in v1); (f4) the loads
     ///   spec carries a transmit load entry keyed by the ground link's
-    ///   `transmitter` name;
+    ///   `transmitter` name; (f5) an `Electrical`-tier subsystem
+    ///   REJECTS a contact `attitude` source (a documented P7
+    ///   deferral): the comms power precompute evaluates the FROZEN
+    ///   default single panel, whose placeholder normal is meaningless
+    ///   under true attitude (the P6 power-service rule (f)
+    ///   precedent), so accepting the request would silently violate
+    ///   the frozen attitude-first incidence convention by falling
+    ///   back to the analytic pointing model while the RF chain uses
+    ///   the true attitude. The `EnergyBalance` tier keeps accepting
+    ///   an attitude source (the bit-frozen C7 solar math never
+    ///   consumed attitude — regression-locked);
     /// - (g) `schedule`, when `Some`: every interval `(start, end)` at
     ///   index `i` has both endpoints finite and `start` strictly before
     ///   `end` (rejections name `schedule[i]` and the values). An EMPTY
@@ -316,6 +391,7 @@ impl Validatable for CommsDataFlowRequest {
             sim_step_s,
             overhead_efficiency,
             power,
+            spacecraft,
             schedule,
         } = self;
 
@@ -342,6 +418,21 @@ impl Validatable for CommsDataFlowRequest {
         {
             buffer_spec_from_recorder(&recorder)?;
         }
+
+        // (a3) P3 power precedence: gate-ELIGIBLE (ground downlink)
+        // requests resolve their effective subsystem through the single
+        // precedence home — the explicit `power` field wins, the
+        // spacecraft's own subsystem is the fallback — BEFORE the (f)
+        // rules run, so (f1)-(f4) apply to the RESOLVED subsystem.
+        // Relay/uplink requests NEVER adopt the fallback (they run
+        // ungated — the C6 path), while an EXPLICIT power block there
+        // still hits the loud (f2)/(f3) rejections below.
+        let power = match &source {
+            ContactSource::Ground(contact) if contact.link.direction == LinkDirection::Downlink => {
+                resolve_power_subsystem(power.as_ref(), spacecraft.as_ref()).cloned()
+            }
+            _ => power,
+        };
 
         // (b) Generation profile.
         generation.validate()?;
@@ -390,6 +481,19 @@ impl Validatable for CommsDataFlowRequest {
             //      invalid PowerSubsystem is unconstructible through its
             //      public API, mirroring the recorder rule (c)).
             subsystem.validate()?;
+            // (f1') Fidelity tier: exhaustive match on the closed
+            //       convention-5 enum (no wildcard arm — a new tier
+            //       fails to compile until handled here). BOTH tiers
+            //       are ACCEPTED since P7 — the per-tier model
+            //       selection lives at steps (2c)/(6) of `simulate`.
+            //       Defensive note: the Electrical arm needs no extra
+            //       check because `PowerSubsystem::validate` (rule (f1)
+            //       above) already guarantees an `ElectricalPowerSpec`
+            //       is configured for that tier.
+            match subsystem.fidelity() {
+                PowerModelFidelity::EnergyBalance => {}
+                PowerModelFidelity::Electrical => {}
+            }
             // (f2) Ground sources only: relay-fed power gating is a
             //      documented v1 deferral.
             let contact = match &source {
@@ -424,6 +528,40 @@ impl Validatable for CommsDataFlowRequest {
                     contact.link.transmitter,
                 )));
             }
+            // (f5) P7 Electrical-tier attitude deferral (exhaustive
+            //      match on the closed convention-5 enum — no wildcard
+            //      arm): the electrical power precompute evaluates the
+            //      FROZEN default single panel, whose placeholder
+            //      normal is meaningless under true attitude (the P6
+            //      power-service rule (f) precedent). Accepting the
+            //      request but silently dropping the C9 attitude
+            //      source for the incidence math would violate the
+            //      frozen attitude-first convention (telemetry wins
+            //      whenever provided; the analytic fallback exists
+            //      only for runs that carry NO attitude source), so
+            //      the combination is rejected loudly. The
+            //      EnergyBalance tier keeps accepting an attitude
+            //      source: the bit-frozen C7 solar math never consumed
+            //      attitude (regression-locked).
+            match subsystem.fidelity() {
+                PowerModelFidelity::EnergyBalance => {}
+                PowerModelFidelity::Electrical => {
+                    if contact.attitude.is_some() {
+                        return Err(LeibnizError::validation(
+                            "comms data-flow power gating on the Electrical fidelity \
+                             tier does not support a contact attitude source \
+                             (request.attitude) in P7: the comms power precompute \
+                             evaluates the frozen default single panel, whose \
+                             placeholder normal is meaningless under true attitude, \
+                             and a silent analytic fallback would violate the frozen \
+                             attitude-first incidence convention. Drop the attitude \
+                             source, use the EnergyBalance tier, or run the \
+                             standalone power simulation service with explicit \
+                             panels",
+                        ));
+                    }
+                }
+            }
         }
 
         // (g) The optional C8 schedule: every interval well-formed; an
@@ -455,6 +593,7 @@ impl Validatable for CommsDataFlowRequest {
             sim_step_s,
             overhead_efficiency,
             power,
+            spacecraft,
             schedule,
         }))
     }
@@ -529,19 +668,39 @@ impl CommsDataFlowService {
     ///    grid-snap `sample_count` (never re-derived) BEFORE moving the
     ///    request into the engine; when `power` is `Some` (a ground
     ///    downlink source by validation), precompute the per-sample
-    ///    solar-input series on the sim grid `t_i = start + i * dt`
-    ///    (grid time as the PRODUCT — the frozen grid rule): spacecraft
+    ///    solar series on the sim grid `t_i = start + i * dt` (grid
+    ///    time as the PRODUCT — the frozen grid rule): spacecraft
     ///    states through [`StateProvider::state_at`] on the request's
     ///    trajectory, the sun state through the SPICE-backed
     ///    `CelestialBody::state_at` relative to the trajectory frame's
-    ///    central body (both looked up ONCE from `ctx.bodies()`), and
-    ///    [`validated_solar_input_w`] with the central body — at the origin
-    ///    of the trajectory frame — as the occulting body (CYLINDRICAL
-    ///    shadow, the frozen v1 eclipse model); the fallible boundary
-    ///    rejects malformed geometry before the bit-frozen C7 helper or
-    ///    any series sample is published; the trajectory frame origin must
-    ///    be `FrameOrigin::CentralBody` and both body lookups must resolve,
-    ///    else a loud validation error;
+    ///    central body (both looked up ONCE from `ctx.bodies()`), the
+    ///    central body — at the origin of the trajectory frame — as the
+    ///    occulting body (CYLINDRICAL shadow, the frozen v1 eclipse
+    ///    model); the trajectory frame origin must be
+    ///    `FrameOrigin::CentralBody` and both body lookups must
+    ///    resolve, else a loud validation error. The recorded series
+    ///    are selected PER FIDELITY TIER (exhaustive match on the
+    ///    closed convention-5 enum): the `EnergyBalance` tier records
+    ///    the bit-frozen C7 series through the fallible
+    ///    [`validated_solar_input_w`] boundary (the valid-input bits
+    ///    are frozen — the `comms_power_c7` / `comms_golden_c10`
+    ///    goldens prove bit-identity; malformed geometry is rejected
+    ///    before any series sample is published); the
+    ///    `Electrical` tier evaluates the P7 flux single home
+    ///    [`evaluate_solar_flux_sample`] (`power/simulation/flux.rs` —
+    ///    the P4 illumination plus the FROZEN mean-incidence /
+    ///    g_effective / solar_incident compositions, shared with the
+    ///    P6 power service, never re-derived here) over the frozen
+    ///    DEFAULT single panel ([`default_panel_array`] — `"array"`,
+    ///    normal `[0, 0, 1]`, the legacy `SolarArraySpec::area_m2`)
+    ///    with the FROZEN attitude-first pointing
+    ///    `PointingSource::attitude_first(None, ..)` — ALWAYS the
+    ///    ANALYTIC path here, ENFORCED by validation rule (f5): a
+    ///    powered Electrical-tier request carrying a C9 attitude
+    ///    source is rejected at the request boundary, never silently
+    ///    downgraded — and records TWO series: `g_effective[i]` (the
+    ///    plane-of-array contract of `EpsStepInput`) and
+    ///    `solar_incident[i]` (incident-on-array W);
     /// 3. run the engine: ground sources through
     ///    `ContactService::compute` (no extra constraints), relay
     ///    sources through `RelayContactService::compute` whose
@@ -561,17 +720,41 @@ impl CommsDataFlowService {
     ///    carries the scheduled-AND-closed drain-eligibility gate for
     ///    BOTH source variants; the scheduled drain is scaled by
     ///    `overhead_efficiency`);
-    /// 6. march [`DataFlowSim`] (which applies the closure gate, and —
-    ///    when `power` is `Some` — the C7 transmit power gate through a
-    ///    [`PowerFlowInput`] built from the subsystem's battery, base
-    ///    load, the transmitter's transmit load, and the precomputed
-    ///    solar series);
-    /// 7. assemble [`CommsTelemetry`] — the five OPTIONAL C7 power
-    ///    channels are filled from the march (plus
+    /// 6. march [`DataFlowSim`], selecting the transmit power model PER
+    ///    FIDELITY TIER (exhaustive match on the closed convention-5
+    ///    enum). `EnergyBalance` (and `power: None`) runs
+    ///    [`DataFlowSim::run`] VERBATIM (bit-frozen: the
+    ///    `comms_power_c7` / `comms_golden_c10` goldens) — the C7
+    ///    transmit power gate enters through a [`PowerFlowInput`] built
+    ///    from the subsystem's battery, base load, the transmitter's
+    ///    transmit load, the precomputed solar series, and the P3 march
+    ///    start state
+    ///    `initial_battery_wh = subsystem.initial_battery_wh()` — the
+    ///    mission single home, `initial_soc * capacity_wh`: the battery
+    ///    starts at `initial_soc` times capacity, and the default
+    ///    `initial_soc = 1.0` is BIT-IDENTICAL to the frozen pre-P3
+    ///    start-full behavior (an IEEE multiply by exactly `1.0` is
+    ///    exact), which is why the goldens stay byte-green.
+    ///    `Electrical` builds
+    ///    [`ElectricalModel::new`] over the subsystem, the transmit
+    ///    load, the precomputed `g_effective` series, and `dt`, then
+    ///    runs [`DataFlowSim::run_with_model`] with a
+    ///    [`DataFlowInput`] whose `power` field is `None` (documented:
+    ///    the MODEL carries the power source — a `Some` there is the
+    ///    ambiguous double-source rejection);
+    /// 7. assemble [`CommsTelemetry`] — the OPTIONAL power channels are
+    ///    filled from the march (plus
     ///    [`TransmitGateEvent::from_flags`] over the gate flags) when
     ///    `power` is `Some` and stay empty otherwise (C6-identical,
-    ///    regression-locked) — and DEFENSIVELY re-validate it (defense
-    ///    in depth — errors propagate);
+    ///    regression-locked). The `solar_input_w` channel carries the
+    ///    step (2c) precomputed series with TIER-DEPENDENT semantics
+    ///    (recorded in the power.md docs): the CONVERTED array input W
+    ///    on the energy tier, the INCIDENT-on-array W
+    ///    (`solar_incident`) on the electrical tier. The P7 electrical
+    ///    channels `soc` / `bus_v` forward `flow.soc` / `flow.bus_v`
+    ///    (populated exactly on the electrical tier; empty for the
+    ///    energy tier and for `power: None`). DEFENSIVELY re-validate
+    ///    the telemetry (defense in depth — errors propagate);
     /// 8. reduce the summary from the marched channels;
     /// 9. respond.
     ///
@@ -595,6 +778,9 @@ impl CommsDataFlowService {
                 sim_step_s,
                 overhead_efficiency,
                 power,
+                // Consumed by validation rule (a3): the RESOLVED
+                // effective subsystem already sits in `power`.
+                spacecraft: _,
                 schedule,
             } = request.validate()?.into_inner();
 
@@ -629,14 +815,26 @@ impl CommsDataFlowService {
             let dt = sim_step_s.unwrap_or(source_step_s);
             let n = sample_count(start, end, dt) as usize;
 
-            // (2c) C7 power precompute — BEFORE the source (and its
+            // (2c) Power precompute — BEFORE the source (and its
             //      trajectory) moves into the engine. The source is a
-            //      ground downlink request by validation rule (f).
+            //      ground downlink request by validation rule (f). The
+            //      shared resolution (frame-origin guard, hoisted body
+            //      lookups, transmit-load lookup) sits ABOVE the P7
+            //      per-tier match so both tiers reject with identical
+            //      messages; the recorded series split by tier.
             struct PowerPrecompute {
+                /// The `solar_input_w` telemetry channel series —
+                /// TIER-DEPENDENT semantics: the CONVERTED array input
+                /// W on the energy tier (the bit-frozen C7 series), the
+                /// INCIDENT-on-array W on the electrical tier.
                 solar_series: Vec<f64>,
+                /// Effective plane-of-array irradiance series, W/m^2
+                /// (the `EpsStepInput` contract); electrical tier only
+                /// — EMPTY on the energy tier.
+                g_effective_w_m2: Vec<f64>,
                 transmit_load_w: f64,
             }
-            let precomputed = match &power {
+            let mut precomputed = match &power {
                 None => None,
                 Some(subsystem) => {
                     let ContactSource::Ground(contact) = &source else {
@@ -669,36 +867,8 @@ impl CommsDataFlowService {
                              body registry",
                         )
                     })?;
-                    let mut solar_series = Vec::with_capacity(n);
-                    for i in 0..n {
-                        // Grid time as the PRODUCT (the frozen grid rule).
-                        let t_i = start + i as f64 * dt;
-                        // Spacecraft state: the Trajectory StateProvider
-                        // (offsets by the metadata epoch, normalizes axes
-                        // to J2000); errors propagate loudly.
-                        let state = StateProvider::state_at(trajectory, t_i, &ctx)?;
-                        // Sun state relative to the central body via the
-                        // SPICE path (spkezr, NAIF ids, abcorr NONE);
-                        // errors propagate loudly.
-                        let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
-                        let solar_input_w = validated_solar_input_w(
-                            subsystem.solar_array(),
-                            [state[0], state[1], state[2]],
-                            [state[3], state[4], state[5]],
-                            [sun_state[0], sun_state[1], sun_state[2]],
-                            [0.0; 3],
-                            central.radius_km,
-                        )
-                        .map_err(|error| {
-                            LeibnizError::validation(format!(
-                                "comms data-flow solar-input sample {i} at epoch {t_i} \
-                                 is invalid: {error}"
-                            ))
-                        })?;
-                        solar_series.push(solar_input_w);
-                    }
                     // Defensive: validation rule (f4) already guaranteed
-                    // the entry exists.
+                    // the entry exists. Shared by BOTH tier arms.
                     let transmit_load_w = subsystem
                         .loads()
                         .transmit_load_w(&contact.link.transmitter)
@@ -709,10 +879,121 @@ impl CommsDataFlowService {
                                 contact.link.transmitter,
                             ))
                         })?;
-                    Some(PowerPrecompute {
-                        solar_series,
-                        transmit_load_w,
-                    })
+                    // P7 per-tier series — exhaustive match on the
+                    // closed convention-5 enum (no wildcard arm).
+                    match subsystem.fidelity() {
+                        // The bit-frozen C7 energy-balance precompute,
+                        // CHARACTER-FOR-CHARACTER (the comms_power_c7 /
+                        // comms_golden_c10 goldens prove bit-identity).
+                        PowerModelFidelity::EnergyBalance => {
+                            let mut solar_series = Vec::with_capacity(n);
+                            for i in 0..n {
+                                // Grid time as the PRODUCT (the frozen grid rule).
+                                let t_i = start + i as f64 * dt;
+                                // Spacecraft state: the Trajectory StateProvider
+                                // (offsets by the metadata epoch, normalizes axes
+                                // to J2000); errors propagate loudly.
+                                let state = StateProvider::state_at(trajectory, t_i, &ctx)?;
+                                // Sun state relative to the central body via the
+                                // SPICE path (spkezr, NAIF ids, abcorr NONE);
+                                // errors propagate loudly.
+                                let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
+                                let solar_input_w = validated_solar_input_w(
+                                    subsystem.solar_array(),
+                                    [state[0], state[1], state[2]],
+                                    [state[3], state[4], state[5]],
+                                    [sun_state[0], sun_state[1], sun_state[2]],
+                                    [0.0; 3],
+                                    central.radius_km,
+                                )
+                                .map_err(|error| {
+                                    LeibnizError::validation(format!(
+                                        "comms data-flow solar-input sample {i} at epoch \
+                                         {t_i} is invalid: {error}"
+                                    ))
+                                })?;
+                                solar_series.push(solar_input_w);
+                            }
+                            Some(PowerPrecompute {
+                                solar_series,
+                                g_effective_w_m2: Vec::new(),
+                                transmit_load_w,
+                            })
+                        }
+                        // The P7 electrical precompute: the flux single
+                        // home (power/simulation/flux.rs — SHARED with
+                        // `power/simulation/service.rs` steps (4)/(6),
+                        // never re-derived here) over the frozen
+                        // DEFAULT single panel on the same grid.
+                        PowerModelFidelity::Electrical => {
+                            // FROZEN attitude-first pointing rule —
+                            // ALWAYS the ANALYTIC path here: validation
+                            // rule (f5) rejects a powered
+                            // Electrical-tier request that carries a
+                            // C9 attitude source (the default single
+                            // panel's placeholder normal is
+                            // meaningless under true attitude), so
+                            // `contact.attitude` is None on this path
+                            // by construction — never a silent
+                            // downgrade of provided telemetry.
+                            let pointing = PointingSource::attitude_first(
+                                None,
+                                subsystem.solar_array().pointing(),
+                            );
+                            // The frozen DEFAULT single panel through
+                            // the single home (the placeholder normal
+                            // is ignored by both analytic pointing
+                            // variants).
+                            let panels = default_panel_array(subsystem.solar_array().area_m2())?;
+                            let mut solar_series = Vec::with_capacity(n);
+                            let mut g_effective_w_m2 = Vec::with_capacity(n);
+                            for i in 0..n {
+                                // Grid time as the PRODUCT (the frozen grid rule).
+                                let t_i = start + i as f64 * dt;
+                                // Spacecraft state (J2000 km, km/s);
+                                // errors propagate loudly.
+                                let state = StateProvider::state_at(trajectory, t_i, &ctx)?;
+                                // Sun state relative to the central body;
+                                // errors propagate loudly.
+                                let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
+                                let geometry = SolarSampleGeometry {
+                                    sc_pos_i_km: [state[0], state[1], state[2]],
+                                    sc_vel_i_km_s: [state[3], state[4], state[5]],
+                                    sun_pos_i_km: [sun_state[0], sun_state[1], sun_state[2]],
+                                    // The central body sits at the
+                                    // trajectory frame origin — the
+                                    // frozen comms convention.
+                                    occulting_body_pos_i_km: [0.0; 3],
+                                    occulting_body_radius_km: central.radius_km,
+                                    sun_radius_km: sun.radius_km,
+                                };
+                                // The flux single home; CYLINDRICAL is
+                                // the frozen comms v1 eclipse model.
+                                // Attitude errors cannot occur on the
+                                // analytic path; degenerate
+                                // translational geometry fail-softs to
+                                // the zeroed sample.
+                                let flux = evaluate_solar_flux_sample(
+                                    &panels,
+                                    &pointing,
+                                    EclipseModel::Cylindrical,
+                                    t_i,
+                                    &geometry,
+                                )?;
+                                // The plane-of-array contract of
+                                // `EpsStepInput` and the
+                                // incident-on-array W series, both
+                                // composed in the single home.
+                                g_effective_w_m2.push(flux.g_effective_w_m2);
+                                solar_series.push(flux.solar_incident_w);
+                            }
+                            Some(PowerPrecompute {
+                                solar_series,
+                                g_effective_w_m2,
+                                transmit_load_w,
+                            })
+                        }
+                    }
                 }
             };
 
@@ -813,24 +1094,67 @@ impl CommsDataFlowService {
             }
 
             // (6) The recorder march, power-gated when the request
-            //     carries a power subsystem (the C7 gate lives inside
-            //     DataFlowSim).
-            let flow = DataFlowSim::run(&DataFlowInput {
-                profile: &generation,
-                recorder: &recorder,
-                step_s: dt,
-                drain_rate_bps: &drain_rate_bps,
-                link_closed: &link_closed,
-                power: power
-                    .as_ref()
-                    .zip(precomputed.as_ref())
-                    .map(|(subsystem, pre)| PowerFlowInput {
-                        battery: subsystem.battery(),
-                        base_load_w: subsystem.loads().base_load_w(),
-                        transmit_load_w: pre.transmit_load_w,
-                        solar_input_w: &pre.solar_series,
-                    }),
-            })?;
+            //     carries a power subsystem, with the transmit power
+            //     model selected PER FIDELITY TIER (exhaustive match on
+            //     the closed convention-5 enum — no wildcard arm). The
+            //     Electrical arm builds the P7 `ElectricalModel` here
+            //     (its `g_effective` series moves out of the
+            //     precompute; the `solar_series` stays for step (7)).
+            let electrical_model = match (&power, precomputed.as_mut()) {
+                (Some(subsystem), Some(pre)) => match subsystem.fidelity() {
+                    // The energy tier stays on the bit-frozen
+                    // `DataFlowSim::run` adapter path below.
+                    PowerModelFidelity::EnergyBalance => None,
+                    PowerModelFidelity::Electrical => Some(ElectricalModel::new(
+                        subsystem,
+                        pre.transmit_load_w,
+                        core::mem::take(&mut pre.g_effective_w_m2),
+                        dt,
+                    )?),
+                },
+                _ => None,
+            };
+            let flow = match electrical_model {
+                // Electrical tier: `DataFlowSim::run_with_model` with a
+                // `power: None` input — the MODEL carries the power
+                // source (a `Some` there is the ambiguous double-source
+                // rejection).
+                Some(mut model) => DataFlowSim::run_with_model(
+                    &DataFlowInput {
+                        profile: &generation,
+                        recorder: &recorder,
+                        step_s: dt,
+                        drain_rate_bps: &drain_rate_bps,
+                        link_closed: &link_closed,
+                        power: None,
+                    },
+                    &mut model,
+                )?,
+                // EnergyBalance tier (and `power: None`): the frozen C7
+                // `DataFlowSim::run` call, VERBATIM (bit-frozen — the
+                // comms_power_c7 / comms_golden_c10 goldens).
+                None => DataFlowSim::run(&DataFlowInput {
+                    profile: &generation,
+                    recorder: &recorder,
+                    step_s: dt,
+                    drain_rate_bps: &drain_rate_bps,
+                    link_closed: &link_closed,
+                    power: power
+                        .as_ref()
+                        .zip(precomputed.as_ref())
+                        .map(|(subsystem, pre)| PowerFlowInput {
+                            battery: subsystem.battery(),
+                            base_load_w: subsystem.loads().base_load_w(),
+                            transmit_load_w: pre.transmit_load_w,
+                            // P3: the march start state through the mission
+                            // single home (`initial_soc * capacity_wh`; the
+                            // default 1.0 is bit-identical to the frozen
+                            // pre-P3 start-full behavior).
+                            initial_battery_wh: subsystem.initial_battery_wh(),
+                            solar_input_w: &pre.solar_series,
+                        }),
+                })?,
+            };
 
             // (7) Telemetry assembly plus DEFENSIVE shape re-validation
             //     (defense in depth; errors propagate). The OPTIONAL C7
@@ -839,7 +1163,14 @@ impl CommsDataFlowService {
             //     C6-identical, regression-locked shape), the gate
             //     events collapse the flags into grid-quantized maximal
             //     runs (computed BEFORE the flags move into the view),
-            //     and the solar channel is the precomputed series.
+            //     and the solar channel is the precomputed series with
+            //     TIER-DEPENDENT semantics (documented in power.md):
+            //     the CONVERTED array input W on the energy tier, the
+            //     INCIDENT-on-array W on the electrical tier. The P7
+            //     electrical channels `soc` / `bus_v` forward the march
+            //     channels verbatim (populated exactly on the
+            //     electrical tier; empty for the energy tier and for
+            //     `power: None`).
             let transmit_gate_events =
                 TransmitGateEvent::from_flags(&times_s, &flow.transmit_gated);
             let solar_input_w_channel = match precomputed {
@@ -865,6 +1196,8 @@ impl CommsDataFlowService {
                 load_w: flow.load_w,
                 transmit_gated: flow.transmit_gated,
                 transmit_gate_events,
+                soc: flow.soc,
+                bus_v: flow.bus_v,
             };
             telemetry.validate()?;
 
@@ -1039,13 +1372,16 @@ impl CommsDataFlowService {
                 "cumulative_dropped_bits",
                 &cumulative_dropped_bits,
             )?,
-            // The five C7 power channels stay EMPTY: rule (f3) keeps
-            // the transmit power gate downlink-only in v1.
+            // The five C7 power channels (and the two P7 electrical
+            // channels) stay EMPTY: rule (f3) keeps the transmit power
+            // gate downlink-only in v1.
             battery_wh: Vec::new(),
             solar_input_w: Vec::new(),
             load_w: Vec::new(),
             transmit_gated: Vec::new(),
             transmit_gate_events: Vec::new(),
+            soc: Vec::new(),
+            bus_v: Vec::new(),
         };
         // DEFENSIVE shape re-validation (defense in depth, the C6 step
         // 7 convention: lengths, monotonic times, fill within capacity).
@@ -1127,7 +1463,6 @@ mod tests {
                 relay::RelayPath,
                 terminal::GroundTerminalSpec,
             },
-            simulation::power::solar_irradiance_w_m2,
         },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
@@ -1148,6 +1483,7 @@ mod tests {
             },
             power::{BatterySpec, LoadSpec, SolarArrayPointing, SolarArraySpec},
         },
+        power::energy::solar_irradiance_w_m2,
     };
 
     // -----------------------------------------------------------------
@@ -1407,6 +1743,7 @@ mod tests {
             sim_step_s,
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         }
     }
@@ -1581,6 +1918,7 @@ mod tests {
             sim_step_s: None,
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         }
     }
@@ -2096,6 +2434,7 @@ mod tests {
             sim_step_s: Some(SIM_STEP_S),
             overhead_efficiency: 1.0,
             power: None,
+            spacecraft: None,
             schedule: None,
         })
         .expect("big-epoch simulate should succeed");
@@ -2489,6 +2828,7 @@ mod tests {
             overhead_efficiency: 1.0,
             // Huge battery: the gate never interferes with the oracle.
             power: Some(power_subsystem(1.0e6, 0.5)),
+            spacecraft: None,
             schedule: None,
         };
         let response = simulate_with_sun(request, SUN_ECLIPSE_POS_KM)

@@ -349,6 +349,7 @@ fn simulation_request(schedule: Option<Vec<(f64, f64)>>) -> CommsDataFlowRequest
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power: None,
+        spacecraft: None,
         schedule,
     }
 }

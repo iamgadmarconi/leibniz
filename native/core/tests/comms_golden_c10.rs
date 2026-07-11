@@ -442,6 +442,7 @@ fn simulation_request() -> CommsDataFlowRequest {
         sim_step_s: None,
         overhead_efficiency: OVERHEAD_EFFICIENCY,
         power: Some(power_subsystem()),
+        spacecraft: None,
         schedule: Some(SCHEDULE_INTERVALS.to_vec()),
     }
 }

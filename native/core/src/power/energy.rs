@@ -1,10 +1,25 @@
-//! Power evaluation for the comms data-flow march (C7, domain core).
+//! The single home of the `EnergyBalance` fidelity tier of the power
+//! model, moved here from `comms/simulation/power.rs` in milestone P0.
+//!
+//! Plan freeze: the fidelity selector is the closed enum
+//! `PowerModelFidelity { EnergyBalance, Electrical }` (arriving in P3).
+//! `EnergyBalance` IS this exact math, bit-frozen forever — the
+//! `comms_power_c7`, `comms_network_power_n4`, and `comms_golden_c10`
+//! goldens enforce it and must never change. This module serves the
+//! comms data-flow march (via the legacy `comms/simulation/power.rs`
+//! shim, whose deletion is scheduled for P7) and the future standalone
+//! power service (P6).
 //!
 //! FROZEN conventions: power is W, energy Wh (via the single named
 //! [`SECONDS_PER_HOUR`] conversion), positions central-body-centered
 //! inertial J2000 km, time steps seconds (time is TDB `et` seconds past
-//! J2000 at the simulation boundary). The battery starts FULL (at
-//! `capacity_wh`) at march start — the frozen v1 convention. The eclipse
+//! J2000 at the simulation boundary). The battery starts at
+//! [`PowerFlowInput::initial_battery_wh`] — the P3 spec-driven start
+//! (`initial_soc * capacity_wh`, single-homed in
+//! `PowerSubsystem::initial_battery_wh`), validated by the march into
+//! the closed interval `[floor_wh, capacity_wh]`; the default
+//! `initial_soc = 1.0` reproduces the frozen pre-P3 start-FULL
+//! (`capacity_wh`) behavior bit-identically. The eclipse
 //! model is the CYLINDRICAL binary lit/dark shadow from
 //! `environment/eclipse` (frozen v1 choice, matching the
 //! rectangular-eclipse closed-form oracle; the conical model is a
@@ -12,15 +27,23 @@
 //! gate rule (evaluated at step start, ZOH): transmitting is allowed iff
 //! the battery is STRICTLY above its depth-of-discharge floor AND the
 //! projected unclamped with-transmit battery state at step end does not
-//! breach the floor. Fully deterministic — no RNG anywhere in power
+//! breach the floor. Error contract (the post-audit hardening):
+//! [`solar_input_w`] and the service-boundary authority
+//! [`validated_solar_input_w`] are FALLIBLE — invalid raw or derived
+//! geometry is a loud error, never publishable as physical darkness;
+//! the operation order and valid-input bits remain frozen. The other
+//! helpers ([`solar_irradiance_w_m2`], [`battery_delta_wh`],
+//! [`battery_step_wh`]) are pure math that PROPAGATES non-finite
+//! inputs; their callers guard finiteness first (see each function's
+//! docs — e.g. the comms march validates the solar/load series at its
+//! boundary). Fully deterministic — no RNG anywhere in power
 //! evaluation (bit-identical replay is a frozen test invariant).
 
 use crate::{
-    dynamics::dynamics::perturbations::srp::AU_KM,
-    environment::{eclipse::cylindrical_shadow_fraction, frames::LocalOrbitalBasis},
+    analysis::{LeibnizError, LeibnizResult},
+    environment::{AU_KM, eclipse::cylindrical_shadow_fraction, frames::LocalOrbitalBasis},
     math::numerics::math::{dot3, is_finite_vec3, norm3, scale3, sub3},
     mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec},
-    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 const MIN_SOLAR_RANGE_KM: f64 = 1.0e-12;
@@ -38,7 +61,8 @@ pub const SOLAR_CONSTANT_W_M2: f64 = 1361.0;
 /// `(AU_KM / range)^2` — the house sun-flux convention shared with the
 /// SRP force (`dynamics/dynamics/perturbations/srp.rs`) and SRP torque
 /// (`dynamics/attitude/torques/srp.rs`) models, referencing the shared
-/// `AU_KM` home.
+/// `environment::AU_KM` home (neutral: `power/` never imports
+/// `dynamics/`).
 ///
 /// FROZEN op order (tests replay it bit-identically):
 /// `SOLAR_CONSTANT_W_M2 * (AU_KM * AU_KM) / (sun_range_km * sun_range_km)`.
@@ -63,6 +87,15 @@ pub struct PowerFlowInput<'a> {
     pub base_load_w: f64,
     /// Transmit load while the transmitter is on, W.
     pub transmit_load_w: f64,
+    /// Battery energy at march start, Wh — sourced from
+    /// `PowerSubsystem::initial_battery_wh` (the single home of the
+    /// SoC-to-Wh conversion, `initial_soc * capacity_wh`; frozen
+    /// convention 2). The march validates it into the closed interval
+    /// `[battery.floor_wh(), battery.capacity_wh()]`. The frozen pre-P3
+    /// behavior (the battery starts FULL) equals `capacity_wh` exactly
+    /// and is reproduced bit-identically by the default `initial_soc`
+    /// of `1.0` (an IEEE multiply by exactly `1.0` is exact).
+    pub initial_battery_wh: f64,
     /// Per-sample solar input, W (parallel to the march sample grid).
     pub solar_input_w: &'a [f64],
 }
@@ -83,9 +116,12 @@ pub struct PowerFlowInput<'a> {
 /// - `SunTracking`: exactly `1.0` (the array tracks the sun; darkness
 ///   enters only through the shadow factor).
 /// - `BodyFixedLvlh`: the LVLH-frame array normal is rotated into the
-///   inertial frame through the frozen M4 RSW triad (rows R radial,
-///   S along-track, W orbit-normal) and dotted with the sun direction,
-///   clamped at `0.0` from below.
+///   inertial frame through the frozen RSW triad
+///   ([`LocalOrbitalBasis::rsw`] — rows R radial, S along-track, W
+///   orbit-normal) and dotted with the sun direction, clamped at `0.0`
+///   from below; a degenerate basis is a loud validation error. The
+///   Electrical tier's per-panel counterpart lives in
+///   `power/geometry/incidence.rs` (the P4 single home).
 ///
 /// Invalid raw or derived geometry is an error; it cannot be published as
 /// physical darkness. The operation order and valid-input bits are frozen.
@@ -967,6 +1003,50 @@ mod tests {
         )
         .expect("back-facing incidence is valid geometry");
         assert_eq!((eclipse, back_facing), (0.0, 0.0));
+    }
+
+    /// (5f) REGRESSION (P4 NaN escape, re-frozen post-audit): a VALIDATED
+    /// spec with an absurd-but-finite area (1e306 m^2) makes
+    /// `irradiance * area` overflow to infinity; a zero incidence
+    /// multiplied into that overflowed product is `infinity * 0.0 = NaN`.
+    /// Under the fail-fast contract NEITHER zero-incidence route may
+    /// publish that NaN (or a fabricated 0.0): both reject loudly —
+    /// - the degenerate-geometry path (spacecraft at the occulting-body
+    ///   center) errors on the undefined LVLH basis;
+    /// - the clamped anti-sun path errors on the non-finite computed
+    ///   power.
+    #[test]
+    fn solar_input_zero_incidence_with_overflowing_area_rejects_loudly() {
+        let huge_area_m2 = 1.0e306;
+        let lvlh = lvlh_array(huge_area_m2, 0.5, [1.0, 0.0, 0.0]);
+        let pos = [8192.0, 0.0, 0.0];
+        let vel = [0.0, 7.5, 0.0];
+        let sun = [8192.0 + 134_217_728.0, 0.0, 0.0];
+        let radius = 6378.137;
+
+        // The leading product genuinely overflows for this fixture —
+        // otherwise the regression is vacuous.
+        let d = norm3(sub3(sun, pos));
+        assert!(
+            (solar_irradiance_w_m2(d) * huge_area_m2).is_infinite(),
+            "fixture must overflow irradiance * area to infinity"
+        );
+
+        // Degenerate geometry (spacecraft at the body center): the
+        // undefined LVLH basis is a loud validation error, never NaN.
+        assert!(
+            super::solar_input_w(&lvlh, pos, vel, sun, pos, radius).is_err(),
+            "degenerate geometry with an overflowing area must reject loudly"
+        );
+
+        // Anti-sun clamped incidence (sun radial, normal anti-radial):
+        // the overflowed product times the zero incidence is NaN, which
+        // the fail-fast tail rejects — never a published NaN sample.
+        let anti = lvlh_array(huge_area_m2, 0.5, [-1.0, 0.0, 0.0]);
+        assert!(
+            super::solar_input_w(&anti, pos, vel, sun, [0.0; 3], radius).is_err(),
+            "clamped anti-sun incidence with an overflowing area must reject loudly"
+        );
     }
 
     /// Determinism: replaying identical inputs is bit-identical (no RNG

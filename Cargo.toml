@@ -16,3 +16,21 @@ all = { level = "deny", priority = -1 }
 redundant_clone = "deny"
 large_enum_variant = "warn"
 needless_collect = "warn"
+# Nightly clippy drift guard: the toolchain channel is an unpinned
+# "nightly", and newer clippy releases started flagging these
+# style/complexity lints inside ALREADY-MERGED, review-frozen code
+# (ADCS M0-M12, kernel unification) that was clippy-clean when it
+# landed. Frozen files — hand-derived test literals, documented
+# control flow — must NOT be rewritten just to appease lint drift, so
+# these lints are allowed workspace-wide instead:
+# - needless_range_loop / type_complexity: indexed fixed-size-array
+#   math and test spies are idiomatic in this codebase;
+# - excessive_precision: hand-derived frozen f64 literals keep their
+#   full derivation precision even when a shorter spelling parses to
+#   the same bits;
+# - collapsible_if: nested if-lets in frozen code predate the
+#   edition-2024 let-chain suggestion.
+needless_range_loop = "allow"
+excessive_precision = "allow"
+type_complexity = "allow"
+collapsible_if = "allow"

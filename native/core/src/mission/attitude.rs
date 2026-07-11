@@ -197,6 +197,9 @@ impl MassProperties {
 }
 
 /// Reaction wheel actuator spec (torque N·m, momentum N·m·s).
+///
+/// `electrical` is the optional P5 electrical parameter group (power in
+/// W); `None` keeps the pre-P5 behavior (no electrical model).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReactionWheelSpec {
     name: String,
@@ -204,6 +207,7 @@ pub struct ReactionWheelSpec {
     max_torque_nm: f64,
     max_momentum_nms: f64,
     rotor_inertia_kg_m2: f64,
+    electrical: Option<WheelElectricalSpec>,
 }
 
 impl ReactionWheelSpec {
@@ -221,6 +225,19 @@ impl ReactionWheelSpec {
             max_torque_nm,
             max_momentum_nms,
             rotor_inertia_kg_m2,
+            electrical: None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Attaches the optional electrical parameter group, re-running
+    /// validation on the extended spec (the `Spacecraft::with_power`
+    /// idiom).
+    pub fn with_electrical(self, electrical: WheelElectricalSpec) -> LeibnizResult<Self> {
+        let spec = Self {
+            electrical: Some(electrical),
+            ..self
         };
         spec.validate()?;
         Ok(spec)
@@ -235,6 +252,9 @@ impl ReactionWheelSpec {
             self.rotor_inertia_kg_m2,
             "reaction wheel rotor_inertia_kg_m2",
         )?;
+        if let Some(electrical) = &self.electrical {
+            electrical.validate()?;
+        }
         Ok(())
     }
 
@@ -257,6 +277,12 @@ impl ReactionWheelSpec {
 
     pub fn rotor_inertia_kg_m2(&self) -> f64 {
         self.rotor_inertia_kg_m2
+    }
+
+    /// Optional electrical parameter group (P5); `None` means no
+    /// electrical model.
+    pub fn electrical(&self) -> Option<&WheelElectricalSpec> {
+        self.electrical.as_ref()
     }
 }
 
@@ -354,11 +380,15 @@ impl CmgSpec {
 }
 
 /// Magnetorquer actuator spec (dipole in A·m²).
+///
+/// `electrical` is the optional P5 electrical parameter group (coil
+/// power in W); `None` keeps the pre-P5 behavior (no electrical model).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MagnetorquerSpec {
     name: String,
     axis_b: [f64; 3],
     max_dipole_a_m2: f64,
+    electrical: Option<MtqElectricalSpec>,
 }
 
 impl MagnetorquerSpec {
@@ -372,6 +402,19 @@ impl MagnetorquerSpec {
             name: name.into(),
             axis_b,
             max_dipole_a_m2,
+            electrical: None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Attaches the optional electrical parameter group, re-running
+    /// validation on the extended spec (the `Spacecraft::with_power`
+    /// idiom).
+    pub fn with_electrical(self, electrical: MtqElectricalSpec) -> LeibnizResult<Self> {
+        let spec = Self {
+            electrical: Some(electrical),
+            ..self
         };
         spec.validate()?;
         Ok(spec)
@@ -381,6 +424,9 @@ impl MagnetorquerSpec {
         validate_name(&self.name, "magnetorquer")?;
         require_unit_vec3(self.axis_b, "magnetorquer axis_b")?;
         require_positive_finite(self.max_dipole_a_m2, "magnetorquer max_dipole_a_m2")?;
+        if let Some(electrical) = &self.electrical {
+            electrical.validate()?;
+        }
         Ok(())
     }
 
@@ -395,6 +441,109 @@ impl MagnetorquerSpec {
 
     pub fn max_dipole_a_m2(&self) -> f64 {
         self.max_dipole_a_m2
+    }
+
+    /// Optional electrical parameter group (P5); `None` means no
+    /// electrical model.
+    pub fn electrical(&self) -> Option<&MtqElectricalSpec> {
+        self.electrical.as_ref()
+    }
+}
+
+/// Reaction wheel electrical parameter group (P5, units: power W).
+///
+/// `motor_efficiency` is the mechanical-to-electrical conversion
+/// fraction in the half-open interval (0, 1] (`0.0` rejected, exactly
+/// `1.0` accepted — the frozen program fraction convention);
+/// `idle_power_w` is the standby draw in W (finite, non-negative;
+/// exactly `0.0` accepted).
+///
+/// These params are consumed by the P5 load-composition ADCS actuator
+/// source (`power/loads/adcs.rs`): per-wheel electrical power
+/// `P = |τ·ω| / motor_efficiency + idle_power_w` (formula home
+/// `wheel_electrical_power_w` there, not here).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WheelElectricalSpec {
+    motor_efficiency: f64,
+    idle_power_w: f64,
+}
+
+impl WheelElectricalSpec {
+    pub fn new(motor_efficiency: f64, idle_power_w: f64) -> LeibnizResult<Self> {
+        let spec = Self {
+            motor_efficiency,
+            idle_power_w,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        crate::mission::power::validate_fraction_in_unit_interval(
+            self.motor_efficiency,
+            "reaction wheel motor_efficiency",
+        )?;
+        require_non_negative_finite(self.idle_power_w, "reaction wheel idle_power_w")?;
+        Ok(())
+    }
+
+    /// Mechanical-to-electrical motor efficiency, dimensionless
+    /// fraction in (0, 1].
+    pub fn motor_efficiency(&self) -> f64 {
+        self.motor_efficiency
+    }
+
+    /// Standby (idle) electrical draw in W, non-negative.
+    pub fn idle_power_w(&self) -> f64 {
+        self.idle_power_w
+    }
+}
+
+/// Magnetorquer electrical parameter group (P5, units: power W).
+///
+/// `moment_constant_a_m2_per_a` (A·m² per A, finite and strictly
+/// positive) is the coil dipole per amp of coil current: dipole
+/// `m = k·I`, so the coil current is `I = m / k`. `resistance_ohm`
+/// (ohm, finite and strictly positive) is the coil winding resistance.
+///
+/// P5 magnetorquer power closed form: `P = Σ (mᵢ / kᵢ)² · Rᵢ` over
+/// coils (ohmic dissipation of the coil current). The formula home
+/// itself is `power/loads/adcs.rs` `mtq_coil_power_w` — this type is
+/// pure configuration consumed by that P5 load-composition source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MtqElectricalSpec {
+    moment_constant_a_m2_per_a: f64,
+    resistance_ohm: f64,
+}
+
+impl MtqElectricalSpec {
+    pub fn new(moment_constant_a_m2_per_a: f64, resistance_ohm: f64) -> LeibnizResult<Self> {
+        let spec = Self {
+            moment_constant_a_m2_per_a,
+            resistance_ohm,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        require_positive_finite(
+            self.moment_constant_a_m2_per_a,
+            "magnetorquer moment_constant_a_m2_per_a",
+        )?;
+        require_positive_finite(self.resistance_ohm, "magnetorquer resistance_ohm")?;
+        Ok(())
+    }
+
+    /// Coil dipole per amp of coil current, A·m² per A (strictly
+    /// positive): `I = m / k`.
+    pub fn moment_constant_a_m2_per_a(&self) -> f64 {
+        self.moment_constant_a_m2_per_a
+    }
+
+    /// Coil winding resistance in ohm (strictly positive).
+    pub fn resistance_ohm(&self) -> f64 {
+        self.resistance_ohm
     }
 }
 
@@ -1463,6 +1612,7 @@ mod tests {
             max_torque_nm: 0.2,
             max_momentum_nms: 15.0,
             rotor_inertia_kg_m2: 0.05,
+            electrical: None,
         };
 
         let err = AttitudeSubsystem::new(mass_properties())

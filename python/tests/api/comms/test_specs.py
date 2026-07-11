@@ -372,8 +372,8 @@ def test_rf_propagation_validates_at_construction():
 
 
 def test_retired_simulation_spec_classes_are_absent():
-    retired = (
-        "Battery",
+    # Retired comms data-flow spec names that must exist nowhere.
+    retired_everywhere = (
         "DataGeneration",
         "DuplexSpec",
         "Loads",
@@ -383,12 +383,20 @@ def test_retired_simulation_spec_classes_are_absent():
         "NetworkEdgeSpec",
         "NetworkNodeSpec",
         "NetworkReceiverSpec",
-        "PowerSubsystem",
         "Recorder",
+    )
+    # These names were retired from the comms surface but have since been
+    # legitimately reintroduced on leibniz._native as the frozen P8 power
+    # DTO family (native/bindings/src/types/mod.rs); they must still be
+    # absent from the comms specs module.
+    reintroduced_by_power = (
+        "Battery",
+        "PowerSubsystem",
         "SolarArray",
     )
-    for name in retired:
+    for name in retired_everywhere + reintroduced_by_power:
         assert not hasattr(comms_specs, name), name
+    for name in retired_everywhere:
         assert not hasattr(_native, name), name
 
 

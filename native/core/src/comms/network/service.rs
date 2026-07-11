@@ -39,8 +39,9 @@
 //!   never a new rounding point). Per-node C7 power gates every
 //!   SPACECRAFT transmit edge DYNAMICALLY inside the march
 //!   (`power::NetworkPowerInput` into `NetworkFlowSim`; ground Tx is
-//!   UNGATED by the frozen convention, the battery starts FULL, and
-//!   the solar series is precomputed HERE on the shared grid — the C6
+//!   UNGATED by the frozen convention, the battery starts at the
+//!   configured `PowerSubsystem::initial_battery_wh()` (default FULL),
+//!   and the solar series is precomputed HERE on the shared grid — the C6
 //!   rule (f) generalized: the node trajectory is read from the
 //!   LOWEST-INDEX incident edge's node-side embedded request, must be
 //!   central-body-centered (`FrameOrigin::CentralBody`), and the
@@ -107,11 +108,12 @@ use crate::{
                 TxRxSchedule, TxRxScheduledContact,
             },
         },
-        simulation::{power::validated_solar_input_w, profile::DataGenerationProfile},
+        simulation::profile::DataGenerationProfile,
     },
     dynamics::trajectory::Trajectory,
     environment::frames::FrameOrigin,
-    mission::power::PowerSubsystem,
+    mission::power::{PowerModelFidelity, PowerSubsystem},
+    power::energy::validated_solar_input_w,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -216,7 +218,13 @@ pub struct NetworkNodeRequest {
     /// edge's Tx-side transmitter name; the solar series is
     /// precomputed from the node's trajectory read off its
     /// LOWEST-INDEX incident edge (central-body-centered — the C6
-    /// rule (f) precedent). `None` means ungated.
+    /// rule (f) precedent). `None` means ungated. The configured
+    /// `initial_soc` lowers to the march start state (the P7 per-node
+    /// initial-SoC upgrade, via the mission single home
+    /// `PowerSubsystem::initial_battery_wh()`); the fidelity tier must
+    /// be `EnergyBalance` (rule (i1'), loud — never silently ignored):
+    /// electrical-tier network power is a DOCUMENTED P7 deferral, the
+    /// network march runs the bit-frozen EnergyBalance tier only.
     pub power: Option<PowerSubsystem>,
 }
 
@@ -456,6 +464,16 @@ impl Validatable for CommsNetworkDataFlowRequest {
     ///   [`sample_count`]) at most [`MAX_DATA_FLOW_SAMPLES`];
     /// - (i) per powered node (the N4 rule, mirroring the C6 rule
     ///   (f)): the [`PowerSubsystem`] re-validates (defense in depth);
+    ///   the fidelity tier is [`PowerModelFidelity::EnergyBalance`] —
+    ///   electrical-tier network power is a DOCUMENTED P7 deferral
+    ///   (the network march runs the bit-frozen EnergyBalance tier
+    ///   only), so an `Electrical`-tier subsystem is rejected loudly
+    ///   instead of silently ignored (rule (i1')); a configured
+    ///   `initial_soc` is ACCEPTED and lowers to the march start state
+    ///   through the mission single home
+    ///   `PowerSubsystem::initial_battery_wh()` (the P7 per-node
+    ///   initial-SoC upgrade — the former until-P7 rejection is
+    ///   closed);
     ///   the node kind is `Spacecraft` (ground Tx is UNGATED by the
     ///   FROZEN convention — a power block on a ground node is
     ///   rejected loudly); every Tx edge from the node resolves a
@@ -610,6 +628,30 @@ impl Validatable for CommsNetworkDataFlowRequest {
                     "network multihop simulation nodes[{i}].power: {err}"
                 ))
             })?;
+            // (i1') Electrical-tier network power is a DOCUMENTED P7
+            //       deferral (a planner decision, not a pending
+            //       upgrade), policed loudly at this boundary — never
+            //       silently ignored (exhaustive match on the closed
+            //       convention-5 enum — no wildcard arm). A configured
+            //       `initial_soc` is ACCEPTED since P7: it lowers to
+            //       the march start state via the mission single home
+            //       `PowerSubsystem::initial_battery_wh()` (see
+            //       `build_power_input`).
+            match subsystem.fidelity() {
+                PowerModelFidelity::EnergyBalance => {}
+                PowerModelFidelity::Electrical => {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation nodes[{i}].power carries fidelity \
+                         PowerModelFidelity::Electrical, but the network march runs \
+                         the bit-frozen EnergyBalance tier only — electrical-tier \
+                         network power is a documented P7 deferral, and running the \
+                         energy-balance math would silently discard the configured \
+                         ElectricalPowerSpec; select PowerModelFidelity::EnergyBalance \
+                         explicitly (with_fidelity) for node '{}'",
+                        node.id
+                    )));
+                }
+            }
             // (i2) Spacecraft nodes ONLY: ground Tx is UNGATED by the
             //      FROZEN convention, so a ground power block would be
             //      silently meaningless — reject it loudly instead.
@@ -771,8 +813,9 @@ pub struct NetworkEdgeReport {
 pub struct NetworkNodePowerReport {
     /// The powered node (id echo).
     pub node: NodeId,
-    /// Battery energy at each sim sample, Wh (state-at-sample;
-    /// starts FULL — the frozen C7 v1 convention).
+    /// Battery energy at each sim sample, Wh (state-at-sample; starts
+    /// at the spec-driven `PowerSubsystem::initial_battery_wh()`,
+    /// default FULL).
     pub battery_wh: Vec<f64>,
     /// Actual total load drawn during each step, W.
     pub total_load_w: Vec<f64>,
@@ -1350,6 +1393,11 @@ fn build_power_input(
         models.push(NodePowerModel {
             node: plan.node,
             battery: plan.subsystem.battery().clone(),
+            // The P7 per-node initial-SoC upgrade: the march start
+            // state comes from the mission single home (`initial_soc *
+            // capacity_wh`; the default 1.0 is bit-identical to the
+            // frozen pre-P7 start-FULL behavior).
+            initial_battery_wh: plan.subsystem.initial_battery_wh(),
             base_load_w: plan.subsystem.loads().base_load_w(),
             edge_transmit_loads_w: plan.edge_transmit_loads_w,
             solar_input_w: solar_series,

@@ -45,6 +45,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     modules::analysis::access::register(m)?;
     modules::adcs::register(m)?;
     modules::comms::compute::register(m)?;
+    modules::power::compute::register(m)?;
     modules::rpo::register(m)?;
     modules::simulation::register(m)?;
     Ok(())

@@ -204,9 +204,32 @@ pub struct CommsTelemetry {
     pub cumulative_dropped_bits: Vec<f64>,
     /// OPTIONAL C7 power group: battery energy at each sample, Wh (empty
     /// means absent — the run had no power subsystem).
+    ///
+    /// P7 TIER CAVEAT: on the `Electrical` fidelity tier (discriminator:
+    /// `soc` is non-empty) this channel is `soc * capacity_wh` with the
+    /// LEGACY `BatterySpec::capacity_wh()` scale, which is deliberately
+    /// NOT cross-validated against the electrical pack's coulomb scale —
+    /// it is a DISPLAY-SCALE rescaling of the SoC, energy-consistent
+    /// with the pack's actual drain only when the user sizes
+    /// `capacity_wh` to match the pack. Electrical-tier energy
+    /// accounting must use `soc` plus the pack parameters, never
+    /// `battery_wh` deltas (see
+    /// `power/simulation/transmit.rs::ElectricalModel`).
     pub battery_wh: Vec<f64>,
     /// OPTIONAL C7 power group: solar input at each sample, W (empty
     /// means absent).
+    ///
+    /// P7 TIER-DEPENDENT SEMANTICS (discriminator: `soc` non-empty means
+    /// the producing run used the `Electrical` fidelity tier):
+    /// - `EnergyBalance` tier (`soc` empty): the CONVERTED array
+    ///   electrical input, W — the bit-frozen C7 series `irradiance *
+    ///   area * cell_efficiency * incidence * shadow_fraction`;
+    /// - `Electrical` tier (`soc` non-empty): the INCIDENT-on-array
+    ///   power, W — `irradiance * effective_area * shadow_fraction`,
+    ///   with NO cell-efficiency factor (the conversion happens inside
+    ///   the per-step EPS solve). Do NOT compare this directly against
+    ///   `load_w` on electrical-tier runs: it overstates convertible
+    ///   power by the reciprocal of the cell efficiency.
     pub solar_input_w: Vec<f64>,
     /// OPTIONAL C7 power group: total electrical load at each sample, W
     /// (empty means absent).
@@ -217,6 +240,19 @@ pub struct CommsTelemetry {
     /// OPTIONAL C7 power group: grid-quantized maximal runs of
     /// power-gated samples (empty means absent or no gating occurred).
     pub transmit_gate_events: Vec<TransmitGateEvent>,
+    /// OPTIONAL P7 electrical channel: state of charge at each sample,
+    /// dimensionless in `[0, 1]` over FULL capacity (empty means
+    /// absent). Frozen convention: `battery_wh = soc * capacity_wh` —
+    /// producers guarantee that identity; like the conservation
+    /// identity, `validate()` deliberately does NOT cross-check it.
+    /// Populated only by `Electrical`-tier producers; `EnergyBalance`-
+    /// tier and power-less runs leave it empty.
+    pub soc: Vec<f64>,
+    /// OPTIONAL P7 electrical channel: bus voltage at each sample, V
+    /// (finite, at least `0.0`; empty means absent). Populated only by
+    /// `Electrical`-tier producers; `EnergyBalance`-tier and power-less
+    /// runs leave it empty.
+    pub bus_v: Vec<f64>,
 }
 
 impl CommsTelemetry {
@@ -242,14 +278,22 @@ impl CommsTelemetry {
     ///
     /// OPTIONAL C7 POWER GROUP (empty-`Vec`-means-absent — the
     /// `AdcsTelemetryView` convention; this amends the C6 statement that
-    /// every channel is required): the group counts as PRESENT when ANY
-    /// of `battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, or
-    /// `transmit_gate_events` is non-empty. When absent nothing more is
-    /// checked. When present:
+    /// every channel is required; P7 AMENDMENT: the group now spans
+    /// SEVEN fields): the group counts as PRESENT when ANY of
+    /// `battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`,
+    /// `transmit_gate_events`, `soc`, or `bus_v` is non-empty. When
+    /// absent nothing more is checked. When present:
     /// - `battery_wh`, `solar_input_w`, `load_w`, and `transmit_gated`
     ///   must EACH have exactly `times_s.len()` entries;
     /// - `battery_wh`, `solar_input_w`, and `load_w` entries must be
     ///   finite and at least `0.0`;
+    /// - P7 electrical channels: `soc` must be EITHER empty OR have
+    ///   exactly `times_s.len()` entries, each finite and within
+    ///   `[0, 1]`; `bus_v` must be EITHER empty OR have exactly
+    ///   `times_s.len()` entries, each finite and at least `0.0`. The
+    ///   two are INDEPENDENTLY optional within a present group — a
+    ///   producer may fill one without the other (the P7 comms service
+    ///   fills both; the independent rule is forward-compatible);
     /// - every `transmit_gate_events` entry must have finite
     ///   `start_et_s`/`end_et_s` with `start_et_s <= end_et_s`, lie
     ///   within the sampled span (`start_et_s >= times_s[0]` and
@@ -258,9 +302,10 @@ impl CommsTelemetry {
     ///   `events[k - 1].end_et_s`).
     ///
     /// Deliberately NOT enforced: the conservation identity
-    /// `fill = fill0 + generated - downlinked - dropped`. That is a
-    /// producer invariant tested at the data-flow simulation level, not a
-    /// shape invariant of the telemetry contract.
+    /// `fill = fill0 + generated - downlinked - dropped`, and the P7
+    /// state-of-charge identity `battery_wh = soc * capacity_wh`. Those
+    /// are producer invariants tested at the simulation level, not
+    /// shape invariants of the telemetry contract.
     pub fn validate(&self) -> LeibnizResult<()> {
         let n = self.times_s.len();
         if n == 0 {
@@ -329,12 +374,15 @@ impl CommsTelemetry {
         check_cumulative_channel("cumulative_dropped_bits", &self.cumulative_dropped_bits)?;
 
         // OPTIONAL C7 power group (empty-Vec-means-absent): present when
-        // ANY of the five power fields is non-empty.
+        // ANY of the seven power fields (the five C7 fields plus the P7
+        // electrical channels `soc` and `bus_v`) is non-empty.
         let power_present = !self.battery_wh.is_empty()
             || !self.solar_input_w.is_empty()
             || !self.load_w.is_empty()
             || !self.transmit_gated.is_empty()
-            || !self.transmit_gate_events.is_empty();
+            || !self.transmit_gate_events.is_empty()
+            || !self.soc.is_empty()
+            || !self.bus_v.is_empty();
         if power_present {
             check_channel_len("battery_wh", self.battery_wh.len(), n)?;
             check_channel_len("solar_input_w", self.solar_input_w.len(), n)?;
@@ -344,6 +392,17 @@ impl CommsTelemetry {
             check_bounded_channel("battery_wh", &self.battery_wh, None)?;
             check_bounded_channel("solar_input_w", &self.solar_input_w, None)?;
             check_bounded_channel("load_w", &self.load_w, None)?;
+
+            // P7 electrical channels: independently optional within a
+            // present group (empty OR exactly n entries each).
+            if !self.soc.is_empty() {
+                check_channel_len("soc", self.soc.len(), n)?;
+                check_bounded_channel("soc", &self.soc, Some(1.0))?;
+            }
+            if !self.bus_v.is_empty() {
+                check_channel_len("bus_v", self.bus_v.len(), n)?;
+                check_bounded_channel("bus_v", &self.bus_v, None)?;
+            }
 
             let span_start = self.times_s[0];
             let span_end = self.times_s[n - 1];
@@ -421,6 +480,8 @@ mod tests {
             load_w: Vec::new(),
             transmit_gated: Vec::new(),
             transmit_gate_events: Vec::new(),
+            soc: Vec::new(),
+            bus_v: Vec::new(),
         }
     }
 
@@ -787,5 +848,86 @@ mod tests {
             end_et_s: 2.0,
         }];
         expect_rejection(&v, &["battery_wh", "expected 5"]);
+    }
+
+    // ------------------------------------------------------------------
+    // P7 electrical channels: soc + bus_v validation rules.
+    // ------------------------------------------------------------------
+
+    /// A present power group accepts the P7 electrical channels when
+    /// they carry n in-bounds entries, and equally when BOTH are empty
+    /// (they are independently optional within a present group — a
+    /// producer may also fill just one, the forward-compatible rule).
+    #[test]
+    fn p7_electrical_channels_accepted_with_power_group() {
+        // Full power group plus both electrical channels populated.
+        let mut v = powered_view();
+        v.soc = vec![1.0, 0.99, 0.5, 0.25, 0.0];
+        v.bus_v = vec![28.0, 27.5, 27.0, 26.5, 0.0];
+        v.validate()
+            .expect("power group with populated soc and bus_v must validate");
+
+        // Same power group with both electrical channels empty.
+        powered_view()
+            .validate()
+            .expect("power group with empty soc and bus_v must validate");
+
+        // Independently optional: one filled, the other empty.
+        let mut v = powered_view();
+        v.soc = vec![1.0, 0.9, 0.8, 0.7, 0.6];
+        v.validate()
+            .expect("power group with soc alone must validate");
+
+        let mut v = powered_view();
+        v.bus_v = vec![28.0; 5];
+        v.validate()
+            .expect("power group with bus_v alone must validate");
+    }
+
+    /// Every P7 electrical-channel rule rejects with a message naming
+    /// the channel (and counts or bound where applicable).
+    #[test]
+    fn p7_electrical_channel_rejections() {
+        // soc wrong length: names soc and both counts.
+        let mut v = powered_view();
+        v.soc = vec![1.0, 0.9, 0.8, 0.7];
+        expect_rejection(&v, &["soc", "4 entries", "expected 5"]);
+
+        // soc out of [0, 1] (above).
+        let mut v = powered_view();
+        v.soc = vec![1.0, 0.9, 1.5, 0.7, 0.6];
+        expect_rejection(&v, &["soc[2]", "within [0, 1]"]);
+
+        // soc NaN.
+        let mut v = powered_view();
+        v.soc = vec![1.0, f64::NAN, 0.8, 0.7, 0.6];
+        expect_rejection(&v, &["soc[1]", "finite"]);
+
+        // bus_v wrong length.
+        let mut v = powered_view();
+        v.bus_v = vec![28.0; 6];
+        expect_rejection(&v, &["bus_v", "6 entries", "expected 5"]);
+
+        // bus_v negative entry.
+        let mut v = powered_view();
+        v.bus_v = vec![28.0, 28.0, -1.0, 28.0, 28.0];
+        expect_rejection(&v, &["bus_v[2]", ">= 0"]);
+
+        // bus_v non-finite entry.
+        let mut v = powered_view();
+        v.bus_v = vec![28.0, 28.0, 28.0, f64::INFINITY, 28.0];
+        expect_rejection(&v, &["bus_v[3]", "finite"]);
+    }
+
+    /// A non-empty P7 electrical channel ALONE marks the power group
+    /// present, so the four core channels (battery_wh first) reject as
+    /// missing — soc/bus_v joined the presence disjunction.
+    #[test]
+    fn p7_electrical_channel_alone_marks_group_present() {
+        let mut v = consistent_view();
+        v.soc = vec![1.0, 0.9, 0.8, 0.7, 0.6];
+        // battery_wh is the first core channel checked, so its
+        // missing-channel message surfaces first.
+        expect_rejection(&v, &["battery_wh", "0 entries", "expected 5"]);
     }
 }

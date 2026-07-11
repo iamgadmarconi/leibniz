@@ -21,6 +21,7 @@ pub mod comms;
 pub mod dynamics;
 pub mod environment;
 pub mod mission;
+pub(crate) mod power;
 pub(crate) mod rpo;
 pub mod runtime;
 pub mod simulation;
@@ -182,6 +183,24 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<comms::results::RejectedOpportunity>()?;
     m.add_class::<comms::results::StationUtilization>()?;
     m.add_class::<comms::results::CommsScheduleResult>()?;
+    m.add_class::<power::specs::SolarArray>()?;
+    m.add_class::<power::specs::Battery>()?;
+    m.add_class::<power::specs::PowerLoads>()?;
+    m.add_class::<power::specs::SolarCell>()?;
+    m.add_class::<power::specs::ArrayCircuit>()?;
+    m.add_class::<power::specs::ArrayThermal>()?;
+    m.add_class::<power::specs::BatteryCell>()?;
+    m.add_class::<power::specs::BatteryPack>()?;
+    m.add_class::<power::specs::Eps>()?;
+    m.add_class::<power::specs::ElectricalPower>()?;
+    m.add_class::<power::specs::PowerSubsystem>()?;
+    m.add_class::<power::specs::Panel>()?;
+    m.add_class::<power::specs::PanelArray>()?;
+    m.add_class::<power::specs::PowerLoad>()?;
+    m.add_class::<power::specs::ArrayDegradation>()?;
+    m.add_class::<power::specs::BatteryDegradation>()?;
+    m.add_class::<power::specs::PowerDegradation>()?;
+    m.add_class::<power::results::PowerSimulationResult>()?;
     Ok(())
 }
 
@@ -293,6 +312,47 @@ mod tests {
                 assert!(
                     module.getattr(name).is_ok(),
                     "types::register should export the comms DTO '{name}'"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn register_exports_power_dtos() {
+        // FROZEN P8 python names: every power DTO class must be
+        // registered on the extension module.
+        const EXPECTED_POWER_NAMES: &[&str] = &[
+            // specs
+            "SolarArray",
+            "Battery",
+            "PowerLoads",
+            "SolarCell",
+            "ArrayCircuit",
+            "ArrayThermal",
+            "BatteryCell",
+            "BatteryPack",
+            "Eps",
+            "ElectricalPower",
+            "PowerSubsystem",
+            "Panel",
+            "PanelArray",
+            "PowerLoad",
+            "PowerDegradation",
+            "ArrayDegradation",
+            "BatteryDegradation",
+            // results
+            "PowerSimulationResult",
+        ];
+
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_power_types").expect("module should build");
+            register(&module).expect("type registration should succeed");
+
+            for name in EXPECTED_POWER_NAMES {
+                assert!(
+                    module.getattr(name).is_ok(),
+                    "types::register should export the power DTO '{name}'"
                 );
             }
         });
