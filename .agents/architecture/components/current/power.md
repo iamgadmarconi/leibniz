@@ -2239,6 +2239,135 @@ invariants of this contract.
 | `validate_accepts_degradation_block` | `native/config/src/operations/power.rs` | MILESTONE KEY (transport): both array variants pass the Context-free `validate` |
 | `test_degraded_run_exposes_degradation_channels` / `test_annual_rate_closed_form_at_last_sample` | `python/tests/api/power/test_degradation.py` | MILESTONE KEY (python): three numpy getters parallel to the grid, factors in (0, 1], `fec[0] == initial_fec`; last-sample factor closed form within 1e-12 |
 
+## Validation, Goldens, and External Baselines (P10)
+
+P10 landed the plan's validation closure: a golden fixed-config LEO
+eclipse-cycle scenario with a real-ephemeris python twin, the
+Electrical-vs-EnergyBalance cross-tier consistency bound, the
+M12-policy external-comparison baseline store, five new
+`VALIDATION_MATRIX.md` acceptance metrics, and this page finalized.
+Matrix section "Power Validation, Goldens, and External Baselines
+(P10) Cases" (which also carries the "Pending External Comparison
+(P10)" table). No production code changed in P10 — every deliverable
+is a test, an artifact, or documentation.
+
+### The golden scenario and its twin (the C10 two-artifact precedent)
+
+- **The stub-sun Rust golden** —
+  `native/core/tests/power_golden_p10.rs`: the frozen trivially
+  reproducible fixture (circular equatorial LEO, mu 398600.4418
+  km³/s², radius 7000 km, sun FIXED at `[1.495978707e8, 0, 0]` km via
+  the P6 `SunSpice` spkezr stub, span (0, 11700) et s at step 30 s —
+  391 samples, ~2 orbits, cylindrical eclipse) marched through the
+  public `PowerSimulationService` TWICE: RUN E (the bit-frozen
+  `EnergyBalance` tier, default `initial_soc` 1.0) and RUN L (the
+  `Electrical` tier — DET EPS, flat-plate thermal, 8s4p pack,
+  `initial_soc` 0.65, the FROZEN three-source load timeline `base` /
+  `modes` / `payload:cam` with a 1400 W burst over [8100, 8700) sized
+  to trip the DoD floor). Embedded pinned constants (stride-20
+  subsample plus the last sample; epochs 1e-9 s, soc/fractions 1e-12,
+  powers/volts/amps 1e-9, counts/flags exact), the golden shed event
+  (`start_et_s 8550.0`, `end_et_s 9810.0`), closed-form eclipse
+  crossings within one grid step, bit-identical two-run replay, and
+  the `#[ignore]` `regen_print_golden_constants` helper (the
+  `comms_golden_c10.rs` recipe).
+- **The real-ephemeris python twin** —
+  `python/tests/api/power/test_golden_p10.py` against
+  `validation/baselines/power_p10_python_golden.json`: the SAME power
+  config on the P8 golden trajectory VERBATIM (550 km / 51.6 deg LEO,
+  real repo ephemerides, two orbits, 30 s ZOH grid, 383 samples)
+  through `PowerAnalyzer.simulate`, both tiers — the exact
+  `comms_c10_golden.json` vs `comms_c10_python_golden.json` precedent:
+  separate numbers, same scenario intent. ONE documented divergence,
+  recorded in the artifact `case` block: the burst wattage is 1200 W
+  vs the Rust twin's 1400 W (the real-ephemeris run does not reach the
+  SoC floor at the spec fixture's 900 W burst — min SoC 0.3166 — so
+  the twin's burst trips a robust three-event shed list at et
+  8580/8640/8700 s; the stub-sun Rust golden independently raised its
+  own burst to 1400 W). Regeneration:
+  `LEIBNIZ_REGEN_GOLDEN=1` (the P8 idiom).
+
+### The cross-tier bound (a BOUND, not equality)
+
+`native/core/tests/power_cross_tier_p10.rs` runs both
+`PowerModelFidelity` tiers over ONE matched config and asserts:
+shared geometry channels (`shadow_fraction` / `incidence` /
+`solar_incident_w`) BIT-identical (the tier-independent service
+geometry loop); lit array power within 1e-6 relative (dark 1e-9 W
+absolute); per-sample SoC within **1e-6 absolute**; `load_p_w` exactly
+equal (no shed on either tier). The bound is a SANITY BOUND, not
+equality — the tiers model different physics: they integrate different
+state variables (absolute battery Wh through `battery_step_wh` vs
+coulomb-counted SoC through `voc(soc)` in the EPS solve), clamp at
+different homes, locate the MPP by a fixed-iteration golden-section
+search, and accumulate f64 rounding-order differences over the ~390
+march steps. The matched config collapses every MODELED difference —
+flat 3.6 V voc table, zero `r_int` (the legal lossless case), unit
+harness and unit mppt efficiency, taper start 0.99 with the scenario
+provably inside (0.25, 0.95) so taper/floor/shed branches never fire,
+coulombic efficiency 0.9 EQUAL to the energy tier's
+`charge_efficiency` with `discharge_efficiency` exactly 1.0, and the
+MPP exactly proportional to G (the energy-tier cell efficiency is
+DERIVED from the public `SolarArrayModel::from_specs` MPP at the
+reference point) — leaving only integration-variable, clamp-home,
+MPP-search, and rounding residuals, which is why the bound is tight.
+
+### The M12-policy baseline store
+
+`validation/baselines/leibniz_power/` (README + two CSVs), guarded by
+`native/core/tests/validation_baselines_power_p10.rs`: scenario P-A
+`leo_eclipse_energy_soc.csv` (EnergyBalance tier) and scenario P-B
+`leo_eclipse_electrical.csv` (Electrical tier, DET) over the identical
+frozen fixed-sun geometry, 391 rows each, `{:.17e}` columns,
+regression-locked at 1e-9 absolute per column. NO external tool was
+installed (the plan forbids it); the external half is PENDING with
+acceptance targets frozen in the README and the matrix: `soc_abs` at
+most **0.01** per sample, `battery_v_abs` at most **0.05 V** per
+sample, eclipse entry/exit epochs within **one 30 s sample step**.
+Stored-artifact physics gates keep the CSVs non-self-referential
+(closed-form eclipse epochs, the frozen C7 soc slopes, the
+reconstructed pack-voc window, the harness-grossed bus balance, the
+charge-sign gates). Regeneration env vars: `LEIBNIZ_WRITE_BASELINES=1`
+(the CSV store) and `LEIBNIZ_REGEN_GOLDEN=1` (the python golden — and
+the P8 golden before it). The CSV `generated:` header stamp defaults
+to the frozen FIRST-generation date (unchanged-physics regeneration
+stays byte-identical); regenerating after an INTENDED behavior change
+must also set `LEIBNIZ_BASELINE_GENERATED_DATE=YYYY-MM-DD` so the
+artifact carries its true provenance date.
+
+### The five new matrix metrics
+
+Added to the `VALIDATION_MATRIX.md` Acceptance Metrics table:
+`soc_abs` (max absolute SoC error, dimensionless, SoC in [0, 1] over
+FULL capacity), `battery_v_abs` (max absolute battery/bus
+terminal-voltage error, V), `energy_balance_rel` (relative per-step
+residual of the frozen convention-3 identity
+`P_array = P_loads + P_battery_charge + P_shunt + P_losses`, discharge
+as negative charge), `shed_epoch_abs_s` and `gate_epoch_abs_s`
+(absolute load-shed / transmit-gate event epoch errors, s,
+grid-quantized).
+
+### P10 key tests
+
+| Test | File | Oracle / tolerance |
+| --- | --- | --- |
+| `golden_energy_tier_pinned_channels_and_metrics` | `native/core/tests/power_golden_p10.rs` | MILESTONE KEY: RUN E pinned stride-20 channels + metrics (min_soc 0.770315734989644230 at 3990 s; times 1e-9 s, soc/fractions 1e-12, powers 1e-9 W) |
+| `golden_electrical_tier_pinned_channels_events_and_metrics` | `power_golden_p10.rs` | MILESTONE KEY: RUN L pinned channels, the golden shed event 8550.0 → 9810.0 et s at 1e-9 s, min_soc exactly the 0.2 floor, load composition 1e-12 relative |
+| `golden_eclipse_crossings_match_closed_form` | `power_golden_p10.rs` | closed-form cylindrical crossings within one 30 s grid step (registry Earth radius) |
+| `golden_two_runs_bit_identical_replay` | `power_golden_p10.rs` | determinism: both fixtures replay `to_bits`-identical (tolerance 0) |
+| `regen_print_golden_constants` | `power_golden_p10.rs` | `#[ignore]` regeneration helper (`--ignored --nocapture`) |
+| `cross_tier_shared_geometry_channels_bit_identical` | `native/core/tests/power_cross_tier_p10.rs` | geometry channels bit-identical across tiers (`to_bits` 0) |
+| `cross_tier_matched_config_lit_array_power_within_documented_bound` | `power_cross_tier_p10.rs` | lit 1e-6 relative / dark 1e-9 W absolute |
+| `cross_tier_matched_config_soc_within_documented_bound` | `power_cross_tier_p10.rs` | MILESTONE KEY: SoC within 1e-6 absolute per sample (the documented bound, not equality); `load_p_w` exactly equal; no shed |
+| `cross_tier_paths_genuinely_differ_and_non_vacuous` | `power_cross_tier_p10.rs` | non-vacuity: tier code paths genuinely ran; charge AND discharge exercised |
+| `leo_eclipse_energy_soc_baseline_matches_stored_artifact` | `native/core/tests/validation_baselines_power_p10.rs` | MILESTONE KEY: stored P-A CSV vs fresh run, 1e-9 absolute per column |
+| `leo_eclipse_electrical_baseline_matches_stored_artifact` | `validation_baselines_power_p10.rs` | MILESTONE KEY: stored P-B CSV vs fresh run, 1e-9 absolute per column |
+| `baseline_artifacts_are_well_formed` | `validation_baselines_power_p10.rs` | 391 rows, 5/9 columns, finite, strictly increasing times, exact grid endpoints |
+| `energy_baseline_satisfies_closed_form_eclipse_physics` | `validation_baselines_power_p10.rs` | stored-artifact gates: closed-form eclipse epochs (one step), soc window, C7 slopes 1e-6 relative |
+| `electrical_baseline_satisfies_soc_bounds_and_balance_gates` | `validation_baselines_power_p10.rs` | stored-artifact gates: reconstructed voc in [24.0, 32.8] V, bus balance 1e-6 relative, sign gates |
+| `test_golden_energy_tier_matches_committed_baseline` / `test_golden_electrical_tier_matches_committed_baseline` | `python/tests/api/power/test_golden_p10.py` | python twin vs `power_p10_python_golden.json` at the artifact tolerances (times 1e-9 s, soc 1e-12, W/V/A 1e-9, fractions 1e-12, counts/flags exact); three shed events 8580/8640/8700 s |
+| `test_determinism_bitwise_replay` | `test_golden_p10.py` | two in-process electrical runs bitwise identical (numpy `array_equal`) |
+
 ## FROZEN Conventions
 
 Frozen at P0 for the whole plan; violations are defects.
@@ -2342,7 +2471,7 @@ it), load composition, and march infrastructure.
 | P7 | Coupled comms gate upgrade — **COMPLETE** | `power/simulation/transmit.rs`: trait `TransmitPowerModel` (`sample_count` / `step(index, transmit_requested)` → `{transmit_allowed, sample}` / `final_sample`); `EnergyBalanceModel` (bit-identical — goldens prove) and `ElectricalModel` (P2 EPS wrap, frozen gate: strictly-above-floor AND projected at-least-floor AND no candidate shed) impls; comms flow consumes the trait (`run` keeps the `PowerFlowInput` adapter, `run_with_model` is the electrical entry); per-tier model selection in the comms service; the P0 re-export shim DELETED; optional `soc`/`bus_v` telemetry channels; N4 per-node initial-SoC upgrade + the DOCUMENTED electrical/trait network deferral — see "Coupled Comms Transmit-Gate Upgrade (P7)" |
 | P8 | Transport + python surface — **COMPLETE** | `simulate-power` operation (`native/config` DTO + registry + NDJSON rows + roundtrip example + CLI `leibniz power` subcommand); `_native` bindings family + `PowerAnalyzer` python facade with numpy channels; example `examples/python/20_power_budget.py`; python golden + cross-surface parity artifacts — see "Transport and Python Surface (P8)" |
 | P9 | Mission-life degradation — **COMPLETE** | `mission/power/degradation.rs` specs (`ArrayDegradationSpec` / `BatteryDegradationSpec` / `DegradationSpec`, `mission_start_et_s` begin-of-life epoch) + `power/degradation/` factor math (`SECONDS_PER_JULIAN_YEAR`, `years_since`, compound `AnnualRate` / interpolated-and-held `BolEol` array factor on the CURRENT axis, battery calendar-compound × cycle-linear capacity factor with the `MIN_BATTERY_CAPACITY_FACTOR` floor, `fec_from_soc_series`); step-START per-step evolution inside `electrical_march` (`DegradationMarchInput`, capacity fade folded via `BatteryPackModel::with_capacity_factor`, temperature from UNDEGRADED flux); the optional three-channel telemetry group; DTO/bindings/python surface; all parameters optional (absent = zero degradation, bit-identical to P6); Electrical-tier-only v1 (`ElectricalModel::new` guards the comms-coupled path) — see "Mission-Life Degradation (P9)" |
-| P10 | Validation, goldens, docs | `VALIDATION_MATRIX.md` power rows; golden LEO eclipse-cycle scenario; cross-tier consistency bound; pending-external-comparison baselines (M12 policy); this page finalized |
+| P10 | Validation, goldens, docs — **COMPLETE** | Golden LEO eclipse-cycle scenario (`power_golden_p10.rs` embedded pinned constants + the real-ephemeris python twin `test_golden_p10.py` / `power_p10_python_golden.json`); the cross-tier consistency bound (`power_cross_tier_p10.rs`, SoC within 1e-6 absolute on the matched config — a documented bound, not equality); the M12-policy external-baseline store (`validation/baselines/leibniz_power/`, regression-locked at 1e-9, external comparison pending); five new `VALIDATION_MATRIX.md` acceptance metrics (`soc_abs`, `battery_v_abs`, `energy_balance_rel`, `shed_epoch_abs_s`, `gate_epoch_abs_s`) + the "Power Validation, Goldens, and External Baselines (P10) Cases" section; this page complete — see "Validation, Goldens, and External Baselines (P10)" |
 
 Sequencing is strictly serial P0 → P10; every milestone leaves the
 whole workspace green.
@@ -2368,6 +2497,13 @@ Plan v2 deferrals (out of scope for P0–P10):
   `voc_v(soc)` and `r_int` stay undegraded
 - sim-time FSW power (kernel-coupled load shedding)
 - marengo-viz power channel export
+
+P10 closure note: the Leibniz-side halves of the external validation
+are LANDED (the frozen baseline store, goldens, and matrix rows), but
+the external STK/GMAT-class comparison itself remains PENDING — no
+external tool was installed (the plan forbids it); tracked, with the
+frozen acceptance targets, in the `VALIDATION_MATRIX.md` section
+"Pending External Comparison (P10)".
 
 Still-open C7 deferrals and the milestones that close them:
 
@@ -2506,6 +2642,11 @@ P6 scope boundaries and gotchas (explicit):
   in-module bindings tests of `native/bindings/src/types/power/`
   and `native/bindings/src/types/mod.rs`
   (`register_exports_power_dtos`)
+- P10 validation golden + baseline guards:
+  `native/core/tests/power_golden_p10.rs`,
+  `native/core/tests/power_cross_tier_p10.rs`,
+  `native/core/tests/validation_baselines_power_p10.rs`,
+  `python/tests/api/power/test_golden_p10.py`
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Power Subsystem and Transmit Gating (C7) Native Cases", "Power
   Domain Extraction (P0) Native Cases", "Electrical Component
@@ -2515,8 +2656,18 @@ P6 scope boundaries and gotchas (explicit):
   Eclipse (P4) Native Cases", "Power Load Timeline Composition
   (P5) Native Cases", "Standalone Power Service and Analysis
   Layer (P6) Native Cases", "Coupled Comms Transmit-Gate
-  Upgrade (P7) Native Cases", and "Power Transport and Python
-  Surface (P8) Cases"
+  Upgrade (P7) Native Cases", "Power Transport and Python
+  Surface (P8) Cases", "Mission-Life Degradation (P9) Native
+  Cases", and "Power Validation, Goldens, and External Baselines
+  (P10) Cases" (with its "Pending External Comparison (P10)"
+  subsection and the five power acceptance metrics)
+- Validation artifact homes: `validation/baselines/leibniz_power/`
+  (the P10 CSV baseline store — `leo_eclipse_energy_soc.csv`,
+  `leo_eclipse_electrical.csv`, README with the frozen reproduction
+  configs and pending-external acceptance targets),
+  `validation/baselines/power_p8_python_golden.json` (the P8 python
+  golden), and `validation/baselines/power_p10_python_golden.json`
+  (the P10 python twin golden)
 - Master plan (authoritative source of the conventions and milestone
   table reproduced here): the approved power master plan P0–P10
   (2026-07-09), branch `power-sim-leibniz`
