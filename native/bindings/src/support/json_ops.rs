@@ -15,7 +15,22 @@ use leibniz_config::{CliError, ErrorKind, OperationOutput};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
+    types::{PyDict, PyModule},
 };
+
+/// Convert one canonical serde JSON object into a Python dict through the
+/// standard JSON decoder. Typed binding `to_dict` methods use this shared
+/// bridge instead of maintaining parallel field serializers.
+pub(crate) fn json_value_to_py_dict<'py>(
+    py: Python<'py>,
+    value: &serde_json::Value,
+) -> PyResult<Bound<'py, PyDict>> {
+    let encoded =
+        serde_json::to_string(value).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(PyModule::import(py, "json")?
+        .call_method1("loads", (encoded,))?
+        .cast_into::<PyDict>()?)
+}
 
 /// Map a transport [`CliError`] onto the python exception type by kind
 /// (the `to_py_err` policy restated over the config error enum):

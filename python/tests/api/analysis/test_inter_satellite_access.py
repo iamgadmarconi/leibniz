@@ -20,10 +20,11 @@ from leibniz.api.analysis.coverage import CoverageAnalyzer
 
 MU_EARTH = 398600.4418
 EARTH_RADIUS_KM = 6378.137
+MU_MOON = 4902.800066
 
 
 def _ctx() -> Context:
-    return Context()
+    return Context.from_environment()
 
 
 def _circular_trajectory(
@@ -33,15 +34,17 @@ def _circular_trajectory(
     n_points: int,
     duration_s: float,
     epoch_et: float = 0.0,
+    central_body: str = "earth",
+    mu_km3_s2: float = MU_EARTH,
 ) -> _native.Trajectory:
     """Build a circular equatorial trajectory at the given radius and phase.
 
-    The orbit lives in the X-Y plane (earth-centered J2000). Returns a
+    The orbit lives in the X-Y plane (body-centered J2000). Returns a
     translational6 trajectory with epoch_et set, so it can be consumed by
     AccessEndpointSpec::Trajectory.
     """
     # Mean motion (rad/s).
-    n = math.sqrt(MU_EARTH / radius_km**3)
+    n = math.sqrt(mu_km3_s2 / radius_km**3)
     speed = radius_km * n
 
     times = np.linspace(0.0, duration_s, n_points, dtype=np.float64)
@@ -61,7 +64,7 @@ def _circular_trajectory(
     return _native.Trajectory(
         times,
         states,
-        central_body="earth",
+        central_body=central_body,
         epoch_et=epoch_et,
         state_layout="translational6",
     )
@@ -70,9 +73,7 @@ def _circular_trajectory(
 @pytest.fixture(scope="module")
 def earth_scenario() -> Scenario:
     return (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
 
 
@@ -136,6 +137,74 @@ def _visible_pair():
 
 
 class TestInterSatelliteAccess:
+    def test_target_trajectory_must_cover_the_complete_requested_span(
+        self, earth_scenario
+    ):
+        analyzer = CoverageAnalyzer()
+        observer = _circular_trajectory(
+            7000.0,
+            phase_rad=0.0,
+            n_points=20,
+            duration_s=100.0,
+        )
+        target = _circular_trajectory(
+            7000.0,
+            phase_rad=0.1,
+            n_points=10,
+            duration_s=50.0,
+        )
+
+        with pytest.raises(ValueError, match="target provider bounds"):
+            analyzer.inter_satellite_access(
+                observer,
+                target,
+                scenario=earth_scenario,
+                ctx=_ctx(),
+                occluder_bodies=[],
+                time_span=(0.0, 100.0),
+                sample_step_s=10.0,
+            )
+
+    def test_cr3bp_without_central_body_uses_observer_frame_not_earth_fallback(self):
+        scenario = (
+            Scenario(epoch=0.0)
+            .add_body("earth")
+            .add_body("moon")
+            .set_cr3bp("earth_moon")
+        )
+        radius_km = 2000.0
+        duration_s = 2.0 * math.pi * math.sqrt(radius_km**3 / MU_MOON)
+        observer = _circular_trajectory(
+            radius_km,
+            phase_rad=0.0,
+            n_points=200,
+            duration_s=duration_s,
+            central_body="moon",
+            mu_km3_s2=MU_MOON,
+        )
+        target = _circular_trajectory(
+            radius_km,
+            phase_rad=math.pi,
+            n_points=200,
+            duration_s=duration_s,
+            central_body="moon",
+            mu_km3_s2=MU_MOON,
+        )
+
+        windows = CoverageAnalyzer().inter_satellite_access(
+            observer,
+            target,
+            scenario=scenario,
+            ctx=_ctx(),
+            occluder_bodies=["moon"],
+            sample_step_s=30.0,
+        )
+
+        assert windows == [], (
+            "opposing low lunar orbits must be blocked by the Moon; interpreting their "
+            "states through an implicit Earth origin would incorrectly make them visible"
+        )
+
     def test_occluder_bodies_empty_yields_full_visibility(self, earth_scenario):
         """With no occluders, pure geometry → one window spanning the full range."""
         analyzer = CoverageAnalyzer()

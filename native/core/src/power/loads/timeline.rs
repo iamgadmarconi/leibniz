@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     analysis::{LeibnizError, LeibnizResult},
-    mission::attitude::validate_finite_non_negative,
+    mission::power::require_non_negative_finite,
 };
 
 /// One electrical load source (CLOSED enum — exhaustive matches, no
@@ -66,7 +66,7 @@ impl LoadSource {
 /// Constant base-load evaluation (W) on `grid`: `load_w` must be
 /// finite and at least `0.0`; the series repeats it at every sample.
 fn evaluate_base(load_w: f64, grid: &MarchGrid) -> LeibnizResult<Vec<f64>> {
-    validate_finite_non_negative(load_w, "base load_w")?;
+    require_non_negative_finite(load_w, "base load_w")?;
     Ok(vec![load_w; grid.sample_count()])
 }
 

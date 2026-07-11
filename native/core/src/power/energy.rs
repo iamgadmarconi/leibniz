@@ -27,9 +27,12 @@
 //! gate rule (evaluated at step start, ZOH): transmitting is allowed iff
 //! the battery is STRICTLY above its depth-of-discharge floor AND the
 //! projected unclamped with-transmit battery state at step end does not
-//! breach the floor. Fail-soft hot-path contract: [`solar_input_w`]
-//! ONLY — it never panics and never returns NaN. The other helpers
-//! ([`solar_irradiance_w_m2`], [`battery_delta_wh`],
+//! breach the floor. Error contract (the post-audit hardening):
+//! [`solar_input_w`] and the service-boundary authority
+//! [`validated_solar_input_w`] are FALLIBLE — invalid raw or derived
+//! geometry is a loud error, never publishable as physical darkness;
+//! the operation order and valid-input bits remain frozen. The other
+//! helpers ([`solar_irradiance_w_m2`], [`battery_delta_wh`],
 //! [`battery_step_wh`]) are pure math that PROPAGATES non-finite
 //! inputs; their callers guard finiteness first (see each function's
 //! docs — e.g. the comms march validates the solar/load series at its
@@ -37,11 +40,13 @@
 //! evaluation (bit-identical replay is a frozen test invariant).
 
 use crate::{
-    environment::{AU_KM, eclipse::cylindrical_shadow_fraction},
-    math::numerics::math::{is_finite_vec3, norm3, scale3, sub3},
+    analysis::{LeibnizError, LeibnizResult},
+    environment::{AU_KM, eclipse::cylindrical_shadow_fraction, frames::LocalOrbitalBasis},
+    math::numerics::math::{dot3, is_finite_vec3, norm3, scale3, sub3},
     mission::power::{BatterySpec, SolarArrayPointing, SolarArraySpec},
-    power::geometry::lvlh_incidence,
 };
+
+const MIN_SOLAR_RANGE_KM: f64 = 1.0e-12;
 
 /// Solar constant at 1 au, W/m^2.
 ///
@@ -62,8 +67,8 @@ pub const SOLAR_CONSTANT_W_M2: f64 = 1361.0;
 /// FROZEN op order (tests replay it bit-identically):
 /// `SOLAR_CONSTANT_W_M2 * (AU_KM * AU_KM) / (sun_range_km * sun_range_km)`.
 ///
-/// Pure math helper: callers guard the range ([`solar_input_w`] rejects
-/// non-finite/degenerate geometry BEFORE calling it).
+/// Pure math helper: the service boundary guards the range through
+/// [`validated_solar_input_w`] before this arithmetic is reachable.
 pub fn solar_irradiance_w_m2(sun_range_km: f64) -> f64 {
     SOLAR_CONSTANT_W_M2 * (AU_KM * AU_KM) / (sun_range_km * sun_range_km)
 }
@@ -110,42 +115,16 @@ pub struct PowerFlowInput<'a> {
 /// Incidence per pointing model:
 /// - `SunTracking`: exactly `1.0` (the array tracks the sun; darkness
 ///   enters only through the shadow factor).
-/// - `BodyFixedLvlh`: delegated to the relocated P4 single home
-///   `power/geometry/incidence.rs::lvlh_incidence` — the LVLH-frame
-///   array normal is rotated into the inertial frame through the frozen
-///   M4 RSW triad (rows R radial, S along-track, W orbit-normal) and
-///   dotted with the sun direction, clamped at `0.0` from below (its
-///   fail-soft contract matches this function's).
+/// - `BodyFixedLvlh`: the LVLH-frame array normal is rotated into the
+///   inertial frame through the frozen RSW triad
+///   ([`LocalOrbitalBasis::rsw`] — rows R radial, S along-track, W
+///   orbit-normal) and dotted with the sun direction, clamped at `0.0`
+///   from below; a degenerate basis is a loud validation error. The
+///   Electrical tier's per-panel counterpart lives in
+///   `power/geometry/incidence.rs` (the P4 single home).
 ///
-/// Fail-soft hot-path contract (mirrors `environment/eclipse` and
-/// `GainPattern::gain_dbi` — never panics, never returns NaN): returns
-/// `0.0` W when any vector component or the radius is non-finite, when
-/// the spacecraft-to-sun range is degenerate (at most 1e-12 km), or —
-/// for `BodyFixedLvlh` — when the orbit geometry is degenerate (radial
-/// or angular-momentum norm at most 1e-12; `rsw_basis_from_rv` would
-/// silently return identity there, per the `adcs/guidance/modes.rs`
-/// guard-first idiom).
-///
-/// BIT-IDENTITY of the P4 delegation (the goldens `comms_power_c7`,
-/// `comms_network_power_n4`, `comms_golden_c10` and the P0 guards prove
-/// it): [`lvlh_incidence`] is the verbatim relocation of the previously
-/// inlined `BodyFixedLvlh` branch with identical float operation order.
-/// The only behavioral difference is the degenerate-geometry path — the
-/// old code early-returned the literal `0.0` W before computing the
-/// shadow factor, the new code returns incidence `0.0` and flows through
-/// steps (d)-(e); the final `f64::max(0.0, ...)` at step (e) pins that
-/// product to positive zero, bit-equal to the old literal `0.0`.
-///
-/// The step-(e) clamp exists because a zero incidence (or shadow
-/// fraction) multiplied into an OVERFLOWED leading product would
-/// otherwise yield NaN: `SolarArraySpec` validation only requires
-/// `area_m2` finite and strictly positive, so `irradiance * area_m2`
-/// can overflow to infinity for absurd (but validated) areas, and
-/// `infinity * 0.0` is NaN. `f64::max(0.0, NaN)` is `0.0` (IEEE
-/// maxNum returns the non-NaN operand), enforcing the never-NaN
-/// contract. For every finite product the clamp is a no-op bit-for-bit:
-/// the factors are all non-negative, so a finite product is either
-/// strictly positive (max returns it unchanged) or positive zero.
+/// Invalid raw or derived geometry is an error; it cannot be published as
+/// physical darkness. The operation order and valid-input bits are frozen.
 pub fn solar_input_w(
     array: &SolarArraySpec,
     sc_pos_i_km: [f64; 3],
@@ -153,23 +132,34 @@ pub fn solar_input_w(
     sun_pos_i_km: [f64; 3],
     occulting_body_pos_i_km: [f64; 3],
     occulting_body_radius_km: f64,
-) -> f64 {
-    // (a) Fail-soft guards: non-finite input never panics or poisons.
+) -> LeibnizResult<f64> {
+    // (a) Invalid raw geometry remains distinguishable from physical zero.
     if !is_finite_vec3(sc_pos_i_km)
         || !is_finite_vec3(sc_vel_i_km_s)
         || !is_finite_vec3(sun_pos_i_km)
         || !is_finite_vec3(occulting_body_pos_i_km)
         || !occulting_body_radius_km.is_finite()
     {
-        return 0.0;
+        return Err(LeibnizError::validation(
+            "comms solar-input vectors and occulting-body radius must be finite",
+        ));
+    }
+    if occulting_body_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "comms solar-input occulting-body radius must be positive, got \
+             {occulting_body_radius_km}",
+        )));
     }
 
     // (b) Sun direction and range from the spacecraft; the range feeds
     // the inverse-square irradiance at step (e).
     let sun_rel = sub3(sun_pos_i_km, sc_pos_i_km);
     let d = norm3(sun_rel);
-    if d <= 1e-12 {
-        return 0.0;
+    if !d.is_finite() || d <= MIN_SOLAR_RANGE_KM {
+        return Err(LeibnizError::validation(format!(
+            "comms solar-input spacecraft-to-Sun range must be finite and greater than \
+             {MIN_SOLAR_RANGE_KM} km, got {d}",
+        )));
     }
     let sun_dir = scale3(sun_rel, 1.0 / d);
 
@@ -177,11 +167,14 @@ pub fn solar_input_w(
     let incidence = match array.pointing() {
         SolarArrayPointing::SunTracking => 1.0,
         SolarArrayPointing::BodyFixedLvlh { normal_lvlh } => {
-            // Delegated BIT-IDENTICALLY to the P4 incidence single home
-            // (see the doc comment's bit-identity argument; the
-            // degenerate-geometry guards live inside `lvlh_incidence`).
             let r_rel = sub3(sc_pos_i_km, occulting_body_pos_i_km);
-            lvlh_incidence(normal_lvlh, r_rel, sc_vel_i_km_s, sun_dir)
+            let basis = LocalOrbitalBasis::rsw(r_rel, sc_vel_i_km_s).map_err(|error| {
+                LeibnizError::validation(format!(
+                    "comms solar-input BodyFixedLvlh basis is undefined: {error}",
+                ))
+            })?;
+            let normal_i = basis.local_to_source(normal_lvlh);
+            f64::max(0.0, dot3(normal_i, sun_dir))
         }
     };
 
@@ -192,18 +185,163 @@ pub fn solar_input_w(
         sun_pos_i_km,
         occulting_body_pos_i_km,
         occulting_body_radius_km,
-    );
+    )?;
 
     // (e) FROZEN factor order (bit-identical replay): the inverse-square
     // irradiance at the spacecraft-to-sun range, then the array factors.
-    // The trailing max is the never-NaN guard (see the doc comment): a
-    // zero incidence/nu against an overflowed leading product would
-    // otherwise yield NaN; for every finite product it is a bit-exact
-    // no-op (all factors are non-negative).
-    f64::max(
-        0.0,
-        solar_irradiance_w_m2(d) * array.area_m2() * array.cell_efficiency() * incidence * nu,
-    )
+    let power_w =
+        solar_irradiance_w_m2(d) * array.area_m2() * array.cell_efficiency() * incidence * nu;
+    if !power_w.is_finite() || power_w < 0.0 {
+        return Err(LeibnizError::runtime(format!(
+            "comms solar-input evaluation produced invalid power {power_w} W",
+        )));
+    }
+    Ok(power_w)
+}
+
+/// Fallible service-boundary authority for one solar-input sample.
+///
+/// All raw vectors and the occulting-body radius must be finite. Derived
+/// spacecraft-to-sun geometry must remain finite and have a range greater
+/// than [`MIN_SOLAR_RANGE_KM`]. A body-fixed LVLH array additionally requires
+/// a finite, non-degenerate RSW basis. Only after those checks does this call
+/// the bit-frozen [`solar_input_w`] helper; a non-finite or negative computed
+/// power is an error rather than a publishable series sample.
+///
+/// Exact zero remains successful for valid physical eclipse or non-illuminated
+/// incidence. Invalid geometry is always an error and therefore cannot enter a
+/// battery march or telemetry channel as fabricated darkness.
+pub(crate) fn validated_solar_input_w(
+    array: &SolarArraySpec,
+    sc_pos_i_km: [f64; 3],
+    sc_vel_i_km_s: [f64; 3],
+    sun_pos_i_km: [f64; 3],
+    occulting_body_pos_i_km: [f64; 3],
+    occulting_body_radius_km: f64,
+) -> LeibnizResult<f64> {
+    let geometry = validate_solar_input_geometry(
+        array,
+        sc_pos_i_km,
+        sc_vel_i_km_s,
+        sun_pos_i_km,
+        occulting_body_pos_i_km,
+        occulting_body_radius_km,
+    )?;
+
+    let power_w = solar_input_w(
+        array,
+        sc_pos_i_km,
+        sc_vel_i_km_s,
+        sun_pos_i_km,
+        occulting_body_pos_i_km,
+        occulting_body_radius_km,
+    )?;
+    if !power_w.is_finite() || power_w < 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "comms solar input must be finite and >= 0 W after validated geometry, got {power_w}"
+        )));
+    }
+    if power_w == 0.0 && !geometry.exact_zero_is_physical {
+        return Err(LeibnizError::validation(
+            "comms solar input underflowed to 0 W without eclipse or non-illuminated incidence",
+        ));
+    }
+    Ok(power_w)
+}
+
+struct ValidatedSolarGeometry {
+    exact_zero_is_physical: bool,
+}
+
+fn validate_solar_input_geometry(
+    array: &SolarArraySpec,
+    sc_pos_i_km: [f64; 3],
+    sc_vel_i_km_s: [f64; 3],
+    sun_pos_i_km: [f64; 3],
+    occulting_body_pos_i_km: [f64; 3],
+    occulting_body_radius_km: f64,
+) -> LeibnizResult<ValidatedSolarGeometry> {
+    for (field, vector) in [
+        ("sc_pos_i_km", sc_pos_i_km),
+        ("sc_vel_i_km_s", sc_vel_i_km_s),
+        ("sun_pos_i_km", sun_pos_i_km),
+        ("occulting_body_pos_i_km", occulting_body_pos_i_km),
+    ] {
+        if !is_finite_vec3(vector) {
+            return Err(LeibnizError::validation(format!(
+                "comms solar geometry {field} must be finite, got {vector:?}"
+            )));
+        }
+    }
+    if !occulting_body_radius_km.is_finite() || occulting_body_radius_km <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "comms solar geometry occulting_body_radius_km must be positive finite, got \
+             {occulting_body_radius_km}"
+        )));
+    }
+
+    let sun_rel = sub3(sun_pos_i_km, sc_pos_i_km);
+    if !is_finite_vec3(sun_rel) {
+        return Err(LeibnizError::validation(format!(
+            "comms solar geometry spacecraft-to-sun vector overflowed, got {sun_rel:?}"
+        )));
+    }
+    let sun_range_km = norm3(sun_rel);
+    if !sun_range_km.is_finite() || sun_range_km <= MIN_SOLAR_RANGE_KM {
+        return Err(LeibnizError::validation(format!(
+            "comms solar geometry spacecraft-to-sun range must be finite and > \
+             {MIN_SOLAR_RANGE_KM} km, got {sun_range_km}"
+        )));
+    }
+    let sun_dir = scale3(sun_rel, 1.0 / sun_range_km);
+    if !is_finite_vec3(sun_dir) {
+        return Err(LeibnizError::validation(format!(
+            "comms solar geometry spacecraft-to-sun direction must be finite, got {sun_dir:?}"
+        )));
+    }
+
+    let incidence = match array.pointing() {
+        SolarArrayPointing::SunTracking => 1.0,
+        SolarArrayPointing::BodyFixedLvlh { normal_lvlh } => {
+            let r_rel = sub3(sc_pos_i_km, occulting_body_pos_i_km);
+            if !is_finite_vec3(r_rel) {
+                return Err(LeibnizError::validation(format!(
+                    "comms solar geometry occulting-body-relative position overflowed, got \
+                     {r_rel:?}"
+                )));
+            }
+            let basis = LocalOrbitalBasis::rsw(r_rel, sc_vel_i_km_s).map_err(|error| {
+                LeibnizError::validation(format!(
+                    "comms solar geometry BodyFixedLvlh basis is undefined: {error}"
+                ))
+            })?;
+            if basis
+                .rows()
+                .iter()
+                .any(|axis| !is_finite_vec3(*axis) || norm3(*axis) == 0.0)
+            {
+                return Err(LeibnizError::validation(
+                    "comms solar geometry BodyFixedLvlh basis is undefined after normalization",
+                ));
+            }
+            let normal_i = basis.local_to_source(normal_lvlh);
+            f64::max(0.0, dot3(normal_i, sun_dir))
+        }
+    };
+    if !incidence.is_finite() {
+        return Err(LeibnizError::validation(format!(
+            "comms solar geometry incidence must be finite, got {incidence}"
+        )));
+    }
+    let shadow_fraction = cylindrical_shadow_fraction(
+        sc_pos_i_km,
+        sun_pos_i_km,
+        occulting_body_pos_i_km,
+        occulting_body_radius_km,
+    )?;
+    Ok(ValidatedSolarGeometry {
+        exact_zero_is_physical: incidence == 0.0 || shadow_fraction == 0.0,
+    })
 }
 
 /// Battery energy change over one step, Wh, for the given net power
@@ -286,6 +424,27 @@ pub fn transmit_gate_allows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test convenience for valid geometry; invalid-input tests call the
+    /// fallible production function through `super::solar_input_w` directly.
+    fn solar_input_w(
+        array: &SolarArraySpec,
+        sc_pos_i_km: [f64; 3],
+        sc_vel_i_km_s: [f64; 3],
+        sun_pos_i_km: [f64; 3],
+        occulting_body_pos_i_km: [f64; 3],
+        occulting_body_radius_km: f64,
+    ) -> f64 {
+        super::solar_input_w(
+            array,
+            sc_pos_i_km,
+            sc_vel_i_km_s,
+            sun_pos_i_km,
+            occulting_body_pos_i_km,
+            occulting_body_radius_km,
+        )
+        .expect("valid solar-input geometry")
+    }
 
     /// Battery with the given DoD floor fraction and symmetric
     /// efficiencies (physically valid: capacity > 0, DoD and
@@ -625,10 +784,10 @@ mod tests {
         assert_eq!(got, 0.0);
     }
 
-    /// (5d) Fail-soft: a NaN in ANY input vector component or the radius
-    /// returns 0.0 W (never panics, never NaN).
+    /// (5d) A NaN in any input vector component or the radius is an error,
+    /// never fabricated darkness.
     #[test]
-    fn solar_input_nan_inputs_fail_soft_to_zero() {
+    fn solar_input_nan_inputs_are_rejected() {
         for pointing in [
             SolarArrayPointing::SunTracking,
             SolarArrayPointing::BodyFixedLvlh {
@@ -643,41 +802,41 @@ mod tests {
             for axis in 0..3 {
                 let mut pos = good_pos;
                 pos[axis] = f64::NAN;
-                assert_eq!(
-                    solar_input_w(&array, pos, good_vel, good_sun, good_body, 6378.137),
-                    0.0
+                assert!(
+                    super::solar_input_w(&array, pos, good_vel, good_sun, good_body, 6378.137)
+                        .is_err()
                 );
                 let mut vel = good_vel;
                 vel[axis] = f64::NAN;
-                assert_eq!(
-                    solar_input_w(&array, good_pos, vel, good_sun, good_body, 6378.137),
-                    0.0
+                assert!(
+                    super::solar_input_w(&array, good_pos, vel, good_sun, good_body, 6378.137)
+                        .is_err()
                 );
                 let mut sun = good_sun;
                 sun[axis] = f64::NAN;
-                assert_eq!(
-                    solar_input_w(&array, good_pos, good_vel, sun, good_body, 6378.137),
-                    0.0
+                assert!(
+                    super::solar_input_w(&array, good_pos, good_vel, sun, good_body, 6378.137)
+                        .is_err()
                 );
                 let mut body = good_body;
                 body[axis] = f64::NAN;
-                assert_eq!(
-                    solar_input_w(&array, good_pos, good_vel, good_sun, body, 6378.137),
-                    0.0
+                assert!(
+                    super::solar_input_w(&array, good_pos, good_vel, good_sun, body, 6378.137)
+                        .is_err()
                 );
             }
-            assert_eq!(
-                solar_input_w(&array, good_pos, good_vel, good_sun, good_body, f64::NAN),
-                0.0
+            assert!(
+                super::solar_input_w(&array, good_pos, good_vel, good_sun, good_body, f64::NAN,)
+                    .is_err()
             );
         }
     }
 
-    /// (5e) Degenerate geometry fails soft to 0.0 W: zero
+    /// (5e) Degenerate geometry is an error: zero
     /// spacecraft-to-sun range, zero orbit radius, and zero velocity
     /// (degenerate angular momentum) for the LVLH pointing.
     #[test]
-    fn solar_input_degenerate_geometry_is_zero() {
+    fn solar_input_degenerate_geometry_is_rejected() {
         let tracking = sun_tracking_array(2.5, 0.3);
         let lvlh = lvlh_array(2.5, 0.3, [1.0, 0.0, 0.0]);
         let pos = [7000.0, 0.0, 0.0];
@@ -685,33 +844,179 @@ mod tests {
         let sun = [1.5e8, 0.0, 0.0];
 
         // Sun coincident with the spacecraft: degenerate range.
-        assert_eq!(
-            solar_input_w(&tracking, pos, vel, pos, [0.0; 3], 6378.137),
-            0.0
-        );
-        assert_eq!(solar_input_w(&lvlh, pos, vel, pos, [0.0; 3], 6378.137), 0.0);
+        assert!(super::solar_input_w(&tracking, pos, vel, pos, [0.0; 3], 6378.137).is_err());
+        assert!(super::solar_input_w(&lvlh, pos, vel, pos, [0.0; 3], 6378.137).is_err());
 
         // Spacecraft at the occulting body center: degenerate r_rel.
-        assert_eq!(solar_input_w(&lvlh, pos, vel, sun, pos, 6378.137), 0.0);
+        assert!(super::solar_input_w(&lvlh, pos, vel, sun, pos, 6378.137).is_err());
 
         // Zero velocity: degenerate angular momentum for the LVLH triad.
-        assert_eq!(
-            solar_input_w(&lvlh, pos, [0.0; 3], sun, [0.0; 3], 6378.137),
-            0.0
-        );
+        assert!(super::solar_input_w(&lvlh, pos, [0.0; 3], sun, [0.0; 3], 6378.137).is_err());
     }
 
-    /// (5f) REGRESSION (P4 delegation NaN escape): a VALIDATED spec with
-    /// an absurd-but-finite area (1e306 m^2) makes `irradiance * area`
-    /// overflow to infinity; a zero incidence multiplied into that
-    /// overflowed product is `infinity * 0.0 = NaN` without the step-(e)
-    /// clamp. Both zero-incidence routes must return exactly `0.0` W
-    /// (the never-panics-never-NaN contract):
-    /// - the degenerate-geometry path (spacecraft at the occulting-body
-    ///   center — the pre-P4 code early-returned the literal 0.0 here);
-    /// - the clamped anti-sun path (incidence 0.0 from the max clamp).
     #[test]
-    fn solar_input_zero_incidence_with_overflowing_area_is_zero_not_nan() {
+    fn validated_solar_input_geometry_rejects_invalid_input_before_frozen_energy_balance_math() {
+        let tracking = sun_tracking_array(2.5, 0.3);
+        let lvlh = lvlh_array(2.5, 0.3, [1.0, 0.0, 0.0]);
+        let sc_pos = [7000.0, 0.0, 0.0];
+        let sc_vel = [0.0, 7.5, 0.0];
+        let sun_pos = [1.5e8, 0.0, 0.0];
+        let body_pos = [0.0; 3];
+        let body_radius = 6378.137;
+
+        let frozen = solar_input_w(&tracking, sc_pos, sc_vel, sun_pos, body_pos, body_radius);
+        let validated =
+            validated_solar_input_w(&tracking, sc_pos, sc_vel, sun_pos, body_pos, body_radius)
+                .expect("valid solar geometry should evaluate");
+        assert_eq!(validated.to_bits(), frozen.to_bits());
+
+        for (label, array, pos, vel, sun, body, radius) in [
+            (
+                "non-finite spacecraft position",
+                &tracking,
+                [f64::NAN, 0.0, 0.0],
+                sc_vel,
+                sun_pos,
+                body_pos,
+                body_radius,
+            ),
+            (
+                "non-finite spacecraft velocity",
+                &tracking,
+                sc_pos,
+                [0.0, f64::INFINITY, 0.0],
+                sun_pos,
+                body_pos,
+                body_radius,
+            ),
+            (
+                "non-finite sun position",
+                &tracking,
+                sc_pos,
+                sc_vel,
+                [f64::NAN, 0.0, 0.0],
+                body_pos,
+                body_radius,
+            ),
+            (
+                "non-finite occulting-body position",
+                &tracking,
+                sc_pos,
+                sc_vel,
+                sun_pos,
+                [0.0, f64::NEG_INFINITY, 0.0],
+                body_radius,
+            ),
+            (
+                "non-finite occulting-body radius",
+                &tracking,
+                sc_pos,
+                sc_vel,
+                sun_pos,
+                body_pos,
+                f64::NAN,
+            ),
+            (
+                "coincident spacecraft and sun",
+                &tracking,
+                sc_pos,
+                sc_vel,
+                sc_pos,
+                body_pos,
+                body_radius,
+            ),
+            (
+                "overflowed spacecraft-to-sun vector",
+                &tracking,
+                [-f64::MAX, 0.0, 0.0],
+                sc_vel,
+                [f64::MAX, 0.0, 0.0],
+                body_pos,
+                body_radius,
+            ),
+            (
+                "undefined LVLH angular momentum",
+                &lvlh,
+                sc_pos,
+                [0.0; 3],
+                sun_pos,
+                body_pos,
+                body_radius,
+            ),
+        ] {
+            assert!(
+                validated_solar_input_w(array, pos, vel, sun, body, radius).is_err(),
+                "{label} must fail before the frozen helper becomes service output"
+            );
+        }
+
+        let overflowing_array = SolarArraySpec::new(f64::MAX, 1.0, SolarArrayPointing::SunTracking)
+            .expect("finite positive array area remains structurally valid");
+        assert!(
+            validated_solar_input_w(
+                &overflowing_array,
+                sc_pos,
+                sc_vel,
+                [sc_pos[0] + AU_KM, 0.0, 0.0],
+                body_pos,
+                body_radius,
+            )
+            .is_err(),
+            "non-finite computed power must not enter the march"
+        );
+
+        let underflowing_array = SolarArraySpec::new(
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE,
+            SolarArrayPointing::SunTracking,
+        )
+        .expect("finite positive array values remain structurally valid");
+        assert!(
+            validated_solar_input_w(
+                &underflowing_array,
+                sc_pos,
+                sc_vel,
+                [sc_pos[0] + AU_KM, 0.0, 0.0],
+                body_pos,
+                body_radius,
+            )
+            .is_err(),
+            "numeric underflow must not masquerade as physical darkness"
+        );
+
+        let eclipse = validated_solar_input_w(
+            &tracking,
+            [-7000.0, 0.0, 0.0],
+            sc_vel,
+            [1.5e8, 0.0, 0.0],
+            body_pos,
+            body_radius,
+        )
+        .expect("physical eclipse is valid geometry");
+        let back_facing = validated_solar_input_w(
+            &lvlh_array(2.5, 0.3, [-1.0, 0.0, 0.0]),
+            [8192.0, 0.0, 0.0],
+            sc_vel,
+            [8192.0 + 134_217_728.0, 0.0, 0.0],
+            body_pos,
+            body_radius,
+        )
+        .expect("back-facing incidence is valid geometry");
+        assert_eq!((eclipse, back_facing), (0.0, 0.0));
+    }
+
+    /// (5f) REGRESSION (P4 NaN escape, re-frozen post-audit): a VALIDATED
+    /// spec with an absurd-but-finite area (1e306 m^2) makes
+    /// `irradiance * area` overflow to infinity; a zero incidence
+    /// multiplied into that overflowed product is `infinity * 0.0 = NaN`.
+    /// Under the fail-fast contract NEITHER zero-incidence route may
+    /// publish that NaN (or a fabricated 0.0): both reject loudly —
+    /// - the degenerate-geometry path (spacecraft at the occulting-body
+    ///   center) errors on the undefined LVLH basis;
+    /// - the clamped anti-sun path errors on the non-finite computed
+    ///   power.
+    #[test]
+    fn solar_input_zero_incidence_with_overflowing_area_rejects_loudly() {
         let huge_area_m2 = 1.0e306;
         let lvlh = lvlh_array(huge_area_m2, 0.5, [1.0, 0.0, 0.0]);
         let pos = [8192.0, 0.0, 0.0];
@@ -728,22 +1033,19 @@ mod tests {
         );
 
         // Degenerate geometry (spacecraft at the body center): the
-        // relocated path must return exactly 0.0 W, never NaN.
-        let got = solar_input_w(&lvlh, pos, vel, sun, pos, radius);
-        assert_eq!(
-            got.to_bits(),
-            0.0_f64.to_bits(),
-            "degenerate geometry with an overflowing area must be exactly +0.0, got {got}"
+        // undefined LVLH basis is a loud validation error, never NaN.
+        assert!(
+            super::solar_input_w(&lvlh, pos, vel, sun, pos, radius).is_err(),
+            "degenerate geometry with an overflowing area must reject loudly"
         );
 
         // Anti-sun clamped incidence (sun radial, normal anti-radial):
-        // exactly 0.0 W, never NaN.
+        // the overflowed product times the zero incidence is NaN, which
+        // the fail-fast tail rejects — never a published NaN sample.
         let anti = lvlh_array(huge_area_m2, 0.5, [-1.0, 0.0, 0.0]);
-        let got = solar_input_w(&anti, pos, vel, sun, [0.0; 3], radius);
-        assert_eq!(
-            got.to_bits(),
-            0.0_f64.to_bits(),
-            "clamped anti-sun incidence with an overflowing area must be exactly +0.0, got {got}"
+        assert!(
+            super::solar_input_w(&anti, pos, vel, sun, [0.0; 3], radius).is_err(),
+            "clamped anti-sun incidence with an overflowing area must reject loudly"
         );
     }
 

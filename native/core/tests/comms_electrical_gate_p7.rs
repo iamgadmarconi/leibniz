@@ -63,7 +63,7 @@ use native_core::{
         eclipse::EclipseModel,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
@@ -107,6 +107,11 @@ struct SunSpice {
 }
 
 impl SpiceBackend for SunSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -114,7 +119,7 @@ impl SpiceBackend for SunSpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -147,6 +152,10 @@ impl SpiceBackend for SunSpice {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -154,7 +163,7 @@ impl SpiceBackend for IdentitySpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -229,7 +238,8 @@ fn gaussian(peak_gain_dbi: f64) -> GainPattern {
 /// Equatorial station (30 deg mask) with BOTH a transmit chain
 /// (`gs-tx`) and a receive chain (`gs-rx`) on one dish.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -492,7 +502,8 @@ fn relay_antenna(name: &str) -> AntennaSpec {
 }
 
 fn relay_ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![relay_antenna("dish")])
         .expect("antennas should validate")
@@ -673,7 +684,7 @@ fn requested_pattern(response: &CommsDataFlowResponse) -> Vec<bool> {
                 && response
                     .windows
                     .iter()
-                    .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et)
+                    .any(|w| t_i >= w.start_epoch_et() && t_i <= w.end_epoch_et())
         })
         .collect()
 }

@@ -140,7 +140,7 @@ pub struct DetOperatingPoint {
 // Step (a) uses the frozen min/max ASSIGNMENT clamp intentionally:
 // unlike `f64::clamp`, a NaN `soc` lands on the 0.0 bound instead of
 // propagating NaN (fail-soft).
-#[allow(clippy::manual_clamp)]
+#[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
 pub fn det_operating_point(
     array: &SolarArrayModel,
     battery: &BatteryPackModel,

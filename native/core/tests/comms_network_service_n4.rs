@@ -47,7 +47,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -70,7 +70,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
@@ -119,6 +119,11 @@ struct SunHoverSpice {
 }
 
 impl SpiceBackend for SunHoverSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -260,7 +265,8 @@ fn hover_trajectory(theta_rad: f64) -> Trajectory {
 /// Equatorial ground station with BOTH a transmit ("gs-tx") and a
 /// receive ("gs-rx") chain (uplink source and downlink sink).
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -507,10 +513,10 @@ fn assert_exact_conservation(response: &CommsNetworkDataFlowResponse, label: &st
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN closure-gate rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 // ---------------------------------------------------------------------------
@@ -791,6 +797,32 @@ fn power_request(powered: bool) -> CommsNetworkDataFlowRequest {
         sim_step_s: None,
         overhead_efficiency: OVERHEAD,
         contention: None,
+    }
+}
+
+#[test]
+fn network_service_rejects_invalid_solar_geometry_before_power_march() {
+    let spice = SunHoverSpice {
+        sun_pos_km: [f64::NAN, 0.0, 0.0],
+    };
+    let bodies = BodyRegistry::default_solar_system();
+    let context = Context::new(&spice, &bodies);
+    let request = power_request(true)
+        .validate()
+        .expect("the request is structurally valid");
+
+    let error = CommsNetworkDataFlowService::simulate(request, context)
+        .expect_err("non-finite solar geometry must abort the network service")
+        .to_string();
+    for needle in [
+        "powered node 'sat' solar-input sample 0",
+        "sun_pos_i_km must be finite",
+        "validation",
+    ] {
+        assert!(
+            error.contains(needle),
+            "error '{error}' should contain '{needle}'"
+        );
     }
 }
 

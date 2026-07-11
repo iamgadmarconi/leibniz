@@ -18,7 +18,7 @@ pub struct PropagationOptionsDto {
     /// Optional terminal/locating event.
     #[serde(default)]
     pub event: Option<EventConfigDto>,
-    /// Optional acceleration diagnostics.
+    /// Optional propagation diagnostics.
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsOptionsDto>,
     /// Optional output sampling mode override.
@@ -60,6 +60,44 @@ pub struct IntegratorConfigDto {
     pub min_step: f64,
     /// Maximum number of integration steps.
     pub max_steps: usize,
+}
+
+fn default_integrator_method() -> String {
+    "dop853".to_string()
+}
+
+fn default_integrator_order() -> u8 {
+    4
+}
+
+fn default_integrator_tolerance() -> f64 {
+    1.0e-12
+}
+
+fn default_integrator_max_step() -> f64 {
+    1.0e300
+}
+
+fn default_integrator_min_step() -> f64 {
+    1.0e-15
+}
+
+fn default_integrator_max_steps() -> usize {
+    10_000_000
+}
+
+impl Default for IntegratorConfigDto {
+    fn default() -> Self {
+        Self {
+            method: default_integrator_method(),
+            order: default_integrator_order(),
+            rtol: default_integrator_tolerance(),
+            atol: default_integrator_tolerance(),
+            max_step: default_integrator_max_step(),
+            min_step: default_integrator_min_step(),
+            max_steps: default_integrator_max_steps(),
+        }
+    }
 }
 
 /// Mirror of [`native_core::dynamics::propagation::NativeEventConfig`] +
@@ -106,6 +144,9 @@ pub struct DiagnosticsOptionsDto {
     /// Whether to collect per-term acceleration diagnostics.
     #[serde(default)]
     pub return_accel_diagnostics: bool,
+    /// Whether to collect per-term body-frame rigid-body torque diagnostics.
+    #[serde(default)]
+    pub return_torque_diagnostics: bool,
     /// Maximum number of diagnostic sample points.
     #[serde(default)]
     pub max_points: Option<usize>,

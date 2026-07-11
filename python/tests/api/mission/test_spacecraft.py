@@ -6,6 +6,7 @@ import leibniz._native as _native
 import pytest
 
 from leibniz.api.runtime.context import Context
+from leibniz.api.mission.instruments.instrument import Instrument
 from leibniz.api.mission.spacecraft import (
     FuelTank,
     PropulsionSpec,
@@ -159,3 +160,61 @@ class TestSpacecraftSpec:
         assert isinstance(native, SimpleNamespace)
         assert isinstance(captured["propulsion"], _native.PropulsionSpec)
         monkeypatch.setattr(_native, "PySpacecraftSpec", original)
+
+    def test_spacecraft_v1_transport_preserves_propulsion_and_payload_names(self):
+        propulsion = PropulsionSpec(
+            thrusters=[
+                ThrusterSpec(
+                    name="RCS-1",
+                    position_b=[0.5, 0.0, 0.0],
+                    direction_b=[0.0, 0.0, 1.0],
+                    max_thrust_n=22.0,
+                    isp_s=220.0,
+                )
+            ],
+            tanks=[FuelTank(name="main-tank", fuel_mass_kg=12.0)],
+            thruster_tank_map=[0],
+        )
+        spacecraft = Spacecraft("transport", propulsion=propulsion).add_instrument(
+            Instrument.circular("camera", half_angle_deg=15.0)
+        )
+
+        payload = spacecraft.to_spec_dict()
+
+        assert payload["propulsion"] == {
+            "thrusters": [
+                {
+                    "name": "RCS-1",
+                    "position_b": [0.5, 0.0, 0.0],
+                    "direction_b": [0.0, 0.0, 1.0],
+                    "max_thrust_n": 22.0,
+                    "isp_s": 220.0,
+                }
+            ],
+            "tanks": [{"name": "main-tank", "fuel_mass_kg": 12.0}],
+            "thruster_tank_map": [0],
+        }
+        assert payload["payloads"] == ["camera"]
+        assert spacecraft.to_native_spec().payloads == ["camera"]
+
+    def test_spacecraft_rejects_explicit_propulsion_with_attitude_rcs(self):
+        propulsion = PropulsionSpec(
+            thrusters=[
+                ThrusterSpec(
+                    name="RCS-1",
+                    position_b=[0.5, 0.0, 0.0],
+                    direction_b=[0.0, 0.0, 1.0],
+                    max_thrust_n=22.0,
+                    isp_s=220.0,
+                )
+            ],
+            tanks=[FuelTank(name="main-tank", fuel_mass_kg=12.0)],
+            thruster_tank_map=[0],
+        )
+
+        with pytest.raises(ValueError, match="cannot define both propulsion"):
+            Spacecraft(
+                "ambiguous",
+                propulsion=propulsion,
+                attitude={"rcs": {"tanks": [], "thrusters": []}},
+            )

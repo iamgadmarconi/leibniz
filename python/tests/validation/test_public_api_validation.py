@@ -21,7 +21,9 @@ def _ctx() -> Context:
 
 
 def _earth_two_body_scenario() -> Scenario:
-    return Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    return (
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    )
 
 
 def _harmonic_oscillator_payload() -> tuple[list[list[list[float]]], list[list[int]]]:
@@ -60,7 +62,9 @@ def test_orekit_style_two_body_one_period_closure_through_public_api():
         time_span=(0.0, period_s),
         num_points=240,
         ctx=ctx,
-        config=IntegratorConfig(method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=120.0),
+        config=IntegratorConfig(
+            method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=120.0
+        ),
     )["validation-sat"]
 
     states = np.asarray(result.trajectory.states)
@@ -86,7 +90,9 @@ def test_hamiltonian_oscillator_public_api_closed_form_matches_solution():
         time_span=(0.0, math.pi / 2.0),
         num_points=80,
         ctx=_ctx(),
-        config=IntegratorConfig(method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=0.1),
+        config=IntegratorConfig(
+            method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=0.1
+        ),
     )["canonical-sat"]
 
     final = result.trajectory.state_at(math.pi / 2.0)
@@ -111,10 +117,18 @@ def test_keplerian_cartesian_round_trip_matches_classical_elements():
 
     assert actual.a == pytest.approx(elements.a, rel=0.0, abs=1.0e-8)
     assert actual.e == pytest.approx(elements.e, rel=0.0, abs=1.0e-12)
-    assert _angle_delta_deg(actual.i_deg, elements.i_deg) == pytest.approx(0.0, abs=1.0e-10)
-    assert _angle_delta_deg(actual.raan_deg, elements.raan_deg) == pytest.approx(0.0, abs=1.0e-10)
-    assert _angle_delta_deg(actual.aop_deg, elements.aop_deg) == pytest.approx(0.0, abs=1.0e-10)
-    assert _angle_delta_deg(actual.ta_deg, elements.ta_deg) == pytest.approx(0.0, abs=1.0e-10)
+    assert _angle_delta_deg(actual.i_deg, elements.i_deg) == pytest.approx(
+        0.0, abs=1.0e-10
+    )
+    assert _angle_delta_deg(actual.raan_deg, elements.raan_deg) == pytest.approx(
+        0.0, abs=1.0e-10
+    )
+    assert _angle_delta_deg(actual.aop_deg, elements.aop_deg) == pytest.approx(
+        0.0, abs=1.0e-10
+    )
+    assert _angle_delta_deg(actual.ta_deg, elements.ta_deg) == pytest.approx(
+        0.0, abs=1.0e-10
+    )
 
 
 def test_cr3bp_triangular_libration_geometry_earth_moon_points():

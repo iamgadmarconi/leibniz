@@ -13,9 +13,9 @@
 //! continuous in the J2000 states, and the C9 attitude-pointing term is
 //! continuous because a slerp attitude is continuous in time and the
 //! off-boresight angle is continuous in the states — exactly what the
-//! `compute_access` Brent root refinement requires; fail-safe
-//! `f64::INFINITY` on any degenerate input mirrors the other constraints
-//! (never panic, never NaN). Under `FreeSpaceOnly` (the `new` default) the
+//! `compute_access` Brent root refinement requires. Invalid states and
+//! attitude-source failures are returned as errors (never panic, never NaN).
+//! Under `FreeSpaceOnly` (the `new` default) the
 //! evaluation path is BIT-IDENTICAL to the C2 free-space constraint: the
 //! atmospheric term is 0.0 with no elevation derivation at all. Without
 //! `with_attitude_pointing` both off-boresight angles are the literal
@@ -44,7 +44,7 @@ use crate::{
 /// constraint cannot derive a local-up direction: an atmospheric
 /// link-closure constraint requires a ground-anchored target (a body-frame
 /// radial J2000 position, e.g. the `GroundStationSpec` `StateProvider`),
-/// so a near-origin target is fail-safe `f64::INFINITY` (no access).
+/// so a near-origin target is an evaluation error.
 const TARGET_UP_DEGENERATE_KM: f64 = 1e-6;
 
 /// Access constraint satisfied while a static link budget closes at a
@@ -221,13 +221,18 @@ impl AccessConstraint for LinkClosureConstraint {
     /// states, a slerp attitude is continuous in time, and the
     /// off-boresight angle is continuous in the states.
     ///
-    /// Fail-safe (never panic, never NaN): non-finite position components,
+    /// Fallible (never panic, never emit a non-finite switching value): non-finite position components,
     /// a target-position norm below [`TARGET_UP_DEGENERATE_KM`] on the
     /// atmospheric path, an erroring attitude source, or a NaN result
-    /// return `f64::INFINITY` (maximally violated, no access). Coincident
-    /// states flow automatically: range 0 gives `fspl_db` +infinity,
-    /// margin -infinity, `g` +infinity.
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+    /// return an error. Coincident states are invalid link geometry and
+    /// return an error before access-window refinement can consume them.
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        _ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         let observer_pos = [observer[0], observer[1], observer[2]];
         let target_pos = [target[0], target[1], target[2]];
         if observer_pos
@@ -235,7 +240,9 @@ impl AccessConstraint for LinkClosureConstraint {
             .chain(target_pos.iter())
             .any(|component| !component.is_finite())
         {
-            return f64::INFINITY;
+            return Err(LeibnizError::runtime(
+                "link closure received a non-finite observer or target position",
+            ));
         }
         // Both states are J2000 km per the StateProvider contract, so the
         // norm of the difference IS the slant range.
@@ -246,17 +253,16 @@ impl AccessConstraint for LinkClosureConstraint {
             RfPropagationConfig::ItuAnalytic { .. } => {
                 let target_norm_km = norm3(target_pos);
                 if target_norm_km < TARGET_UP_DEGENERATE_KM {
-                    // An atmospheric link-closure constraint requires a
-                    // ground-anchored target: near the frame origin no
-                    // local-up direction exists (fail-safe, no access).
-                    return f64::INFINITY;
+                    return Err(LeibnizError::runtime(
+                        "atmospheric link closure cannot derive local up from a near-origin target",
+                    ));
                 }
                 // FROZEN spherical geodesy: unit(target) IS the local up.
                 let up = scale3(target_pos, 1.0 / target_norm_km);
                 let sin_el = (dot3(sub3(observer_pos, target_pos), up) / range_km).clamp(-1.0, 1.0);
                 let elevation_rad = sin_el.asin();
                 self.rf_model
-                    .attenuation_db(self.budget.frequency_hz(), elevation_rad)
+                    .attenuation_db(self.budget.frequency_hz(), elevation_rad)?
             }
         };
         let (tx_off_boresight_rad, rx_off_boresight_rad) = match &self.attitude {
@@ -264,34 +270,56 @@ impl AccessConstraint for LinkClosureConstraint {
             // pre-C9 path MUST stay bit-identical.
             None => (0.0, 0.0),
             Some(pointing) => {
-                let Ok(q_bi) = pointing.source().attitude_at(epoch_et) else {
-                    // Fail-safe: an erroring attitude source means no
-                    // access (never panic, never NaN).
-                    return f64::INFINITY;
-                };
+                let q_bi = pointing.source().attitude_at(epoch_et).map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "link closure attitude source failed at epoch {epoch_et}: {error}"
+                    ))
+                })?;
                 // FROZEN orientation contract: the observer is the
                 // attitude-bearing spacecraft and the target is the far
                 // end (the ContactService convention, mirroring the
                 // ElevationConstraint observer-is-the-spacecraft trap).
                 let los_i = sub3(target_pos, observer_pos);
-                let theta = off_boresight_rad(q_bi, pointing.boresight_b(), los_i);
+                let theta =
+                    off_boresight_rad(q_bi, pointing.boresight_b(), los_i).map_err(|error| {
+                        LeibnizError::runtime(format!(
+                            "link closure pointing evaluation failed at epoch {epoch_et}: {error}"
+                        ))
+                    })?;
                 match pointing.end() {
                     PointedEnd::Transmit => (theta, 0.0),
                     PointedEnd::Receive => (0.0, theta),
                 }
             }
         };
+        let sample = LinkSample::new(
+            range_km,
+            tx_off_boresight_rad,
+            rx_off_boresight_rad,
+            atmospheric_db,
+        )
+        .map_err(|error| {
+            LeibnizError::runtime(format!(
+                "link closure sample validation failed at epoch {epoch_et}: {error}"
+            ))
+        })?;
         let margin_db = self
             .budget
-            .evaluate(&LinkSample {
-                range_km,
-                tx_off_boresight_rad,
-                rx_off_boresight_rad,
-                atmospheric_db,
-            })
+            .evaluate(&sample)
+            .map_err(|error| {
+                LeibnizError::runtime(format!(
+                    "link closure budget evaluation failed at epoch {epoch_et}: {error}"
+                ))
+            })?
             .margin_db;
         let g = self.closure_threshold_db - margin_db;
-        if g.is_nan() { f64::INFINITY } else { g }
+        if !g.is_finite() {
+            Err(LeibnizError::runtime(format!(
+                "link closure produced non-finite switching value {g} at epoch {epoch_et}"
+            )))
+        } else {
+            Ok(g)
+        }
     }
 
     fn name(&self) -> &str {
@@ -412,10 +440,15 @@ mod tests {
             for threshold_db in [0.0, 3.0, -2.5] {
                 let constraint = constraint(threshold_db);
                 for range_km in [500.0, 1500.0, 5000.0] {
-                    let g = constraint.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                    let g = constraint
+                        .g(0.0, &ORIGIN, &target_at(range_km), ctx)
+                        .expect("constraint evaluation should succeed");
+                    let sample =
+                        LinkSample::ideal_free_space(range_km).expect("valid free-space sample");
                     let expected = threshold_db
                         - budget
-                            .evaluate(&LinkSample::ideal_free_space(range_km))
+                            .evaluate(&sample)
+                            .expect("valid budget evaluation")
                             .margin_db;
                     assert_eq!(
                         g.to_bits(),
@@ -439,7 +472,8 @@ mod tests {
         with_ctx(|ctx| {
             let budget = fixture_budget();
             let frequency_hz = budget.frequency_hz();
-            let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+            let sample = LinkSample::ideal_free_space(1000.0).expect("valid probe sample");
+            let probe = budget.evaluate(&sample).expect("valid probe evaluation");
             let m0 = probe.margin_db + probe.fspl_db;
             for threshold_db in [0.0, 3.0, -2.5] {
                 let constraint = constraint(threshold_db);
@@ -447,7 +481,11 @@ mod tests {
                 let r_star_km = (299_792_458.0 / (4.0 * PI * frequency_hz))
                     * 10f64.powf((m0 - threshold_db) / 20.0)
                     / 1000.0;
-                let g_at = |r: f64| constraint.g(0.0, &ORIGIN, &target_at(r), ctx);
+                let g_at = |r: f64| {
+                    constraint
+                        .g(0.0, &ORIGIN, &target_at(r), ctx)
+                        .expect("constraint evaluation should succeed")
+                };
                 let g_star = g_at(r_star_km);
                 assert!(
                     g_star.abs() <= 1e-9,
@@ -475,7 +513,9 @@ mod tests {
             for i in 0..100 {
                 // 100 strictly increasing ranges spanning LEO to cislunar.
                 let range_km = 200.0 * 1.1f64.powi(i);
-                let g = constraint.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                let g = constraint
+                    .g(0.0, &ORIGIN, &target_at(range_km), ctx)
+                    .expect("constraint evaluation should succeed");
                 assert!(
                     g > previous,
                     "g must strictly increase with range: g({range_km} km) = {g}, \
@@ -487,34 +527,49 @@ mod tests {
     }
 
     #[test]
-    fn fail_safe_never_nan() {
+    fn link_consumers_propagate_invalid_geometry_before_window_or_telemetry_output() {
         with_ctx(|ctx| {
-            let constraint = constraint(0.0);
+            let closure = constraint(0.0);
             let bads = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
-            // Non-finite in any of the six position components (either
-            // state) returns exactly +infinity.
+            // Non-finite state is invalid input, not a no-access value.
             for component in 0..3 {
                 for &bad in &bads {
                     let mut observer = ORIGIN;
                     observer[component] = bad;
-                    let g = constraint.g(0.0, &observer, &target_at(1000.0), ctx);
-                    assert_eq!(g, f64::INFINITY, "observer[{component}] = {bad}");
+                    assert!(closure.g(0.0, &observer, &target_at(1000.0), ctx).is_err());
 
                     let mut target = target_at(1000.0);
                     target[component] = bad;
-                    let g = constraint.g(0.0, &ORIGIN, &target, ctx);
-                    assert_eq!(g, f64::INFINITY, "target[{component}] = {bad}");
+                    assert!(closure.g(0.0, &ORIGIN, &target, ctx).is_err());
                 }
             }
-            // Coincident observer/target: range 0 flows to fspl +infinity,
-            // margin -infinity, g +infinity (fail-safe, no access).
-            assert_eq!(constraint.g(0.0, &ORIGIN, &ORIGIN, ctx), f64::INFINITY);
+            // Coincident observer/target is invalid geometry. The closure
+            // constraint is the boundary immediately upstream of access
+            // refinement, so the error occurs before any window is emitted.
+            assert!(closure.g(0.0, &ORIGIN, &ORIGIN, ctx).is_err());
             let coincident = [1234.5, -6789.0, 42.0, 1.0, -2.0, 3.0];
-            assert_eq!(
-                constraint.g(0.0, &coincident, &coincident, ctx),
-                f64::INFINITY
+            assert!(closure.g(0.0, &coincident, &coincident, ctx).is_err());
+
+            // Invalid attitude geometry is likewise propagated before a
+            // switching value (and therefore before telemetry) exists.
+            let invalid_attitude = constraint(0.0).with_attitude_pointing(
+                AttitudePointing::new(
+                    Arc::new(MockAttitudeSource {
+                        q_bi: [f64::NAN, 0.0, 0.0, 0.0],
+                    }),
+                    [1.0, 0.0, 0.0],
+                    PointedEnd::Transmit,
+                )
+                .expect("pointing descriptor should build"),
             );
-            // Adversarial grid: no combination ever yields NaN.
+            assert!(
+                invalid_attitude
+                    .g(0.0, &ORIGIN, &target_at(1000.0), ctx)
+                    .is_err()
+            );
+
+            // Adversarial grid: finite valid geometry yields finite output;
+            // non-finite or coincident/overflowing geometry yields an error.
             let values = [
                 0.0,
                 -0.0,
@@ -530,8 +585,18 @@ mod tests {
                 for &b in &values {
                     let observer = [a, b, 0.0, 0.0, 0.0, 0.0];
                     let target = [b, a, 1.0, 0.0, 0.0, 0.0];
-                    let g = constraint.g(0.0, &observer, &target, ctx);
-                    assert!(!g.is_nan(), "observer x/y = {a}/{b}, target x/y = {b}/{a}");
+                    let result = closure.g(0.0, &observer, &target, ctx);
+                    if let Ok(g) = result {
+                        assert!(g.is_finite());
+                    } else {
+                        assert!(
+                            !a.is_finite()
+                                || !b.is_finite()
+                                || a == b
+                                || a.abs() > 1e200
+                                || b.abs() > 1e200
+                        );
+                    }
                 }
             }
         });
@@ -552,11 +617,16 @@ mod tests {
                 (1_000.0, 5_000.0, false, false),
             ];
             for (range_km, max_km, range_violated, link_violated) in regimes {
-                let range_constraint = RangeConstraint::new(max_km);
+                let range_constraint =
+                    RangeConstraint::new(max_km).expect("test range constraint should be valid");
                 let link_constraint = constraint(0.0);
                 let target = target_at(range_km);
-                let g_range = range_constraint.g(0.0, &ORIGIN, &target, ctx);
-                let g_link = link_constraint.g(0.0, &ORIGIN, &target, ctx);
+                let g_range = range_constraint
+                    .g(0.0, &ORIGIN, &target, ctx)
+                    .expect("constraint evaluation should succeed");
+                let g_link = link_constraint
+                    .g(0.0, &ORIGIN, &target, ctx)
+                    .expect("constraint evaluation should succeed");
                 assert_eq!(
                     g_range > 0.0,
                     range_violated,
@@ -572,7 +642,9 @@ mod tests {
                     Box::new(link_constraint),
                 ])
                 .expect("composite should build");
-                let g_and = composite.g(0.0, &ORIGIN, &target, ctx);
+                let g_and = composite
+                    .g(0.0, &ORIGIN, &target, ctx)
+                    .expect("constraint evaluation should succeed");
                 assert_eq!(
                     g_and.to_bits(),
                     g_range.max(g_link).to_bits(),
@@ -672,8 +744,12 @@ mod tests {
                     .expect("free-space config should build");
                 assert_eq!(legacy, explicit);
                 for range_km in [500.0, 1500.0, 5000.0] {
-                    let g_legacy = legacy.g(0.0, &ORIGIN, &target_at(range_km), ctx);
-                    let g_explicit = explicit.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                    let g_legacy = legacy
+                        .g(0.0, &ORIGIN, &target_at(range_km), ctx)
+                        .expect("constraint evaluation should succeed");
+                    let g_explicit = explicit
+                        .g(0.0, &ORIGIN, &target_at(range_km), ctx)
+                        .expect("constraint evaluation should succeed");
                     assert_eq!(
                         g_legacy.to_bits(),
                         g_explicit.to_bits(),
@@ -704,7 +780,9 @@ mod tests {
             for el_deg in [5.0_f64, 10.0, 30.0, 90.0] {
                 let el_rad = el_deg.to_radians();
                 let observer = observer_at_elevation(el_rad, range_km);
-                let g = constraint.g(0.0, &observer, &target, ctx);
+                let g = constraint
+                    .g(0.0, &observer, &target, ctx)
+                    .expect("constraint evaluation should succeed");
 
                 // In-test mirror of the FROZEN derivation.
                 let observer_pos = [observer[0], observer[1], observer[2]];
@@ -718,18 +796,18 @@ mod tests {
                     "construction el {el_rad} rad vs derived {derived_el_rad} rad"
                 );
 
-                let atmospheric_db = model.attenuation_db(budget.frequency_hz(), derived_el_rad);
+                let atmospheric_db = model
+                    .attenuation_db(budget.frequency_hz(), derived_el_rad)
+                    .expect("valid atmospheric evaluation");
                 assert!(
                     atmospheric_db > 0.0,
                     "el {el_deg} deg: attenuation must be strictly positive"
                 );
+                let sample = LinkSample::new(derived_range_km, 0.0, 0.0, atmospheric_db)
+                    .expect("valid atmospheric sample");
                 let margin_db = budget
-                    .evaluate(&LinkSample {
-                        range_km: derived_range_km,
-                        tx_off_boresight_rad: 0.0,
-                        rx_off_boresight_rad: 0.0,
-                        atmospheric_db,
-                    })
+                    .evaluate(&sample)
+                    .expect("valid budget evaluation")
                     .margin_db;
                 let expected_g = threshold_db - margin_db;
                 assert_eq!(
@@ -742,32 +820,33 @@ mod tests {
     }
 
     /// An atmospheric constraint requires a ground-anchored target: a
-    /// target-position norm below `TARGET_UP_DEGENERATE_KM` returns
-    /// exactly `f64::INFINITY` (fail-safe, no access), while the
-    /// FreeSpaceOnly constraint keeps the legacy behavior (no target
-    /// guard; only range 0 flows to `f64::INFINITY` via `fspl_db`).
+    /// target-position norm below `TARGET_UP_DEGENERATE_KM` returns an
+    /// evaluation error, while the
+    /// FreeSpaceOnly constraint keeps the origin-target behavior for a
+    /// nonzero range, while coincident geometry is rejected.
     #[test]
-    fn degenerate_target_fail_safe() {
+    fn degenerate_atmospheric_target_is_an_error() {
         with_ctx(|ctx| {
             let itu = itu_constraint(0.0);
             let observer = [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             // Target exactly at the origin (norm 0).
-            assert_eq!(itu.g(0.0, &observer, &ORIGIN, ctx), f64::INFINITY);
+            assert!(itu.g(0.0, &observer, &ORIGIN, ctx).is_err());
             // Target at norm 1e-9 km, still below the 1e-6 km guard.
             let near_origin = [1e-9, 0.0, 0.0, 0.0, 0.0, 0.0];
-            assert_eq!(itu.g(0.0, &observer, &near_origin, ctx), f64::INFINITY);
+            assert!(itu.g(0.0, &observer, &near_origin, ctx).is_err());
 
             // Legacy FreeSpaceOnly behavior is preserved: an origin target
             // with a nonzero range is perfectly evaluable (finite g)...
             let free = constraint(0.0);
-            let g_free = free.g(0.0, &observer, &ORIGIN, ctx);
+            let g_free = free
+                .g(0.0, &observer, &ORIGIN, ctx)
+                .expect("constraint evaluation should succeed");
             assert!(
                 g_free.is_finite(),
                 "free-space path must not gain a target guard, got {g_free}"
             );
-            // ...and only coincident states (range 0) flow to +infinity
-            // via fspl.
-            assert_eq!(free.g(0.0, &ORIGIN, &ORIGIN, ctx), f64::INFINITY);
+            // Coincident states are not a physical no-access sentinel.
+            assert!(free.g(0.0, &ORIGIN, &ORIGIN, ctx).is_err());
         });
     }
 
@@ -856,8 +935,12 @@ mod tests {
             let range_km = 1000.0;
             let below = observer_at_elevation(ELEVATION_VALIDITY_FLOOR_RAD - 1e-7, range_km);
             let above = observer_at_elevation(ELEVATION_VALIDITY_FLOOR_RAD + 1e-7, range_km);
-            let g_below = constraint.g(0.0, &below, &target, ctx);
-            let g_above = constraint.g(0.0, &above, &target, ctx);
+            let g_below = constraint
+                .g(0.0, &below, &target, ctx)
+                .expect("constraint evaluation should succeed");
+            let g_above = constraint
+                .g(0.0, &above, &target, ctx)
+                .expect("constraint evaluation should succeed");
             assert!(g_below.is_finite() && g_above.is_finite());
             assert!(
                 (g_below - g_above).abs() < 1e-6,
@@ -921,11 +1004,15 @@ mod tests {
     fn attitude_margin_drop_equals_pattern_rolloff() {
         with_ctx(|ctx| {
             let target = target_at(1500.0);
-            let g_without = constraint(0.0).g(0.0, &ORIGIN, &target, ctx);
+            let g_without = constraint(0.0)
+                .g(0.0, &ORIGIN, &target, ctx)
+                .expect("constraint evaluation should succeed");
             for (angle_rad, expected_drop_db) in [(0.025, 3.0), (0.05, 12.0)] {
                 let with_attitude = constraint(0.0)
                     .with_attitude_pointing(off_x_pointing(angle_rad, PointedEnd::Transmit));
-                let g_with = with_attitude.g(0.0, &ORIGIN, &target, ctx);
+                let g_with = with_attitude
+                    .g(0.0, &ORIGIN, &target, ctx)
+                    .expect("constraint evaluation should succeed");
                 let drop_db = g_with - g_without;
                 assert!(
                     (drop_db - expected_drop_db).abs() <= 1e-12,
@@ -945,12 +1032,15 @@ mod tests {
     fn attitude_end_routing_tx_vs_rx() {
         with_ctx(|ctx| {
             let target = target_at(1500.0);
-            let g_without = constraint(0.0).g(0.0, &ORIGIN, &target, ctx);
+            let g_without = constraint(0.0)
+                .g(0.0, &ORIGIN, &target, ctx)
+                .expect("constraint evaluation should succeed");
             // 0.005 rad on the RECEIVE slot: half the 0.01 rad rx HPBW,
             // exactly 3.0 dB.
             let g_rx = constraint(0.0)
                 .with_attitude_pointing(off_x_pointing(0.005, PointedEnd::Receive))
-                .g(0.0, &ORIGIN, &target, ctx);
+                .g(0.0, &ORIGIN, &target, ctx)
+                .expect("constraint evaluation should succeed");
             assert!(
                 (g_rx - g_without - 3.0).abs() <= 1e-12,
                 "rx-end drop {} dB, expected the 3.0 dB rx rolloff",
@@ -961,7 +1051,8 @@ mod tests {
             // angle demonstrably reaches the correct slot.
             let g_tx = constraint(0.0)
                 .with_attitude_pointing(off_x_pointing(0.005, PointedEnd::Transmit))
-                .g(0.0, &ORIGIN, &target, ctx);
+                .g(0.0, &ORIGIN, &target, ctx)
+                .expect("constraint evaluation should succeed");
             assert!(
                 (g_tx - g_without - 0.12).abs() <= 1e-12,
                 "tx-end drop {} dB, expected the 0.12 dB tx rolloff",
@@ -991,11 +1082,13 @@ mod tests {
             };
             let g_gt_without = LinkClosureConstraint::new(g_over_t_budget(), 0.0)
                 .expect("constraint should build")
-                .g(0.0, &ORIGIN, &target, ctx);
+                .g(0.0, &ORIGIN, &target, ctx)
+                .expect("constraint evaluation should succeed");
             let g_gt_with = LinkClosureConstraint::new(g_over_t_budget(), 0.0)
                 .expect("constraint should build")
                 .with_attitude_pointing(off_x_pointing(0.005, PointedEnd::Receive))
-                .g(0.0, &ORIGIN, &target, ctx);
+                .g(0.0, &ORIGIN, &target, ctx)
+                .expect("constraint evaluation should succeed");
             assert!(
                 (g_gt_with - g_gt_without - 3.0).abs() <= 1e-12,
                 "GOverT rx-end drop {} dB, expected 3.0 dB",
@@ -1004,22 +1097,22 @@ mod tests {
         });
     }
 
-    /// An erroring attitude source is fail-safe: exactly `f64::INFINITY`
-    /// (no access, never panic); and adversarial non-finite states with a
-    /// healthy source still never produce NaN.
+    /// An erroring attitude source and invalid geometry are errors; a healthy
+    /// source only produces finite switching values on success.
     #[test]
-    fn attitude_fail_safe_infinity_on_source_error() {
+    fn attitude_source_failure_is_an_error() {
         with_ctx(|ctx| {
             let failing = constraint(0.0).with_attitude_pointing(
                 AttitudePointing::new(Arc::new(FailSource), [1.0, 0.0, 0.0], PointedEnd::Transmit)
                     .expect("pointing should build"),
             );
-            assert_eq!(
-                failing.g(0.0, &ORIGIN, &target_at(1500.0), ctx),
-                f64::INFINITY
-            );
+            let error = failing
+                .g(0.0, &ORIGIN, &target_at(1500.0), ctx)
+                .unwrap_err();
+            assert!(error.to_string().contains("attitude source failed"));
 
-            // Adversarial grid with a healthy attitude source: never NaN.
+            // Adversarial grid with a healthy attitude source: finite output
+            // or a typed error, never a numeric sentinel.
             let healthy =
                 constraint(0.0).with_attitude_pointing(off_x_pointing(0.0, PointedEnd::Transmit));
             let values = [
@@ -1037,12 +1130,14 @@ mod tests {
                 for &b in &values {
                     let observer = [a, b, 0.0, 0.0, 0.0, 0.0];
                     let target = [b, a, 1.0, 0.0, 0.0, 0.0];
-                    let g = healthy.g(0.0, &observer, &target, ctx);
-                    assert!(!g.is_nan(), "observer x/y = {a}/{b}, target x/y = {b}/{a}");
+                    let result = healthy.g(0.0, &observer, &target, ctx);
+                    if let Ok(g) = result {
+                        assert!(g.is_finite());
+                    }
                 }
             }
-            // Coincident states (degenerate los) stay fail-safe +infinity.
-            assert_eq!(healthy.g(0.0, &ORIGIN, &ORIGIN, ctx), f64::INFINITY);
+            // Coincident states have no usable line of sight.
+            assert!(healthy.g(0.0, &ORIGIN, &ORIGIN, ctx).is_err());
         });
     }
 
@@ -1087,23 +1182,26 @@ mod tests {
 
                 let combined =
                     itu_constraint(threshold_db).with_attitude_pointing(pointing.clone());
-                let g_both = combined.g(0.0, &observer, &target, ctx);
+                let g_both = combined
+                    .g(0.0, &observer, &target, ctx)
+                    .expect("constraint evaluation should succeed");
 
                 // In-test mirror of BOTH terms on one LinkSample.
                 let derived_range_km = norm3(sub3(GROUND_TARGET_KM, observer_pos));
                 let up = scale3(GROUND_TARGET_KM, 1.0 / norm3(GROUND_TARGET_KM));
                 let sin_el = (dot3(sub3(observer_pos, GROUND_TARGET_KM), up) / derived_range_km)
                     .clamp(-1.0, 1.0);
-                let atmospheric_db = model.attenuation_db(budget.frequency_hz(), sin_el.asin());
+                let atmospheric_db = model
+                    .attenuation_db(budget.frequency_hz(), sin_el.asin())
+                    .expect("valid atmospheric evaluation");
                 let los_i = sub3(GROUND_TARGET_KM, observer_pos);
-                let theta = off_boresight_rad(QUAT_IDENTITY, [1.0, 0.0, 0.0], los_i);
+                let theta = off_boresight_rad(QUAT_IDENTITY, [1.0, 0.0, 0.0], los_i)
+                    .expect("valid pointing geometry");
+                let sample = LinkSample::new(derived_range_km, theta, 0.0, atmospheric_db)
+                    .expect("valid combined link sample");
                 let expected_margin_db = budget
-                    .evaluate(&LinkSample {
-                        range_km: derived_range_km,
-                        tx_off_boresight_rad: theta,
-                        rx_off_boresight_rad: 0.0,
-                        atmospheric_db,
-                    })
+                    .evaluate(&sample)
+                    .expect("valid budget evaluation")
                     .margin_db;
                 assert_eq!(
                     g_both.to_bits(),
@@ -1125,7 +1223,9 @@ mod tests {
                 // Twin-difference oracles. (1) Attitude on top of the
                 // atmosphere raises g by exactly the tx Gaussian rolloff
                 // at theta (hpbw 0.05, peak delta 12*(theta/hpbw)^2).
-                let g_atmo_only = itu_constraint(threshold_db).g(0.0, &observer, &target, ctx);
+                let g_atmo_only = itu_constraint(threshold_db)
+                    .g(0.0, &observer, &target, ctx)
+                    .expect("constraint evaluation should succeed");
                 let rolloff_db = 12.0 * (theta / 0.05).powi(2);
                 assert!(
                     ((g_both - g_atmo_only) - rolloff_db).abs() <= 1e-9,
@@ -1136,8 +1236,11 @@ mod tests {
                 // without attitude (free-space twins isolate it).
                 let g_free_attitude = constraint(threshold_db)
                     .with_attitude_pointing(pointing.clone())
-                    .g(0.0, &observer, &target, ctx);
-                let g_free_plain = constraint(threshold_db).g(0.0, &observer, &target, ctx);
+                    .g(0.0, &observer, &target, ctx)
+                    .expect("constraint evaluation should succeed");
+                let g_free_plain = constraint(threshold_db)
+                    .g(0.0, &observer, &target, ctx)
+                    .expect("constraint evaluation should succeed");
                 assert!(
                     ((g_both - g_free_attitude) - (g_atmo_only - g_free_plain)).abs() <= 1e-9,
                     "el {el_deg} deg: atmospheric delta must not depend on attitude presence \
@@ -1160,10 +1263,15 @@ mod tests {
             for threshold_db in [0.0, 3.0, -2.5] {
                 let none_constraint = constraint(threshold_db);
                 for range_km in [500.0, 1500.0, 5000.0] {
-                    let g = none_constraint.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                    let g = none_constraint
+                        .g(0.0, &ORIGIN, &target_at(range_km), ctx)
+                        .expect("constraint evaluation should succeed");
+                    let sample =
+                        LinkSample::ideal_free_space(range_km).expect("valid free-space sample");
                     let expected = threshold_db
                         - budget
-                            .evaluate(&LinkSample::ideal_free_space(range_km))
+                            .evaluate(&sample)
+                            .expect("valid budget evaluation")
                             .margin_db;
                     assert_eq!(
                         g.to_bits(),

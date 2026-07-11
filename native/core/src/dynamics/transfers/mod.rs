@@ -6,6 +6,7 @@
 //! [`types`] defines the public request ([`types::TransferSpec`]) and result
 //! ([`types::TransferResult`]) surface shared across those strategies.
 
+pub mod budget;
 pub mod flyby;
 pub mod kepler;
 pub mod lambert;
@@ -18,6 +19,15 @@ pub mod service;
 pub mod tisserand;
 pub mod types;
 
+pub use budget::{
+    MAX_TRANSFER_AXIS_SAMPLES, MAX_TRANSFER_GRID_CELLS, MAX_TRANSFER_RECURSION_DEPTH,
+    MAX_TRANSFER_RESULTS, MAX_TRANSFER_REVOLUTIONS, MAX_TRANSFER_SOLVER_WORK_UNITS,
+    TransferWorkBudget,
+};
+pub use kepler::{
+    ORBITAL_STATE_ROW_WIDTH, OrbitalStateBatchShape, OrbitalStateConversionService,
+    TrueAnomalyOrbitalElements,
+};
 pub use lambert::{
     LambertPorkchopRequest, LambertPorkchopSolution, LambertRequest, LambertService,
     LambertSolution, LambertSolverKind, LambertSpec, MultiRevBranch, TransferPath,

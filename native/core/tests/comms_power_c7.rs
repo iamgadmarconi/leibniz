@@ -43,7 +43,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow, StateProvider},
+        access::{AccessConfig, AccessPass, StateProvider},
         comms::TransmitGateEvent,
         coverage::GroundStationSpec,
     },
@@ -61,7 +61,7 @@ use native_core::{
         eclipse::cylindrical_shadow_fraction,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     math::{
         numerics::math::{norm3, sub3},
@@ -101,6 +101,11 @@ struct SunSpice {
 }
 
 impl SpiceBackend for SunSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -108,7 +113,7 @@ impl SpiceBackend for SunSpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -141,6 +146,10 @@ impl SpiceBackend for SunSpice {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -148,7 +157,7 @@ impl SpiceBackend for IdentitySpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -250,7 +259,8 @@ fn flyby_trajectory(y0_km: f64, vy_km_s: f64, t_end_s: f64) -> Trajectory {
 
 /// Equatorial ground station (30 deg mask) with an X-band receive chain.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(MASK_DEG);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, MASK_DEG, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -706,7 +716,8 @@ fn eclipse_fractions_match_reference() {
         );
         let state = StateProvider::state_at(&trajectory, t_i, &ctx).expect("state should sample");
         let sc_pos = [state[0], state[1], state[2]];
-        let nu = cylindrical_shadow_fraction(sc_pos, SUN_POS_KM, [0.0; 3], earth_radius_km);
+        let nu = cylindrical_shadow_fraction(sc_pos, SUN_POS_KM, [0.0; 3], earth_radius_km)
+            .expect("valid eclipse geometry");
         // The frozen factor order through the PUBLIC irradiance helper
         // and spec getters; sun-tracking incidence is exactly 1.0; the
         // spacecraft-to-sun range through the same sub3/norm3 ops.
@@ -799,7 +810,8 @@ fn explicit_sim_step_solar_series_marches_the_sim_grid() {
         );
         let state = StateProvider::state_at(&trajectory, t_i, &ctx).expect("state should sample");
         let sc_pos = [state[0], state[1], state[2]];
-        let nu = cylindrical_shadow_fraction(sc_pos, SUN_POS_KM, [0.0; 3], earth_radius_km);
+        let nu = cylindrical_shadow_fraction(sc_pos, SUN_POS_KM, [0.0; 3], earth_radius_km)
+            .expect("valid eclipse geometry");
         let expected = solar_irradiance_w_m2(norm3(sub3(SUN_POS_KM, sc_pos)))
             * ARRAY_AREA_M2
             * ARRAY_EFFICIENCY
@@ -1122,9 +1134,9 @@ fn power_absent_is_c6_regression() {
     assert_eq!(baseline.windows.len(), unpowered.windows.len());
     assert!(!baseline.windows.is_empty());
     for (a, b) in baseline.windows.iter().zip(&unpowered.windows) {
-        assert_eq!(a.start_epoch_et.to_bits(), b.start_epoch_et.to_bits());
-        assert_eq!(a.end_epoch_et.to_bits(), b.end_epoch_et.to_bits());
-        assert_eq!(a.duration_s.to_bits(), b.duration_s.to_bits());
+        assert_eq!(a.start_epoch_et().to_bits(), b.start_epoch_et().to_bits());
+        assert_eq!(a.end_epoch_et().to_bits(), b.end_epoch_et().to_bits());
+        assert_eq!(a.duration_s().to_bits(), b.duration_s().to_bits());
     }
     assert_eq!(
         baseline.summary.total_generated_bits.to_bits(),
@@ -1246,37 +1258,37 @@ fn determinism_bit_identical_replay() {
     assert_eq!(first.windows.len(), second.windows.len());
     for (i, (a, b)) in first.windows.iter().zip(&second.windows).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start"
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end"
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch"
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range"
         );
         assert_eq!(
-            a.max_elevation_rad.map(f64::to_bits),
-            b.max_elevation_rad.map(f64::to_bits),
+            a.max_elevation_rad().map(f64::to_bits),
+            b.max_elevation_rad().map(f64::to_bits),
             "window {i} max elevation"
         );
-        assert_eq!(a.observer_id, b.observer_id, "window {i} observer id");
-        assert_eq!(a.target_id, b.target_id, "window {i} target id");
+        assert_eq!(a.observer_id(), b.observer_id(), "window {i} observer id");
+        assert_eq!(a.target_id(), b.target_id(), "window {i} target id");
     }
 
     // Summary bit-identical.
@@ -1403,5 +1415,5 @@ fn c7_reexports_reachable() {
 
     // The windows type used across the response surface stays the
     // analysis access one (compile-time check).
-    let _: fn(&CommsDataFlowResponse) -> &Vec<AccessWindow> = |r| &r.windows;
+    let _: fn(&CommsDataFlowResponse) -> &Vec<AccessPass> = |r| &r.windows;
 }

@@ -25,16 +25,19 @@
 use std::sync::Arc;
 
 use leibniz_config::{
-    Backend, OperationOutput, dto::analysis::AnalysisPropagationDto, operations::power, registry,
-    translate,
+    Backend, OperationOutput, OutputOptions, OutputProjection,
+    dto::analysis::AnalysisPropagationDto, operations::power, registry, translate,
 };
 use native_core::{
     analysis::power::{
         PowerTelemetry, battery_throughput_fec, dod_margin, min_soc, per_orbit_energy_balance,
         per_source_energy_shares, worst_eclipse,
     },
-    dynamics::propagation::PropagationService,
-    environment::{bodies::BodyRegistry, eclipse::EclipseModel, spice::SpiceBackend},
+    environment::{
+        bodies::BodyRegistry,
+        eclipse::EclipseModel,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
     mission::power::{
         ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
         ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerSubsystem, SolarArrayPointing,
@@ -45,6 +48,7 @@ use native_core::{
         PowerSimulationService, TimeInterval,
     },
     runtime::{context::Context, errors::LeibnizResult},
+    simulation::Simulation,
 };
 use serde_json::{Value, json};
 
@@ -63,6 +67,11 @@ const SUN_POS_KM: [f64; 3] = [1.496e8, 0.0, 0.0];
 struct MockSpice;
 
 impl SpiceBackend for MockSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -236,16 +245,29 @@ fn run_op(spec: Value) -> OperationOutput {
     let spice = MockSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    power::run("simulate-power", spec, ctx, Backend::Full)
-        .unwrap_or_else(|e| panic!("simulate-power should run: {} at {:?}", e.message, e.path))
+    let mut canonical = power::run("simulate-power", spec.clone(), ctx.clone(), Backend::Full)
+        .unwrap_or_else(|e| panic!("simulate-power should run: {} at {:?}", e.message, e.path));
+    let rows = registry::dispatch_with_projection(
+        "simulate-power",
+        spec,
+        ctx,
+        Backend::Full,
+        &OutputOptions::default(),
+        OutputProjection::NdjsonRows,
+    )
+    .unwrap_or_else(|e| panic!("simulate-power rows should run: {} at {:?}", e.message, e.path));
+    assert!(canonical.rows.is_none());
+    canonical.rows = rows.rows;
+    canonical
 }
 
 /// Assert `validate` rejects `spec` at `expect_path` naming every
 /// needle, and that `run` (full backend, pre-propagation) rejects the
 /// SAME spec with the identical message and path.
 fn assert_validate_and_run_reject(spec: Value, expect_path: &str, needles: &[&str]) {
-    let validate_err = registry::validate("simulate-power", spec.clone())
-        .expect_err("validate must reject the spec");
+    let validate_err =
+        registry::validate_structural("simulate-power", spec.clone(), &OutputOptions::default())
+            .expect_err("validate must reject the spec");
     assert_eq!(
         validate_err.path.as_deref(),
         Some(expect_path),
@@ -325,15 +347,18 @@ fn electrical_subsystem() -> PowerSubsystem {
 fn direct_electrical_telemetry() -> PowerTelemetry {
     let prop_dto: AnalysisPropagationDto =
         serde_json::from_value(propagation_block()).expect("propagation block should deserialize");
-    let (request, _scenario) =
-        translate::analysis_propagation_into_core(prop_dto, "/spec/propagation")
-            .expect("propagation should lower");
+    let lowered = translate::analysis_simulation_into_core(prop_dto, "/spec/propagation")
+        .expect("propagation should lower");
+    let (sim_spec, _scenario, object_id) = lowered.into_parts();
     let spice = MockSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let trajectory = PropagationService::propagate(request, ctx)
-        .expect("propagation should run")
-        .trajectory;
+    let run = Simulation::run(sim_spec, ctx.clone(), None).expect("simulation should run");
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory(object_id.as_str())
+        .expect("trajectory should resolve")
+        .clone();
 
     let subsystem = electrical_subsystem();
     let loads = vec![
@@ -400,8 +425,11 @@ fn simulate_power_is_registered_with_spice_gate() {
         .find(|o| o.operation == "simulate-power")
         .expect("catalog must advertise 'simulate-power'");
     assert_eq!(info.domain, "power");
-    assert!(info.needs_spice, "simulate-power requires SPICE");
-    assert!(info.implemented, "simulate-power must be implemented");
+    assert!(
+        info.requires_full_spice(),
+        "simulate-power requires SPICE"
+    );
+    assert!(info.is_available(), "simulate-power must be implemented");
 
     // Analytic rejection: the config error anchors at /spec.
     let spice = MockSpice;
@@ -429,8 +457,12 @@ fn simulate_power_example_validates() {
     let example = registry::example("simulate-power").expect("registry example must be present");
     assert_eq!(example["operation"], json!("simulate-power"));
     assert_eq!(example["schema_version"], json!("1"));
-    registry::validate("simulate-power", example["spec"].clone())
-        .expect("the canonical example spec must validate");
+    registry::validate_structural(
+        "simulate-power",
+        example["spec"].clone(),
+        &OutputOptions::default(),
+    )
+    .expect("the canonical example spec must validate");
 }
 
 // ---------------------------------------------------------------------------

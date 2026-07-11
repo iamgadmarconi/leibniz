@@ -2,25 +2,112 @@ use super::{
     AccelDiagnosticsProvider, DynamicsContext, ManeuverForceSpec, PropagationDynamics,
     catalog::{ModelFactory, ModelSpec},
     perturbations::{Perturbation, build_many, compose_dynamics, thrust::ThrustPerturbation},
-    providers::{DynamicsQuery, EnvironmentQuery, ResolvedDynamicsData},
+    providers::{DynamicsQuery, ProviderWorldQuery, ResolvedDynamicsData},
     request::DynamicsRequest,
     state::{DynamicsState, TranslationalMassState7},
 };
-use crate::runtime::{
-    errors::{LeibnizError, LeibnizResult},
-    observability::run_observed,
-    state_layout::StateLayout,
-    validation::Validated,
+use crate::{
+    dynamics::attitude::{ActuatorCommandSource, RigidBodySpec},
+    environment::frames::InertialAxes,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        observability::run_observed,
+        state_layout::StateLayout,
+        validation::Validated,
+    },
 };
 
 pub(crate) struct PreparedDynamics<'a> {
     pub model: Box<dyn PropagationDynamics + 'a>,
-    pub environment: Option<std::sync::Arc<dyn EnvironmentQuery>>,
 }
 
 struct MassAugmentedDynamics {
     base: Box<dyn PropagationDynamics>,
     context: DynamicsContext,
+}
+
+/// Transparent decorator binding an axis-invariant dimensional force model to
+/// the exact inertial axes selected by the propagation request.
+///
+/// The model equations remain unchanged; only their coordinate contract is
+/// specialized. `as_any` delegates to the wrapped model so runtime services
+/// can still reach concrete decorators such as `RigidBodyDynamics`.
+struct AxesBoundDynamics {
+    base: Box<dyn PropagationDynamics>,
+    context: DynamicsContext,
+}
+
+impl AxesBoundDynamics {
+    fn new(base: Box<dyn PropagationDynamics>, axes: InertialAxes) -> LeibnizResult<Self> {
+        let mut context = base.context();
+        match (context.frame, context.units) {
+            (
+                super::context::StateFrame::InertialCartesian(_),
+                super::context::UnitSystem::DimensionalKm,
+            ) => {
+                context.frame = super::context::StateFrame::InertialCartesian(axes);
+                Ok(Self { base, context })
+            }
+            (frame, units) => Err(LeibnizError::validation(format!(
+                "exact inertial axes can only bind an inertial Cartesian model in \
+                 dimensional km/km/s units (got frame {frame:?}, units {units:?})",
+            ))),
+        }
+    }
+}
+
+impl super::DynamicsModel for AxesBoundDynamics {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.base.as_any()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self.base.as_any_mut()
+    }
+
+    fn name(&self) -> &'static str {
+        self.base.name()
+    }
+
+    fn dim(&self) -> usize {
+        self.base.dim()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.base.rhs(t, y, dy)
+    }
+
+    fn context(&self) -> DynamicsContext {
+        self.context
+    }
+
+    fn model_spec(&self) -> Option<ModelSpec> {
+        self.base.model_spec()
+    }
+}
+
+impl AccelDiagnosticsProvider for AxesBoundDynamics {
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        self.base.declared_accel_terms()
+    }
+
+    fn accel_terms(
+        &self,
+        t: f64,
+        y: &[f64],
+    ) -> LeibnizResult<Vec<super::perturbations::AccelTermSample>> {
+        self.base.accel_terms(t, y)
+    }
+}
+
+fn bind_inertial_axes(
+    model: Box<dyn PropagationDynamics>,
+    axes: Option<InertialAxes>,
+) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    match axes {
+        Some(axes) => Ok(Box::new(AxesBoundDynamics::new(model, axes)?)),
+        None => Ok(model),
+    }
 }
 
 impl MassAugmentedDynamics {
@@ -87,14 +174,22 @@ impl super::DynamicsModel for MassAugmentedDynamics {
 }
 
 impl AccelDiagnosticsProvider for MassAugmentedDynamics {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        self.base.declare_accel_terms(out);
+    fn declared_accel_terms(&self) -> LeibnizResult<Vec<String>> {
+        self.base.declared_accel_terms()
     }
 
-    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
-        let Ok(state) = TranslationalMassState7::decode(y) else {
-            return;
-        };
+    fn accel_terms(
+        &self,
+        t: f64,
+        y: &[f64],
+    ) -> LeibnizResult<Vec<super::perturbations::AccelTermSample>> {
+        super::perturbations::diagnostics::validate_diagnostic_query(
+            "mass-augmented acceleration",
+            t,
+            y,
+            TranslationalMassState7::DIM,
+        )?;
+        let state = TranslationalMassState7::decode(y)?;
         let base_state = [
             state.translational.position[0],
             state.translational.position[1],
@@ -103,7 +198,7 @@ impl AccelDiagnosticsProvider for MassAugmentedDynamics {
             state.translational.velocity[1],
             state.translational.velocity[2],
         ];
-        self.base.accel_terms(t, &base_state, out);
+        self.base.accel_terms(t, &base_state)
     }
 }
 
@@ -111,30 +206,46 @@ pub(crate) fn validate_model_environment<E>(model: &ModelSpec, environment: &E) 
 where
     E: DynamicsQuery + ?Sized,
 {
-    if model_matches_resolved_dynamics(model, environment.dynamics()) {
+    if model_matches_resolved_dynamics(model, environment.dynamics())? {
         return Ok(());
     }
     Err(LeibnizError::validation(format!(
-        "requested model family '{}' is incompatible with resolved environment dynamics '{}'",
+        "requested model '{}' is incompatible with resolved environment dynamics '{}' or carries different parameters",
         model_family_name(model),
         resolved_dynamics_family_name(environment.dynamics()),
     )))
 }
 
-fn model_matches_resolved_dynamics(model: &ModelSpec, dynamics: &ResolvedDynamicsData) -> bool {
-    matches!(
-        (model, dynamics),
+fn model_matches_resolved_dynamics(
+    model: &ModelSpec,
+    dynamics: &ResolvedDynamicsData,
+) -> LeibnizResult<bool> {
+    match (model, dynamics) {
+        (ModelSpec::TwoBody { mu }, ResolvedDynamicsData::TwoBody { mu: resolved }) => {
+            Ok(mu == resolved)
+        }
         (
-            ModelSpec::TwoBody { .. },
-            ResolvedDynamicsData::TwoBody { .. }
-        ) | (ModelSpec::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { .. })
-            | (
-                ModelSpec::Cr3bpVariational { .. },
-                ResolvedDynamicsData::Cr3bp { .. }
-            )
-            | (ModelSpec::NBody { .. }, ResolvedDynamicsData::NBody(_))
-            | (ModelSpec::Hamiltonian { .. }, ResolvedDynamicsData::None)
-    )
+            ModelSpec::Cr3bp { mu, scaling },
+            ResolvedDynamicsData::Cr3bp {
+                mass_ratio,
+                scaling: resolved_scaling,
+            },
+        ) => Ok(mu == mass_ratio && scaling == resolved_scaling),
+        (ModelSpec::Cr3bpVariational { mu }, ResolvedDynamicsData::Cr3bp { mass_ratio, .. }) => {
+            Ok(mu == mass_ratio)
+        }
+        (ModelSpec::NBody { .. }, ResolvedDynamicsData::NBody(_)) => {
+            Ok(model == &dynamics.to_model_spec()?)
+        }
+        (
+            ModelSpec::Hamiltonian { jac_h, clmo },
+            ResolvedDynamicsData::Hamiltonian {
+                jac_h: resolved_jac_h,
+                clmo: resolved_clmo,
+            },
+        ) => Ok(jac_h == resolved_jac_h && clmo == resolved_clmo),
+        _ => Ok(false),
+    }
 }
 
 pub(crate) fn model_family_name(model: &ModelSpec) -> &'static str {
@@ -149,10 +260,10 @@ pub(crate) fn model_family_name(model: &ModelSpec) -> &'static str {
 
 fn resolved_dynamics_family_name(dynamics: &ResolvedDynamicsData) -> &'static str {
     match dynamics {
-        ResolvedDynamicsData::None => "none",
         ResolvedDynamicsData::TwoBody { .. } => "two_body",
         ResolvedDynamicsData::Cr3bp { .. } => "cr3bp",
         ResolvedDynamicsData::NBody(_) => "n_body",
+        ResolvedDynamicsData::Hamiltonian { .. } => "hamiltonian",
     }
 }
 
@@ -163,22 +274,28 @@ pub(crate) fn prepare_dynamics(
         let DynamicsRequest {
             model,
             environment,
+            provider_world,
             perturbations,
             maneuver_forces,
             state_layout,
+            inertial_axes,
             rigid_body,
             attitude_commands,
         } = validated.into_inner();
+        let provider_world = provider_world.or_else(|| {
+            environment
+                .as_ref()
+                .map(|world| std::sync::Arc::clone(world) as std::sync::Arc<dyn ProviderWorldQuery>)
+        });
         if let Some(spec) = rigid_body.as_ref()
             && !spec.layout.coupled()
         {
-            // attitude-only: no translational base is built (model field unused)
-            let model = crate::dynamics::attitude::composition::build_attitude_only(
+            return prepare_attitude_only_dynamics(
                 spec,
-                environment.as_deref(),
+                provider_world,
+                inertial_axes,
                 attitude_commands.clone(),
-            )?;
-            return Ok(PreparedDynamics { model, environment });
+            );
         }
         let base_layout = match rigid_body.as_ref() {
             Some(spec) if spec.layout.has_mass() => StateLayout::TranslationalMass7,
@@ -186,6 +303,7 @@ pub(crate) fn prepare_dynamics(
             None => state_layout,
         };
         let base = align_state_layout(build_model(&model)?, base_layout)?;
+        let base = bind_inertial_axes(base, inertial_axes)?;
         let mut perturbations = match (&perturbations[..], environment.as_deref()) {
             ([], _) => Vec::new(),
             (_, Some(environment)) => build_many(&perturbations, environment)?,
@@ -201,13 +319,31 @@ pub(crate) fn prepare_dynamics(
             Some(spec) => crate::dynamics::attitude::composition::compose_rigid_body(
                 model,
                 spec,
-                environment.as_deref(),
+                provider_world.as_deref(),
                 attitude_commands.clone(),
             )?,
             None => model,
         };
-        Ok(PreparedDynamics { model, environment })
+        Ok(PreparedDynamics { model })
     })
+}
+
+/// Prepare attitude-only rigid-body truth without inventing a translational
+/// model. The reference orbit carried by `spec` is the sole translational
+/// source; `environment` supplies only torque/actuator provider facets.
+pub(crate) fn prepare_attitude_only_dynamics(
+    spec: &RigidBodySpec,
+    provider_world: Option<std::sync::Arc<dyn ProviderWorldQuery>>,
+    inertial_axes: Option<InertialAxes>,
+    attitude_commands: Option<std::sync::Arc<dyn ActuatorCommandSource>>,
+) -> LeibnizResult<PreparedDynamics<'static>> {
+    let model = crate::dynamics::attitude::composition::build_attitude_only(
+        spec,
+        provider_world.as_deref(),
+        attitude_commands,
+    )?;
+    let model = bind_inertial_axes(model, inertial_axes)?;
+    Ok(PreparedDynamics { model })
 }
 
 /// Align a freshly built model to the requested state layout (the ONLY
@@ -258,22 +394,35 @@ mod tests {
                 Cr3bpScaling, DynamicsRequest, ManeuverForceSpec, ModelSpec, NBodyEphemerisData,
                 PropagationDynamics,
                 context::StateFrame,
-                perturbations::{PerturbationConfig, ephemeris::EphemerisProvider},
-                providers::{ResolvedDynamicsData, ResolvedEnvironment},
+                perturbations::{
+                    PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
+                },
+                providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
             },
+            integrators::{IntegratorConfig, IntegratorMethod, dispatch},
             maneuvers::FixedGuidance,
+            propagation::EventOptions,
         },
         environment::bodies::{BodyRegistry, CelestialBody},
         mission::{
-            scenario::BodyId,
+            scenario::BodyRegistryKey,
             spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
         },
         runtime::{
             state_layout::StateLayout,
-            units::{AngleDeg, BodyRadiusKm, GravParam},
+            units::{BodyRadiusKm, Cr3bpMassRatio, GravitationalParameterKm3S2},
             validation::Validatable,
         },
     };
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
+    fn ratio(value: f64) -> Cr3bpMassRatio {
+        Cr3bpMassRatio::new(value).expect("test CR3BP mass ratio should be valid")
+    }
 
     fn earth_body() -> CelestialBody {
         BodyRegistry::default_solar_system()
@@ -284,20 +433,27 @@ mod tests {
 
     fn zonal_perturbation() -> PerturbationConfig {
         PerturbationConfig::ZonalHarmonics {
-            body: BodyId::new("earth").expect("body id should build"),
-            body_mu: GravParam::new(398600.4418),
+            body: BodyRegistryKey::new("earth").expect("body id should build"),
+            body_mu: grav(398600.4418),
             body_radius: BodyRadiusKm::new(6378.137),
             j_coeffs: vec![1.08262668e-3],
-            pole_ra: AngleDeg::new(0.0),
-            pole_dec: AngleDeg::new(90.0),
+            pole_unit_inertial: Some([0.0, 0.0, 1.0]),
         }
+    }
+
+    fn identity_rotation_provider() -> Arc<RotationProvider> {
+        Arc::new(
+            RotationProvider::new_constant([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+                .expect("identity is a proper SO(3) rotation"),
+        )
     }
 
     fn zero_body_provider() -> Arc<EphemerisProvider> {
         Arc::new(
-            EphemerisProvider::new(
+            EphemerisProvider::new_with_state_samples(
                 Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-                Arc::<[f64]>::from(vec![0.0, 60.0]),
+                Arc::<[f64]>::from(vec![0.0; 6]),
+                Arc::<[f64]>::from(vec![0.0, 1_000_000.0]),
             )
             .expect("test provider should build"),
         )
@@ -310,7 +466,7 @@ mod tests {
             Vec::new(),
             None,
             Some(zero_body_provider()),
-            None,
+            Some(identity_rotation_provider()),
         )
     }
 
@@ -319,6 +475,14 @@ mod tests {
             central_mu: 398600.4418,
             mus: vec![4902.800066],
             positions: Arc::<[f64]>::from(vec![384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0]),
+            velocities: Arc::<[f64]>::from(vec![
+                1.0 / 6.0,
+                1.0 / 6.0,
+                0.0,
+                1.0 / 6.0,
+                1.0 / 6.0,
+                0.0,
+            ]),
             sample_times: Arc::<[f64]>::from(vec![0.0, 60.0]),
         }
     }
@@ -326,20 +490,43 @@ mod tests {
     fn nbody_environment() -> ResolvedEnvironment {
         ResolvedEnvironment::new(
             ResolvedDynamicsData::NBody(NBodyEphemerisData {
+                reference_frame: crate::environment::frames::Frame::body_j2000("earth"),
                 central_mu: 398600.4418,
                 third_body_mus: vec![4902.800066],
                 third_body_positions_flat: [384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0]
                     .into_iter()
                     .collect(),
+                third_body_velocities_flat: Arc::<[f64]>::from(vec![
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                ]),
                 sample_times_rel: [0.0, 60.0].into_iter().collect(),
                 n_third_bodies: 1,
                 all_positions_flat: vec![
                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0,
                 ],
+                all_velocities_flat: vec![
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                    1.0 / 6.0,
+                    1.0 / 6.0,
+                    0.0,
+                ],
                 all_n_bodies: 2,
                 body_ids: vec!["earth".into(), "moon".into()],
                 body_radii: vec![6378.1363, 1737.4],
-                soi_radii: vec![924645.0, 66100.0],
+                soi_radii: vec![Some(924645.0), Some(66100.0)],
                 sun_body_index: None,
                 central_body_index: Some(0),
             }),
@@ -347,7 +534,7 @@ mod tests {
             Vec::new(),
             None,
             Some(zero_body_provider()),
-            None,
+            Some(identity_rotation_provider()),
         )
     }
 
@@ -376,13 +563,15 @@ mod tests {
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
     ) -> super::PreparedDynamics<'static> {
+        let inertial_axes = matches!(&model, ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. })
+            .then_some(crate::environment::frames::InertialAxes::J2000);
         let validated = Validatable::validate(DynamicsRequest::new(
             model,
-            environment
-                .map(|e| std::sync::Arc::new(e) as std::sync::Arc<dyn super::EnvironmentQuery>),
+            environment.map(|e| std::sync::Arc::new(e) as std::sync::Arc<dyn EnvironmentQuery>),
             perturbations,
             maneuver_forces,
             state_layout,
+            inertial_axes,
         ))
         .expect("dynamics request should validate");
         prepare_dynamics(validated).expect("dynamics request should prepare")
@@ -395,13 +584,15 @@ mod tests {
     }
 
     #[test]
-    fn prepares_two_body_without_perturbations_and_keeps_environment() {
+    fn prepares_two_body_without_perturbations() {
         let prepared = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             Some(ResolvedEnvironment::new(
-                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                ResolvedDynamicsData::TwoBody {
+                    mu: grav(398600.4418),
+                },
                 Some(earth_body()),
                 Vec::new(),
                 None,
@@ -421,30 +612,48 @@ mod tests {
 
         assert_eq!(prepared.model.dim(), 6);
         assert!(dy.iter().all(|value| value.is_finite()));
-        assert_eq!(
-            prepared
-                .environment
-                .as_ref()
-                .expect("symbolic preparation should keep its resolved environment")
-                .central_body()
-                .map(|body| body.key.as_str()),
-            Some("earth")
-        );
         assert!(matches!(
-            prepared
-                .environment
-                .as_ref()
-                .expect("symbolic preparation should keep its resolved environment")
-                .dynamics(),
-            ResolvedDynamicsData::TwoBody { mu } if (*mu - 398600.4418).abs() < 1.0e-9
+            prepared.model.model_spec(),
+            Some(ModelSpec::TwoBody { mu }) if (mu.raw() - 398600.4418).abs() < 1.0e-9
         ));
+    }
+
+    #[test]
+    fn dynamics_request_rejects_same_family_environment_with_different_parameters() {
+        let environment = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(398600.4418),
+            },
+            Some(earth_body()),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        let request = DynamicsRequest::new(
+            ModelSpec::TwoBody { mu: grav(42.0) },
+            Some(std::sync::Arc::new(environment)),
+            Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
+            Some(crate::environment::frames::InertialAxes::J2000),
+        );
+
+        let error = match Validatable::validate(request) {
+            Ok(_) => panic!("same-family force worlds with different parameters must not compose"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("different parameters"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
     fn prepares_two_body_with_perturbations() {
         let base = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             None,
             Vec::new(),
@@ -453,10 +662,12 @@ mod tests {
         );
         let prepared = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             Some(earth_environment_with_provider(
-                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                ResolvedDynamicsData::TwoBody {
+                    mu: grav(398600.4418),
+                },
             )),
             vec![zonal_perturbation()],
             Vec::new(),
@@ -478,12 +689,12 @@ mod tests {
     fn prepares_cr3bp_without_perturbations() {
         let prepared = prepare(
             ModelSpec::Cr3bp {
-                mu: GravParam::new(0.0121505856),
+                mu: ratio(0.0121505856),
                 scaling: None,
             },
             Some(ResolvedEnvironment::new(
                 ResolvedDynamicsData::Cr3bp {
-                    mass_ratio: 0.0121505856,
+                    mass_ratio: ratio(0.0121505856),
                     scaling: None,
                 },
                 None,
@@ -514,7 +725,7 @@ mod tests {
     fn prepares_cr3bp_with_perturbations_when_scaling_is_available() {
         let base = prepare(
             ModelSpec::Cr3bp {
-                mu: GravParam::new(0.0121505856),
+                mu: ratio(0.0121505856),
                 scaling: Some(Cr3bpScaling {
                     l_star: 384400.0,
                     t_star: 375200.0,
@@ -527,7 +738,7 @@ mod tests {
         );
         let prepared = prepare(
             ModelSpec::Cr3bp {
-                mu: GravParam::new(0.0121505856),
+                mu: ratio(0.0121505856),
                 scaling: Some(Cr3bpScaling {
                     l_star: 384400.0,
                     t_star: 375200.0,
@@ -535,7 +746,7 @@ mod tests {
             },
             Some(earth_environment_with_provider(
                 ResolvedDynamicsData::Cr3bp {
-                    mass_ratio: 0.0121505856,
+                    mass_ratio: ratio(0.0121505856),
                     scaling: Some(Cr3bpScaling {
                         l_star: 384400.0,
                         t_star: 375200.0,
@@ -559,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn prepares_nbody_without_perturbations_and_exposes_environment_data() {
+    fn prepares_nbody_without_perturbations() {
         let prepared = prepare(
             nbody_model_spec(),
             Some(nbody_environment()),
@@ -573,16 +784,11 @@ mod tests {
             0.0,
             &[6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         );
-        let nbody = prepared
-            .environment
-            .as_ref()
-            .expect("n-body preparation should keep its resolved environment")
-            .nbody_ephemeris()
-            .expect("n-body preparation should keep ephemeris data");
-
         assert!(dy.iter().all(|value| value.is_finite()));
-        assert_eq!(nbody.n_third_bodies, 1);
-        assert_eq!(nbody.sample_times_rel.as_ref(), [0.0, 60.0].as_slice());
+        assert!(matches!(
+            prepared.model.model_spec(),
+            Some(ModelSpec::NBody { .. })
+        ));
     }
 
     #[test]
@@ -617,7 +823,7 @@ mod tests {
     fn prepares_registered_variational_model_spec_through_builder() {
         let prepared = prepare(
             ModelSpec::Cr3bpVariational {
-                mu: GravParam::new(0.0121505856),
+                mu: ratio(0.0121505856),
             },
             None,
             Vec::new(),
@@ -630,19 +836,19 @@ mod tests {
             prepared.model.context().state_layout,
             StateLayout::Variational42
         );
-        assert!(prepared.environment.is_none());
     }
 
     #[test]
     fn rejects_declaring_translational_layout_for_variational_family() {
         let validated = Validatable::validate(DynamicsRequest::new(
             ModelSpec::Cr3bpVariational {
-                mu: GravParam::new(0.0121505856),
+                mu: ratio(0.0121505856),
             },
             None,
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
+            None,
         ))
         .expect("dynamics request should validate");
 
@@ -662,7 +868,7 @@ mod tests {
     fn maneuver_force_rejects_variational_layout_models() {
         let validated = Validatable::validate(DynamicsRequest::new(
             ModelSpec::Cr3bpVariational {
-                mu: GravParam::new(0.0121505856),
+                mu: ratio(0.0121505856),
             },
             None,
             Vec::new(),
@@ -670,14 +876,15 @@ mod tests {
                 super::super::request::ThrustForceConfig {
                     propulsion: propulsion_system(10.0, 2000.0, 200.0),
                     throttles: vec![1.0],
-                    guidance: Arc::new(FixedGuidance {
-                        direction: [0.0, 1.0, 0.0],
-                        throttle: 1.0,
-                    }),
+                    guidance: Arc::new(
+                        FixedGuidance::new([0.0, 1.0, 0.0], 1.0)
+                            .expect("fixed guidance should build"),
+                    ),
                     reference_mass_kg: 100.0,
                 },
             )],
             StateLayout::Arbitrary,
+            None,
         ))
         .expect("dynamics request should validate");
 
@@ -698,15 +905,14 @@ mod tests {
         let thrust_force = ManeuverForceSpec::Thrust(super::super::request::ThrustForceConfig {
             propulsion: propulsion_system(10.0, 2000.0, 200.0),
             throttles: vec![1.0],
-            guidance: Arc::new(FixedGuidance {
-                direction: [0.0, 1.0, 0.0],
-                throttle: 1.0,
-            }),
+            guidance: Arc::new(
+                FixedGuidance::new([0.0, 1.0, 0.0], 1.0).expect("fixed guidance should build"),
+            ),
             reference_mass_kg: 100.0,
         });
         let base = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             None,
             Vec::new(),
@@ -715,7 +921,7 @@ mod tests {
         );
         let prepared = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             None,
             Vec::new(),
@@ -745,10 +951,59 @@ mod tests {
     }
 
     #[test]
+    fn translational_mass_integration_propagates_mass_flow_failure_without_output() {
+        let prepared = prepare(
+            ModelSpec::TwoBody {
+                mu: grav(398600.4418),
+            },
+            None,
+            Vec::new(),
+            vec![ManeuverForceSpec::Thrust(
+                super::super::request::ThrustForceConfig {
+                    propulsion: propulsion_system(10.0, 2000.0, 0.0),
+                    throttles: vec![1.0],
+                    guidance: Arc::new(
+                        FixedGuidance::new([0.0, 1.0, 0.0], 1.0)
+                            .expect("fixed guidance should build"),
+                    ),
+                    reference_mass_kg: 100.0,
+                },
+            )],
+            StateLayout::TranslationalMass7,
+        );
+        let initial_state = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 95.0];
+        let config = IntegratorConfig {
+            method: IntegratorMethod::Rk4,
+            order: 4,
+            rtol: 1.0e-9,
+            atol: 1.0e-12,
+            max_step: 1.0,
+            min_step: 1.0e-12,
+            max_steps: 100,
+        };
+
+        let error = dispatch(
+            config,
+            &mut |t, state, derivative| prepared.model.rhs(t, state, derivative),
+            &initial_state,
+            &[0.0, 1.0],
+            false,
+            None,
+            &EventOptions::default(),
+        )
+        .expect_err("mass-flow failure must prevent an integration result");
+
+        assert!(
+            error.to_string().contains("total mass flow"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn translational6_thrust_force_uses_reference_mass_without_mass_depletion() {
         let prepared = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             None,
             Vec::new(),
@@ -756,10 +1011,10 @@ mod tests {
                 super::super::request::ThrustForceConfig {
                     propulsion: propulsion_system(10.0, 2000.0, 200.0),
                     throttles: vec![1.0],
-                    guidance: Arc::new(FixedGuidance {
-                        direction: [0.0, 1.0, 0.0],
-                        throttle: 1.0,
-                    }),
+                    guidance: Arc::new(
+                        FixedGuidance::new([0.0, 1.0, 0.0], 1.0)
+                            .expect("fixed guidance should build"),
+                    ),
                     reference_mass_kg: 100.0,
                 },
             )],
@@ -781,15 +1036,14 @@ mod tests {
         let thrust_force = ManeuverForceSpec::Thrust(super::super::request::ThrustForceConfig {
             propulsion: propulsion_system(10.0, 2000.0, 200.0),
             throttles: vec![1.0],
-            guidance: Arc::new(FixedGuidance {
-                direction: [0.0, 1.0, 0.0],
-                throttle: 1.0,
-            }),
+            guidance: Arc::new(
+                FixedGuidance::new([0.0, 1.0, 0.0], 1.0).expect("fixed guidance should build"),
+            ),
             reference_mass_kg: 100.0,
         });
         let base = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             None,
             Vec::new(),
@@ -798,7 +1052,7 @@ mod tests {
         );
         let prepared = prepare(
             ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
+                mu: grav(398600.4418),
             },
             None,
             Vec::new(),
@@ -878,7 +1132,7 @@ mod tests {
 
         fn two_body_spec() -> ModelSpec {
             ModelSpec::TwoBody {
-                mu: GravParam::new(MU_EARTH_KM3_S2),
+                mu: grav(MU_EARTH_KM3_S2),
             }
         }
 
@@ -923,6 +1177,9 @@ mod tests {
             spec: RigidBodySpec,
         ) -> super::super::PreparedDynamics<'static> {
             let state_layout = StateLayout::RigidBody(spec.layout);
+            let inertial_axes =
+                matches!(&model, ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. })
+                    .then_some(crate::environment::frames::InertialAxes::J2000);
             let validated = Validatable::validate(
                 DynamicsRequest::new(
                     model,
@@ -930,6 +1187,7 @@ mod tests {
                     perturbations,
                     Vec::new(),
                     state_layout,
+                    inertial_axes,
                 )
                 .with_rigid_body(spec),
             )
@@ -1058,7 +1316,7 @@ mod tests {
         fn rigid_body_wraps_perturbed_base_with_perturbations_inside() {
             let environment = || {
                 earth_environment_with_provider(ResolvedDynamicsData::TwoBody {
-                    mu: MU_EARTH_KM3_S2,
+                    mu: grav(MU_EARTH_KM3_S2),
                 })
             };
             let rigid = prepare_rigid(
@@ -1077,8 +1335,10 @@ mod tests {
 
             // Diagnostics delegation through the wrapper: the prepared
             // rigid-body model declares the composed pert.* term.
-            let mut terms = Vec::new();
-            rigid.model.declare_accel_terms(&mut terms);
+            let terms = rigid
+                .model
+                .declared_accel_terms()
+                .expect("acceleration diagnostic terms should declare");
             assert!(
                 terms.iter().any(|term| term.starts_with("pert.")),
                 "declared accel terms {terms:?} must include a pert.* term",
@@ -1310,15 +1570,16 @@ mod tests {
                 &run.states_flat,
                 7,
                 run.times.len(),
-            );
+            )
+            .expect("torque diagnostics should collect");
             assert_eq!(
-                diagnostics.term_ids,
-                vec!["torque.gravity_gradient.0".to_string()],
+                diagnostics.term_ids(),
+                &["torque.gravity_gradient.0".to_string()],
             );
-            assert_eq!(diagnostics.sample_times.len(), run.times.len());
+            assert_eq!(diagnostics.sample_times().len(), run.times.len());
             assert!(
                 diagnostics
-                    .values_flat
+                    .values_flat()
                     .iter()
                     .all(|value| value.is_finite()),
                 "every torque diagnostics sample must be finite",
@@ -1335,13 +1596,16 @@ mod tests {
                 omega_b_rad_s: [y0[4], y0[5], y0[6]],
             };
             let mut step = PerturbationStepContext::default();
-            let expected = direct.torque_b_nm(0.0, &snapshot, &mut step);
+            let expected = direct
+                .torque_b_nm(0.0, &snapshot, &mut step)
+                .expect("direct torque should evaluate")
+                .torque_b_nm;
             assert!(
                 expected.iter().any(|&component| component != 0.0),
                 "test geometry must produce a nonzero torque",
             );
             for (k, &reference) in expected.iter().enumerate() {
-                let actual = diagnostics.values_flat[k];
+                let actual = diagnostics.values_flat()[k];
                 let err = (actual - reference).abs();
                 assert!(
                     err <= 1.0e-12 * reference.abs().max(1.0e-30),
@@ -1359,12 +1623,16 @@ mod tests {
             state_layout: StateLayout,
             spec: RigidBodySpec,
         ) -> LeibnizError {
+            let inertial_axes =
+                matches!(&model, ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. })
+                    .then_some(crate::environment::frames::InertialAxes::J2000);
             let request = DynamicsRequest::new(
                 model,
                 environment.map(|e| Arc::new(e) as Arc<dyn EnvironmentQuery>),
                 perturbations,
                 maneuver_forces,
                 state_layout,
+                inertial_axes,
             )
             .with_rigid_body(spec);
             match Validatable::validate(request) {
@@ -1413,10 +1681,10 @@ mod tests {
                 vec![ManeuverForceSpec::Thrust(ThrustForceConfig {
                     propulsion: propulsion_system(10.0, 2000.0, 200.0),
                     throttles: vec![1.0],
-                    guidance: Arc::new(FixedGuidance {
-                        direction: [0.0, 1.0, 0.0],
-                        throttle: 1.0,
-                    }),
+                    guidance: Arc::new(
+                        FixedGuidance::new([0.0, 1.0, 0.0], 1.0)
+                            .expect("fixed guidance should build"),
+                    ),
                     reference_mass_kg: 100.0,
                 })],
                 StateLayout::RigidBody(rigid_layout(true)),
@@ -1432,7 +1700,7 @@ mod tests {
                 two_body_spec(),
                 Some(earth_environment_with_provider(
                     ResolvedDynamicsData::TwoBody {
-                        mu: MU_EARTH_KM3_S2,
+                        mu: grav(MU_EARTH_KM3_S2),
                     },
                 )),
                 vec![zonal_perturbation()],
@@ -1449,7 +1717,7 @@ mod tests {
             // Rotating/nondimensional model family under a coupled rigid body.
             let err = rigid_request_validation_err(
                 ModelSpec::Cr3bp {
-                    mu: GravParam::new(0.0121505856),
+                    mu: ratio(0.0121505856),
                     scaling: None,
                 },
                 None,

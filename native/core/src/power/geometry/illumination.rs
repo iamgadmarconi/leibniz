@@ -202,6 +202,8 @@ pub fn evaluate_array_illumination(
     // NEVER re-derive shadow geometry here. Cylindrical is the frozen
     // v1 regression default; conical is opt-in. Central-body
     // occultation only (multi-body occultation is deferred, v2).
+    // Invalid shadow geometry PROPAGATES (the post-audit fail-fast
+    // eclipse contract), like attitude errors above.
     let nu = shadow_fraction(
         eclipse_model,
         geometry.sc_pos_i_km,
@@ -209,7 +211,7 @@ pub fn evaluate_array_illumination(
         geometry.occulting_body_pos_i_km,
         geometry.sun_radius_km,
         geometry.occulting_body_radius_km,
-    );
+    )?;
 
     // (6) Plain left-to-right effective-area sum in panel order —
     // deterministic, bit-identical on replay.

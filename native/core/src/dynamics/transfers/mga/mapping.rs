@@ -11,8 +11,9 @@ use crate::{
         MgaTransferDecision, MgaTransferFlyby, MgaTransferLeg, MgaTransferSolution,
         TRANSFER_FRAME_NAME,
     },
+    environment::bodies::BodyRegistryKey,
     mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
@@ -56,7 +57,7 @@ fn mga_transfer_decision(result: &MgaResult, tof_days: Vec<f64>) -> MgaTransferD
 
 fn mga_transfer_legs(
     result: &MgaResult,
-    sequence_body_ids: &[String],
+    sequence_body_ids: &[BodyRegistryKey],
 ) -> LeibnizResult<Vec<MgaTransferLeg>> {
     let is_mgadsm = matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm);
     result
@@ -76,9 +77,18 @@ fn mga_transfer_legs(
                 (None, None, None, None, None)
             };
 
+            let departure_body = sequence_body_ids.get(idx).cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "MGA result leg {idx} has no departure body identity"
+                ))
+            })?;
+            let arrival_body = sequence_body_ids.get(idx + 1).cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!("MGA result leg {idx} has no arrival body identity"))
+            })?;
+
             Ok(MgaTransferLeg {
-                departure_body: sequence_body_ids.get(idx).cloned().unwrap_or_default(),
-                arrival_body: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
+                departure_body,
+                arrival_body,
                 departure_epoch: leg.departure_epoch,
                 arrival_epoch: leg.arrival_epoch,
                 dsm_epoch,
@@ -106,7 +116,7 @@ fn mga_transfer_legs(
 
 fn mga_transfer_flybys(
     result: &MgaResult,
-    sequence_body_ids: &[String],
+    sequence_body_ids: &[BodyRegistryKey],
 ) -> LeibnizResult<Vec<MgaTransferFlyby>> {
     let is_mgadsm = matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm);
     result
@@ -114,8 +124,11 @@ fn mga_transfer_flybys(
         .iter()
         .enumerate()
         .map(|(idx, flyby)| {
+            let body_id = sequence_body_ids.get(idx + 1).cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!("MGA result flyby {idx} has no body identity"))
+            })?;
             Ok(MgaTransferFlyby {
-                body_id: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
+                body_id,
                 body_index: flyby.body_index,
                 epoch: flyby.epoch,
                 body_state: inertial_ephemeris_state(flyby.epoch, flyby.body_state)?,
@@ -136,8 +149,8 @@ fn mga_transfer_flybys(
 
 fn mga_transfer_solution_from_result(
     result: &MgaResult,
-    sequence_body_ids: &[String],
-    central_body: &str,
+    sequence_body_ids: &[BodyRegistryKey],
+    central_body: &BodyRegistryKey,
     mu: f64,
 ) -> LeibnizResult<MgaTransferSolution> {
     let tof_days = result
@@ -155,7 +168,7 @@ fn mga_transfer_solution_from_result(
 
     Ok(MgaTransferSolution {
         sequence_body_ids: sequence_body_ids.to_vec(),
-        central_body: central_body.to_string(),
+        central_body: central_body.clone(),
         frame: FrameSpec::physical(TRANSFER_FRAME_NAME),
         mu,
         trajectory_model: result.trajectory_model,
@@ -187,8 +200,8 @@ fn mga_transfer_solution_from_result(
 /// the top 20 into [`MgaTransferSolution`] payloads.
 pub(crate) fn to_transfer_solutions(
     optimization: &MgaOptimizationResult,
-    sequence_body_ids: &[String],
-    central_body: &str,
+    sequence_body_ids: &[BodyRegistryKey],
+    central_body: &BodyRegistryKey,
     mu: f64,
 ) -> LeibnizResult<Vec<MgaTransferSolution>> {
     let mut feasible_results = optimization

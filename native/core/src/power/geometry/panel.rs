@@ -9,7 +9,10 @@
 
 use crate::{
     analysis::{LeibnizError, LeibnizResult},
-    mission::attitude::{validate_finite_positive, validate_name, validate_unit_vector},
+    mission::{
+        attitude::validate_name,
+        power::{require_positive_finite, require_unit_vec3},
+    },
 };
 
 /// A single solar panel: name, body-frame unit normal, collecting area.
@@ -51,8 +54,8 @@ impl PanelSpec {
     /// positive. Every rejection names the offending field and bound.
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_name(&self.name, "panel")?;
-        validate_unit_vector(self.normal_b, "panel normal_b")?;
-        validate_finite_positive(self.area_m2, "panel area_m2")?;
+        require_unit_vec3(self.normal_b, "panel normal_b")?;
+        require_positive_finite(self.area_m2, "panel area_m2")?;
         Ok(())
     }
 

@@ -53,7 +53,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     math::numerics::{
         math::{cross3, dot3, norm3, scale3, sub3},
@@ -84,6 +84,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -91,7 +95,7 @@ impl SpiceBackend for IdentitySpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -164,7 +168,8 @@ fn sc_pattern() -> GainPattern {
 /// Gaussian dish, 100 K temperature-path receiver (the contacts.rs C2
 /// fixture).
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(30.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 30.0, "earth", EARTH_R_KM)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -298,7 +303,10 @@ fn budget_with_required(required_ebn0_db: f64) -> LinkBudget {
 /// `M0 = margin_db + fspl_db` of any evaluated breakdown (constant in
 /// range under ideal pointing): margin >= T iff `fspl(r) <= M0 - T`.
 fn m0_of(budget: &LinkBudget) -> f64 {
-    let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+    let sample = LinkSample::ideal_free_space(1000.0).expect("valid free-space sample");
+    let probe = budget
+        .evaluate(&sample)
+        .expect("valid flyby budget evaluation");
     probe.margin_db + probe.fspl_db
 }
 
@@ -310,7 +318,8 @@ fn m0_of(budget: &LinkBudget) -> f64 {
 /// (edge range 2000 km), so the link gate is binding.
 fn tuned_required_ebn0_db() -> f64 {
     let base = budget_with_required(REQUIRED_EBN0_DB);
-    REQUIRED_EBN0_DB + (m0_of(&base) - fspl_db(1500.0, base.frequency_hz()))
+    REQUIRED_EBN0_DB
+        + (m0_of(&base) - fspl_db(1500.0, base.frequency_hz()).expect("valid free-space path loss"))
 }
 
 /// The tuned budget (for in-test margin recomputes).
@@ -446,10 +455,10 @@ fn perfect_tracking_achieved_windows_equal_geometric() {
     // Pairwise agreement AND closed-form agreement, both within 1e-3 s.
     let (expected_start, expected_end) = crossing_epochs(1500.0);
     for (label, got, expected) in [
-        ("geometric start", g.start_epoch_et, expected_start),
-        ("geometric end", g.end_epoch_et, expected_end),
-        ("achieved start", a.start_epoch_et, expected_start),
-        ("achieved end", a.end_epoch_et, expected_end),
+        ("geometric start", g.start_epoch_et(), expected_start),
+        ("geometric end", g.end_epoch_et(), expected_end),
+        ("achieved start", a.start_epoch_et(), expected_start),
+        ("achieved end", a.end_epoch_et(), expected_end),
     ] {
         assert!(
             (got - expected).abs() <= 1e-3,
@@ -457,16 +466,16 @@ fn perfect_tracking_achieved_windows_equal_geometric() {
         );
     }
     assert!(
-        (a.start_epoch_et - g.start_epoch_et).abs() <= 1e-3,
+        (a.start_epoch_et() - g.start_epoch_et()).abs() <= 1e-3,
         "start epochs {} vs {}",
-        a.start_epoch_et,
-        g.start_epoch_et
+        a.start_epoch_et(),
+        g.start_epoch_et()
     );
     assert!(
-        (a.end_epoch_et - g.end_epoch_et).abs() <= 1e-3,
+        (a.end_epoch_et() - g.end_epoch_et()).abs() <= 1e-3,
         "end epochs {} vs {}",
-        a.end_epoch_et,
-        g.end_epoch_et
+        a.end_epoch_et(),
+        g.end_epoch_et()
     );
 
     // The report agrees: every pair Achieved, efficiency 1 within 1e-6.
@@ -510,8 +519,12 @@ fn constant_five_degree_offpoint_margin_drop_matches_pattern() {
     assert_eq!(attitude.series.len(), 21);
 
     let pattern = sc_pattern();
-    let expected_rolloff_db =
-        pattern.gain_dbi(0.0, SC_FREQUENCY_HZ) - pattern.gain_dbi(THETA_5DEG_RAD, SC_FREQUENCY_HZ);
+    let expected_rolloff_db = pattern
+        .gain_dbi(0.0, SC_FREQUENCY_HZ)
+        .expect("valid boresight gain evaluation")
+        - pattern
+            .gain_dbi(THETA_5DEG_RAD, SC_FREQUENCY_HZ)
+            .expect("valid five-degree gain evaluation");
     assert!(
         (expected_rolloff_db - 0.75).abs() <= 1e-12,
         "Gaussian rolloff at theta/HPBW = 0.25 is 12 * 0.0625 = 0.75 dB, got {expected_rolloff_db}"
@@ -583,15 +596,19 @@ fn achieved_vs_geometric_report_on_degraded_pass() {
 
     // Geometric edges: the ideal closure range is 1500 km by the tuning.
     let (geo_start, geo_end) = crossing_epochs(1500.0);
-    assert!((g.start_epoch_et - geo_start).abs() <= 1e-6);
-    assert!((g.end_epoch_et - geo_end).abs() <= 1e-6);
+    assert!((g.start_epoch_et() - geo_start).abs() <= 1e-6);
+    assert!((g.end_epoch_et() - geo_end).abs() <= 1e-6);
 
     // Shifted closure range: fspl(r_att) = M0 - L - T with T = 0, the
     // FSPL closed form fspl = 20*log10(4*pi*(r*1000)*f/c) inverted with
     // raw f64 ops.
     let pattern = sc_pattern();
-    let l_db =
-        pattern.gain_dbi(0.0, SC_FREQUENCY_HZ) - pattern.gain_dbi(THETA_3DEG_RAD, SC_FREQUENCY_HZ);
+    let l_db = pattern
+        .gain_dbi(0.0, SC_FREQUENCY_HZ)
+        .expect("valid boresight gain evaluation")
+        - pattern
+            .gain_dbi(THETA_3DEG_RAD, SC_FREQUENCY_HZ)
+            .expect("valid three-degree gain evaluation");
     let fspl_att_db = m0_of(&tuned_budget()) - l_db - 0.0;
     let r_att_km = 10.0_f64.powf(fspl_att_db / 20.0) * SPEED_OF_LIGHT_M_S
         / (4.0 * PI * 1000.0 * SC_FREQUENCY_HZ);
@@ -601,14 +618,14 @@ fn achieved_vs_geometric_report_on_degraded_pass() {
     );
     let (att_start, att_end) = crossing_epochs(r_att_km);
     assert!(
-        (a.start_epoch_et - att_start).abs() <= 1e-6,
+        (a.start_epoch_et() - att_start).abs() <= 1e-6,
         "achieved start {} vs shifted closed form {att_start}",
-        a.start_epoch_et
+        a.start_epoch_et()
     );
     assert!(
-        (a.end_epoch_et - att_end).abs() <= 1e-6,
+        (a.end_epoch_et() - att_end).abs() <= 1e-6,
         "achieved end {} vs shifted closed form {att_end}",
-        a.end_epoch_et
+        a.end_epoch_et()
     );
 
     // The report: one Degraded pair, the two shoulder fragments lost.
@@ -636,8 +653,8 @@ fn achieved_vs_geometric_report_on_degraded_pass() {
 
     // Efficiency = achieved_total / geometric_total (recomputed from the
     // window edges: the achieved window lies inside the geometric one).
-    let geo_total_s = g.end_epoch_et - g.start_epoch_et;
-    let ach_total_s = a.end_epoch_et - a.start_epoch_et;
+    let geo_total_s = g.end_epoch_et() - g.start_epoch_et();
+    let ach_total_s = a.end_epoch_et() - a.start_epoch_et();
     assert!(
         (report.efficiency - ach_total_s / geo_total_s).abs() <= 1e-9,
         "efficiency {} vs {}",
@@ -660,28 +677,28 @@ fn attitude_replay_bit_identical() {
     assert!(!first.windows.is_empty());
     for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start"
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end"
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch"
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range"
         );
     }
@@ -728,8 +745,11 @@ fn ideal_pointing_regression_unchanged() {
     for (i, sample) in result.series.iter().enumerate() {
         assert_eq!(sample.off_boresight_rad, None, "sample {i} off-boresight");
         assert_eq!(sample.pointing_loss_db, None, "sample {i} pointing loss");
+        let link_sample = LinkSample::ideal_free_space(sample.range_km)
+            .expect("computed range must make a valid free-space sample");
         let expected_margin_db = budget
-            .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+            .evaluate(&link_sample)
+            .expect("valid free-space budget evaluation")
             .margin_db;
         assert_eq!(
             sample.margin_db.to_bits(),

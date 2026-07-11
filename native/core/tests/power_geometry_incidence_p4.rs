@@ -336,7 +336,8 @@ fn p4_analytic_fallback_bit_identical_to_c7() {
         );
 
         // (c) Shadow factor (the frozen v1 cylindrical model).
-        let nu = cylindrical_shadow_fraction(sc_pos, sun_pos, body_pos, radius);
+        let nu = cylindrical_shadow_fraction(sc_pos, sun_pos, body_pos, radius)
+            .expect("fixture geometry is valid for the cylindrical home");
         if nu == 1.0 {
             lit += 1;
         } else {
@@ -346,7 +347,8 @@ fn p4_analytic_fallback_bit_identical_to_c7() {
 
         // (d) FROZEN factor order, multiplied strictly left-to-right.
         let expected = solar_irradiance_w_m2(d) * area_m2 * cell_efficiency * inc * nu;
-        let got = solar_input_w(&spec, sc_pos, sc_vel, sun_pos, body_pos, radius);
+        let got = solar_input_w(&spec, sc_pos, sc_vel, sun_pos, body_pos, radius)
+            .expect("fixture geometry is valid for the C7 helper");
         assert_eq!(
             expected.to_bits(),
             got.to_bits(),
@@ -390,7 +392,8 @@ fn p4_analytic_fallback_bit_identical_to_c7() {
          unclamped dot), got {clamped}"
     );
 
-    // Relocated degenerate paths still return exactly 0.0 W.
+    // Degenerate geometry is a loud error under the post-audit
+    // fail-fast contract of `solar_input_w` (never fabricated darkness).
     let spec = SolarArraySpec::new(
         area_m2,
         cell_efficiency,
@@ -403,16 +406,14 @@ fn p4_analytic_fallback_bit_identical_to_c7() {
     let vel = [0.0, 7.5, 0.0];
     let sun = [1.5e8, 0.0, 0.0];
     // Spacecraft at the occulting body center: degenerate radial norm.
-    assert_eq!(
-        solar_input_w(&spec, pos, vel, sun, pos, radius),
-        0.0,
-        "spacecraft at body center must yield exactly 0.0 W"
+    assert!(
+        solar_input_w(&spec, pos, vel, sun, pos, radius).is_err(),
+        "spacecraft at body center must reject loudly (degenerate LVLH basis)"
     );
     // Zero velocity: degenerate angular momentum.
-    assert_eq!(
-        solar_input_w(&spec, pos, [0.0; 3], sun, [0.0; 3], radius),
-        0.0,
-        "zero velocity must yield exactly 0.0 W"
+    assert!(
+        solar_input_w(&spec, pos, [0.0; 3], sun, [0.0; 3], radius).is_err(),
+        "zero velocity must reject loudly (degenerate LVLH basis)"
     );
 }
 

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     environment::gravity::{SphericalHarmonicCoefficientService, SphericalHarmonicCoefficients},
+    math::numerics::math::is_finite_vec3,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -28,30 +29,6 @@ impl SphericalHarmonicFieldModel {
         }
         if !body_radius_km.is_finite() || body_radius_km <= 0.0 {
             return Err("spherical harmonic model requires finite positive body_radius".into());
-        }
-        if coeffs.n_max < 2 {
-            return Err("spherical harmonic degree must be >= 2".into());
-        }
-        if coeffs.m_max > coeffs.n_max {
-            return Err("spherical harmonic order must be <= degree".into());
-        }
-        // The coefficient tables are indexed by `idx(n, m) = n * (m_max + 1) + m`,
-        // so the largest accessed index is `n_max * (m_max + 1) + m_max`, which
-        // requires exactly `(n_max + 1) * (m_max + 1)` entries. Validate the
-        // lengths here so the hot-path indexing in
-        // `acceleration_correction_fixed` cannot panic on a malformed set.
-        let expected_len = (coeffs.n_max + 1) * (coeffs.m_max + 1);
-        if coeffs.c.len() != expected_len {
-            return Err(format!(
-                "spherical harmonic C coefficients length ({}) != (n_max+1)*(m_max+1) ({expected_len})",
-                coeffs.c.len()
-            ));
-        }
-        if coeffs.s.len() != expected_len {
-            return Err(format!(
-                "spherical harmonic S coefficients length ({}) != (n_max+1)*(m_max+1) ({expected_len})",
-                coeffs.s.len()
-            ));
         }
         Ok(Self {
             mu,
@@ -77,14 +54,10 @@ pub(crate) fn build_spherical_harmonics(
             "spherical_harmonics perturbation requires non-empty 'coeff_path'".into(),
         ));
     }
-    let coeffs = SphericalHarmonicCoefficientService::load(
-        &config.coeff_path,
-        config.degree,
-        config.order.min(config.degree),
-    )?;
+    let coeffs = SphericalHarmonicCoefficientService::load(&config.coeff_path, config.truncation)?;
     let field =
         SphericalHarmonicFieldModel::new(config.body_mu.raw(), config.body_radius.raw(), coeffs)
-            .map_err(LeibnizError::provider_config)?;
+            .map_err(LeibnizError::config)?;
     if providers.rotation.is_none() {
         return Err(LeibnizError::ValueError(
             "spherical_harmonics perturbation requires sampled body-fixed rotation matrices".into(),
@@ -98,14 +71,25 @@ pub(crate) fn build_spherical_harmonics(
 }
 
 impl GravityFieldModel for SphericalHarmonicFieldModel {
-    fn acceleration_correction_fixed(&self, r_fixed: &[f64; 3], a_fixed_out: &mut [f64; 3]) {
+    fn acceleration_correction_fixed(
+        &self,
+        r_fixed: &[f64; 3],
+        a_fixed_out: &mut [f64; 3],
+    ) -> LeibnizResult<()> {
+        if !is_finite_vec3(*r_fixed) {
+            return Err(LeibnizError::runtime(
+                "spherical harmonic gravity received a non-finite body-fixed position",
+            ));
+        }
         let rx = r_fixed[0];
         let ry = r_fixed[1];
         let rz = r_fixed[2];
         let r2 = rx * rx + ry * ry + rz * rz;
         let r = r2.sqrt();
         if r <= 0.0 || !r.is_finite() {
-            return;
+            return Err(LeibnizError::runtime(format!(
+                "spherical harmonic gravity geometry is singular at radius {r} km"
+            )));
         }
 
         let xy = (rx * rx + ry * ry).sqrt();
@@ -115,12 +99,13 @@ impl GravityFieldModel for SphericalHarmonicFieldModel {
         let cos_lon = lon.cos();
         let sin_lon = lon.sin();
 
-        let n_max = self.coeffs.n_max;
-        let m_max = self.coeffs.m_max;
-        let stride = m_max + 1;
+        let truncation = self.coeffs.truncation();
+        let n_max = truncation.degree();
+        let m_max = truncation.order();
+        let stride = truncation.stride();
 
-        let mut p = vec![0.0_f64; (n_max + 1) * stride];
-        let mut dpdx = vec![0.0_f64; (n_max + 1) * stride];
+        let mut p = vec![0.0_f64; truncation.rectangular_len()];
+        let mut dpdx = vec![0.0_f64; truncation.rectangular_len()];
         p[0] = 1.0;
         dpdx[0] = 0.0;
         if n_max >= 1 {
@@ -166,8 +151,8 @@ impl GravityFieldModel for SphericalHarmonicFieldModel {
             }
         }
 
-        let mut cos_m = vec![0.0_f64; m_max + 1];
-        let mut sin_m = vec![0.0_f64; m_max + 1];
+        let mut cos_m = vec![0.0_f64; stride];
+        let mut sin_m = vec![0.0_f64; stride];
         cos_m[0] = 1.0;
         sin_m[0] = 0.0;
         for m in 1..=m_max {
@@ -183,12 +168,11 @@ impl GravityFieldModel for SphericalHarmonicFieldModel {
         for n in 2..=n_max {
             let m_lim = n.min(m_max);
             for m in 0..=m_lim {
-                let idx = self.coeffs.idx(n, m);
+                let idx = n * stride + m;
                 let normalization = if m == 0 { 1.0 } else { SQRT_2 };
                 let p_nm = normalization * p[idx];
                 let d_p_dphi = normalization * dpdx[idx] * cos_phi;
-                let c_nm = self.coeffs.c[idx];
-                let s_nm = self.coeffs.s[idx];
+                let [c_nm, s_nm] = self.coeffs.coefficient(n, m);
                 let t_nm = c_nm * cos_m[m] + s_nm * sin_m[m];
                 sum_r += (n as f64 + 1.0) * ar_pow_n * p_nm * t_nm;
                 sum_phi += ar_pow_n * d_p_dphi * t_nm;
@@ -215,39 +199,142 @@ impl GravityFieldModel for SphericalHarmonicFieldModel {
         let e_phi = [-sin_phi * cos_lambda, -sin_phi * sin_lambda, cos_phi];
         let e_lambda = [-sin_lambda, cos_lambda, 0.0];
 
-        a_fixed_out[0] += a_r * e_r[0] + a_phi * e_phi[0] + a_lambda * e_lambda[0];
-        a_fixed_out[1] += a_r * e_r[1] + a_phi * e_phi[1] + a_lambda * e_lambda[1];
-        a_fixed_out[2] += a_r * e_r[2] + a_phi * e_phi[2] + a_lambda * e_lambda[2];
+        let correction = [
+            a_r * e_r[0] + a_phi * e_phi[0] + a_lambda * e_lambda[0],
+            a_r * e_r[1] + a_phi * e_phi[1] + a_lambda * e_lambda[1],
+            a_r * e_r[2] + a_phi * e_phi[2] + a_lambda * e_lambda[2],
+        ];
+        if !is_finite_vec3(correction) {
+            return Err(LeibnizError::runtime(
+                "spherical harmonic gravity produced non-finite acceleration",
+            ));
+        }
+        let candidate = [
+            a_fixed_out[0] + correction[0],
+            a_fixed_out[1] + correction[1],
+            a_fixed_out[2] + correction[2],
+        ];
+        if !is_finite_vec3(candidate) {
+            return Err(LeibnizError::runtime(
+                "spherical harmonic gravity acceleration accumulation became non-finite",
+            ));
+        }
+        *a_fixed_out = candidate;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
-    use super::{GravityFieldModel, SphericalHarmonicFieldModel};
-    use crate::environment::gravity::SphericalHarmonicCoefficients;
+    use super::{GravityFieldModel, SphericalHarmonicFieldModel, build_spherical_harmonics};
+    use crate::{
+        dynamics::dynamics::perturbations::{
+            PerturbationProviders, config::SphericalHarmonicsConfig,
+        },
+        environment::gravity::{SphericalHarmonicCoefficients, SphericalHarmonicTruncation},
+        mission::scenario::BodyRegistryKey,
+        runtime::units::{BodyRadiusKm, GravitationalParameterKm3S2},
+    };
+
+    static TEMP_FILE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+    fn temporary_coefficient_file(contents: &str) -> std::path::PathBuf {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("leibniz-g01-{}-{sequence}.gfc", std::process::id(),));
+        fs::write(&path, contents).expect("test coefficient fixture should be writable");
+        path
+    }
 
     #[test]
     fn sectoral_terms_use_fully_normalized_associated_legendre_functions() {
-        let mut c = vec![0.0; 9];
-        let s = vec![0.0; 9];
-        c[2 * 3 + 2] = 1.0;
-        let coeffs = Arc::new(SphericalHarmonicCoefficients {
-            n_max: 2,
-            m_max: 2,
-            c,
-            s,
-        });
+        let truncation =
+            SphericalHarmonicTruncation::new(2, 2).expect("test truncation should validate");
+        let coeffs = Arc::new(
+            SphericalHarmonicCoefficients::from_complete_values(
+                truncation,
+                vec![[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]],
+            )
+            .expect("complete finite test coefficients should build"),
+        );
         let model = SphericalHarmonicFieldModel::new(1.0, 1.0, coeffs)
             .expect("valid normalized sectoral model should build");
 
         let mut accel = [0.0; 3];
-        model.acceleration_correction_fixed(&[1.0, 0.0, 0.0], &mut accel);
+        model
+            .acceleration_correction_fixed(&[1.0, 0.0, 0.0], &mut accel)
+            .expect("finite nonsingular spherical-harmonic geometry should evaluate");
 
         let expected_x = -3.0 * (15.0_f64 / 4.0).sqrt();
         assert!((accel[0] - expected_x).abs() < 1.0e-14);
         assert!(accel[1].abs() < 1.0e-14);
         assert!(accel[2].abs() < 1.0e-14);
+    }
+
+    #[test]
+    fn spherical_harmonic_rejects_singular_geometry_without_output() {
+        let truncation =
+            SphericalHarmonicTruncation::new(2, 0).expect("test truncation should validate");
+        let coeffs = Arc::new(
+            SphericalHarmonicCoefficients::from_complete_values(truncation, vec![[0.0, 0.0]])
+                .expect("complete finite test coefficients should build"),
+        );
+        let model =
+            SphericalHarmonicFieldModel::new(1.0, 1.0, coeffs).expect("valid model should build");
+        let mut acceleration = [0.0; 3];
+
+        model
+            .acceleration_correction_fixed(&[0.0; 3], &mut acceleration)
+            .expect_err("singular spherical-harmonic geometry must fail explicitly");
+
+        assert_eq!(acceleration, [0.0; 3]);
+    }
+
+    #[test]
+    fn spherical_harmonic_build_propagates_coefficient_parse_failure_before_model_creation() {
+        let path = temporary_coefficient_file("2 0 -4.84e-4\n");
+        let config = SphericalHarmonicsConfig {
+            body: BodyRegistryKey::new("earth").expect("body key should validate"),
+            body_mu: GravitationalParameterKm3S2::new(398_600.441_8).expect("mu should validate"),
+            body_radius: BodyRadiusKm::new(6_378.137),
+            coeff_path: path.to_string_lossy().into_owned(),
+            truncation: SphericalHarmonicTruncation::new(2, 0).expect("truncation should validate"),
+        };
+
+        let error = match build_spherical_harmonics(config, &PerturbationProviders::default()) {
+            Ok(_) => panic!("malformed coefficient data must fail before model creation"),
+            Err(error) => error,
+        };
+        fs::remove_file(path).expect("test coefficient fixture should be removable");
+
+        assert!(
+            error.to_string().contains("line 1")
+                && error.to_string().contains("missing S coefficient"),
+            "unexpected error: {error}",
+        );
+    }
+
+    #[test]
+    fn spherical_harmonic_order_above_degree_is_error_not_clamped() {
+        let error = SphericalHarmonicTruncation::new(8, 9)
+            .expect_err("order above degree must fail before build");
+        assert!(error.to_string().contains("order 9") && error.to_string().contains("degree 8"));
+
+        let production = include_str!("gravity_spherical_harmonic.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source should precede tests");
+        assert!(
+            !production.contains(".min(config.degree)") && !production.contains("config.order.min"),
+            "spherical-harmonic build must not clamp invalid order",
+        );
     }
 }

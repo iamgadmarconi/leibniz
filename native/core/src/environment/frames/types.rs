@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    environment::bodies::{BodyRegistryKey, IntoBodyRegistryKey},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FrameBody {
-    pub name: String,
+    pub name: BodyRegistryKey,
     pub positions: Vec<[f64; 3]>,
     pub velocities: Option<Vec<[f64; 3]>>,
 }
@@ -12,18 +15,23 @@ pub(crate) struct FrameBody {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FrameBundle {
     bodies: Vec<FrameBody>,
-    index_by_name: HashMap<String, usize>,
+    index_by_name: HashMap<BodyRegistryKey, usize>,
 }
 
 impl FrameBundle {
     pub(crate) fn new(bodies: Vec<FrameBody>) -> LeibnizResult<Self> {
         let mut index_by_name = HashMap::with_capacity(bodies.len());
         for (idx, body) in bodies.iter().enumerate() {
-            let normalized = body.name.trim().to_ascii_lowercase();
-            if normalized.is_empty() {
-                return Err(LeibnizError::ValueError(
-                    "frame bundle body names must be non-empty".into(),
-                ));
+            if body
+                .positions
+                .iter()
+                .flatten()
+                .any(|component| !component.is_finite())
+            {
+                return Err(LeibnizError::ValueError(format!(
+                    "frame bundle body '{}' positions must be finite",
+                    body.name
+                )));
             }
             if let Some(ref vel) = body.velocities
                 && vel.len() != body.positions.len()
@@ -35,7 +43,19 @@ impl FrameBundle {
                     body.positions.len()
                 )));
             }
-            if index_by_name.insert(normalized, idx).is_some() {
+            if body
+                .velocities
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|component| !component.is_finite())
+            {
+                return Err(LeibnizError::ValueError(format!(
+                    "frame bundle body '{}' velocities must be finite",
+                    body.name
+                )));
+            }
+            if index_by_name.insert(body.name.clone(), idx).is_some() {
                 return Err(LeibnizError::ValueError(format!(
                     "duplicate frame bundle body '{}'",
                     body.name
@@ -48,29 +68,22 @@ impl FrameBundle {
         })
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.bodies.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.bodies.is_empty()
-    }
-
     pub(crate) fn bodies(&self) -> &[FrameBody] {
         &self.bodies
     }
 
-    pub(crate) fn body_names(&self) -> Vec<String> {
-        self.bodies.iter().map(|body| body.name.clone()).collect()
-    }
-
-    pub(crate) fn body_positions(&self, body_name: &str) -> Option<&[[f64; 3]]> {
-        let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
+    pub(crate) fn body_positions(&self, body_key: impl IntoBodyRegistryKey) -> Option<&[[f64; 3]]> {
+        let body_key = body_key.into_body_registry_key();
+        let idx = *self.index_by_name.get(&body_key)?;
         Some(self.bodies[idx].positions.as_slice())
     }
 
-    pub(crate) fn body_velocities(&self, body_name: &str) -> Option<&[[f64; 3]]> {
-        let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
+    pub(crate) fn body_velocities(
+        &self,
+        body_key: impl IntoBodyRegistryKey,
+    ) -> Option<&[[f64; 3]]> {
+        let body_key = body_key.into_body_registry_key();
+        let idx = *self.index_by_name.get(&body_key)?;
         self.bodies[idx].velocities.as_deref()
     }
 }
@@ -102,30 +115,28 @@ impl<'a> FrameContext<'a> {
     /// Returns the trajectory that defines the frame orientation.
     /// Falls back to `trajectory_states` when no explicit reference is set.
     pub(crate) fn frame_defining_states(&self) -> Option<&'a [Vec<f64>]> {
-        self.reference
-            .reference_states
-            .or(self.trajectory.trajectory_states)
+        if self.reference.reference_states.is_some() || self.reference.reference_times.is_some() {
+            self.reference.reference_states
+        } else {
+            self.trajectory.trajectory_states
+        }
     }
 
     /// Returns the time array for the frame-defining trajectory.
     pub(crate) fn frame_defining_times(&self) -> Option<&'a [f64]> {
-        self.reference
-            .reference_times
-            .or(self.trajectory.trajectory_times)
+        if self.reference.reference_states.is_some() || self.reference.reference_times.is_some() {
+            self.reference.reference_times
+        } else {
+            self.trajectory.trajectory_times
+        }
     }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct FrameResult {
-    pub body_ephemeris: FrameBundle,
-    pub trajectory_states: Option<Vec<Vec<f64>>>,
 }
 
 pub(crate) fn resolve_body_positions<'a>(
     body_ephemeris: &'a FrameBundle,
-    body_name: &str,
+    body_key: impl IntoBodyRegistryKey,
 ) -> Option<&'a [[f64; 3]]> {
-    body_ephemeris.body_positions(body_name)
+    body_ephemeris.body_positions(body_key)
 }
 
 #[cfg(test)]
@@ -135,7 +146,7 @@ mod tests {
     /// Helper: build a minimal FrameBundle for tests.
     fn minimal_bundle() -> FrameBundle {
         FrameBundle::new(vec![FrameBody {
-            name: "earth".into(),
+            name: BodyRegistryKey::new("earth").unwrap(),
             positions: vec![[1.0, 0.0, 0.0]],
             velocities: None,
         }])

@@ -137,7 +137,7 @@ fn compute_power_simulation(
         .detach(move || {
             let request = PowerSimulationRequest {
                 state_provider,
-                central_body,
+                central_body: central_body.as_str().to_string(),
                 time_span,
                 step_s: sample_step_s,
                 power: Some(subsystem),

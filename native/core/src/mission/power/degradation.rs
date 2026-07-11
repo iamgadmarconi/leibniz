@@ -30,9 +30,8 @@
 //! `power/degradation/` domain single home, never here.
 
 use crate::{
-    mission::{
-        attitude::{validate_finite_non_negative, validate_finite_positive},
-        power::validate_fraction_in_unit_interval,
+    mission::power::{
+        require_non_negative_finite, require_positive_finite, validate_fraction_in_unit_interval,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -119,7 +118,7 @@ pub(crate) fn validate_array_degradation(spec: ArrayDegradationSpec) -> LeibnizR
                      mission life is monotone non-increasing — got {eol_factor}"
                 )));
             }
-            validate_finite_positive(eol_years, "array degradation eol_years")
+            require_positive_finite(eol_years, "array degradation eol_years")
         }
     }
 }
@@ -169,7 +168,7 @@ impl BatteryDegradationSpec {
             self.cycle_fade_per_fec,
             "battery degradation cycle_fade_per_fec",
         )?;
-        validate_finite_non_negative(self.initial_fec, "battery degradation initial_fec")?;
+        require_non_negative_finite(self.initial_fec, "battery degradation initial_fec")?;
         Ok(())
     }
 

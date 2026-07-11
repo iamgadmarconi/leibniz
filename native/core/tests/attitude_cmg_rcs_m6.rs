@@ -11,8 +11,8 @@
 //! - the frozen CMG spec / suite-spec shape,
 //! - the M6 layout gate replacement (gimbal_count must match the suite CMG
 //!   count — the M3 "pending M6" rejection is gone),
-//! - a `PropagationService` smoke run of a coupled mass-carrying layout
-//!   with a mixed 3-wheel + 2-CMG suite under a 3-tick ZOH schedule.
+//! - a unified `Simulation::run` smoke run of a coupled mass-carrying layout
+//!   with a mixed 3-wheel + 2-CMG suite.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI (rad, rad/s,
@@ -20,21 +20,15 @@
 
 use native_core::{
     dynamics::{
-        attitude::{
-            ActuatorCommands, ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, ZohCommandSchedule,
-        },
+        attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::ManeuverPlan,
-        propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
-        },
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
     math::numerics::quaternion::{QUAT_IDENTITY, quat_norm},
     mission::{
-        attitude::{CmgSpec, MassProperties, ReactionWheelSpec},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        attitude::{AttitudeSubsystem, CmgSpec, MassProperties, ReactionWheelSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
@@ -42,6 +36,9 @@ use native_core::{
         errors::{LeibnizError, LeibnizResult},
         rigid_body_layout::RigidBodyLayout,
         validation::Validated,
+    },
+    simulation::{
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationSpec,
     },
 };
 
@@ -104,8 +101,8 @@ fn earth_scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth body id should build")),
-        vec![BodyId::new("earth").expect("earth body id should build")],
+        Some(BodyRegistryKey::new("earth").expect("earth body id should build")),
+        vec![BodyRegistryKey::new("earth").expect("earth body id should build")],
         Vec::new(),
     )
     .expect("two-body earth scenario should build")
@@ -243,12 +240,12 @@ fn gimbal_states_require_matching_cmg_suite() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 (i): PropagationService smoke — coupled mass-carrying layout with
-// a mixed wheel + CMG suite under a 3-tick ZOH schedule
+// Test 3 (i): unified simulation smoke — coupled mass-carrying layout with
+// a mixed wheel + CMG suite
 // ---------------------------------------------------------------------------
 
 #[test]
-fn propagation_service_smoke_coupled_mass_wheels_and_cmgs() {
+fn unified_simulation_smoke_coupled_mass_wheels_and_cmgs() {
     let spice = AuditSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
@@ -258,32 +255,6 @@ fn propagation_service_smoke_coupled_mass_wheels_and_cmgs() {
     let layout = RigidBodyLayout::new(true, true, 3, 2).expect("layout builds");
     let dim = layout.dim();
     assert_eq!(dim, 19);
-
-    let rigid_body = RigidBodySpec {
-        mass_properties: mass_properties(),
-        layout,
-        torques: Vec::new(),
-        reference_orbit: None,
-        actuators: Some(mixed_suite()),
-    };
-
-    // 3-tick ZOH schedule: wheel torques and CMG gimbal rates change at
-    // t = 0, 10, 20 s (throttle-free, dipole-free suite).
-    let tick = |wheels: [f64; 3], gimbals: [f64; 2]| ActuatorCommands {
-        wheel_torques_nm: wheels.to_vec(),
-        mtq_dipoles_a_m2: Vec::new(),
-        cmg_gimbal_rates_rad_s: gimbals.to_vec(),
-        rcs_throttles: Vec::new(),
-    };
-    let schedule = ZohCommandSchedule::new(
-        vec![0.0, 10.0, 20.0],
-        vec![
-            tick([0.02, -0.01, 0.015], [0.05, -0.04]),
-            tick([-0.015, 0.02, -0.01], [-0.03, 0.06]),
-            tick([0.01, 0.01, -0.02], [0.02, -0.02]),
-        ],
-    )
-    .expect("3-tick schedule builds");
 
     let circular_speed = (earth_mu_km3_s2() / 7000.0_f64).sqrt();
     let initial_state = SpacecraftState::rigid_body(
@@ -300,20 +271,31 @@ fn propagation_service_smoke_coupled_mass_wheels_and_cmgs() {
     .expect("coupled rigid-body state builds");
 
     let t_eval: Vec<f64> = (0..=6).map(|index| index as f64 * 5.0).collect();
-    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        earth_scenario(),
-        spacecraft(),
+    let suite = mixed_suite();
+    let attitude = AttitudeSubsystem::new(mass_properties())
+        .with_reaction_wheels(suite.reaction_wheels.clone())
+        .expect("reaction wheels should attach")
+        .with_cmgs(suite.cmgs.clone())
+        .expect("CMGs should attach");
+    let spacecraft = spacecraft()
+        .with_attitude(attitude)
+        .expect("attitude subsystem should attach");
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("mixed-actuators").expect("object id should build"),
+        spacecraft,
         initial_state,
-        options(t_eval.clone()),
-        ManeuverPlan::default(),
+        LaneDynamicsSpec::scenario(),
     )
-    .expect("request construction defers validation to the service boundary")
-    .with_rigid_body(rigid_body)
-    .with_attitude_commands(schedule);
+    .expect("mixed-actuator simulation lane should build");
+    let spec = SimulationSpec::new(earth_scenario(), vec![object], options(t_eval.clone()))
+        .expect("mixed-actuator simulation spec should build");
 
-    let response = PropagationService::propagate(request, ctx)
-        .expect("coupled wheel+CMG rigid-body propagation should succeed");
-    let trajectory = &response.trajectory;
+    let run = Simulation::run(spec, ctx, None)
+        .expect("coupled wheel+CMG rigid-body simulation should succeed");
+    let trajectory = run
+        .trajectory_analysis()
+        .trajectory("mixed-actuators")
+        .expect("mixed-actuator trajectory should exist");
     assert_eq!(
         trajectory.times(),
         t_eval.as_slice(),
@@ -346,30 +328,20 @@ fn propagation_service_smoke_coupled_mass_wheels_and_cmgs() {
         );
     }
 
-    // The ZOH gimbal-rate bookkeeping holds through the public stack:
-    // rate-limit-free constant rates integrate piecewise-linearly, so
-    // delta(30 s) = 10 * (r0 + r1 + r2) per gimbal within the integrator
-    // tolerance.
+    // With no command-producing FSW component, the unified lane leaves both
+    // gimbal states at their zero initial values.
     let final_row = &states[(t_eval.len() - 1) * dim..];
-    let expected_gimbals = [10.0 * (0.05 - 0.03 + 0.02), 10.0 * (-0.04 + 0.06 - 0.02)];
-    for (j, expected) in expected_gimbals.iter().enumerate() {
+    for (j, actual) in final_row[17..19].iter().enumerate() {
         assert!(
-            (final_row[17 + j] - expected).abs() <= 1e-9,
-            "gimbal {j}: delta(30) = {} differs from the ZOH sum {expected}",
-            final_row[17 + j]
+            actual.abs() <= 1e-12,
+            "gimbal {j}: uncommanded angle should remain zero, got {actual}"
         );
     }
-    // Wheels bookkeep identically: h(30) = 10 * (u0 + u1 + u2).
-    let expected_wheels = [
-        10.0 * (0.02 - 0.015 + 0.01),
-        10.0 * (-0.01 + 0.02 + 0.01),
-        10.0 * (0.015 - 0.01 - 0.02),
-    ];
-    for (i, expected) in expected_wheels.iter().enumerate() {
+    // Wheel momenta remain at their zero initial values for the same reason.
+    for (i, actual) in final_row[14..17].iter().enumerate() {
         assert!(
-            (final_row[14 + i] - expected).abs() <= 1e-9,
-            "wheel {i}: h(30) = {} differs from the ZOH sum {expected}",
-            final_row[14 + i]
+            actual.abs() <= 1e-12,
+            "wheel {i}: uncommanded momentum should remain zero, got {actual}"
         );
     }
 }

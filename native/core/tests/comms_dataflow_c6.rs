@@ -39,7 +39,7 @@ use std::f64::consts::{PI, TAU};
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         comms::{backlog_stats, data_latency_series, overflow_events, per_pass_volume},
         coverage::GroundStationSpec,
     },
@@ -56,7 +56,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, RecorderSpec,
@@ -94,6 +94,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -202,7 +206,8 @@ fn circular_trajectory() -> Trajectory {
 /// Equatorial ground station (default 5 deg mask) with an X-band
 /// receive chain.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -309,10 +314,10 @@ fn simulate(request: CommsDataFlowRequest) -> CommsDataFlowResponse {
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN closure-gate rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 /// The duty-cycled multi-pass scenario shared by the conservation,
@@ -505,8 +510,8 @@ fn overflow_between_passes_has_closed_form_onset() {
     ));
     let telemetry = &response.telemetry;
     assert!(response.windows.len() >= 2, "need two passes for a gap");
-    let first_window_end = response.windows[0].end_epoch_et;
-    let second_window_start = response.windows[1].start_epoch_et;
+    let first_window_end = response.windows[0].end_epoch_et();
+    let second_window_start = response.windows[1].start_epoch_et();
 
     // The first grid sample strictly after pass 1: the pass has starved
     // the recorder to exactly 0.0 (scheduled drain 2e6 bit/s dwarfs the
@@ -675,37 +680,37 @@ fn simulation_replays_bit_identically_via_public_api() {
     assert!(!first.windows.is_empty());
     for (i, (a, b)) in first.windows.iter().zip(&second.windows).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start"
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end"
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration"
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch"
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range"
         );
         assert_eq!(
-            a.max_elevation_rad.map(f64::to_bits),
-            b.max_elevation_rad.map(f64::to_bits),
+            a.max_elevation_rad().map(f64::to_bits),
+            b.max_elevation_rad().map(f64::to_bits),
             "window {i} max elevation"
         );
-        assert_eq!(a.observer_id, b.observer_id, "window {i} observer id");
-        assert_eq!(a.target_id, b.target_id, "window {i} target id");
+        assert_eq!(a.observer_id(), b.observer_id(), "window {i} observer id");
+        assert_eq!(a.target_id(), b.target_id(), "window {i} target id");
     }
 
     assert_eq!(
@@ -795,11 +800,11 @@ fn c6_reexports_reachable_at_module_roots() {
         analysis::comms::metrics::data_latency_series;
     let _: fn(
         &analysis::comms::CommsTelemetry,
-        &[AccessWindow],
+        &[AccessPass],
     ) -> LeibnizResult<Vec<analysis::comms::PassVolume>> = analysis::comms::per_pass_volume;
     let _: fn(
         &analysis::comms::CommsTelemetry,
-        &[AccessWindow],
+        &[AccessPass],
     ) -> LeibnizResult<Vec<analysis::comms::PassVolume>> =
         analysis::comms::metrics::per_pass_volume;
     let _: fn(

@@ -9,6 +9,7 @@ import numpy as np
 import leibniz._native as _native
 from leibniz.api.runtime.context import Context
 from leibniz.api.environment.frames import Frames, GroundTrack
+from leibniz.api.analysis import AnalysisBudget
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
@@ -23,7 +24,7 @@ ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
 
 
 def _ctx() -> Context:
-    return Context()
+    return Context.spice()
 
 
 def _leo_state() -> SpacecraftState:
@@ -32,9 +33,7 @@ def _leo_state() -> SpacecraftState:
 
 def _leo_scenario() -> Scenario:
     return (
-        Scenario(epoch=0.0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     )
 
 
@@ -131,7 +130,6 @@ class TestFrameTransform:
             frames.transform(trajectory, "lvlh", ctx=_ctx())
 
     def test_constructor_rejects_public_arbitrary_layout_in_python_surface(self):
-        frames = Frames("earth")
         with pytest.raises(ValueError, match="arbitrary"):
             _native.Trajectory(
                 np.asarray([0.0], dtype=np.float64),
@@ -180,7 +178,9 @@ class TestLvlhBasis:
 
             @property
             def positions(self):
-                return np.asarray([[7000.0, 0.0, 0.0], [0.0, 7000.0, 0.0]], dtype=np.float64)
+                return np.asarray(
+                    [[7000.0, 0.0, 0.0], [0.0, 7000.0, 0.0]], dtype=np.float64
+                )
 
             @property
             def velocities(self):
@@ -210,6 +210,72 @@ class TestLvlhBasis:
         with pytest.raises(ValueError, match="hamiltonian6"):
             frames.lvlh_basis(trajectory)
 
+    def test_frame_facades_reject_oversized_trajectory_before_materialization(self):
+        frames = Frames("earth")
+
+        class OversizedTrajectory:
+            n_points = int(_native.MAX_FRAME_TRAJECTORY_STATES) + 1
+
+            @property
+            def times(self):
+                raise AssertionError(
+                    "times must not materialize before cardinality preflight"
+                )
+
+            @property
+            def positions(self):
+                raise AssertionError(
+                    "positions must not materialize before cardinality preflight"
+                )
+
+            @property
+            def velocities(self):
+                raise AssertionError(
+                    "velocities must not materialize before cardinality preflight"
+                )
+
+            def to_frame(self, *_args, **_kwargs):
+                raise AssertionError(
+                    "frame transform must not run before cardinality preflight"
+                )
+
+        trajectory = OversizedTrajectory()
+        with pytest.raises(ValueError, match="exceeds the supported limit"):
+            frames.lvlh_basis(trajectory)
+        with pytest.raises(ValueError, match="exceeds the supported limit"):
+            frames.basis_vectors(trajectory, "lvlh", ctx=object())
+
+    def test_basis_vectors_passes_contiguous_ndarray_without_python_row_repacking(
+        self, monkeypatch
+    ):
+        frames = Frames("earth")
+        captured = {}
+
+        class FakeTrajectory:
+            n_points = 2
+            times = np.asarray([0.0, 1.0], dtype=np.float64)
+            positions = np.asarray(
+                [[7000.0, 0.0, 0.0], [0.0, 7000.0, 0.0]], dtype=np.float64
+            )
+            velocities = np.asarray(
+                [[0.0, 7.5, 0.0], [-7.5, 0.0, 0.0]], dtype=np.float64
+            )
+
+            def to_frame(self, *_args, **_kwargs):
+                return self
+
+        def capture(*args, **_kwargs):
+            captured["states"] = args[4]
+            return SimpleNamespace(basis=np.zeros((2, 3, 3)))
+
+        monkeypatch.setattr(_native, "compute_frame_xyz_basis", capture)
+        frames.basis_vectors(
+            FakeTrajectory(), "lvlh", ctx=SimpleNamespace(native=object())
+        )
+        assert isinstance(captured["states"], np.ndarray)
+        assert captured["states"].flags.c_contiguous
+        assert captured["states"].shape == (2, 6)
+
 
 # ---------------------------------------------------------------------------
 # Ground track
@@ -235,6 +301,57 @@ class TestGroundTrack:
         assert isinstance(gt, GroundTrack)
         assert gt.latitudes == [1.0]
         assert gt.longitudes == [2.0]
+
+    def test_ground_track_forwards_one_explicit_budget_to_track_and_terminator(
+        self, monkeypatch
+    ):
+        class FakeTrajectory:
+            times = np.asarray([0.0, 1.0, 2.0])
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("native work must not run after budget rejection")
+
+        monkeypatch.setattr(_native, "compute_scenario_ground_track", forbidden)
+        monkeypatch.setattr(_native, "compute_terminator", forbidden)
+        frames = Frames("earth")
+        with pytest.raises(ValueError, match="limit of 2"):
+            frames.ground_track(
+                FakeTrajectory(),
+                scenario=_leo_scenario(),
+                ctx=SimpleNamespace(native=object()),
+                budget=AnalysisBudget(max_samples=2),
+            )
+        with pytest.raises(ValueError, match="analysis total work 6"):
+            frames.ground_track(
+                FakeTrajectory(),
+                scenario=_leo_scenario(),
+                ctx=SimpleNamespace(native=object()),
+                n_curve_points=2,
+                budget=AnalysisBudget(max_samples=3, max_total_work=5),
+            )
+
+        captured = []
+
+        def track(*_args, **kwargs):
+            captured.append(kwargs["budget"])
+            return SimpleNamespace(sc_lat=[1.0], sc_lon=[2.0])
+
+        def terminator(*_args, **kwargs):
+            captured.append(kwargs["budget"])
+            return None
+
+        monkeypatch.setattr(_native, "compute_scenario_ground_track", track)
+        monkeypatch.setattr(_native, "compute_terminator", terminator)
+        result = frames.ground_track(
+            FakeTrajectory(),
+            scenario=_leo_scenario(),
+            ctx=SimpleNamespace(native=object()),
+            budget=AnalysisBudget(max_samples=3),
+        )
+        assert result.latitudes == [1.0]
+        assert len(captured) == 2
+        assert captured[0].max_samples == 3
+        assert captured[1].max_samples == 3
 
     def test_native_module_hides_context_backed_ground_track_batch_helper(self):
         assert not hasattr(_native, "compute_ground_tracks")
@@ -295,8 +412,15 @@ class TestGroundTrack:
 class TestResolveFrame:
     def test_all_frame_types(self):
         frames = Frames("earth")
-        for ft in ["lvlh", "vnb", "rtn", "body_fixed_rotating",
-                    "body_inertial", "sun_inertial", "body_orbital_rotating"]:
+        for ft in [
+            "lvlh",
+            "vnb",
+            "rtn",
+            "body_fixed_rotating",
+            "body_inertial",
+            "sun_inertial",
+            "body_orbital_rotating",
+        ]:
             frame = frames._resolve_frame(ft)
             assert frame is not None
 

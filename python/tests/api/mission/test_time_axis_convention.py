@@ -22,8 +22,10 @@ import math
 import numpy as np
 
 from leibniz.api.analysis.coverage import CoverageAnalyzer
+from leibniz.api.mission.objectives import set_apoapsis
 from leibniz.api.mission.scenario import Scenario
-from leibniz.api.mission.simulation import Simulation
+from leibniz.api.mission.planner import Planner
+from leibniz.api.mission.simulation import Simulation, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.runtime.context import Context
 
@@ -49,9 +51,7 @@ def _circular_state(phase_rad: float, *, epoch: float) -> SpacecraftState:
 def _run_absolute_span(*, num_points: int = 200):
     """One-orbit two-sat co-planar run on the ABSOLUTE time axis."""
     scenario = (
-        Scenario(epoch=ET0)
-        .add_body("earth", central=True)
-        .set_two_body(body="earth")
+        Scenario(epoch=ET0).add_body("earth", central=True).set_two_body(body="earth")
     )
     simulation = Simulation(scenario, ctx=Context())
     simulation.add_spacecraft(
@@ -130,3 +130,66 @@ class TestAbsoluteTimeSpanConvention:
         assert span >= 0.99 * PERIOD_S, (
             f"expected a near-full-span window, got {span}s of {PERIOD_S}s"
         )
+
+    def test_maneuver_report_epochs_are_absolute_et(self):
+        scenario = (
+            Scenario(epoch=ET0)
+            .add_body("earth", central=True)
+            .set_two_body(body="earth")
+        )
+        planner = Planner().add_impulsive_burn(
+            0.001,
+            0.0,
+            0.0,
+            frame="vnb",
+            epoch=ET0 + 30.0,
+        )
+        simulation = Simulation(scenario, ctx=Context())
+        simulation.add_spacecraft(
+            Spacecraft("sat-a", mass_kg=500.0),
+            _circular_state(0.0, epoch=ET0),
+            planner=planner,
+        )
+
+        result = simulation.run(time_span=(ET0, ET0 + 60.0), num_points=3)["sat-a"]
+        outcome = result.maneuver_report.outcomes[0]
+
+        assert (
+            outcome.scheduled_epoch_et,
+            outcome.executed_epoch_et,
+            outcome.completed_epoch_et,
+        ) == (ET0 + 30.0, ET0 + 30.0, ET0 + 30.0)
+
+    def test_absolute_planner_result_executes_on_relative_grid(self):
+        scenario = (
+            Scenario(epoch=ET0)
+            .add_body("earth", central=True)
+            .set_two_body(body="earth")
+        )
+        spacecraft = Spacecraft("sat-a", mass_kg=500.0)
+        state = _circular_state(0.0, epoch=ET0)
+        ctx = Context()
+        planned = Planner().add_objective(set_apoapsis(RADIUS_KM + 500.0)).solve(
+            scenario,
+            spacecraft,
+            state,
+            ctx=ctx,
+        )
+
+        result = run_simulation(
+            scenario,
+            [(spacecraft, state)],
+            time_span=(0.0, 60.0),
+            num_points=3,
+            ctx=ctx,
+            maneuver_plans={"sat-a": planned.plan},
+        )["sat-a"]
+        outcome = result.maneuver_report.outcomes[0]
+
+        assert planned.plan.commands[0].epoch == ET0
+        assert outcome.status == "executed"
+        assert (
+            outcome.scheduled_epoch_et,
+            outcome.executed_epoch_et,
+            outcome.completed_epoch_et,
+        ) == (ET0, ET0, ET0)

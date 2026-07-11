@@ -11,7 +11,7 @@ use crate::{
         dynamics::context::{StateLayout, UnitSystem},
         trajectory::Trajectory,
     },
-    environment::frames::{FrameAxes, InertialAxes, rsw_basis_from_rv},
+    environment::frames::{FrameAxes, InertialAxes, LocalOrbitalBasis},
     math::numerics::{
         math::{
             cross3, dot3, is_finite_vec3, mul_mat3, mul_mat3_vec3, norm3, normalize3, scale3, sub3,
@@ -114,6 +114,16 @@ pub enum ScriptedAttitudeMode {
 }
 
 impl ScriptedAttitudeMode {
+    /// Stable provenance label for this scripted override mode.
+    pub fn provenance_name(&self) -> &'static str {
+        match self {
+            Self::LvlhHold => "lvlh_hold",
+            Self::InertialHold { .. } => "inertial_hold",
+            Self::Spin { .. } => "spin",
+            Self::SunPoint { .. } => "sun_point",
+        }
+    }
+
     /// Construction-time validation of the mode parameters.
     fn validate(&self) -> LeibnizResult<()> {
         match self {
@@ -170,10 +180,13 @@ impl fmt::Debug for ScriptedAttitudeMode {
     }
 }
 
-/// Source of the target attitude: scripted profile or recorded history.
+/// Source of the target attitude.
 #[derive(Clone)]
 pub enum TargetAttitudeSource {
-    /// Scripted attitude profile.
+    /// Read attitude and angular rate from the target lane's authoritative
+    /// rigid-body trajectory interval.
+    AuthoritativeState,
+    /// Explicit scripted attitude override.
     Scripted(ScriptedAttitudeMode),
     /// Recorded attitude history.
     Recorded(RecordedAttitudeSource),
@@ -184,6 +197,7 @@ pub enum TargetAttitudeSource {
 impl fmt::Debug for TargetAttitudeSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AuthoritativeState => f.write_str("AuthoritativeState"),
             Self::Scripted(mode) => f.debug_tuple("Scripted").field(mode).finish(),
             Self::Recorded(source) => f.debug_tuple("Recorded").field(source).finish(),
         }
@@ -407,6 +421,28 @@ impl TrajectoryTargetEphemeris {
         }
 
         match &attitude {
+            TargetAttitudeSource::AuthoritativeState => {
+                if !matches!(
+                    trajectory.metadata().state_layout,
+                    StateLayout::RigidBody(layout) if layout.coupled()
+                ) {
+                    return Err(LeibnizError::validation(format!(
+                        "authoritative target attitude requires a coupled RigidBody target trajectory, got {:?}",
+                        trajectory.metadata().state_layout,
+                    )));
+                }
+                let initial = trajectory.initial_state()?;
+                initial.attitude().ok_or_else(|| {
+                    LeibnizError::validation(
+                        "authoritative target attitude requires target trajectory attitude",
+                    )
+                })?;
+                initial.angular_rate().ok_or_else(|| {
+                    LeibnizError::validation(
+                        "authoritative target attitude requires target trajectory angular rate",
+                    )
+                })?;
+            }
             TargetAttitudeSource::Scripted(mode) => mode.validate()?,
             TargetAttitudeSource::Recorded(recorded) => {
                 // The recorded span must COVER the trajectory span so every
@@ -450,9 +486,8 @@ impl TrajectoryTargetEphemeris {
     /// LVLH-hold attitude/rate ingredients at `t_s`: `(r, v)` plus the
     /// validated inertial-to-LVLH DCM `C_LI` (rows R, S, W).
     ///
-    /// `rsw_basis_from_rv` silently falls back to identity rows for
-    /// degenerate inputs, so |r| and |r x v| are pre-checked here with
-    /// explicit validation errors instead.
+    /// RPO-specific |r| and |r x v| checks provide explicit diagnostics
+    /// before the fallible shared basis constructor is invoked.
     fn lvlh_basis_at(&self, t_s: f64) -> LeibnizResult<([f64; 3], [f64; 3], [[f64; 3]; 3])> {
         let (r, v) = self.state_at(t_s)?;
         if norm3(r) <= 1.0e-6 {
@@ -469,7 +504,7 @@ impl TrajectoryTargetEphemeris {
                 norm3(h),
             )));
         }
-        Ok((r, v, rsw_basis_from_rv(r, v)))
+        Ok((r, v, LocalOrbitalBasis::rsw(r, v)?.rows()))
     }
 
     /// Sun-point TRIAD attitude at `t_s` (body-to-inertial).
@@ -676,6 +711,13 @@ impl TargetEphemeris for TrajectoryTargetEphemeris {
     fn attitude_at(&self, t_s: f64) -> LeibnizResult<Quat> {
         self.require_in_time_bounds(t_s)?;
         match &self.attitude {
+            TargetAttitudeSource::AuthoritativeState => {
+                self.trajectory.state_at(t_s)?.attitude().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "authoritative target trajectory has no attitude at t={t_s} s",
+                    ))
+                })
+            }
             TargetAttitudeSource::Scripted(mode) => self.scripted_attitude_at(mode, t_s),
             TargetAttitudeSource::Recorded(recorded) => recorded.attitude_at(t_s),
         }
@@ -684,6 +726,15 @@ impl TargetEphemeris for TrajectoryTargetEphemeris {
     fn angular_rate_at(&self, t_s: f64) -> LeibnizResult<[f64; 3]> {
         self.require_in_time_bounds(t_s)?;
         match &self.attitude {
+            TargetAttitudeSource::AuthoritativeState => self
+                .trajectory
+                .state_at(t_s)?
+                .angular_rate()
+                .ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "authoritative target trajectory has no angular rate at t={t_s} s",
+                    ))
+                }),
             TargetAttitudeSource::Scripted(mode) => self.scripted_angular_rate_at(mode, t_s),
             TargetAttitudeSource::Recorded(recorded) => recorded.angular_rate_at(t_s),
         }

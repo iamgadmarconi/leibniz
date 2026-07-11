@@ -17,7 +17,7 @@ init_spice()
 from leibniz.api import Context, CR3BP
 from leibniz.api.dynamics.cr3bp import CR3BPManifoldConfig
 
-ctx = Context()
+ctx = Context.spice()
 
 # ---------------------------------------------------------------------------
 # 1. Set up the Earth-Moon CR3BP system
@@ -76,7 +76,6 @@ manifold_config = CR3BPManifoldConfig(
     direction="positive",
     displacement=1e-6,
     integration_fraction=0.5,
-    propagation_steps=500,
     method="adaptive",
     order=8,
 )

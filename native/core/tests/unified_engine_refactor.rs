@@ -1,20 +1,17 @@
-use std::collections::BTreeSet;
-
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
+        ModeTimelineEntry, PdGains, WheelAllocatorConfig,
     },
     dynamics::{
-        attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
+        attitude::torques::TorqueModelConfig,
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
-            KeepOutZoneShape, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
-            RpoChaserConfig, RpoComponentRunRequest, RpoComponentRunResponse, RpoExitRule,
-            RpoPhaseSpec, RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig,
+            CaptureCriteria, GlideslopeImpulseCount, KeepOutZoneShape, PortRelativeState,
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoDockingConfig, RpoExitRule,
+            RpoPhaseSpec, RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetAttitudeProvenance,
             SafetyConditionSpec, SafetyConfig, ScriptedAttitudeMode, TranslationalCommand,
             TranslationalGuidanceConfig, ViolationPolicy,
         },
@@ -23,8 +20,11 @@ use native_core::{
     math::numerics::quaternion::QUAT_IDENTITY,
     mission::{
         attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
+        spacecraft::{
+            DockingPort, FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft,
+            SpacecraftState, ThrusterSpec, TimeTag,
+        },
     },
     runtime::{
         context::Context,
@@ -34,7 +34,7 @@ use native_core::{
     },
     simulation::{
         AdcsSpacecraftConfig, ComponentKind, LaneDynamicsSpec, RpoSpacecraftConfig,
-        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun,
+        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationRun,
         SimulationSpec, SpacecraftComponentSpec, SpacecraftRun, StateChannel,
     },
 };
@@ -107,8 +107,8 @@ fn earth_two_body_scenario() -> LeibnizResult<Validated<ScenarioSpec>> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )
 }
@@ -130,12 +130,39 @@ fn propagation_options() -> LeibnizResult<PropagationOptions> {
     )
 }
 
+fn terminal_event_propagation_options() -> LeibnizResult<PropagationOptions> {
+    PropagationOptions::new(
+        (0..=6).map(|index| index as f64 * 10.0).collect(),
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 8,
+            rtol: 1.0e-11,
+            atol: 1.0e-12,
+            max_step: 10.0,
+            min_step: 1.0e-9,
+            max_steps: 100_000,
+        },
+        NativeEventConfig::from_parts(
+            Some("plane_crossing"),
+            0,
+            6_995.0,
+            EventOptions {
+                direction: -1,
+                terminal: true,
+                xtol: 1.0e-10,
+                gtol: 1.0e-12,
+            },
+        ),
+        DiagnosticsOptions::default(),
+    )
+}
+
 fn simulated_spacecraft(
     id: &str,
     radius_km: f64,
     speed_km_s: f64,
 ) -> LeibnizResult<SimulatedSpacecraft> {
-    simulated_spacecraft_with_components(id, radius_km, speed_km_s, vec![trajectory_component()?])
+    simulated_spacecraft_with_components(id, radius_km, speed_km_s, Vec::new())
 }
 
 fn simulated_spacecraft_with_components(
@@ -143,6 +170,22 @@ fn simulated_spacecraft_with_components(
     radius_km: f64,
     speed_km_s: f64,
     components: Vec<SpacecraftComponentSpec>,
+) -> LeibnizResult<SimulatedSpacecraft> {
+    simulated_spacecraft_with_dynamics(
+        id,
+        radius_km,
+        speed_km_s,
+        components,
+        LaneDynamicsSpec::scenario(),
+    )
+}
+
+fn simulated_spacecraft_with_dynamics(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+    components: Vec<SpacecraftComponentSpec>,
+    dynamics: LaneDynamicsSpec,
 ) -> LeibnizResult<SimulatedSpacecraft> {
     let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
     let spacecraft = Spacecraft::new(physical)?;
@@ -153,17 +196,13 @@ fn simulated_spacecraft_with_components(
         [0.0, speed_km_s, 0.0],
     )?;
 
-    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state, components)
-}
-
-fn trajectory_component() -> LeibnizResult<SpacecraftComponentSpec> {
-    SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
-}
-
-fn trajectory_component_with_plan(
-    maneuver_plan: ManeuverPlan,
-) -> LeibnizResult<SpacecraftComponentSpec> {
-    SpacecraftComponentSpec::trajectory("trajectory", maneuver_plan)
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new(id)?,
+        spacecraft,
+        state,
+        components,
+        dynamics,
+    )
 }
 
 fn target_impulse_plan() -> ManeuverPlan {
@@ -220,13 +259,11 @@ fn adcs_spacecraft_on_grid(
         SimulatedObjectId::new(id)?,
         spacecraft,
         state,
-        vec![
-            trajectory_component()?,
-            SpacecraftComponentSpec::adcs(
-                "adcs",
-                adcs_spacecraft_config(tick_count, control_dt_s)?.into(),
-            )?,
-        ],
+        vec![SpacecraftComponentSpec::adcs(
+            "adcs",
+            adcs_spacecraft_config(tick_count, control_dt_s)?.into(),
+        )?],
+        LaneDynamicsSpec::scenario(),
     )
 }
 
@@ -266,61 +303,15 @@ fn independent_spacecraft_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     )
 }
 
-fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
-    let mass_properties = MassProperties::new(
-        [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
-        [0.0; 3],
-    )?;
-    let reaction_wheels = vec![
-        ReactionWheelSpec::new("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05)?,
-        ReactionWheelSpec::new("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05)?,
-        ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05)?,
-    ];
-
-    Ok(AocsComponentRunRequest {
-        rigid_body: RigidBodySpec {
-            mass_properties,
-            layout: RigidBodyLayout::new(false, false, 3, 0)?,
-            torques: Vec::new(),
-            reference_orbit: Some(ReferenceOrbit::Kepler {
-                mu_km3_s2: MU_EARTH_KM3_S2,
-                r0_km: [7000.0, 0.0, 0.0],
-                v0_km_s: [0.0, (MU_EARTH_KM3_S2 / 7000.0).sqrt(), 0.0],
-            }),
-            actuators: Some(ActuatorSuiteSpec {
-                reaction_wheels,
-                magnetorquers: Vec::new(),
-                magnetic_field: None,
-                rcs: None,
-                cmgs: Vec::new(),
-            }),
-        },
-        t_start_s: 0.0,
-        control_dt_s: 1.0,
-        tick_count,
-        estimator: EstimatorConfig::PerfectNav,
-        sensors: SensorSuiteSpec::default(),
-        environment: AocsEnvironmentSpec::default(),
-        guidance: ModeTimeline::new(vec![ModeTimelineEntry {
-            start_s: 0.0,
-            mode: GuidanceModeConfig::InertialHold {
-                q_ri: QUAT_IDENTITY,
-            },
-        }])?,
-        controller: ControllerConfig::QuaternionFeedbackPd {
-            gains: PdGains {
-                kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
-                kd_nms_per_rad: [1.99, 1.99, 1.59],
-            },
-        },
-        allocator: WheelAllocatorConfig {
-            null_space_unload_per_s: 0.0,
-        },
-        slew: None,
-        cmg_allocator: None,
-        momentum_manager: None,
-        seed: 42,
-    })
+fn terminal_and_continuing_lane_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft("terminal", 7_000.0, (MU_EARTH_KM3_S2 / 7_000.0).sqrt())?,
+            simulated_spacecraft("continuing", 8_000.0, (MU_EARTH_KM3_S2 / 8_000.0).sqrt())?,
+        ],
+        terminal_event_propagation_options()?,
+    )
 }
 
 fn mixed_orbit_adcs_spec() -> LeibnizResult<Validated<SimulationSpec>> {
@@ -332,63 +323,6 @@ fn mixed_orbit_adcs_spec() -> LeibnizResult<Validated<SimulationSpec>> {
         ],
         propagation_options()?,
     )
-}
-
-fn rpo_target() -> RpoTargetConfig {
-    RpoTargetConfig {
-        mu_km3_s2: MU_EARTH_KM3_S2,
-        r0_km: [RPO_TARGET_RADIUS_KM, 0.0, 0.0],
-        v0_km_s: [0.0, (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(), 0.0],
-        attitude: RpoTargetAttitudeConfig::Scripted(ScriptedAttitudeMode::LvlhHold),
-        port: None,
-    }
-}
-
-fn rpo_chaser() -> LeibnizResult<RpoChaserConfig> {
-    let mass_properties = MassProperties::new(
-        [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
-        [0.0; 3],
-    )?;
-    let reaction_wheels = vec![
-        ReactionWheelSpec::new("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05)?,
-        ReactionWheelSpec::new("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05)?,
-        ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05)?,
-    ];
-
-    Ok(RpoChaserConfig {
-        rigid_body: RigidBodySpec {
-            mass_properties,
-            layout: RigidBodyLayout::new(true, false, 3, 0)?,
-            torques: vec![TorqueModelConfig::GravityGradient {
-                mu_km3_s2: MU_EARTH_KM3_S2,
-            }],
-            reference_orbit: None,
-            actuators: Some(ActuatorSuiteSpec {
-                reaction_wheels,
-                magnetorquers: Vec::new(),
-                magnetic_field: None,
-                rcs: None,
-                cmgs: Vec::new(),
-            }),
-        },
-        r0_lvlh_km: [0.0, -0.5, 0.0],
-        v0_lvlh_km_s: [0.0; 3],
-        estimator: EstimatorConfig::PerfectNav,
-        sensors: SensorSuiteSpec::default(),
-        environment: AocsEnvironmentSpec::default(),
-        controller: ControllerConfig::QuaternionFeedbackPd {
-            gains: PdGains {
-                kp_nm_per_rad: [0.02, 0.02, 0.016],
-                kd_nms_per_rad: [0.4, 0.4, 0.32],
-            },
-        },
-        allocator: WheelAllocatorConfig {
-            null_space_unload_per_s: 0.0,
-        },
-        slew: None,
-        cmg_allocator: None,
-        momentum_manager: None,
-    })
 }
 
 fn rpo_phase() -> RpoPhaseSpec {
@@ -427,26 +361,19 @@ fn rpo_coast_phase() -> RpoPhaseSpec {
     }
 }
 
-fn rpo_request(tick_count: usize) -> LeibnizResult<RpoComponentRunRequest> {
-    Ok(RpoComponentRunRequest {
-        target: rpo_target(),
-        chaser: rpo_chaser()?,
-        phases: vec![rpo_phase()],
-        abort: RpoAbortPolicy::default(),
-        navigation: RelativeNavConfig::Truth,
-        safety: SafetyConfig::default(),
-        docking: None,
-        burn_model: RpoBurnModelConfig::Impulsive,
-        t_start_s: 0.0,
-        control_dt_s: RPO_CONTROL_DT_S,
-        tick_count,
-        seed: RPO_SEED,
-    })
+fn rpo_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
+    attitude_subsystem_with_principal_inertia([10.0, 10.0, 8.0])
 }
 
-fn rpo_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
+fn attitude_subsystem_with_principal_inertia(
+    principal_inertia_kg_m2: [f64; 3],
+) -> LeibnizResult<AttitudeSubsystem> {
     let mass_properties = MassProperties::new(
-        [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        [
+            [principal_inertia_kg_m2[0], 0.0, 0.0],
+            [0.0, principal_inertia_kg_m2[1], 0.0],
+            [0.0, 0.0, principal_inertia_kg_m2[2]],
+        ],
         [0.0; 3],
     )?;
     let reaction_wheels = vec![
@@ -456,6 +383,112 @@ fn rpo_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
     ];
 
     AttitudeSubsystem::new(mass_properties).with_reaction_wheels(reaction_wheels)
+}
+
+fn target_docking_port() -> LeibnizResult<DockingPort> {
+    DockingPort::new("target-port", [0.0; 3], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0])
+}
+
+fn chaser_docking_port() -> LeibnizResult<DockingPort> {
+    DockingPort::new("chaser-port", [0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+}
+
+fn rotating_rpo_target(omega_z_rad_s: f64) -> LeibnizResult<SimulatedSpacecraft> {
+    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+    let mass_properties = MassProperties::new(
+        [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        [0.0; 3],
+    )?;
+    let spacecraft = Spacecraft::new(physical)?
+        .with_attitude(AttitudeSubsystem::new(mass_properties))?
+        .with_docking_ports(vec![target_docking_port()?])?;
+    let state = SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        RigidBodyLayout::new(true, false, 0, 0)?,
+        Some((
+            [RPO_TARGET_RADIUS_KM, 0.0, 0.0],
+            [0.0, (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(), 0.0],
+        )),
+        None,
+        QUAT_IDENTITY,
+        [0.0, 0.0, omega_z_rad_s],
+        Vec::new(),
+        Vec::new(),
+    )?;
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new("target")?,
+        spacecraft,
+        state,
+        Vec::new(),
+        LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2),
+    )
+}
+
+fn target_attitude_capture_spec(
+    scripted_override: bool,
+) -> LeibnizResult<Validated<SimulationSpec>> {
+    let mut config = spacecraft_sourced_rpo_config("target", 30)?;
+    let RpoTargetSource::Object {
+        attitude,
+        docking_port_name,
+        ..
+    } = &mut config.target;
+    *attitude = scripted_override
+        .then(|| RpoTargetAttitudeConfig::Scripted(ScriptedAttitudeMode::LvlhHold));
+    *docking_port_name = Some("target-port".to_string());
+    config.phases = vec![RpoPhaseSpec {
+        name: "port-hold".to_string(),
+        translational: TranslationalGuidanceConfig::Coast,
+        attitude: GuidanceModeConfig::PortAlignment {
+            chaser_boresight_b: [0.0, 1.0, 0.0],
+            chaser_reference_b: [0.0, 0.0, 1.0],
+        },
+        exit: vec![RpoExitRule::ElapsedInPhase { duration_s: 60.0 }],
+        max_duration_s: None,
+    }];
+    config.docking = Some(RpoDockingConfig {
+        chaser_port: chaser_docking_port()?,
+        criteria: CaptureCriteria {
+            max_axial_offset_m: 1_000.0,
+            max_lateral_offset_m: 1_000.0,
+            min_closing_rate_m_s: -10.0,
+            max_closing_rate_m_s: 10.0,
+            max_misalignment_rad: 0.05,
+            max_roll_error_rad: 0.5,
+            max_relative_rate_rad_s: 0.05,
+            hold_time_s: RPO_CONTROL_DT_S,
+        },
+    });
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            rotating_rpo_target(0.2)?,
+            spacecraft_sourced_rpo_chaser_with_config("sat-rpo", config, false)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+/// Six orthogonal RCS thrusters mounted away from the center of mass. A live
+/// command therefore carries force, torque, and mass flow, which makes the
+/// terminal-command regression cover all three physical effects.
+fn terminal_regression_rcs() -> LeibnizResult<PropulsionSystem> {
+    let specs: [(&str, [f64; 3], [f64; 3]); 6] = [
+        ("t+x", [0.0, 0.9, 0.2], [1.0, 0.0, 0.0]),
+        ("t-x", [0.0, -0.9, 0.2], [-1.0, 0.0, 0.0]),
+        ("t+y", [0.2, 0.0, 0.9], [0.0, 1.0, 0.0]),
+        ("t-y", [0.2, 0.0, -0.9], [0.0, -1.0, 0.0]),
+        ("t+z", [0.9, 0.2, 0.0], [0.0, 0.0, 1.0]),
+        ("t-z", [-0.9, 0.2, 0.0], [0.0, 0.0, -1.0]),
+    ];
+    let thrusters = specs
+        .into_iter()
+        .map(|(name, position_b_m, direction_b)| {
+            ThrusterSpec::new(name, position_b_m, direction_b, 10.0, 220.0)
+        })
+        .collect::<LeibnizResult<Vec<_>>>()?;
+    PropulsionSystem::new(vec![FuelTank::new("tank", 20.0)?], thrusters, vec![0; 6])
 }
 
 fn adcs_spacecraft_config(
@@ -559,26 +592,15 @@ fn spacecraft_sourced_rpo_chaser(
 fn spacecraft_sourced_rpo_chaser_with_config(
     id: &str,
     config: RpoSpacecraftConfig,
-    include_trajectory: bool,
+    _include_trajectory: bool,
 ) -> LeibnizResult<SimulatedSpacecraft> {
-    let mut components = Vec::new();
-    if include_trajectory {
-        components.push(trajectory_component()?);
-    }
-    components.push(SpacecraftComponentSpec::rpo("rpo", config.into())?);
-    let chaser = rpo_chaser_lane(id, components)?;
-    if include_trajectory {
-        // The explicit trajectory component owns the lane truth.
-        Ok(chaser)
-    } else {
-        // K4: the RPO component owns no object-state authority, so a chaser
-        // lane without a trajectory component REQUIRES explicit lane dynamics.
-        chaser.with_dynamics(rpo_chaser_dynamics())
-    }
+    rpo_chaser_lane(
+        id,
+        vec![SpacecraftComponentSpec::rpo("rpo", config.into())?],
+    )
 }
 
-/// Bare chaser lane builder (no dynamics attached): shared by the standard
-/// fixtures above and the K4 no-truth-writer rejection test.
+/// Chaser lane builder with its required two-body dynamics.
 fn rpo_chaser_lane(
     id: &str,
     components: Vec<SpacecraftComponentSpec>,
@@ -601,7 +623,51 @@ fn rpo_chaser_lane(
         Vec::new(),
     )?;
 
-    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state, components)
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new(id)?,
+        spacecraft,
+        state,
+        components,
+        rpo_chaser_dynamics(),
+    )
+}
+
+/// RPO chaser lane carrying live propellant mass and an off-COM RCS suite.
+fn finite_burn_terminal_chaser(
+    id: &str,
+    config: RpoSpacecraftConfig,
+) -> LeibnizResult<SimulatedSpacecraft> {
+    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+    let spacecraft = Spacecraft::new(physical)?
+        .with_attitude(attitude_subsystem_with_principal_inertia([
+            1_000.0, 1_000.0, 800.0,
+        ])?)?
+        .with_propulsion(terminal_regression_rcs()?)?;
+    let target_speed_km_s = (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt();
+    let mean_motion_rad_s = target_speed_km_s / RPO_TARGET_RADIUS_KM;
+    let state = SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        RigidBodyLayout::new(true, true, 3, 0)?,
+        Some((
+            [RPO_TARGET_RADIUS_KM, -0.5, 0.0],
+            [0.5 * mean_motion_rad_s, target_speed_km_s, 0.0],
+        )),
+        Some(500.0),
+        QUAT_IDENTITY,
+        [0.0; 3],
+        vec![0.0; 3],
+        Vec::new(),
+    )?;
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new(id)?,
+        spacecraft,
+        state,
+        vec![SpacecraftComponentSpec::rpo("rpo", config.into())?],
+        // No environmental torque: any active torque in this fixture comes
+        // from the deliberately off-COM RCS suite.
+        LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2),
+    )
 }
 
 /// Mixed orbit + ADCS + RPO spec on ONE shared control grid (dt = 2 s,
@@ -625,7 +691,7 @@ fn mixed_orbit_adcs_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             rpo_spacecraft("sat-rpo", 6878.0, 7.61263, 30)?,
         ],
@@ -642,7 +708,7 @@ fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             rpo_spacecraft("sat-rpo", 6878.0, 7.61263, 30)?,
         ],
@@ -664,7 +730,7 @@ fn mixed_chaser_trajectory_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             spacecraft_sourced_rpo_chaser_with_config("sat-rpo", rpo_config, true)?,
         ],
@@ -682,7 +748,7 @@ fn mixed_chaser_trajectory_rpo_impulsive_spec() -> LeibnizResult<Validated<Simul
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             spacecraft_sourced_rpo_chaser_with_config("sat-rpo", rpo_config, true)?,
         ],
@@ -698,12 +764,11 @@ fn mixed_chaser_trajectory_two_rpo_spec() -> LeibnizResult<Validated<SimulationS
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             rpo_chaser_lane(
                 "sat-rpo",
                 vec![
-                    trajectory_component()?,
                     SpacecraftComponentSpec::rpo(
                         "rpo-a",
                         spacecraft_sourced_rpo_config("target", 30)?.into(),
@@ -719,79 +784,18 @@ fn mixed_chaser_trajectory_two_rpo_spec() -> LeibnizResult<Validated<SimulationS
     )
 }
 
-fn rpo_chaser_without_any_truth_writer_spec() -> LeibnizResult<Validated<SimulationSpec>> {
-    // K4: an RPO chaser lane with NEITHER lane dynamics NOR a trajectory
-    // component has no object-state authority (the deleted pre-K4 fallback
-    // authority, where the RPO component privately integrated the chaser,
-    // no longer exists).
-    SimulationSpec::new(
-        earth_two_body_scenario()?,
-        vec![
-            simulated_spacecraft_with_components(
-                "target",
-                RPO_TARGET_RADIUS_KM,
-                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
-            )?,
-            rpo_chaser_lane(
-                "sat-rpo",
-                vec![SpacecraftComponentSpec::rpo(
-                    "rpo",
-                    spacecraft_sourced_rpo_config("target", 30)?.into(),
-                )?],
-            )?,
-        ],
-        propagation_options()?,
-    )
-}
-
 fn spacecraft_sourced_rpo_spec_with_target_plan(
     target_plan: ManeuverPlan,
 ) -> LeibnizResult<Validated<SimulationSpec>> {
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
-            simulated_spacecraft_with_components(
+            simulated_spacecraft_with_dynamics(
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component_with_plan(target_plan)?],
-            )?,
-            spacecraft_sourced_rpo_chaser("sat-rpo", "target", 30)?,
-        ],
-        propagation_options()?,
-    )
-}
-
-fn spacecraft_sourced_rpo_spec_without_target_trajectory_writer()
--> LeibnizResult<Validated<SimulationSpec>> {
-    let target_spacecraft = Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?)?
-        .with_attitude(rpo_attitude_subsystem()?)?;
-    let target_state = SpacecraftState::rigid_body(
-        TimeTag::EphemerisTime(0.0),
-        FrameSpec::physical("J2000"),
-        RigidBodyLayout::new(true, false, 3, 0)?,
-        Some((
-            [RPO_TARGET_RADIUS_KM, 0.0, 0.0],
-            [0.0, (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(), 0.0],
-        )),
-        None,
-        QUAT_IDENTITY,
-        [0.0; 3],
-        vec![0.0; 3],
-        Vec::new(),
-    )?;
-    SimulationSpec::new(
-        earth_two_body_scenario()?,
-        vec![
-            SimulatedSpacecraft::new(
-                SimulatedObjectId::new("target")?,
-                target_spacecraft,
-                target_state,
-                vec![SpacecraftComponentSpec::adcs(
-                    "target-adcs",
-                    adcs_spacecraft_config(30, RPO_CONTROL_DT_S)?.into(),
-                )?],
+                Vec::new(),
+                LaneDynamicsSpec::scenario().with_maneuver_plan(target_plan),
             )?,
             spacecraft_sourced_rpo_chaser("sat-rpo", "target", 30)?,
         ],
@@ -816,7 +820,7 @@ fn mismatched_component_control_grid_spec() -> LeibnizResult<Validated<Simulatio
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             rpo_spacecraft("sat-rpo", 7078.0, 7.50421, 30)?,
         ],
@@ -879,7 +883,7 @@ fn assert_rpo_terminal_truth_on_kernel_trace(rpo_run: &SpacecraftRun, tick_count
         .max_by_key(|meta| meta.history_index())
         .expect("object-state records must exist on the chaser lane");
     assert_eq!(
-        latest_object_state_meta.provenance().component_id.as_str(),
+        latest_object_state_meta.provenance().component_id.as_ref(),
         "trajectory",
         "the latest object-state record must come from the lane dynamics component"
     );
@@ -892,7 +896,7 @@ fn assert_rpo_terminal_truth_on_kernel_trace(rpo_run: &SpacecraftRun, tick_count
     // is tightened to bit-identity (f64 to_bits, tolerance 0), which holds
     // empirically and is strictly within the documented bound.
     let rpo = rpo_run
-        .component_payload::<RpoComponentRunResponse>("rpo")
+        .rpo_component("rpo")
         .expect("chaser lane should include RPO output");
     let terminal_vector = terminal_sample.state.to_state_vector();
     let terminal_r = rpo
@@ -922,19 +926,15 @@ fn assert_rpo_terminal_truth_on_kernel_trace(rpo_run: &SpacecraftRun, tick_count
 }
 
 #[test]
-fn component_specs_expose_generic_authority_and_command_capabilities() -> LeibnizResult<()> {
-    let trajectory = SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())?;
+fn component_specs_expose_closed_command_capabilities() -> LeibnizResult<()> {
     let adcs = SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(2, 1.0)?.into())?;
     let rpo =
         SpacecraftComponentSpec::rpo("rpo", spacecraft_sourced_rpo_config("target", 2)?.into())?;
 
-    assert_eq!(trajectory.kind(), ComponentKind::Trajectory);
-    // K5: kind Trajectory is the only truth-writer marker; ADCS and RPO are
-    // pure FSW strategies that never write ObjectState. The role enum and the
-    // fallback authority machinery no longer exist (deleted by K3-K5).
+    // ADCS and RPO are the exhaustive public FSW component strategies; lane
+    // truth is authored only through the required dynamics spec.
     assert_eq!(adcs.kind(), ComponentKind::Adcs);
     assert_eq!(rpo.kind(), ComponentKind::Rpo);
-    assert!(!trajectory.command_outputs().publishes_actuator());
     assert!(adcs.command_outputs().publishes_actuator());
     assert!(!adcs.command_outputs().publishes_translational());
     assert!(rpo.command_outputs().publishes_actuator());
@@ -949,10 +949,118 @@ fn run_with_parallelism_keeps_ordered_ids_and_trajectories_for_independent_space
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let sequential = SimulationKernel::run(independent_spacecraft_spec()?, ctx, Some(1))?;
-    let default_parallel = SimulationKernel::run(independent_spacecraft_spec()?, ctx, None)?;
+    let sequential = Simulation::run(independent_spacecraft_spec()?, ctx.clone(), Some(1))?;
+    let default_parallel = Simulation::run(independent_spacecraft_spec()?, ctx, None)?;
 
     assert_ordered_ids_and_trajectories_match(&sequential, &default_parallel);
+    Ok(())
+}
+
+#[test]
+fn terminal_lane_ends_at_exact_event_without_post_event_samples() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let run = Simulation::run(
+        terminal_and_continuing_lane_spec()?,
+        context(&spice, &bodies),
+        Some(2),
+    )?;
+
+    let terminal = run
+        .spacecraft_by_id("terminal")
+        .expect("terminal lane should be present");
+    let event = terminal
+        .event()
+        .expect("terminal lane should locate its configured event");
+    let event_time_s = event.time;
+    let valid_until_s = terminal
+        .valid_until_s()
+        .expect("terminal lane should expose its validity boundary");
+    assert_eq!(
+        valid_until_s.to_bits(),
+        event_time_s.to_bits(),
+        "lane validity must use the exact refined event epoch"
+    );
+    assert!(
+        (30.0..40.0).contains(&event_time_s),
+        "fixture event should occur inside a shared-grid interval, got {event_time_s} s"
+    );
+
+    let samples = terminal.object_state_samples();
+    let final_sample = samples
+        .last()
+        .expect("terminal lane should retain its exact event sample");
+    assert_eq!(
+        final_sample.time_s.to_bits(),
+        event_time_s.to_bits(),
+        "the final authoritative sample must sit exactly at the event epoch"
+    );
+    assert_eq!(
+        final_sample.state.to_state_vector(),
+        event.state,
+        "the final authoritative state must be the unmodified refined event state"
+    );
+    assert!(
+        samples.iter().all(|sample| sample.time_s <= event_time_s),
+        "a terminal lane must not materialize frozen samples after its event"
+    );
+    let trajectory = terminal
+        .trajectory()
+        .expect("terminal lane should publish a trajectory");
+    let trajectory_end_s = trajectory
+        .times()
+        .last()
+        .copied()
+        .expect("terminal trajectory should contain the event sample");
+    assert_eq!(
+        trajectory_end_s.to_bits(),
+        event_time_s.to_bits(),
+        "the dense trajectory must end at the same exact event epoch"
+    );
+    assert_eq!(
+        trajectory.state_at_index(trajectory.n_points() - 1)?,
+        event.state,
+        "the dense trajectory endpoint must preserve the refined event state"
+    );
+    Ok(())
+}
+
+#[test]
+fn continuing_lane_retains_full_run_grid_when_peer_terminates() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let run = Simulation::run(
+        terminal_and_continuing_lane_spec()?,
+        context(&spice, &bodies),
+        Some(2),
+    )?;
+    let expected_grid = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    assert_eq!(run.time_grid_s(), expected_grid);
+
+    let continuing = run
+        .spacecraft_by_id("continuing")
+        .expect("continuing lane should be present");
+    assert!(
+        continuing.event().is_none(),
+        "the peer fixture must not cross the terminal event surface"
+    );
+    assert_eq!(continuing.valid_until_s(), Some(60.0));
+    assert_eq!(
+        continuing
+            .object_state_samples()
+            .iter()
+            .map(|sample| sample.time_s)
+            .collect::<Vec<_>>(),
+        expected_grid,
+        "one lane's terminal event must not truncate a peer's shared schedule"
+    );
+    assert_eq!(
+        continuing
+            .trajectory()
+            .and_then(|trajectory| trajectory.times().last().copied()),
+        Some(60.0),
+        "the continuing peer's dense trajectory must reach the run boundary"
+    );
     Ok(())
 }
 
@@ -962,7 +1070,7 @@ fn run_with_parallelism_rejects_zero_max_threads() -> LeibnizResult<()> {
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result = SimulationKernel::run(independent_spacecraft_spec()?, ctx, Some(0));
+    let result = Simulation::run(independent_spacecraft_spec()?, ctx, Some(0));
     let Err(err) = result else {
         panic!("Some(0) max_threads should be rejected");
     };
@@ -980,7 +1088,7 @@ fn run_with_parallelism_rejects_component_span_that_does_not_match_clock() -> Le
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result = SimulationKernel::run(mismatched_adcs_span_spec()?, ctx, Some(1));
+    let result = Simulation::run(mismatched_adcs_span_spec()?, ctx, Some(1));
     let Err(err) = result else {
         panic!("mismatched ADCS span should be rejected");
     };
@@ -999,7 +1107,7 @@ fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() 
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result = SimulationKernel::run(mismatched_component_control_grid_spec()?, ctx, Some(1));
+    let result = Simulation::run(mismatched_component_control_grid_spec()?, ctx, Some(1));
     let Err(err) = result else {
         panic!("mixed ADCS/RPO component cadences should be rejected");
     };
@@ -1013,50 +1121,12 @@ fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() 
 }
 
 #[test]
-fn run_rejects_adcs_only_target_lane_without_dynamics() -> LeibnizResult<()> {
-    // K3 flip: the target lane in this spec carries ONLY an ADCS component and
-    // no dynamics. Pre-K3 the ADCS fallback owned the target's truth (and the
-    // run was rejected only because that fallback did not publish the dense
-    // `trajectory` channel the object-sourced RPO chaser reads). Post-K3 the
-    // ADCS component owns no object-state authority, so the target lane itself
-    // is rejected at compile: an ADCS lane now REQUIRES lane dynamics (or an
-    // explicit trajectory component) to own its truth.
-    let spice = NoOpSpice;
-    let bodies = BodyRegistry::default_solar_system();
-    let ctx = context(&spice, &bodies);
-
-    let result = SimulationKernel::run(
-        spacecraft_sourced_rpo_spec_without_target_trajectory_writer()?,
-        ctx,
-        Some(1),
-    );
-    let Err(err) = result else {
-        panic!("an ADCS-only target lane without dynamics must be rejected");
-    };
-
-    let message = err.to_string();
-    assert!(
-        message.contains("spacecraft 'target' has no object-state authority"),
-        "error should attribute the missing object-state authority to the \
-         truth-less target lane: {err}"
-    );
-    assert!(
-        message.contains(
-            "attach lane dynamics (SimulatedSpacecraft::with_dynamics) or a trajectory component"
-        ),
-        "error should guide the user to attach lane dynamics or a trajectory \
-         component: {err}"
-    );
-    Ok(())
-}
-
-#[test]
 fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(mixed_orbit_adcs_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(mixed_orbit_adcs_spec()?, ctx, Some(1))?;
 
     assert_eq!(
         run.spacecraft()
@@ -1087,34 +1157,44 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
         adcs_run.object_state_samples()[60].state.time()
     );
     let adcs = adcs_run
-        .component_payload::<AocsComponentRunResponse>("adcs")
+        .adcs_component("adcs")
         .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);
     let adcs_commands = adcs_run.actuator_command_samples("adcs");
-    assert_eq!(adcs_commands.len(), 60);
+    assert_eq!(adcs_commands.len(), 61);
     assert_eq!(adcs_commands[0].component_id.as_str(), "adcs");
     assert_eq!(adcs_commands[0].sample_index, 0);
     assert_eq!(adcs_commands[0].time_s, 0.0);
-    assert_eq!(adcs_commands[0].commands.wheel_torques_nm.len(), 3);
+    assert_eq!(
+        adcs_commands[0]
+            .state
+            .active()
+            .expect("ADCS tick command should be active")
+            .wheel_torques_nm
+            .len(),
+        3
+    );
     assert_eq!(
         adcs_run
             .latest_actuator_command_sample("adcs")
             .expect("latest ADCS actuator command should be present")
             .time_s,
-        59.0
+        60.0
+    );
+    assert!(
+        adcs_commands
+            .last()
+            .expect("terminal ADCS command state should be present")
+            .state
+            .is_ceased()
     );
     let adcs_command_records = adcs_run
-        .state()
-        .history(&native_core::simulation::StateKey::for_component(
-            StateChannel::Actuation,
-            "adcs",
-            "actuator_command",
-        ))
+        .component_record_history(StateChannel::Actuation, "adcs", "actuator_command")
         .expect("ADCS actuator commands should be in the generic state store");
-    assert_eq!(adcs_command_records.len(), 60);
+    assert_eq!(adcs_command_records.len(), 61);
     assert_eq!(
-        adcs_command_records[0].provenance().component_id.as_str(),
+        adcs_command_records[0].provenance().component_id.as_ref(),
         "adcs"
     );
     assert_eq!(
@@ -1131,18 +1211,28 @@ fn trajectory_consumes_adcs_actuator_commands_on_the_shared_tick_path() -> Leibn
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
     let sat = run
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
     let commands = sat.actuator_command_samples("adcs");
-    assert_eq!(commands.len(), 60);
+    assert_eq!(commands.len(), 61);
+    assert!(
+        commands
+            .last()
+            .expect("terminal ADCS command state should be present")
+            .state
+            .is_ceased()
+    );
     let first_command = &commands[0];
     assert_eq!(first_command.sample_index, 0);
     assert_eq!(first_command.time_s, 0.0);
+    let first_active_command = first_command
+        .state
+        .active()
+        .expect("first ADCS command should be active");
     assert!(
-        first_command
-            .commands
+        first_active_command
             .wheel_torques_nm
             .iter()
             .any(|torque| torque.abs() > 1.0e-12),
@@ -1155,7 +1245,7 @@ fn trajectory_consumes_adcs_actuator_commands_on_the_shared_tick_path() -> Leibn
     assert_eq!(wheel_momenta.len(), 3);
     for (axis, (&momentum, &torque)) in wheel_momenta
         .iter()
-        .zip(&first_command.commands.wheel_torques_nm)
+        .zip(&first_active_command.wheel_torques_nm)
         .enumerate()
     {
         assert!(
@@ -1175,7 +1265,7 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
     let sat = run
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
@@ -1191,22 +1281,9 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
         );
     }
 
-    // K6 (frozen convention 7 — the trace is the only consumer surface): the
-    // per-tick authoritative-truth echo the ADCS component used to stage on
-    // `StateChannel::Attitude` is DELETED. The per-tick equality loop that
-    // compared that echo against the object-state trace is gone with it; the
-    // channel now carries FSW-derived telemetry only and the ADCS component
-    // stages no component-state samples at all.
-    assert!(
-        sat.state()
-            .component_state_samples(StateChannel::Attitude, "adcs")
-            .is_empty(),
-        "K6: the ADCS per-tick truth echo on StateChannel::Attitude must be deleted"
-    );
-
     let final_object_state = object_state_samples[60].state.to_state_vector();
     let adcs = sat
-        .component_payload::<AocsComponentRunResponse>("adcs")
+        .adcs_component("adcs")
         .expect("sat-adcs should include ADCS output");
     // K6 (DECIDED): `final_attitude_flat` is the attitude-only terminal
     // convenience block — the TRAILING `[q(4), omega(3), h_wheels(3)]` slice
@@ -1250,13 +1327,13 @@ fn mixed_adcs_interior_tick_truth_telemetry_matches_object_state_trace() -> Leib
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
     let sat = run
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
     let object_state_samples = sat.object_state_samples();
     let adcs = sat
-        .component_payload::<AocsComponentRunResponse>("adcs")
+        .adcs_component("adcs")
         .expect("sat-adcs should include ADCS output");
 
     // Both surfaces sample the same anchored 1 s grid: one telemetry row per
@@ -1302,8 +1379,8 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let sequential = SimulationKernel::run(mixed_orbit_rpo_spec()?, ctx, Some(1))?;
-    let default_parallel = SimulationKernel::run(mixed_orbit_rpo_spec()?, ctx, None)?;
+    let sequential = Simulation::run(mixed_orbit_rpo_spec()?, ctx.clone(), Some(1))?;
+    let default_parallel = Simulation::run(mixed_orbit_rpo_spec()?, ctx, None)?;
 
     assert_eq!(
         sequential
@@ -1327,23 +1404,18 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     );
     assert_eq!(rpo_run.object_state_samples().len(), 31);
     assert_eq!(rpo_run.object_state_samples()[0].time_s, 0.0);
-    // Every tick-produced object-state record is provenanced to the
-    // synthesized dynamics component; the RPO component never writes
-    // ObjectState (K4 single-truth). The t0 record is the compile-time
-    // kernel seed (provenance "kernel", no tick index) on every lane.
+    // Every object-state record is provenanced to the synthesized dynamics
+    // component; the RPO component never writes ObjectState (K4 single-truth).
+    // The t0 record is distinguished by its kernel-seed stage and absent tick,
+    // not by pretending that the kernel is the domain producer.
     for meta in rpo_run
         .state_record_index()
         .into_iter()
         .filter(|meta| meta.channel() == StateChannel::ObjectState)
     {
-        let expected = if meta.provenance().tick_index.is_some() {
-            "trajectory"
-        } else {
-            "kernel"
-        };
         assert_eq!(
-            meta.provenance().component_id.as_str(),
-            expected,
+            meta.provenance().component_id.as_ref(),
+            "trajectory",
             "chaser object-state truth must come from the dynamics component"
         );
     }
@@ -1355,59 +1427,70 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
         rpo_run.object_state_samples()[30].state.time()
     );
     let rpo = rpo_run
-        .component_payload::<RpoComponentRunResponse>("rpo")
+        .rpo_component("rpo")
         .expect("mixed orbit+RPO spacecraft should carry RPO output");
     assert_eq!(rpo.seed, RPO_SEED);
     assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
     assert_eq!(rpo.telemetry.len(), 31);
     assert_eq!(rpo.telemetry.times_s.first().copied(), Some(0.0));
     assert_eq!(rpo.telemetry.times_s.last().copied(), Some(60.0));
-    // K6 (frozen convention 7): the per-tick truth echo the RPO component
-    // used to stage on `StateChannel::RelativeMotion` is DELETED — the channel
-    // carries FSW-derived relative-nav telemetry only, and the RPO component
-    // stages no component-state samples at all.
-    assert!(
-        rpo_run
-            .state()
-            .component_state_samples(StateChannel::RelativeMotion, "rpo")
-            .is_empty(),
-        "K6: the RPO per-tick truth echo on StateChannel::RelativeMotion must be deleted"
-    );
     let rpo_translational_commands = rpo_run.translational_command_samples("rpo");
-    assert_eq!(rpo_translational_commands.len(), 30);
+    assert_eq!(rpo_translational_commands.len(), 31);
     assert_eq!(rpo_translational_commands[0].component_id.as_str(), "rpo");
     assert_eq!(rpo_translational_commands[0].sample_index, 0);
     assert_eq!(rpo_translational_commands[0].time_s, 0.0);
     assert!(matches!(
-        rpo_translational_commands[0].command,
-        TranslationalCommand::Coast
-            | TranslationalCommand::Impulse { .. }
-            | TranslationalCommand::VelocitySetpoint { .. }
+        rpo_translational_commands[0]
+            .state
+            .active()
+            .map(|payload| payload.command),
+        Some(
+            TranslationalCommand::Coast
+                | TranslationalCommand::Impulse { .. }
+                | TranslationalCommand::VelocitySetpoint { .. }
+        )
     ));
     let rpo_actuator_commands = rpo_run.actuator_command_samples("rpo");
-    assert_eq!(rpo_actuator_commands.len(), 30);
+    assert_eq!(rpo_actuator_commands.len(), 31);
     assert_eq!(rpo_actuator_commands[0].component_id.as_str(), "rpo");
     assert_eq!(rpo_actuator_commands[0].sample_index, 0);
     assert_eq!(rpo_actuator_commands[0].time_s, 0.0);
-    assert_eq!(rpo_actuator_commands[0].commands.wheel_torques_nm.len(), 3);
+    assert_eq!(
+        rpo_actuator_commands[0]
+            .state
+            .active()
+            .expect("RPO tick command should be active")
+            .wheel_torques_nm
+            .len(),
+        3
+    );
     assert_eq!(
         rpo_run
             .latest_translational_command_sample("rpo")
             .expect("latest RPO translational command should be present")
             .time_s,
-        58.0
+        60.0
+    );
+    assert!(
+        rpo_translational_commands
+            .last()
+            .expect("terminal RPO translational command state should be present")
+            .state
+            .is_ceased()
+    );
+    assert!(
+        rpo_actuator_commands
+            .last()
+            .expect("terminal RPO actuator command state should be present")
+            .state
+            .is_ceased()
     );
     let rpo_actuator_records = rpo_run
-        .state()
-        .history(&native_core::simulation::StateKey::for_component(
-            StateChannel::Actuation,
-            "rpo",
-            "actuator_command",
-        ))
+        .component_record_history(StateChannel::Actuation, "rpo", "actuator_command")
         .expect("RPO actuator commands should be in the generic state store");
-    assert_eq!(rpo_actuator_records.len(), 30);
+    assert_eq!(rpo_actuator_records.len(), 31);
     assert_eq!(
-        rpo_actuator_records[0].provenance().component_id.as_str(),
+        rpo_actuator_records[0].provenance().component_id.as_ref(),
         "rpo"
     );
     assert_eq!(
@@ -1418,7 +1501,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
 
     let parallel_rpo = default_parallel
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.component_payload::<RpoComponentRunResponse>("rpo"))
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
         .expect("parallel lane result should carry RPO output");
     assert_eq!(parallel_rpo.telemetry.times_s, rpo.telemetry.times_s);
     assert_eq!(parallel_rpo.outcome, rpo.outcome);
@@ -1431,7 +1514,7 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
 
     assert_eq!(
         run.spacecraft()
@@ -1465,7 +1548,7 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     );
     assert_eq!(rpo_run.object_state_samples().len(), 31);
     let rpo = rpo_run
-        .component_payload::<RpoComponentRunResponse>("rpo")
+        .rpo_component("rpo")
         .expect("object-sourced RPO spacecraft should carry RPO output");
     assert_eq!(rpo.seed, RPO_SEED);
     assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
@@ -1480,48 +1563,6 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
         );
     }
 
-    // K6 (frozen convention 7): the per-tick RelativeMotion truth echo is
-    // deleted (see the mixed-orbit test above) — emptiness is the pin.
-    assert!(
-        rpo_run
-            .state()
-            .component_state_samples(StateChannel::RelativeMotion, "rpo")
-            .is_empty(),
-        "K6: the RPO per-tick truth echo on StateChannel::RelativeMotion must be deleted"
-    );
-    Ok(())
-}
-
-#[test]
-fn run_rejects_rpo_chaser_lane_without_dynamics_or_trajectory() -> LeibnizResult<()> {
-    // K4 flip: pre-K4 an RPO chaser without a trajectory component fell back
-    // to the deleted pre-K4 fallback authority, where the RPO component
-    // privately integrated the chaser.
-    // Post-K4 the RPO component owns no object-state authority, so a chaser
-    // lane with neither lane dynamics nor a trajectory component is rejected
-    // at compile.
-    let spice = NoOpSpice;
-    let bodies = BodyRegistry::default_solar_system();
-    let ctx = context(&spice, &bodies);
-
-    let result = SimulationKernel::run(rpo_chaser_without_any_truth_writer_spec()?, ctx, Some(1));
-    let Err(err) = result else {
-        panic!("an RPO chaser lane without any truth writer must be rejected");
-    };
-
-    let message = err.to_string();
-    assert!(
-        message.contains("no object-state authority"),
-        "error should name the missing object-state authority: {err}"
-    );
-    assert!(
-        message.contains("sat-rpo"),
-        "error should name the truth-less chaser lane: {err}"
-    );
-    assert!(
-        message.contains("dynamics"),
-        "error should guide the user to attach lane dynamics: {err}"
-    );
     Ok(())
 }
 
@@ -1532,7 +1573,7 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(mixed_chaser_trajectory_rpo_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(mixed_chaser_trajectory_rpo_spec()?, ctx, Some(1))?;
     let rpo_run = run
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
@@ -1553,18 +1594,6 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
         );
     }
 
-    // K6 (frozen convention 7 — the trace is the only consumer surface): the
-    // per-tick authoritative-truth echo the RPO component used to stage on
-    // `StateChannel::RelativeMotion` is DELETED. The per-tick equality loop
-    // that compared that echo against the object-state trace is gone with it.
-    assert!(
-        rpo_run
-            .state()
-            .component_state_samples(StateChannel::RelativeMotion, "rpo")
-            .is_empty(),
-        "K6: the RPO per-tick truth echo on StateChannel::RelativeMotion must be deleted"
-    );
-
     // K6: the final chaser truth-state payload field was deleted; the
     // terminal truth is pinned on the kernel object-state trace instead.
     assert_rpo_terminal_truth_on_kernel_trace(rpo_run, 30);
@@ -1576,12 +1605,12 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
 fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let impulsive = SimulationKernel::run(
+    let impulsive = Simulation::run(
         mixed_chaser_trajectory_rpo_impulsive_spec()?,
         context(&spice, &bodies),
         Some(1),
     )?;
-    let coast = SimulationKernel::run(
+    let coast = Simulation::run(
         mixed_chaser_trajectory_rpo_spec()?,
         context(&spice, &bodies),
         Some(1),
@@ -1593,7 +1622,12 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
     let commands = impulsive_run.translational_command_samples("rpo");
     let resolved_delta_v = commands
         .iter()
-        .find_map(|sample| sample.resolved_delta_v_inertial_km_s)
+        .find_map(|sample| {
+            sample
+                .state
+                .active()
+                .and_then(|payload| payload.resolved_delta_v_inertial_km_s)
+        })
         .expect("impulsive RPO should publish at least one resolved inertial delta-v");
     assert!(
         norm3(resolved_delta_v) > 1.0e-12,
@@ -1601,7 +1635,7 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
     );
 
     let rpo = impulsive_run
-        .component_payload::<RpoComponentRunResponse>("rpo")
+        .rpo_component("rpo")
         .expect("sat-rpo should include RPO output");
     assert!(
         rpo.burns
@@ -1632,7 +1666,7 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
 fn trajectory_requires_explicit_translational_command_arbitration() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let err = match SimulationKernel::run(
+    let err = match Simulation::run(
         mixed_chaser_trajectory_two_rpo_spec()?,
         context(&spice, &bodies),
         Some(1),
@@ -1658,8 +1692,8 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let nominal = SimulationKernel::run(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
-    let maneuvered = SimulationKernel::run(
+    let nominal = Simulation::run(spacecraft_sourced_rpo_spec()?, ctx.clone(), Some(1))?;
+    let maneuvered = Simulation::run(
         spacecraft_sourced_rpo_spec_with_target_plan(target_impulse_plan())?,
         ctx,
         Some(1),
@@ -1668,18 +1702,18 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
     let target = maneuvered
         .spacecraft_by_id("target")
         .expect("target result should be present");
-    let target_intervals = target.state().trajectory_intervals();
-    assert_eq!(target_intervals.len(), 30);
-    assert_eq!(target_intervals[0].start_time_s, 0.0);
-    assert_eq!(target_intervals[0].end_time_s, RPO_CONTROL_DT_S);
+    let target_samples = target.object_state_samples();
+    assert_eq!(target_samples.len(), 31);
+    assert_eq!(target_samples[0].time_s, 0.0);
+    assert_eq!(target_samples[1].time_s, RPO_CONTROL_DT_S);
 
     let nominal_rpo = nominal
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.component_payload::<RpoComponentRunResponse>("rpo"))
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
         .expect("nominal RPO output should be present");
     let maneuvered_rpo = maneuvered
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.component_payload::<RpoComponentRunResponse>("rpo"))
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
         .expect("maneuvered RPO output should be present");
     assert_eq!(
         maneuvered_rpo.telemetry.times_s,
@@ -1712,6 +1746,164 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
     Ok(())
 }
 
+#[test]
+fn rpo_reads_live_rotating_target_attitude_and_rate_from_target_lane() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let live = Simulation::run(
+        target_attitude_capture_spec(false)?,
+        context(&spice, &bodies),
+        Some(1),
+    )?;
+
+    let target_sample = &live
+        .spacecraft_by_id("target")
+        .expect("target lane should be present")
+        .object_state_samples()[1];
+    let chaser_sample = &live
+        .spacecraft_by_id("sat-rpo")
+        .expect("chaser lane should be present")
+        .object_state_samples()[1];
+    let (target_r, target_v) = target_sample.state.translational_components()?;
+    let (chaser_r, chaser_v) = chaser_sample.state.translational_components()?;
+    let target_q = target_sample
+        .state
+        .attitude()
+        .expect("rotating target truth carries attitude");
+    let target_w = target_sample
+        .state
+        .angular_rate()
+        .expect("rotating target truth carries angular rate");
+    let chaser_q = chaser_sample
+        .state
+        .attitude()
+        .expect("RPO chaser truth carries attitude");
+    let chaser_w = chaser_sample
+        .state
+        .angular_rate()
+        .expect("RPO chaser truth carries angular rate");
+    let expected_port = PortRelativeState::compute(
+        target_r,
+        target_v,
+        chaser_r,
+        chaser_v,
+        target_q,
+        target_w,
+        chaser_q,
+        chaser_w,
+        &chaser_docking_port()?,
+        &target_docking_port()?,
+    )?;
+
+    let live_rpo = live
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
+        .expect("live RPO output should be present");
+    assert_eq!(
+        live_rpo.target_attitude_provenance,
+        RpoTargetAttitudeProvenance::AuthoritativeObjectState {
+            object_id: "target".to_string(),
+        }
+    );
+    assert_eq!(
+        live_rpo.telemetry.port_misalignment_rad[1].to_bits(),
+        expected_port.misalignment_rad.to_bits(),
+        "RPO port geometry must use the target lane's authoritative quaternion",
+    );
+    assert_eq!(
+        norm3(target_w).to_bits(),
+        0.2_f64.to_bits(),
+        "the target lane's authoritative angular rate must survive into the sampled truth",
+    );
+    assert!(
+        !matches!(live_rpo.outcome, RpoRunOutcome::Captured { .. }),
+        "the live 0.2 rad/s target violates the capture relative-rate limit",
+    );
+
+    let scripted = Simulation::run(
+        target_attitude_capture_spec(true)?,
+        context(&spice, &bodies),
+        Some(1),
+    )?;
+    let scripted_rpo = scripted
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
+        .expect("scripted RPO output should be present");
+    assert!(
+        live_rpo.telemetry.port_misalignment_rad[1]
+            > scripted_rpo.telemetry.port_misalignment_rad[1] + 0.1,
+        "the rotating target truth must materially change docking-port pose",
+    );
+    assert_eq!(
+        scripted_rpo.outcome,
+        RpoRunOutcome::Captured {
+            t_capture_s: RPO_CONTROL_DT_S,
+        },
+        "the explicit LVLH override should satisfy the same capture geometry",
+    );
+    Ok(())
+}
+
+#[test]
+fn scripted_target_attitude_override_records_explicit_provenance() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let sequential = Simulation::run(
+        target_attitude_capture_spec(true)?,
+        context(&spice, &bodies),
+        Some(1),
+    )?;
+    let parallel = Simulation::run(
+        target_attitude_capture_spec(true)?,
+        context(&spice, &bodies),
+        Some(2),
+    )?;
+    assert_ordered_ids_and_trajectories_match(&sequential, &parallel);
+
+    let sequential_rpo = sequential
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
+        .expect("sequential RPO output should be present");
+    let parallel_rpo = parallel
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo_component("rpo"))
+        .expect("parallel RPO output should be present");
+    let expected = RpoTargetAttitudeProvenance::ScriptedOverride {
+        object_id: "target".to_string(),
+        mode: "lvlh_hold".to_string(),
+    };
+    assert_eq!(sequential_rpo.target_attitude_provenance, expected);
+    assert_eq!(
+        parallel_rpo.target_attitude_provenance,
+        sequential_rpo.target_attitude_provenance,
+    );
+    assert_eq!(parallel_rpo.telemetry, sequential_rpo.telemetry);
+    assert_eq!(parallel_rpo.outcome, sequential_rpo.outcome);
+    Ok(())
+}
+
+#[test]
+fn rpo_missing_target_is_a_compile_error() -> LeibnizResult<()> {
+    let spec = SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![spacecraft_sourced_rpo_chaser(
+            "sat-rpo",
+            "missing-target",
+            30,
+        )?],
+        propagation_options()?,
+    )?;
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let error = Simulation::prepare(spec, context(&spice, &bodies))
+        .err()
+        .expect("a missing RPO target must fail compilation");
+    let message = error.to_string();
+    assert!(message.contains("target object 'missing-target'"));
+    assert!(message.contains("was not found in the simulation spec"));
+    Ok(())
+}
+
 /// A Terminate-policy keep-out zone LARGER than the chaser's start range
 /// (0.5 km): the safety boundary step at `t_0` already violates, so the RPO
 /// FSW latches its terminal outcome AT tick 0 and never publishes a command
@@ -1732,12 +1924,402 @@ fn tick_zero_terminate_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![trajectory_component()?],
+                Vec::new(),
             )?,
             spacecraft_sourced_rpo_chaser_with_config("sat-rpo", rpo_config, false)?,
         ],
         propagation_options()?,
     )
+}
+
+/// Terminal paths exercised while the same long finite RCS burn is active.
+/// Each path makes the RPO component complete early, so the scheduler must
+/// cease the command before trajectory integrates that tick.
+#[derive(Debug, Clone, Copy)]
+enum FiniteBurnTerminalCase {
+    Capture,
+    SafetyStop,
+    BudgetExhaustion,
+    SequenceComplete,
+    PhaseTimeout,
+}
+
+impl FiniteBurnTerminalCase {
+    const ALL: [Self; 5] = [
+        Self::Capture,
+        Self::SafetyStop,
+        Self::BudgetExhaustion,
+        Self::SequenceComplete,
+        Self::PhaseTimeout,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::SafetyStop => "safety stop",
+            Self::BudgetExhaustion => "delta-v budget exhaustion",
+            Self::SequenceComplete => "sequence completion",
+            Self::PhaseTimeout => "phase-timeout abort",
+        }
+    }
+}
+
+fn finite_burn_terminal_target() -> LeibnizResult<SimulatedSpacecraft> {
+    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+    let spacecraft = Spacecraft::new(physical)?.with_docking_ports(vec![target_docking_port()?])?;
+    let state = SpacecraftState::translational(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        [RPO_TARGET_RADIUS_KM, 0.0, 0.0],
+        [0.0, (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(), 0.0],
+    )?;
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new("target")?,
+        spacecraft,
+        state,
+        Vec::new(),
+        LaneDynamicsSpec::scenario(),
+    )
+}
+
+fn nonzero_finite_burn_terminal_spec(
+    terminal_case: FiniteBurnTerminalCase,
+) -> LeibnizResult<Validated<SimulationSpec>> {
+    let mut rpo_config = spacecraft_sourced_rpo_config("target", 30)?;
+    rpo_config.phases = vec![RpoPhaseSpec {
+        name: "terminal-finite-burn".to_string(),
+        translational: TranslationalGuidanceConfig::GlideslopeImpulsive {
+            target_lvlh_km: [0.0, -0.1, 0.0],
+            rho_dot_0_km_s: -1.0e-3,
+            rho_dot_t_km_s: -2.0e-4,
+            impulse_count: GlideslopeImpulseCount::new(2).expect("valid impulse count"),
+        },
+        attitude: GuidanceModeConfig::LvlhHold,
+        exit: Vec::new(),
+        max_duration_s: None,
+    }];
+    rpo_config.burn_model = RpoBurnModelConfig::RcsFinite {
+        max_burn_ticks: 10_000,
+        direction_tolerance_rad: 0.5,
+    };
+    match terminal_case {
+        FiniteBurnTerminalCase::Capture => {
+            let RpoTargetSource::Object {
+                docking_port_name, ..
+            } = &mut rpo_config.target;
+            *docking_port_name = Some("target-port".to_string());
+            rpo_config.docking = Some(RpoDockingConfig {
+                chaser_port: chaser_docking_port()?,
+                criteria: CaptureCriteria {
+                    max_axial_offset_m: 1_000.0,
+                    max_lateral_offset_m: 1_000.0,
+                    min_closing_rate_m_s: -10.0,
+                    max_closing_rate_m_s: 10.0,
+                    max_misalignment_rad: 0.05,
+                    max_roll_error_rad: 0.5,
+                    max_relative_rate_rad_s: 0.05,
+                    hold_time_s: RPO_CONTROL_DT_S,
+                },
+            });
+        }
+        FiniteBurnTerminalCase::SafetyStop => {
+            // The t=0 relative range-rate is exactly zero. The nonzero
+            // finite burn then crosses this small closing-rate envelope
+            // inside the first integration interval, so the next scheduler
+            // tick must cease the still-live command before integrating.
+            rpo_config.safety = SafetyConfig {
+                conditions: vec![SafetyConditionSpec::ClosingRateEnvelope {
+                    knots: vec![(0.1, 1.0e-5), (1.0, 1.0e-5)],
+                    policy: ViolationPolicy::Terminate,
+                }],
+                passive_abort: None,
+            };
+        }
+        FiniteBurnTerminalCase::BudgetExhaustion => {
+            rpo_config.abort.dv_budget_km_s = Some(1.0e-10);
+        }
+        FiniteBurnTerminalCase::SequenceComplete => {
+            rpo_config.phases[0].exit = vec![RpoExitRule::ElapsedInPhase { duration_s: 2.0 }];
+        }
+        FiniteBurnTerminalCase::PhaseTimeout => {
+            rpo_config.phases[0].max_duration_s = Some(4.0);
+        }
+    }
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            finite_burn_terminal_target()?,
+            finite_burn_terminal_chaser("sat-rpo", rpo_config)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+fn assert_finite_burn_terminal_case(
+    terminal_case: FiniteBurnTerminalCase,
+    spice: &NoOpSpice,
+    bodies: &BodyRegistry,
+) -> LeibnizResult<()> {
+    let sequential = Simulation::run(
+        nonzero_finite_burn_terminal_spec(terminal_case)?,
+        context(spice, bodies),
+        Some(1),
+    )?;
+    let parallel = Simulation::run(
+        nonzero_finite_burn_terminal_spec(terminal_case)?,
+        context(spice, bodies),
+        Some(2),
+    )?;
+    assert_ordered_ids_and_trajectories_match(&sequential, &parallel);
+
+    let sequential_chaser = sequential
+        .spacecraft_by_id("sat-rpo")
+        .expect("finite-burn chaser result should be present");
+    let parallel_chaser = parallel
+        .spacecraft_by_id("sat-rpo")
+        .expect("parallel finite-burn chaser result should be present");
+    let sequential_commands = sequential_chaser.actuator_command_samples("rpo");
+    let parallel_commands = parallel_chaser.actuator_command_samples("rpo");
+    assert_eq!(
+        sequential_commands.len(),
+        parallel_commands.len(),
+        "{} command count must be deterministic",
+        terminal_case.name(),
+    );
+    for (left, right) in sequential_commands.iter().zip(parallel_commands) {
+        assert_eq!(left.sample_index, right.sample_index);
+        assert_eq!(left.time_s.to_bits(), right.time_s.to_bits());
+        assert_eq!(left.state, right.state);
+    }
+
+    let sequential_translational = sequential_chaser.translational_command_samples("rpo");
+    let parallel_translational = parallel_chaser.translational_command_samples("rpo");
+    assert_eq!(sequential_translational.len(), parallel_translational.len(),);
+    for (left, right) in sequential_translational.iter().zip(parallel_translational) {
+        assert_eq!(left.sample_index, right.sample_index);
+        assert_eq!(left.time_s.to_bits(), right.time_s.to_bits());
+        assert_eq!(left.state, right.state);
+    }
+
+    let commands = sequential_commands;
+    let first_active_index = commands
+        .iter()
+        .position(|sample| {
+            sample
+                .state
+                .active()
+                .is_some_and(|command| command.rcs_throttles.iter().any(|throttle| *throttle > 0.0))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{} fixture must issue a nonzero finite-burn command",
+                terminal_case.name(),
+            )
+        });
+    let ceased_indices = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sample)| sample.state.is_ceased().then_some(index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ceased_indices.len(),
+        1,
+        "{} must publish exactly one explicit cessation",
+        terminal_case.name(),
+    );
+    let ceased_index = ceased_indices[0];
+    assert!(
+        ceased_index > first_active_index,
+        "{} must become terminal only after a live burn",
+        terminal_case.name(),
+    );
+    assert_eq!(
+        ceased_index + 1,
+        commands.len(),
+        "{} component must not retick after cessation",
+        terminal_case.name(),
+    );
+    let ceased = commands[ceased_index];
+    let final_translational = sequential_translational
+        .last()
+        .expect("finite-burn RPO must publish translational command state");
+    assert!(final_translational.state.is_ceased());
+    assert_eq!(
+        final_translational.time_s.to_bits(),
+        ceased.time_s.to_bits(),
+        "both command ports must cease at the same scheduler boundary",
+    );
+
+    let propulsion = terminal_regression_rcs()?;
+    let active_command = commands[first_active_index]
+        .state
+        .active()
+        .expect("the selected command must be active");
+    assert!(
+        norm3(propulsion.total_force_b(&active_command.rcs_throttles)?) > 0.0,
+        "{} fixture must exert nonzero pre-terminal force",
+        terminal_case.name(),
+    );
+    assert!(
+        norm3(propulsion.total_torque_b(&active_command.rcs_throttles)?) > 0.0,
+        "{} fixture must exert nonzero pre-terminal torque",
+        terminal_case.name(),
+    );
+    assert!(
+        propulsion.total_mass_flow(&active_command.rcs_throttles)? > 0.0,
+        "{} fixture must have nonzero pre-terminal mass flow",
+        terminal_case.name(),
+    );
+
+    // `Ceased` is consumed by trajectory as no held actuator command. Map
+    // that explicit state through the same propulsion oracle used by the
+    // coupled dynamics and pin every physical RCS input to exact zero.
+    let ceased_throttles = ceased.state.active().map_or_else(
+        || vec![0.0; propulsion.thrusters().len()],
+        |command| command.rcs_throttles.clone(),
+    );
+    assert!(
+        ceased_throttles
+            .iter()
+            .all(|throttle| throttle.to_bits() == 0.0_f64.to_bits()),
+        "{} post-terminal throttles must be exactly zero",
+        terminal_case.name(),
+    );
+    assert_eq!(propulsion.total_force_b(&ceased_throttles)?, [0.0; 3]);
+    assert_eq!(propulsion.total_torque_b(&ceased_throttles)?, [0.0; 3]);
+    assert_eq!(
+        propulsion.total_mass_flow(&ceased_throttles)?.to_bits(),
+        0.0_f64.to_bits(),
+    );
+
+    let states = sequential_chaser.object_state_samples();
+    let ceased_state_index = states
+        .iter()
+        .position(|sample| sample.time_s.to_bits() == ceased.time_s.to_bits())
+        .expect("truth sample must exist at the cessation boundary");
+    let initial_mass = states[0]
+        .state
+        .mass_kg()
+        .expect("finite-burn fixture carries mass state");
+    let ceased_mass = states[ceased_state_index]
+        .state
+        .mass_kg()
+        .expect("cessation boundary carries mass state");
+    assert!(
+        ceased_mass < initial_mass,
+        "{} pre-terminal burn must consume propellant",
+        terminal_case.name(),
+    );
+    assert!(
+        states.len() > ceased_state_index + 1,
+        "{} must have a subsequent integration interval after cessation",
+        terminal_case.name(),
+    );
+    for sample in &states[ceased_state_index + 1..] {
+        assert_eq!(
+            sample
+                .state
+                .mass_kg()
+                .expect("post-terminal truth carries mass state")
+                .to_bits(),
+            ceased_mass.to_bits(),
+            "{} Ceased must remove mass flow before every later integration",
+            terminal_case.name(),
+        );
+    }
+
+    let sequential_rpo = sequential_chaser
+        .rpo_component("rpo")
+        .expect("finite-burn chaser should carry RPO output");
+    let parallel_rpo = parallel_chaser
+        .rpo_component("rpo")
+        .expect("parallel finite-burn chaser should carry RPO output");
+    assert_eq!(parallel_rpo.outcome, sequential_rpo.outcome);
+    assert_eq!(parallel_rpo.telemetry, sequential_rpo.telemetry);
+    assert_eq!(
+        parallel_rpo.total_dv_km_s.to_bits(),
+        sequential_rpo.total_dv_km_s.to_bits(),
+    );
+    assert_eq!(
+        parallel_rpo.t_final_s.to_bits(),
+        sequential_rpo.t_final_s.to_bits(),
+    );
+
+    match (terminal_case, &sequential_rpo.outcome) {
+        (FiniteBurnTerminalCase::Capture, RpoRunOutcome::Captured { t_capture_s }) => {
+            assert_eq!(t_capture_s.to_bits(), ceased.time_s.to_bits());
+        }
+        (
+            FiniteBurnTerminalCase::SafetyStop,
+            RpoRunOutcome::KozViolation {
+                condition_id,
+                t_violation_s,
+            },
+        ) => {
+            assert_eq!(condition_id, "closing_rate[0]");
+            assert!(*t_violation_s > 0.0);
+            assert!(*t_violation_s < ceased.time_s);
+        }
+        (FiniteBurnTerminalCase::BudgetExhaustion, RpoRunOutcome::Aborted { reason }) => {
+            assert!(
+                reason.contains("delta-v budget"),
+                "unexpected reason: {reason}"
+            );
+        }
+        (FiniteBurnTerminalCase::SequenceComplete, RpoRunOutcome::SequenceComplete) => {}
+        (FiniteBurnTerminalCase::PhaseTimeout, RpoRunOutcome::Aborted { reason }) => {
+            assert!(
+                reason.contains("exceeded its max_duration_s"),
+                "unexpected reason: {reason}",
+            );
+        }
+        (_, outcome) => panic!(
+            "{} fixture produced unexpected outcome {outcome:?}",
+            terminal_case.name(),
+        ),
+    }
+    assert_eq!(
+        sequential_rpo
+            .telemetry
+            .times_s
+            .last()
+            .expect("terminal telemetry row must exist")
+            .to_bits(),
+        sequential_rpo.t_final_s.to_bits(),
+        "{} must not record an RPO tick after completion",
+        terminal_case.name(),
+    );
+    let terminal_adcs_index = sequential_rpo.adcs.times_s.len() - 1;
+    assert_eq!(
+        sequential_rpo.adcs.torque_cmd_b_nm[terminal_adcs_index],
+        [0.0; 3],
+        "{} terminal component telemetry must agree with authoritative Ceased command state",
+        terminal_case.name(),
+    );
+    assert_eq!(
+        sequential_rpo.adcs.torque_achieved_b_nm[terminal_adcs_index],
+        [0.0; 3],
+        "{} terminal achieved torque must be zero after command cessation",
+        terminal_case.name(),
+    );
+    let terminal_wheel_start = terminal_adcs_index * sequential_rpo.adcs.wheel_count;
+    assert!(
+        sequential_rpo.adcs.wheel_torque_nm
+            [terminal_wheel_start..terminal_wheel_start + sequential_rpo.adcs.wheel_count]
+            .iter()
+            .all(|torque| torque.to_bits() == 0.0_f64.to_bits()),
+        "{} terminal wheel telemetry must be ceased",
+        terminal_case.name(),
+    );
+    if let Some(terminal_dipole) = sequential_rpo.adcs.mtq_dipole_cmd_b_a_m2.last() {
+        assert_eq!(
+            *terminal_dipole,
+            [0.0; 3],
+            "{} terminal MTQ telemetry must be ceased",
+            terminal_case.name(),
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1747,23 +2329,31 @@ fn terminal_outcome_latched_at_tick_zero_completes_with_a_command_free_coast() -
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    // K4 review finding 1: a MISSING command sample on a lane whose source
-    // may stop is a legitimate "FSW stopped at the start epoch", not a
-    // wiring bug — the run must complete instead of hard-erroring from the
-    // dynamics lane.
-    let run = SimulationKernel::run(tick_zero_terminate_rpo_spec()?, ctx, Some(1))?;
+    // A tick-zero terminal outcome is represented explicitly on both command
+    // ports. The dynamics lane must consume `Ceased` before its Integrate
+    // phase instead of inferring lifecycle from a missing sample.
+    let run = Simulation::run(tick_zero_terminate_rpo_spec()?, ctx, Some(1))?;
     let rpo_run = run
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
 
-    // The FSW never staged a command; the lane dynamics coasted the whole
-    // span command-free and still published full-span truth.
-    assert!(rpo_run.actuator_command_samples("rpo").is_empty());
-    assert!(rpo_run.translational_command_samples("rpo").is_empty());
+    // The FSW never staged an active command. The scheduler staged one
+    // explicit cessation for each declared command port, and the lane
+    // dynamics coasted the whole span command-free.
+    let actuator_commands = rpo_run.actuator_command_samples("rpo");
+    assert_eq!(actuator_commands.len(), 1);
+    assert_eq!(actuator_commands[0].sample_index, 0);
+    assert_eq!(actuator_commands[0].time_s, 0.0);
+    assert!(actuator_commands[0].state.is_ceased());
+    let translational_commands = rpo_run.translational_command_samples("rpo");
+    assert_eq!(translational_commands.len(), 1);
+    assert_eq!(translational_commands[0].sample_index, 0);
+    assert_eq!(translational_commands[0].time_s, 0.0);
+    assert!(translational_commands[0].state.is_ceased());
     assert_eq!(rpo_run.object_state_samples().len(), 31);
 
     let rpo = rpo_run
-        .component_payload::<RpoComponentRunResponse>("rpo")
+        .rpo_component("rpo")
         .expect("sat-rpo should carry RPO output");
     assert_eq!(
         rpo.outcome,
@@ -1791,20 +2381,28 @@ fn terminal_outcome_latched_at_tick_zero_completes_with_a_command_free_coast() -
     Ok(())
 }
 
-/// K6 MILESTONE KEY TEST (frozen convention 7 — the trace is the ONLY
-/// consumer surface): across a mixed orbit + ADCS + RPO run, NO component on
-/// ANY lane echoes authoritative absolute state onto the
-/// `Attitude`/`RelativeMotion` component-state channels, and every
-/// authoritative object-state record is produced by the kernel seed
-/// (`"kernel"`, the compile-time t0 commit) or the lane dynamics component
-/// (`"trajectory"`) — exact string equality.
 #[test]
-fn trace_only_consumer_surface_carries_no_component_truth_echoes() -> LeibnizResult<()> {
+fn nonzero_finite_burn_ceases_force_torque_and_mass_flow_for_every_terminal_outcome()
+-> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    for terminal_case in FiniteBurnTerminalCase::ALL {
+        assert_finite_burn_terminal_case(terminal_case, &spice, &bodies)?;
+    }
+    Ok(())
+}
+
+/// K6 MILESTONE KEY TEST (frozen convention 7): across a mixed orbit + ADCS +
+/// RPO run, every authoritative object-state record is attributed to the lane
+/// dynamics component (`"trajectory"`) — including the compile-time t0
+/// kernel-seed lifecycle stage — with exact string equality.
+#[test]
+fn authoritative_object_state_has_one_executable_writer_per_lane() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationKernel::run(mixed_orbit_adcs_rpo_spec()?, ctx, Some(1))?;
+    let run = Simulation::run(mixed_orbit_adcs_rpo_spec()?, ctx, Some(1))?;
     assert_eq!(
         run.spacecraft()
             .iter()
@@ -1812,58 +2410,30 @@ fn trace_only_consumer_surface_carries_no_component_truth_echoes() -> LeibnizRes
             .collect::<Vec<_>>(),
         vec!["sat-orbit", "sat-adcs", "target", "sat-rpo"]
     );
-    // Sanity: the FSW lanes really ran to completion — the emptiness pins
-    // below must not pass vacuously on lanes whose components never ticked.
+    // Sanity: the FSW lanes really ran to completion.
     assert!(
         run.spacecraft_by_id("sat-adcs")
-            .and_then(|sat| sat.component_payload::<AocsComponentRunResponse>("adcs"))
+            .and_then(|sat| sat.adcs_component("adcs"))
             .is_some(),
         "the mixed fixture must produce ADCS output"
     );
     assert!(
         run.spacecraft_by_id("sat-rpo")
-            .and_then(|sat| sat.component_payload::<RpoComponentRunResponse>("rpo"))
+            .and_then(|sat| sat.rpo_component("rpo"))
             .is_some(),
         "the mixed fixture must produce RPO output"
     );
 
     for lane in run.spacecraft() {
-        // Every component id observable on the lane: finalize outputs, plus
-        // every state-record key owner and every write provenance.
-        let mut component_ids: BTreeSet<String> =
-            lane.state().components().keys().cloned().collect();
-        for meta in lane.state_record_index() {
-            if let Some(component_id) = meta.component_id() {
-                component_ids.insert(component_id.to_string());
-            }
-            component_ids.insert(meta.provenance().component_id.clone());
-        }
-        assert!(
-            !component_ids.is_empty(),
-            "lane {} should expose at least one component id",
-            lane.id().as_str()
-        );
-        for component_id in &component_ids {
-            for channel in [StateChannel::Attitude, StateChannel::RelativeMotion] {
-                assert!(
-                    lane.state()
-                        .component_state_samples(channel, component_id)
-                        .is_empty(),
-                    "K6: lane {} component {component_id} must not echo authoritative \
-                     truth as component state on {channel:?}",
-                    lane.id().as_str()
-                );
-            }
-        }
-        // Single writer of truth on the trace: every object-state record's
-        // producer is the kernel seed or the lane dynamics component.
+        // Every object-state record's producer is the lane dynamics component.
+        // KernelSeed is a lifecycle stage, not an invented producer identity.
         for meta in lane.state_record_index() {
             if meta.channel() == StateChannel::ObjectState && meta.quantity() == "object_state" {
-                let producer = meta.provenance().component_id.as_str();
+                let producer: &str = meta.provenance().component_id.as_ref();
                 assert!(
-                    producer == "kernel" || producer == "trajectory",
+                    producer == "trajectory",
                     "lane {} object-state record produced by {producer:?}; only the \
-                     kernel seed or the lane dynamics component may write truth",
+                     lane dynamics component may own truth",
                     lane.id().as_str()
                 );
             }

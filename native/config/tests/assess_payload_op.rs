@@ -5,7 +5,7 @@
 //! and hardware-derived budget limits.
 
 use leibniz_config::{
-    OutputOptions,
+    OutputOptions, OutputProjection,
     registry::{self, Backend, OperationOutput},
 };
 use native_core::{environment::bodies::BodyRegistry, runtime::context::Context};
@@ -85,7 +85,8 @@ fn dispatch(spice: &NullSpice, bodies: &BodyRegistry, spec: Value) -> OperationO
 
 /// Validate a spec, expecting rejection, and return the error.
 fn expect_invalid(spec: Value) -> leibniz_config::error::CliError {
-    registry::validate("assess-payload", spec).expect_err("spec must be rejected")
+    registry::validate_structural("assess-payload", spec, &Default::default())
+        .expect_err("spec must be rejected")
 }
 
 // ── 1) end-to-end example dispatch ───────────────────────────────────────────
@@ -95,6 +96,10 @@ fn example_dispatches_end_to_end() {
     let spice = NullSpice;
     let bodies = BodyRegistry::default_solar_system();
     let output = dispatch(&spice, &bodies, example_spec());
+    assert!(
+        output.rows.is_none(),
+        "canonical dispatch constructs no rows"
+    );
     let json = &output.json;
 
     assert_eq!(json["ok"], true);
@@ -142,6 +147,18 @@ fn example_dispatches_end_to_end() {
             .any(|verdict| verdict["name"] == "pointing_accuracy"),
         "a pointing_accuracy verdict must be present: {verdicts:?}",
     );
+
+    let row_output = registry::dispatch_with_projection(
+        "assess-payload",
+        example_spec(),
+        Context::new(&spice, &bodies),
+        Backend::AnalyticOnly,
+        &OutputOptions::default(),
+        OutputProjection::NdjsonRows,
+    )
+    .expect("assess row projection succeeds");
+    assert_eq!(row_output.json, json!({ "ok": true }));
+    assert!(row_output.rows.is_some(), "access assessment emits rows");
 }
 
 // ── 2) bit-exact determinism ─────────────────────────────────────────────────
@@ -313,7 +330,7 @@ fn validate_rejects_statically_checkable_access_preconditions() {
     expect_access_pointer(spec, "accuracy above the FOV half-angle");
 }
 
-// ── 3d) coupled-truth access rules ───────────────────────────────────────────
+// ── 3d) run-authoritative access truth ───────────────────────────────────────
 
 /// An assess spec on a coupled truth with `t_start_s` and an access metric,
 /// on a unit Kepler orbit (mu = 1 km^3/s^2, r = 1 km, period 2*pi s): the
@@ -351,12 +368,11 @@ fn coupled_access_spec(t_start_s: f64) -> Value {
 /// truth flies: the coupled simulation seeds `r0/v0` at the run start, and
 /// the kernel's epoch-relative clock (frozen input time-axis normalization,
 /// `native/core/src/dynamics/propagation/time_axis.rs`) puts that start at
-/// telemetry time 0 even for a non-zero `t_start_s`. The observer
-/// reconstruction `kepler(r0, v0, t)` therefore sits exactly at `r0` at the
-/// span start (on the +x axis, boresight on target — access open at 0). A
-/// misanchored reconstruction (e.g. `kepler(r0, v0, t - t_start)` on the
-/// relative axis) would place the observer a quarter orbit off at the span
-/// start, pushing the first window over a second later.
+/// telemetry time 0 even for a non-zero `t_start_s`. The run trajectory
+/// therefore sits exactly at `r0` at the span start (on the +x axis,
+/// boresight on target — access open at 0). An incorrectly anchored provider
+/// would place the observer a quarter orbit off at the span start, pushing
+/// the first window over a second later.
 #[test]
 fn coupled_truth_access_observer_tracks_the_flown_phase_on_the_relative_axis() {
     let spice = NullSpice;
@@ -379,15 +395,38 @@ fn coupled_truth_access_observer_tracks_the_flown_phase_on_the_relative_axis() {
         first_start_s.abs() <= 0.2,
         "the first geometric window must start at the relative span start 0 \
          (the coupled truth sits at r0 there), got {first_start_s} — the \
-         observer reconstruction does not track the flown phase",
+         canonical run trajectory does not track the flown phase",
     );
 }
 
-/// Coupled truth + an RCS desaturation stage + the access metric must be
-/// rejected at validate time: RCS desat forces perturb the flown orbit away
-/// from the initial-condition Kepler arc the access observer samples.
+/// Scenario-derived lane truth has no separately reconstructible analytic
+/// observer. Access must nevertheless run because its observer is the
+/// canonical trajectory retained by the embedded simulation run.
 #[test]
-fn coupled_truth_with_rcs_desat_and_access_is_rejected() {
+fn scenario_truth_access_uses_the_canonical_run_trajectory() {
+    let spice = NullSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let mut spec = example_spec();
+    spec["simulate"]["dynamics"] = json!({ "model": { "type": "scenario" } });
+    spec["simulate"]["initial_state"]["position_km"] = json!([7000.0, 0.0, 0.0]);
+    spec["simulate"]["initial_state"]["velocity_km_s"] = json!([0.0, 7.546053, 0.0]);
+
+    let output = dispatch(&spice, &bodies, spec);
+
+    assert_eq!(output.json["ok"], true);
+    assert!(
+        output.json["access"]["geometric"].is_array(),
+        "scenario-derived access must be evaluated from the run trajectory",
+    );
+}
+
+/// Coupled truth + an active RCS desaturation stage + access must use the
+/// forced trajectory the kernel actually flew, rather than being rejected or
+/// falling back to an unforced initial-condition Kepler reconstruction.
+#[test]
+fn coupled_truth_with_rcs_desat_and_access_uses_the_flown_trajectory() {
+    let spice = NullSpice;
+    let bodies = BodyRegistry::default_solar_system();
     let mut spec = example_spec();
     // Coupled truth (two-body lane) with a live mass state, an RCS suite on the
     // spacecraft, and an RCS desaturation stage in the momentum manager.
@@ -397,6 +436,7 @@ fn coupled_truth_with_rcs_desat_and_access_is_rejected() {
     spec["simulate"]["initial_state"]["position_km"] = json!([7000.0, 0.0, 0.0]);
     spec["simulate"]["initial_state"]["velocity_km_s"] = json!([0.0, 7.546053, 0.0]);
     spec["simulate"]["initial_state"]["mass_kg"] = json!(500.0);
+    spec["simulate"]["initial_state"]["wheel_momenta0_nms"] = json!([45.0, 0.0, 0.0]);
     spec["simulate"]["spacecraft"]["attitude"]["rcs"] = json!({
         "tanks": [ { "name": "tank", "fuel_mass_kg": 10.0 } ],
         "thrusters": [
@@ -415,16 +455,13 @@ fn coupled_truth_with_rcs_desat_and_access_is_rejected() {
         "k_mtq_per_s": 0.0,
         "rcs": { "k_per_s": 0.1 }
     });
-    let err = expect_invalid(spec);
-    let path = err.path.as_deref().unwrap_or_default();
+
+    let output = dispatch(&spice, &bodies, spec);
+
+    assert_eq!(output.json["ok"], true);
     assert!(
-        path.contains("/spec/metrics/access"),
-        "coupled+RCS-desat access must point at /spec/metrics/access, got {path:?}",
-    );
-    assert!(
-        err.message.contains("RCS") || err.message.contains("coupled"),
-        "the error must name the coupled/RCS conflict: {}",
-        err.message,
+        output.json["access"]["geometric"].is_array(),
+        "coupled RCS access must be evaluated from the forced run trajectory",
     );
 }
 
@@ -437,8 +474,12 @@ fn registry_lists_and_covers_the_operation() {
         .find(|info| info.operation == "assess-payload")
         .expect("assess-payload is in the catalog");
     assert_eq!(info.domain, "adcs");
-    assert!(!info.needs_spice, "assess-payload is fully analytic");
-    assert!(info.implemented, "assess-payload is implemented");
+    assert_eq!(
+        info.backend_requirement,
+        leibniz_config::BackendRequirement::AnalyticOrFull,
+        "assess-payload is fully analytic"
+    );
+    assert!(info.is_available(), "assess-payload is available");
 }
 
 // ── 5) budgets limits from declared hardware ─────────────────────────────────

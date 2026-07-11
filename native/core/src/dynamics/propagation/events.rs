@@ -1,5 +1,8 @@
 use crate::{
-    dynamics::{events::SurfaceEvent, integrators::EventFn},
+    dynamics::{
+        events::{CrossingDirection, SurfaceEvent},
+        integrators::EventFn,
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -9,8 +12,6 @@ pub struct NativeEventDescriptor {
     pub id: &'static str,
     pub minimum_model_dim: usize,
     pub uses_component: bool,
-    pub build_locator: fn(usize, f64) -> EventLocator,
-    pub build_event_fn: fn(&EventLocator) -> EventFn<'static>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,12 +44,32 @@ impl NativeEventKind {
     }
 
     pub fn build_locator(self, event_component: usize, event_value: f64) -> EventLocator {
-        (self.descriptor().build_locator)(event_component, event_value)
+        match self {
+            Self::PlaneCrossing => EventLocator::PlaneCrossing {
+                component: event_component,
+                value: event_value,
+            },
+            Self::SphereCrossing => EventLocator::SphereCrossing {
+                radius: event_value,
+            },
+        }
     }
 }
 
-const NATIVE_EVENT_DESCRIPTORS: [NativeEventDescriptor; 2] =
-    [plane_crossing::descriptor(), sphere_crossing::descriptor()];
+const NATIVE_EVENT_DESCRIPTORS: [NativeEventDescriptor; 2] = [
+    NativeEventDescriptor {
+        kind: NativeEventKind::PlaneCrossing,
+        id: "plane_crossing",
+        minimum_model_dim: 1,
+        uses_component: true,
+    },
+    NativeEventDescriptor {
+        kind: NativeEventKind::SphereCrossing,
+        id: "sphere_crossing",
+        minimum_model_dim: 3,
+        uses_component: false,
+    },
+];
 
 fn descriptors() -> &'static [NativeEventDescriptor] {
     &NATIVE_EVENT_DESCRIPTORS
@@ -63,18 +84,15 @@ pub fn event_descriptor(event_type: &str) -> Option<NativeEventDescriptor> {
 }
 
 pub fn validate_direction(direction: i32) -> LeibnizResult<()> {
-    if !(-1..=1).contains(&direction) {
-        return Err(LeibnizError::event_config("direction must be -1, 0, or 1"));
-    }
-    Ok(())
+    CrossingDirection::try_from(direction).map(|_| ())
 }
 
 pub fn validate_event_tolerances(xtol: f64, gtol: f64) -> LeibnizResult<()> {
     if !xtol.is_finite() || xtol <= 0.0 {
-        return Err(LeibnizError::event_config("xtol must be finite and > 0"));
+        return Err(LeibnizError::config("xtol must be finite and > 0"));
     }
     if !gtol.is_finite() || gtol <= 0.0 {
-        return Err(LeibnizError::event_config("gtol must be finite and > 0"));
+        return Err(LeibnizError::config("gtol must be finite and > 0"));
     }
     Ok(())
 }
@@ -94,9 +112,7 @@ impl EventLocator {
         match event_type {
             Some(other) => NativeEventKind::parse(other)
                 .map(|kind| Some(kind.build_locator(event_component, event_value)))
-                .ok_or_else(|| {
-                    LeibnizError::event_config(format!("unknown event_type: '{other}'"))
-                }),
+                .ok_or_else(|| LeibnizError::config(format!("unknown event_type: '{other}'"))),
             None => Ok(None),
         }
     }
@@ -104,29 +120,48 @@ impl EventLocator {
     pub fn validate_for_dim(&self, model_dim: usize) -> LeibnizResult<()> {
         let descriptor = self.kind().descriptor();
         if model_dim < descriptor.minimum_model_dim {
-            return Err(LeibnizError::event_config(format!(
+            return Err(LeibnizError::config(format!(
                 "{} requires a model dimension of at least {}",
                 descriptor.id, descriptor.minimum_model_dim
             )));
         }
-        if let Self::PlaneCrossing { component, .. } = self
-            && *component >= model_dim
-        {
-            return Err(LeibnizError::event_config(format!(
-                "plane_crossing event_component {} is out of range for model dimension {}",
-                component, model_dim
-            )));
+        match self {
+            Self::PlaneCrossing { component, value } => {
+                if *component >= model_dim {
+                    return Err(LeibnizError::config(format!(
+                        "plane_crossing event_component {} is out of range for model dimension {}",
+                        component, model_dim
+                    )));
+                }
+                if !value.is_finite() {
+                    return Err(LeibnizError::config(
+                        "plane_crossing event_value must be finite",
+                    ));
+                }
+            }
+            Self::SphereCrossing { radius } => {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    return Err(LeibnizError::config(
+                        "sphere_crossing event_value must be finite and > 0",
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
-    pub fn build_event_fn(&self, model_dim: usize) -> LeibnizResult<EventFn<'static>> {
+    pub fn build_surface(&self, model_dim: usize) -> LeibnizResult<SurfaceEvent> {
         self.validate_for_dim(model_dim)?;
-        Ok(self.build_event_fn_unchecked())
+        match self {
+            Self::PlaneCrossing { component, value } => {
+                SurfaceEvent::plane(model_dim, *component, *value)
+            }
+            Self::SphereCrossing { radius } => SurfaceEvent::sphere(model_dim, *radius),
+        }
     }
 
-    pub fn build_event_fn_unchecked(&self) -> EventFn<'static> {
-        (self.kind().descriptor().build_event_fn)(self)
+    pub fn build_event_fn(&self, model_dim: usize) -> LeibnizResult<EventFn<'static>> {
+        self.build_surface(model_dim).map(EventFn::Surface)
     }
 
     pub fn kind(&self) -> NativeEventKind {
@@ -134,70 +169,6 @@ impl EventLocator {
             Self::PlaneCrossing { .. } => NativeEventKind::PlaneCrossing,
             Self::SphereCrossing { .. } => NativeEventKind::SphereCrossing,
         }
-    }
-}
-
-mod plane_crossing {
-    use super::{EventFn, EventLocator, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
-
-    pub(super) const fn descriptor() -> NativeEventDescriptor {
-        NativeEventDescriptor {
-            kind: NativeEventKind::PlaneCrossing,
-            id: "plane_crossing",
-            minimum_model_dim: 1,
-            uses_component: true,
-            build_locator,
-            build_event_fn,
-        }
-    }
-
-    fn build_locator(event_component: usize, event_value: f64) -> EventLocator {
-        EventLocator::PlaneCrossing {
-            component: event_component,
-            value: event_value,
-        }
-    }
-
-    fn build_event_fn(locator: &EventLocator) -> EventFn<'static> {
-        let EventLocator::PlaneCrossing { component, value } = locator else {
-            unreachable!("plane-crossing descriptor received non-plane locator")
-        };
-        EventFn::Surface(SurfaceEvent::Plane {
-            component: *component,
-            value: *value,
-            direction: None,
-        })
-    }
-}
-
-mod sphere_crossing {
-    use super::{EventFn, EventLocator, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
-
-    pub(super) const fn descriptor() -> NativeEventDescriptor {
-        NativeEventDescriptor {
-            kind: NativeEventKind::SphereCrossing,
-            id: "sphere_crossing",
-            minimum_model_dim: 3,
-            uses_component: false,
-            build_locator,
-            build_event_fn,
-        }
-    }
-
-    fn build_locator(_event_component: usize, event_value: f64) -> EventLocator {
-        EventLocator::SphereCrossing {
-            radius: event_value,
-        }
-    }
-
-    fn build_event_fn(locator: &EventLocator) -> EventFn<'static> {
-        let EventLocator::SphereCrossing { radius } = locator else {
-            unreachable!("sphere-crossing descriptor received non-sphere locator")
-        };
-        EventFn::Surface(SurfaceEvent::Sphere {
-            radius: *radius,
-            direction: None,
-        })
     }
 }
 
@@ -225,5 +196,39 @@ impl EventOptions {
         validate_direction(self.direction)?;
         validate_event_tolerances(self.xtol, self.gtol)?;
         Ok(self)
+    }
+
+    pub(crate) fn prepare(self) -> LeibnizResult<PreparedEventOptions> {
+        self.validate()?;
+        Ok(PreparedEventOptions {
+            direction: CrossingDirection::try_from(self.direction)?,
+            raw: self,
+        })
+    }
+}
+
+/// Event settings whose numeric direction and tolerances have crossed the
+/// validation boundary exactly once.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedEventOptions {
+    raw: EventOptions,
+    direction: CrossingDirection,
+}
+
+impl PreparedEventOptions {
+    pub(crate) const fn raw(&self) -> &EventOptions {
+        &self.raw
+    }
+
+    pub(crate) const fn direction(self) -> CrossingDirection {
+        self.direction
+    }
+
+    pub(crate) const fn terminal(self) -> bool {
+        self.raw.terminal
+    }
+
+    pub(crate) const fn xtol(self) -> f64 {
+        self.raw.xtol
     }
 }

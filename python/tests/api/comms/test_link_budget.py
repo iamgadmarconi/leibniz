@@ -54,7 +54,7 @@ MIN_ELEVATION_DEG = 5.0
 
 @pytest.fixture(scope="module")
 def ctx():
-    return Context()
+    return Context.spice()
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +65,9 @@ def leo_trajectory(ctx):
     v = math.sqrt(earth.mu / r)
     inc = math.radians(51.6)
     period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
-    scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    scenario = (
+        Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    )
     spacecraft = Spacecraft("chain-sat", mass_kg=500, area_m2=10)
     state = SpacecraftState.translational(
         [r, 0.0, 0.0, 0.0, v * math.cos(inc), v * math.sin(inc)], epoch=0.0
@@ -103,7 +105,9 @@ def closed_form_budget(ctx, leo_trajectory):
         ),
         antennas=(_isotropic_antenna("dish"),),
         receivers=(
-            Receiver(name="rx", antenna="dish", g_over_t_db_k=G_OVER_T_DB_K, line_loss_db=0.0),
+            Receiver(
+                name="rx", antenna="dish", g_over_t_db_k=G_OVER_T_DB_K, line_loss_db=0.0
+            ),
         ),
     )
     comms = CommsSubsystem(
@@ -141,11 +145,16 @@ def test_central_mu_defaults_to_none_and_rejects_negative(ctx, leo_trajectory):
     """
     terminal = GroundTerminal(
         station=GroundStation(
-            name="mu-station", lat_deg=35.0, lon_deg=-116.0, min_elevation_deg=MIN_ELEVATION_DEG
+            name="mu-station",
+            lat_deg=35.0,
+            lon_deg=-116.0,
+            min_elevation_deg=MIN_ELEVATION_DEG,
         ),
         antennas=(_isotropic_antenna("dish"),),
         receivers=(
-            Receiver(name="rx", antenna="dish", g_over_t_db_k=G_OVER_T_DB_K, line_loss_db=0.0),
+            Receiver(
+                name="rx", antenna="dish", g_over_t_db_k=G_OVER_T_DB_K, line_loss_db=0.0
+            ),
         ),
     )
     comms = CommsSubsystem(
@@ -170,10 +179,18 @@ def test_central_mu_defaults_to_none_and_rejects_negative(ctx, leo_trajectory):
 
     # Omitted (None default): the earth-centered trajectory resolves earth's
     # mu — the call succeeds rather than being forced force-free.
-    CommsAnalyzer().link_budget(leo_trajectory, terminal, comms, link, ctx=ctx, sample_step_s=30.0)
+    CommsAnalyzer().link_budget(
+        leo_trajectory, terminal, comms, link, ctx=ctx, sample_step_s=30.0
+    )
     # Explicit 0.0 stays a valid force-free request.
     CommsAnalyzer().link_budget(
-        leo_trajectory, terminal, comms, link, ctx=ctx, sample_step_s=30.0, central_mu_km3_s2=0.0
+        leo_trajectory,
+        terminal,
+        comms,
+        link,
+        ctx=ctx,
+        sample_step_s=30.0,
+        central_mu_km3_s2=0.0,
     )
     # A negative mu is rejected by the resolver.
     with pytest.raises(ValueError, match="central_mu_km3_s2 must be finite"):
@@ -224,7 +241,9 @@ def test_fspl_matches_closed_form(closed_form_budget):
     recomputed from range_km within 1e-9 dB (ONE km-to-m conversion)."""
     budget = closed_form_budget
     range_m = budget.range_km * 1000.0
-    expected = 20.0 * np.log10(4.0 * math.pi * range_m * FREQUENCY_HZ / SPEED_OF_LIGHT_M_S)
+    expected = 20.0 * np.log10(
+        4.0 * math.pi * range_m * FREQUENCY_HZ / SPEED_OF_LIGHT_M_S
+    )
     error = np.abs(budget.fspl_db - expected)
     assert error.max() <= 1e-9, f"FSPL closed-form mismatch: {error.max()} dB"
 

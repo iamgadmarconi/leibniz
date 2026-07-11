@@ -116,12 +116,12 @@ pub(super) fn evaluate_mgadsm_trajectory(
             }
 
             let flyby_body_velocity = [arr_body_state[3], arr_body_state[4], arr_body_state[5]];
-            let flyby_result = match flyby::unpowered_flyby_gtop(
+            let flyby_result = match leg::evaluate_mgadsm_flyby(
                 leg_result.v_inf_arr,
                 flyby_body_velocity,
                 periapsis_radius,
                 vars.gamma[i],
-                arr_body.mu,
+                arr_body.mu(),
             ) {
                 Ok(result) => result,
                 Err(_) => return infeasible_result(vars, problem),
@@ -158,13 +158,15 @@ pub(super) fn evaluate_mgadsm_trajectory(
         leg_results.push(leg_result);
     }
 
-    let departure_orbit_radius = dep_body.radius_km + *problem.departure_altitude_km;
-    let departure_dv =
-        match flyby::departure_delta_v(vars.launch_vinf.raw(), departure_orbit_radius, dep_body.mu)
-        {
-            Ok(result) => result.delta_v,
-            Err(_) => return infeasible_result(vars, problem),
-        };
+    let departure_orbit_radius = dep_body.radius_km() + *problem.departure_altitude_km;
+    let departure_dv = match flyby::departure_delta_v(
+        vars.launch_vinf.raw(),
+        departure_orbit_radius,
+        dep_body.mu(),
+    ) {
+        Ok(result) => result.delta_v,
+        Err(_) => return infeasible_result(vars, problem),
+    };
     let v_inf_arrival = leg_results
         .last()
         .map(|leg| norm3(leg.v_inf_arr))
@@ -175,9 +177,9 @@ pub(super) fn evaluate_mgadsm_trajectory(
     let (arrival_body_id, arrival_mu, arrival_radius_km, arrival_minimum_flyby_radius) =
         match provider.body(*last_body_idx) {
             Ok(body) => (
-                body.body_id.as_str(),
-                body.mu,
-                body.radius_km,
+                body.body_id(),
+                body.mu(),
+                body.radius_km(),
                 body.minimum_flyby_radius(),
             ),
             Err(_) => return infeasible_result(vars, problem),
@@ -276,7 +278,7 @@ fn evaluate_time_to_aus(
     if terminal_rp < arrival_minimum_flyby_radius {
         return Err(());
     }
-    let terminal_flyby = match flyby::unpowered_flyby_gtop(
+    let terminal_flyby = match leg::evaluate_mgadsm_flyby(
         leg_results
             .last()
             .map(|leg| leg.v_inf_arr)

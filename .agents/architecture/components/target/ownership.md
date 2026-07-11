@@ -21,7 +21,7 @@ not listed, it is frozen by default.
 | `native/core/src/dynamics/dynamics/perturbations/build.rs` | perturbations.md §2-3, trait-contracts.md §3 | PerturbationProviders, facet adoption |
 | `native/core/src/dynamics/dynamics/perturbations/registry.rs` | perturbations.md §3, trait-contracts.md §3 | Config type refinement, facet adoption |
 | `native/core/src/dynamics/dynamics/perturbations/srp.rs` | perturbations.md §3, trait-contracts.md §3 | Config type refinement, facet adoption |
-| `native/core/src/dynamics/dynamics/perturbations/gravity_egm2008.rs` | perturbations.md §3, trait-contracts.md §3 | Config type refinement, facet adoption |
+| `native/core/src/dynamics/dynamics/perturbations/gravity_spherical_harmonic.rs` | perturbations.md §3, trait-contracts.md §3 | Validated coefficient config and provider-facet adoption |
 | `native/core/src/dynamics/cr3bp/manifolds.rs` | trait-contracts.md §2, cr3bp.md | Replace TimeReversedCr3bp |
 | `native/core/src/dynamics/center_manifold/map.rs` | cr3bp.md | Parameter bundling |
 | `native/core/src/dynamics/center_manifold/types.rs` | cleanup.md §2 | CenterSectionCoord match extraction |
@@ -62,7 +62,7 @@ not listed, it is frozen by default.
 | `native/core/src/mission/objectives/planner.rs` | trait-contracts.md §3, planning.md | Facet adoption |
 | `native/core/src/mission/objectives/problems/transfer/mod.rs` | trait-contracts.md §3, planning.md | Facet adoption |
 | `native/core/src/environment/frames/request.rs` | frames.md §2 | FrameContext construction site |
-| `native/core/src/environment/frames/batch.rs` | frames.md §2 | FrameContext construction site |
+| `native/core/src/environment/frames/orientation.rs` | frames.md §2 | Canonical single/batch orientation construction site |
 | `native/core/src/environment/frames/vectors.rs` | frames.md §2 | FrameContext construction site (line 290) |
 | `native/core/src/environment/frames/engines/sun_inertial.rs` | frames.md §1 | Add FrameEngine impl |
 | `native/core/src/environment/frames/engines/body_inertial.rs` | frames.md §1 | Add FrameEngine impl |
@@ -88,7 +88,7 @@ not listed, it is frozen by default.
 | `native/bindings/src/modules/environment/vectors.rs` | cleanup.md §5 | Array parsing delegation |
 | `native/bindings/src/types/dynamics/trajectory.rs` | cleanup.md §5, §7 | Inline array validation → py_arrays, rename `from_core_public` → `from_core` |
 | `native/bindings/src/types/mission/spacecraft.rs` | cleanup.md §7 | Conversion method naming |
-| `native/bindings/src/types/dynamics/propagation_request.rs` | cleanup.md §7 | Rename `to_core_request` → `to_core` |
+| `native/bindings/src/types/simulation.rs` | cleanup.md §7 | Unified simulation request/result transport |
 | `native/bindings/src/types/mission/scenario_spec.rs` | cleanup.md §7 | Rename `to_core_scenario` → `to_core` |
 | `native/bindings/src/modules/dynamics/propagation.rs` | cleanup.md §5, §7 | Inline array validation → py_arrays, rename call sites |
 | `native/bindings/src/modules/mission/objectives.rs` | cleanup.md §7 | Update call sites for renamed methods |
@@ -103,7 +103,6 @@ not listed, it is frozen by default.
 | `native/core/src/dynamics/correctors/types.rs` | cleanup.md §3 | Extract ARMIJO_C1, ARMIJO_SHRINK constants |
 | `native/core/src/dynamics/continuation/types.rs` | cleanup.md §1 | ContinuationPoint/ContinuationResult enrichment |
 | `native/core/src/math/linalg/mod.rs` | cleanup.md §1 | EigenResult enrichment |
-| `native/core/src/dynamics/transfers/mga/mod.rs` | transfers.md | Add `mod custom_target;` declaration |
 | `native/core/src/dynamics/transfers/mga/results.rs` | cleanup.md §1 | MgaResult/MgaLegResult/MgaFlybyResult enrichment |
 | `native/core/src/dynamics/transfers/tisserand/types.rs` | cleanup.md §1 | TisserandBodySpec enrichment |
 
@@ -116,7 +115,6 @@ not listed, it is frozen by default.
 | `native/core/src/dynamics/propagation/response.rs` | propagation.md §3 | ResponseBuilder |
 | `native/core/src/dynamics/hamiltonian/recurrences.rs` | hamiltonian.md | T/R/A polynomial builders |
 | `native/core/src/dynamics/hamiltonian/assembly.rs` | hamiltonian.md | Hamiltonian assembly |
-| `native/core/src/dynamics/transfers/mga/custom_target.rs` | transfers.md | CustomTargetStateAdapter |
 | `native/core/src/dynamics/dynamics/providers/validation.rs` | environment.md §2 | Extracted validators |
 | `native/core/src/environment/gravity/path_resolver.rs` | environment.md §3 | Gravity coeff path resolver (already compliant) |
 | `native/core/src/dynamics/hamiltonian/shared.rs` | hamiltonian.md | Shared term-selection function |

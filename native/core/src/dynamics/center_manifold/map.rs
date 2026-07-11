@@ -1,6 +1,9 @@
 use super::types::{CenterEnergySolveOptions, CenterSectionCoord, CenterStepMethod};
 use crate::{
-    dynamics::integrators::{fixed::advance_fixed_step, symplectic::integrate_symplectic},
+    dynamics::integrators::{
+        fixed::advance_fixed_step,
+        symplectic::{SymplecticOrder, integrate_symplectic},
+    },
     math::{
         numerics::{
             interpolation::hermite_scalar,
@@ -52,11 +55,11 @@ pub(crate) struct LiftContext<'a> {
 }
 
 #[inline]
-pub fn hamiltonian_rhs(state: &[f64; 6], sys: &PolynomialSystem) -> [f64; 6] {
-    let (dh_dq, dh_dp) = sys.eval_gradient(state);
-    [
+pub fn hamiltonian_rhs(state: &[f64; 6], sys: &PolynomialSystem) -> LeibnizResult<[f64; 6]> {
+    let (dh_dq, dh_dp) = sys.eval_gradient(state)?;
+    Ok([
         dh_dp[0], dh_dp[1], dh_dp[2], -dh_dq[0], -dh_dq[1], -dh_dq[2],
-    ]
+    ])
 }
 
 #[inline]
@@ -148,7 +151,7 @@ fn propagate_one_fixed_step(
         let point: &[f64; 6] = y
             .try_into()
             .map_err(|_| LeibnizError::integration("fixed-step CM state must be 6D"))?;
-        out.copy_from_slice(&hamiltonian_rhs(point, sys));
+        out.copy_from_slice(&hamiltonian_rhs(point, sys)?);
         Ok(())
     };
 
@@ -190,8 +193,13 @@ pub fn poincare_step(
     max_steps: usize,
     section_coord: CenterSectionCoord,
 ) -> LeibnizResult<Option<([f64; 4], f64)>> {
+    if let CenterStepMethod::Symplectic { order, c_omega } = method {
+        let order = SymplecticOrder::new(order)?;
+        order.checked_stage_work(max_steps)?;
+        order.validate_frequency(dt, c_omega)?;
+    }
     let mut state_old = reduced_to_full_state(seed);
-    let mut rhs_old = hamiltonian_rhs(&state_old, sys);
+    let mut rhs_old = hamiltonian_rhs(&state_old, sys)?;
     let mut elapsed = 0.0;
     let mut scratch = FixedStepScratch::new();
 
@@ -213,7 +221,7 @@ pub fn poincare_step(
             }
         };
 
-        let rhs_new = hamiltonian_rhs(&state_new, sys);
+        let rhs_new = hamiltonian_rhs(&state_new, sys)?;
         if let Some(alpha) = detect_crossing(section_coord, &state_old, &state_new, &rhs_new) {
             let q2 = hermite_scalar(
                 alpha,
@@ -247,7 +255,11 @@ pub fn poincare_step(
                 rhs_new[5],
                 dt,
             );
-            return Ok(Some(([q2, p2, q3, p3], elapsed + alpha * dt)));
+            let crossing_state = [0.0, q2, q3, 0.0, p2, p3];
+            return Ok(Some((
+                full_to_reduced_state(&crossing_state),
+                elapsed + alpha * dt,
+            )));
         }
 
         state_old = state_new;
@@ -388,14 +400,6 @@ pub fn plane_points_from_states(
 ) -> Vec<[f64; 2]> {
     let (i0, i1) = section_coord.plane_coords();
     states.iter().map(|state| [state[i0], state[i1]]).collect()
-}
-
-/// Convert a full 6D Hamiltonian state to 4D center-manifold reduced form.
-/// Inverse of `reduced_to_full_state`. Currently unused externally — retained
-/// as the intended public API for this conversion.
-#[allow(dead_code)]
-pub fn reduced_state_from_full(state: &[f64; 6]) -> [f64; 4] {
-    full_to_reduced_state(state)
 }
 
 #[cfg(test)]

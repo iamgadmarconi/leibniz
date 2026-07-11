@@ -3,7 +3,7 @@
 //! OWNER: c3-docs-validation-integration. This file compiles as a separate
 //! crate: only `pub` items of native-core are reachable, so it guards the
 //! re-export wiring of the C3 packages (`environment::rf` — the factory,
-//! config enum, models, and the pub `gaseous`/`rain` math modules) and
+//! config enum and fallible models) and
 //! their composition with the C1/C2 comms surfaces (`LinkAnalysisService`,
 //! `ContactService`, `LinkClosureConstraint`).
 //!
@@ -28,7 +28,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -49,10 +49,9 @@ use native_core::{
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::{
             ELEVATION_VALIDITY_FLOOR_RAD, RainPolarization, RfPropagationConfig,
-            build_rf_propagation, gaseous,
-            rain::{rain_coefficients, rain_specific_attenuation_db_km},
+            build_rf_propagation,
         },
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -89,6 +88,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -178,7 +181,8 @@ fn gaussian(peak_gain_dbi: f64, half_power_beamwidth_rad: f64) -> GainPattern {
 /// Ground terminal at (0, 0) with a 30 deg elevation mask: 60 dBi Gaussian
 /// dish, 100 K temperature-path receiver, zero rx line loss.
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(30.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 30.0, "earth", R_EARTH_KM)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -314,7 +318,10 @@ fn flyby_budget(required_ebn0_db: f64) -> LinkBudget {
 /// range under IdealPointing): `margin(r) >= T` iff `r <= r_star` with
 /// `fspl_db(r_star, f) = M0 - T`.
 fn m0_of(budget: &LinkBudget) -> f64 {
-    let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+    let sample = LinkSample::ideal_free_space(1000.0).expect("valid free-space sample");
+    let probe = budget
+        .evaluate(&sample)
+        .expect("valid flyby budget evaluation");
     probe.margin_db + probe.fspl_db
 }
 
@@ -324,7 +331,9 @@ fn m0_of(budget: &LinkBudget) -> f64 {
 /// elevation window (whose edge range is 2000 km).
 fn tuned_required_ebn0_db() -> f64 {
     let budget = flyby_budget(REQUIRED_EBN0_DB);
-    REQUIRED_EBN0_DB + (m0_of(&budget) - fspl_db(1500.0, budget.frequency_hz()))
+    REQUIRED_EBN0_DB
+        + (m0_of(&budget)
+            - fspl_db(1500.0, budget.frequency_hz()).expect("valid free-space path loss"))
 }
 
 /// Link request over the given trajectory/span with the given required
@@ -392,12 +401,12 @@ fn compute_contacts(request: ContactRequest) -> ContactResult {
 }
 
 /// Sum of window durations, seconds.
-fn total_duration_s(windows: &[AccessWindow]) -> f64 {
-    windows.iter().map(|w| w.duration_s).sum()
+fn total_duration_s(windows: &[AccessPass]) -> f64 {
+    windows.iter().map(|w| w.duration_s()).sum()
 }
 
 // ---------------------------------------------------------------------------
-// environment/rf public-surface tests (factory + pub math modules)
+// environment/rf public-surface tests (validated fallible factory)
 // ---------------------------------------------------------------------------
 
 /// MILESTONE KEY TEST (published anchors, 0.1 dB class brackets
@@ -414,8 +423,8 @@ fn total_duration_s(windows: &[AccessWindow]) -> f64 {
 /// 22.235 GHz case sits ON the ITU-R P.676 water-vapor resonance line
 /// (the 22.235 GHz line of the P.676 spectroscopy), literature class
 /// 0.5-0.6 dB zenith at rho = 7.5 g/m^3 (e.g. Ippolito ch. 8). The model
-/// zenith value also bit-equals the pub gaseous single-home zenith
-/// function (rain 0.0 adds exactly +0.0).
+/// The private analytic kernels have their exact-value unit oracles; this
+/// integration test deliberately exercises only the validated public model.
 #[test]
 fn gaseous_published_anchors_public_api() {
     let model = build_rf_propagation(&gaseous_only_config()).expect("gaseous-only model builds");
@@ -428,20 +437,12 @@ fn gaseous_published_anchors_public_api() {
         (22.235e9, 0.48, 0.60, "22.235 GHz (P.676 water line)"),
     ];
     for (frequency_hz, lo_db, hi_db, label) in anchors {
-        let zenith_db = model.attenuation_db(frequency_hz, FRAC_PI_2);
+        let zenith_db = model
+            .attenuation_db(frequency_hz, FRAC_PI_2)
+            .expect("published anchor input should evaluate");
         assert!(
             (lo_db..=hi_db).contains(&zenith_db),
             "{label}: zenith {zenith_db} dB outside [{lo_db}, {hi_db}]",
-        );
-        // The factory model at zenith IS the pub gaseous single home:
-        // slant at pi/2 divides by sin(pi/2) = 1.0 exactly and the zero
-        // rain term adds exactly +0.0 (both bit identities).
-        let expected_db =
-            gaseous::gaseous_zenith_attenuation_db(frequency_hz, WATER_VAPOR_DENSITY_G_M3);
-        assert_eq!(
-            zenith_db.to_bits(),
-            expected_db.to_bits(),
-            "{label}: model zenith {zenith_db} dB vs gaseous single home {expected_db} dB",
         );
     }
 }
@@ -457,12 +458,16 @@ fn cosecant_scaling_via_model() {
     let model = build_rf_propagation(&gaseous_only_config()).expect("gaseous-only model builds");
     let frequency_hz = 8.425e9;
 
-    let zenith_db = model.attenuation_db(frequency_hz, FRAC_PI_2);
+    let zenith_db = model
+        .attenuation_db(frequency_hz, FRAC_PI_2)
+        .expect("valid zenith evaluation");
     assert!(zenith_db > 0.0, "zenith attenuation must be positive");
 
     for el_deg in [10.0_f64, 30.0, 60.0, 90.0] {
         let el_rad = el_deg.to_radians();
-        let slant_db = model.attenuation_db(frequency_hz, el_rad);
+        let slant_db = model
+            .attenuation_db(frequency_hz, el_rad)
+            .expect("valid slant evaluation");
         let recovered_db = slant_db * el_rad.sin();
         if el_deg == 90.0 {
             // sin(pi/2) is exactly 1.0 in f64: multiplication is a bit
@@ -483,58 +488,19 @@ fn cosecant_scaling_via_model() {
     }
 
     // Flat clamp below the documented validity floor (bit-exact).
-    let at_floor_db = model.attenuation_db(frequency_hz, ELEVATION_VALIDITY_FLOOR_RAD);
+    let at_floor_db = model
+        .attenuation_db(frequency_hz, ELEVATION_VALIDITY_FLOOR_RAD)
+        .expect("valid floor evaluation");
     for el_rad in [0.0, -0.2] {
-        let below_db = model.attenuation_db(frequency_hz, el_rad);
+        let below_db = model
+            .attenuation_db(frequency_hz, el_rad)
+            .expect("finite below-floor evaluation");
         assert_eq!(
             below_db.to_bits(),
             at_floor_db.to_bits(),
             "el {el_rad} rad must bit-equal the floor value {at_floor_db} dB",
         );
     }
-}
-
-/// MILESTONE KEY TEST (k R^alpha closed form): through the pub module
-/// functions `environment::rf::rain::{rain_coefficients,
-/// rain_specific_attenuation_db_km}`, the specific attenuation equals the
-/// raw in-test recompute `k * R^alpha` within 1e-12 relative at
-/// {8.425, 12.0, 20.0} GHz for R in {12.5, 42.0} mm/h across all three
-/// polarizations, and the classic published anchor — 12 GHz, horizontal,
-/// 42 mm/h — lands in [1.9, 2.1] dB/km (~2 dB/km in the ITU-R P.618 /
-/// Ippolito worked examples; the 0.1 dB class agreement is enforced by
-/// the bracket, and independently pinned exact values live in the
-/// `environment/rf/rain` unit tests).
-#[test]
-fn rain_k_r_alpha_public_api() {
-    let polarizations = [
-        RainPolarization::Horizontal,
-        RainPolarization::Vertical,
-        RainPolarization::Circular,
-    ];
-    for f_ghz in [8.425_f64, 12.0, 20.0] {
-        let frequency_hz = f_ghz * 1.0e9;
-        for rain_rate_mm_h in [12.5_f64, 42.0] {
-            for pol in polarizations {
-                let (k, alpha) = rain_coefficients(frequency_hz, pol);
-                let expected = k * rain_rate_mm_h.powf(alpha);
-                let actual = rain_specific_attenuation_db_km(frequency_hz, rain_rate_mm_h, pol);
-                let rel = ((actual - expected) / expected).abs();
-                assert!(
-                    rel <= 1e-12,
-                    "gamma_R at {f_ghz} GHz, R {rain_rate_mm_h} mm/h, {pol:?}: \
-                     {actual} vs k R^alpha {expected}, relative error {rel}",
-                );
-            }
-        }
-    }
-
-    // Published anchor (ITU-R P.618 / Ippolito worked examples), 0.1 dB
-    // class bracket around the ~2 dB/km worked value.
-    let anchor_db_km = rain_specific_attenuation_db_km(12.0e9, 42.0, RainPolarization::Horizontal);
-    assert!(
-        (1.9..=2.1).contains(&anchor_db_km),
-        "12 GHz / horizontal / 42 mm/h anchor: {anchor_db_km} dB/km outside [1.9, 2.1]",
-    );
 }
 
 /// The C3 carrier-validity guard through the PUBLIC request surface: a
@@ -544,7 +510,7 @@ fn rain_k_r_alpha_public_api() {
 /// violates the rain [1, 40] GHz window while rain is active), while
 /// the same carriers stay accepted under `FreeSpaceOnly` and a 45 GHz
 /// gaseous-only (rain rate 0.0) request stays accepted too — the loud
-/// half of the loud-validate/fail-soft split now covers the carrier.
+/// public evaluation contract covers the carrier.
 #[test]
 fn itu_carrier_outside_validity_window_rejected() {
     use native_core::runtime::validation::Validatable;
@@ -660,8 +626,11 @@ fn free_space_only_c1_golden_regression() {
                 0.0_f64.to_bits(),
                 "{label} sample {i}: atmospheric term must be exactly +0.0",
             );
+            let link_sample = LinkSample::ideal_free_space(sample.range_km)
+                .expect("computed range must make a valid free-space sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .evaluate(&link_sample)
+                .expect("valid free-space budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.breakdown.margin_db.to_bits(),
@@ -696,13 +665,13 @@ fn atmosphere_contacts_subset_property() {
         for window in &atmo.windows {
             assert!(
                 free.windows.iter().any(|f| {
-                    window.start_epoch_et >= f.start_epoch_et - 1e-6
-                        && window.end_epoch_et <= f.end_epoch_et + 1e-6
+                    window.start_epoch_et() >= f.start_epoch_et() - 1e-6
+                        && window.end_epoch_et() <= f.end_epoch_et() + 1e-6
                 }),
                 "threshold {threshold_db} dB: atmosphere window [{}, {}] is not contained \
                  in any free-space window",
-                window.start_epoch_et,
-                window.end_epoch_et,
+                window.start_epoch_et(),
+                window.end_epoch_et(),
             );
         }
 
@@ -765,7 +734,9 @@ fn margin_drop_equals_pattern_attenuation() {
         );
 
         // The reported term bit-equals the public factory model recompute.
-        let expected_db = model.attenuation_db(budget.frequency_hz(), a.elevation_rad);
+        let expected_db = model
+            .attenuation_db(budget.frequency_hz(), a.elevation_rad)
+            .expect("valid atmospheric evaluation");
         assert_eq!(
             a.breakdown.atmospheric_db.to_bits(),
             expected_db.to_bits(),
@@ -821,36 +792,36 @@ fn determinism_bit_identical_replay() {
     assert!(!first.windows.is_empty());
     for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
         assert_eq!(
-            a.start_epoch_et.to_bits(),
-            b.start_epoch_et.to_bits(),
+            a.start_epoch_et().to_bits(),
+            b.start_epoch_et().to_bits(),
             "window {i} start",
         );
         assert_eq!(
-            a.end_epoch_et.to_bits(),
-            b.end_epoch_et.to_bits(),
+            a.end_epoch_et().to_bits(),
+            b.end_epoch_et().to_bits(),
             "window {i} end",
         );
         assert_eq!(
-            a.duration_s.to_bits(),
-            b.duration_s.to_bits(),
+            a.duration_s().to_bits(),
+            b.duration_s().to_bits(),
             "window {i} duration",
         );
         assert_eq!(
-            a.tca_epoch_et.to_bits(),
-            b.tca_epoch_et.to_bits(),
+            a.tca_epoch_et().map(f64::to_bits),
+            b.tca_epoch_et().map(f64::to_bits),
             "window {i} tca epoch",
         );
         assert_eq!(
-            a.tca_range_km.to_bits(),
-            b.tca_range_km.to_bits(),
+            a.tca_range_km().map(f64::to_bits),
+            b.tca_range_km().map(f64::to_bits),
             "window {i} tca range",
         );
         assert_eq!(
-            a.max_elevation_rad.map(f64::to_bits),
-            b.max_elevation_rad.map(f64::to_bits),
+            a.max_elevation_rad().map(f64::to_bits),
+            b.max_elevation_rad().map(f64::to_bits),
             "window {i} max elevation",
         );
-        assert_eq!(a.observer_id, b.observer_id, "window {i} observer id");
-        assert_eq!(a.target_id, b.target_id, "window {i} target id");
+        assert_eq!(a.observer_id(), b.observer_id(), "window {i} observer id");
+        assert_eq!(a.target_id(), b.target_id(), "window {i} target id");
     }
 }

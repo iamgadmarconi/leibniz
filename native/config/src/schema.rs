@@ -123,12 +123,12 @@ pub(crate) fn unavailable(operation: &str) -> Result<Value, CliError> {
 pub fn schema_for(operation: Option<&str>) -> Result<Value, CliError> {
     match operation {
         None => schema_value::<crate::OperationEnvelope>(),
-        Some(other) => match crate::registry::find(other) {
-            Some(info) => (info.schema)(other),
-            None => Err(CliError::unsupported(format!(
-                "unknown operation '{other}'"
-            ))),
-        },
+        Some(other) => {
+            let info = crate::registry::find(other)
+                .ok_or_else(|| CliError::unsupported(format!("unknown operation '{other}'")))?;
+            info.enforce_availability()?;
+            (info.schema)(other)
+        }
     }
 }
 
@@ -141,6 +141,82 @@ pub fn is_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn property_max_items(schema: &Value, property_name: &str) -> Vec<u64> {
+        fn visit(value: &Value, property_name: &str, out: &mut Vec<u64>) {
+            match value {
+                Value::Object(object) => {
+                    if let Some(property) = object
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .and_then(|properties| properties.get(property_name))
+                        && let Some(max_items) = property.get("maxItems").and_then(Value::as_u64)
+                    {
+                        out.push(max_items);
+                    }
+                    for child in object.values() {
+                        visit(child, property_name, out);
+                    }
+                }
+                Value::Array(values) => {
+                    for child in values {
+                        visit(child, property_name, out);
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+
+        let mut values = Vec::new();
+        visit(schema, property_name, &mut values);
+        values
+    }
+
+    fn assert_property_has_max(schema: &Value, property_name: &str, expected: usize) {
+        let values = property_max_items(schema, property_name);
+        assert!(
+            values.contains(&(expected as u64)),
+            "property '{property_name}' schemas had maxItems {values:?}, expected {expected}"
+        );
+    }
+
+    fn property_max_lengths(schema: &Value, property_name: &str) -> Vec<u64> {
+        fn visit(value: &Value, property_name: &str, out: &mut Vec<u64>) {
+            match value {
+                Value::Object(object) => {
+                    if let Some(property) = object
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .and_then(|properties| properties.get(property_name))
+                        && let Some(max_length) = property.get("maxLength").and_then(Value::as_u64)
+                    {
+                        out.push(max_length);
+                    }
+                    for child in object.values() {
+                        visit(child, property_name, out);
+                    }
+                }
+                Value::Array(values) => {
+                    for child in values {
+                        visit(child, property_name, out);
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+
+        let mut values = Vec::new();
+        visit(schema, property_name, &mut values);
+        values
+    }
+
+    fn assert_property_has_max_length(schema: &Value, property_name: &str, expected: usize) {
+        let values = property_max_lengths(schema, property_name);
+        assert!(
+            values.contains(&(expected as u64)),
+            "property '{property_name}' schemas had maxLength {values:?}, expected {expected}"
+        );
+    }
 
     #[test]
     fn simulate_schema_is_draft_2020_12_object() {
@@ -186,9 +262,27 @@ mod tests {
         let schema = schema_for(None).expect("envelope schema");
         let obj = schema.as_object().expect("schema is an object");
         assert_eq!(obj["$schema"], DRAFT_2020_12);
+        assert_eq!(obj["additionalProperties"], false);
         let props = obj["properties"].as_object().expect("properties");
         assert!(props.contains_key("operation"));
         assert!(props.contains_key("schema_version"));
+        let version_ref = props["schema_version"]["$ref"]
+            .as_str()
+            .expect("schema version should reference its schema");
+        let version_key = version_ref
+            .strip_prefix("#/$defs/")
+            .expect("schema-version schema should live in $defs");
+        assert_eq!(
+            obj["$defs"][version_key]["oneOf"][0]["enum"],
+            serde_json::json!(["1"])
+        );
+        let output_ref = props["output"]["$ref"]
+            .as_str()
+            .expect("output should reference its schema");
+        let output_key = output_ref
+            .strip_prefix("#/$defs/")
+            .expect("output schema should live in $defs");
+        assert_eq!(obj["$defs"][output_key]["additionalProperties"], false);
     }
 
     #[test]
@@ -201,7 +295,7 @@ mod tests {
     fn every_implemented_operation_has_a_schema() {
         for info in crate::registry::operations()
             .iter()
-            .filter(|op| op.implemented)
+            .filter(|op| op.is_available())
         {
             schema_for(Some(info.operation)).unwrap_or_else(|err| {
                 panic!(
@@ -247,7 +341,7 @@ mod tests {
     fn known_but_unimplemented_operations_are_unsupported() {
         for info in crate::registry::operations()
             .iter()
-            .filter(|op| !op.implemented)
+            .filter(|op| !op.is_available())
         {
             let err = schema_for(Some(info.operation)).expect_err("should fail");
             assert_eq!(err.kind, crate::error::ErrorKind::Unsupported);
@@ -261,5 +355,193 @@ mod tests {
         let schema = schema_for(Some("simulate")).expect("simulate schema");
         let text = serde_json::to_string(&schema).unwrap();
         assert!(!text.contains("#/definitions/"), "no legacy ref paths");
+    }
+
+    #[test]
+    fn bounded_dto_vectors_publish_their_canonical_max_items() {
+        let plan = schema_for(Some("plan")).expect("plan schema");
+        assert_property_has_max(
+            &plan,
+            "targets",
+            native_core::mission::objectives::MAX_OBJECTIVE_ELEMENT_TARGETS,
+        );
+        assert_property_has_max(
+            &plan,
+            "objectives",
+            native_core::mission::objectives::MAX_OBJECTIVE_TREE_NODES,
+        );
+        assert_property_has_max(
+            &plan,
+            "legs",
+            native_core::mission::objectives::MAX_OBJECTIVE_TREE_LEAVES,
+        );
+        assert_property_has_max(
+            &plan,
+            "commands",
+            native_core::dynamics::maneuvers::types::MAX_MANEUVER_COMMANDS,
+        );
+        assert_property_has_max(
+            &plan,
+            "thruster_throttles",
+            native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY,
+        );
+
+        let contacts = schema_for(Some("comms-contacts")).expect("contacts schema");
+        assert_property_has_max(
+            &contacts,
+            "ground_terminals",
+            native_core::comms::MAX_CONTACT_BATCH_SIZE,
+        );
+        for property in ["antennas", "transmitters", "receivers"] {
+            assert_property_has_max(
+                &contacts,
+                property,
+                native_core::comms::MAX_RF_COMPONENTS_PER_KIND,
+            );
+        }
+        assert_property_has_max(
+            &contacts,
+            "transponders",
+            native_core::comms::MAX_RF_COMPONENTS_PER_KIND,
+        );
+        assert_property_has_max(&contacts, "modcods", native_core::comms::MAX_MODEM_MODCODS);
+        assert_property_has_max(
+            &contacts,
+            "points",
+            native_core::comms::MAX_GAIN_PATTERN_POINTS,
+        );
+        assert_property_has_max(
+            &contacts,
+            "times_s",
+            native_core::analysis::adcs::MAX_ATTITUDE_SOURCE_SAMPLES,
+        );
+        assert_property_has_max(
+            &contacts,
+            "q_true_bi",
+            native_core::analysis::adcs::MAX_ATTITUDE_SOURCE_SAMPLES,
+        );
+        assert_property_has_max(
+            &contacts,
+            "extra_constraints",
+            native_core::comms::MAX_CONTACT_EXTRA_CONSTRAINTS,
+        );
+        assert_property_has_max(&contacts, "legs", native_core::comms::MAX_RELAY_LEGS);
+        assert_property_has_max(
+            &contacts,
+            "transponders",
+            native_core::comms::MAX_RELAY_TRANSPONDERS,
+        );
+        assert_property_has_max(
+            &contacts,
+            "occluders",
+            native_core::analysis::budget::MAX_OCCLUSION_BODIES,
+        );
+        assert_property_has_max(
+            &contacts,
+            "bodies",
+            native_core::analysis::budget::MAX_OCCLUSION_BODIES,
+        );
+
+        let schedule = schema_for(Some("comms-schedule")).expect("schedule schema");
+        assert_property_has_max(
+            &schedule,
+            "spacecraft",
+            native_core::comms::MAX_CONTACT_BATCH_SIZE,
+        );
+        assert_property_has_max(
+            &schedule,
+            "ground_terminals",
+            native_core::comms::MAX_CONTACT_BATCH_SIZE,
+        );
+
+        let simulation = schema_for(Some("simulate")).expect("simulation schema");
+        assert_property_has_max(
+            &simulation,
+            "torques",
+            native_core::dynamics::attitude::MAX_TORQUE_MODELS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "commands",
+            native_core::dynamics::maneuvers::types::MAX_MANEUVER_COMMANDS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "thruster_throttles",
+            native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY,
+        );
+        assert_property_has_max(
+            &simulation,
+            "body_ids",
+            native_core::mission::scenario::MAX_SCENARIO_BODY_IDS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "perturbations",
+            native_core::mission::scenario::MAX_SCENARIO_PERTURBATIONS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "spacecraft",
+            native_core::simulation::MAX_SIMULATION_LANES,
+        );
+        assert_property_has_max(
+            &simulation,
+            "components",
+            native_core::simulation::MAX_SIMULATION_COMPONENTS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "phases",
+            native_core::dynamics::rpo::MAX_RPO_PHASES,
+        );
+        assert_property_has_max(
+            &simulation,
+            "exit",
+            native_core::dynamics::rpo::MAX_RPO_EXIT_RULES_PER_PHASE,
+        );
+        assert_property_has_max(
+            &simulation,
+            "conditions",
+            native_core::dynamics::rpo::MAX_RPO_SAFETY_CONDITIONS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "knots",
+            native_core::dynamics::rpo::MAX_RPO_CLOSING_RATE_KNOTS,
+        );
+        assert_property_has_max(
+            &simulation,
+            "payloads",
+            native_core::mission::spacecraft::MAX_SPACECRAFT_PAYLOADS,
+        );
+        for property in [
+            "reaction_wheels",
+            "cmgs",
+            "magnetorquers",
+            "gyros",
+            "star_trackers",
+            "magnetometers",
+            "sun_sensors",
+            "tanks",
+            "thrusters",
+            "thruster_tank_map",
+        ] {
+            assert_property_has_max(
+                &simulation,
+                property,
+                native_core::mission::spacecraft::MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY,
+            );
+        }
+        assert_property_has_max_length(
+            &simulation,
+            "id",
+            native_core::simulation::MAX_SIMULATION_ID_BYTES,
+        );
+        assert_property_has_max_length(
+            &simulation,
+            "name",
+            native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES,
+        );
     }
 }

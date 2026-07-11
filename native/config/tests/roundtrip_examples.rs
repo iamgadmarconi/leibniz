@@ -1,20 +1,20 @@
 //! Round-trip integration test: every operation the catalog advertises as
-//! `implemented = true` must ship a canonical `example` envelope whose `spec`
+//! `availability = available` must ship a canonical `example` envelope whose `spec`
 //! deserializes into its mirror DTO and passes `validate` without error.
 //!
 //! This is the contract that keeps the discovery surface honest: an agent that
 //! runs `leibniz example <op>` gets a payload it can immediately feed back
 //! through `leibniz validate` (and, given the right backend, `run`).
 
-use leibniz_config::{OperationEnvelope, operations, registry};
+use leibniz_config::{OperationEnvelope, SchemaVersion, operations, registry};
 
 /// For every implemented operation: `example(op)` exists, decodes into an
 /// [`OperationEnvelope`] whose `operation` field matches, and whose `spec`
-/// passes `validate(op, spec)`.
+/// passes explicitly structural validation.
 #[test]
 fn every_implemented_op_example_validates() {
     let mut checked = 0usize;
-    for info in operations().iter().filter(|o| o.implemented) {
+    for info in operations().iter().filter(|o| o.is_available()) {
         let op = info.operation;
 
         let env_val = registry::example(op).unwrap_or_else(|| {
@@ -30,11 +30,12 @@ fn every_implemented_op_example_validates() {
             "example envelope for '{op}' carries the wrong operation name"
         );
         assert_eq!(
-            env.schema_version, "1",
+            env.schema_version,
+            SchemaVersion::V1,
             "example envelope for '{op}' must declare schema_version \"1\""
         );
 
-        registry::validate(op, env.spec).unwrap_or_else(|e| {
+        registry::validate_structural(op, env.spec, &env.output).unwrap_or_else(|e| {
             panic!(
                 "example spec for implemented op '{op}' failed validate: kind={:?} msg={} path={:?}",
                 e.kind, e.message, e.path
@@ -51,17 +52,17 @@ fn every_implemented_op_example_validates() {
     // Guard against silently dropping coverage if the catalog shrinks.
     assert_eq!(
         checked,
-        operations().iter().filter(|o| o.implemented).count(),
+        operations().iter().filter(|o| o.is_available()).count(),
         "every implemented operation must have been round-tripped"
     );
 }
 
-/// Operations advertised as NOT implemented must be honest: `dispatch`-facing
-/// `validate` for a not-implemented-but-known op reports `unsupported`, never a
-/// spurious success. (We check `validate` because it needs no backend.)
+/// Operations advertised as NOT implemented must be honest: structural
+/// validation for a not-implemented-but-known op reports `unsupported`, never
+/// a spurious success.
 #[test]
 fn unimplemented_ops_report_unsupported() {
-    for info in operations().iter().filter(|o| !o.implemented) {
+    for info in operations().iter().filter(|o| !o.is_available()) {
         let op = info.operation;
         // These ops may or may not ship an example; the contract is only that
         // they do not silently validate as if they were runnable.
@@ -70,7 +71,7 @@ fn unimplemented_ops_report_unsupported() {
             .map(|env| env.spec)
             .unwrap_or(serde_json::Value::Null);
 
-        match registry::validate(op, spec) {
+        match registry::validate_structural(op, spec, &Default::default()) {
             Err(e) => assert_eq!(
                 e.kind,
                 leibniz_config::ErrorKind::Unsupported,
@@ -78,8 +79,8 @@ fn unimplemented_ops_report_unsupported() {
                 e.kind
             ),
             Ok(()) => panic!(
-                "operation '{op}' is marked implemented=false but validate() accepted it; \
-                 the catalog flag or the validate wiring is dishonest"
+                "operation '{op}' is marked unavailable but validate() accepted it; \
+                 the catalog policy or the validate wiring is dishonest"
             ),
         }
     }
@@ -105,7 +106,7 @@ fn retired_simulation_ops_are_not_registry_surfaces() {
             "retired operation '{op}' must not ship an example envelope"
         );
 
-        let err = registry::validate(op, serde_json::Value::Null)
+        let err = registry::validate_structural(op, serde_json::Value::Null, &Default::default())
             .expect_err("retired operation must be rejected");
         assert_eq!(
             err.kind,

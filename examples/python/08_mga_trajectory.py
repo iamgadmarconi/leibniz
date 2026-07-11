@@ -18,7 +18,7 @@ init_spice()
 from leibniz.api import Context, Transfer
 from leibniz.api.dynamics.transfers import MgaOptimizeConfig
 
-ctx = Context()
+ctx = Context.spice()
 
 # ---------------------------------------------------------------------------
 # 1. Set up transfer and enumerate sequences

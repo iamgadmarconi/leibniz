@@ -17,7 +17,12 @@ use std::sync::Arc;
 
 use native_core::{
     analysis::{access::StateProvider, adcs::AttitudeSource},
-    environment::{bodies::BodyRegistry, eclipse::EclipseModel, spice::SpiceBackend},
+    environment::{
+        bodies::{BodyRegistry, RegistrationPolicy},
+        eclipse::EclipseModel,
+        frames::Frame,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
     math::numerics::{
         math::{norm3, sub3},
         quaternion::{QUAT_IDENTITY, Quat, quat_from_axis_angle},
@@ -96,6 +101,11 @@ fn identity6() -> [[f64; 6]; 6] {
 struct SunSpice;
 
 impl SpiceBackend for SunSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -103,7 +113,7 @@ impl SpiceBackend for SunSpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -138,6 +148,9 @@ impl StateProvider for FixedStateProvider {
     fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         Ok(self.state)
     }
+    fn frame(&self) -> Frame {
+        Frame::body_j2000("earth")
+    }
     fn time_bounds(&self) -> (f64, f64) {
         self.bounds
     }
@@ -164,6 +177,9 @@ impl EclipsingProvider {
 impl StateProvider for EclipsingProvider {
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         Ok(Self::state_for(epoch_et))
+    }
+    fn frame(&self) -> Frame {
+        Frame::body_j2000("earth")
     }
     fn time_bounds(&self) -> (f64, f64) {
         self.bounds
@@ -740,7 +756,12 @@ fn service_rejects_missing_bodies() {
     // Registry without the sun.
     let full = BodyRegistry::default_solar_system();
     let mut no_sun = BodyRegistry::new();
-    no_sun.register(full.get("earth").expect("earth in registry").clone());
+    no_sun
+        .register(
+            full.get("earth").expect("earth in registry").clone(),
+            RegistrationPolicy::RejectExisting,
+        )
+        .expect("earth registers into the empty registry");
     let spice = SunSpice;
     let ctx = Context::new(&spice, &no_sun);
     expect_rejects(

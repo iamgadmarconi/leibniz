@@ -25,7 +25,7 @@ from leibniz.api import (
     run_simulation,
 )
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 

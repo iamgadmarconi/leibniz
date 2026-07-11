@@ -50,7 +50,11 @@ def _unwrap_command(
 
 
 class EventTrigger:
-    """Public event-trigger wrapper around the native DTO."""
+    """Public event-trigger wrapper around the native DTO.
+
+    Orbital conditions use the scenario central body by default. Pass ``body``
+    to bind the complete event search to another scenario body.
+    """
 
     def __init__(self) -> None:
         raise TypeError("Use EventTrigger helper constructors")
@@ -69,12 +73,14 @@ class EventTrigger:
     def periapsis(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.periapsis(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -85,12 +91,14 @@ class EventTrigger:
     def apoapsis(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.apoapsis(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -101,12 +109,14 @@ class EventTrigger:
     def ascending_node(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.ascending_node(
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -117,12 +127,35 @@ class EventTrigger:
     def descending_node(
         cls,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.descending_node(
+                body=body,
+                occurrence=occurrence,
+                offset=offset,
+                window=window,
+            )
+        )
+
+    @classmethod
+    def plane_crossing(
+        cls,
+        normal: list[float] | tuple[float, float, float],
+        *,
+        body: str | None = None,
+        occurrence: int | None = None,
+        offset: float | None = None,
+        window: list[float] | tuple[float, float] | None = None,
+    ) -> EventTrigger:
+        """Trigger at either crossing of a plane through the frame origin."""
+        return cls._from_native(
+            _native.PyEventTrigger.plane_crossing(
+                normal,
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -134,6 +167,7 @@ class EventTrigger:
         cls,
         angle_deg: float,
         *,
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
@@ -141,6 +175,7 @@ class EventTrigger:
         return cls._from_native(
             _native.PyEventTrigger.true_anomaly(
                 angle_deg,
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -153,6 +188,7 @@ class EventTrigger:
         radius_km: float,
         *,
         direction: str = "either",
+        body: str | None = None,
         occurrence: int | None = None,
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
@@ -161,6 +197,7 @@ class EventTrigger:
             _native.PyEventTrigger.radius(
                 radius_km,
                 direction=direction,
+                body=body,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -294,7 +331,9 @@ class BurnTrigger:
         cls,
         trigger: EventTrigger,
     ) -> BurnTrigger:
-        return cls._from_native(_native.PyBurnTrigger.event(_unwrap_event_trigger(trigger)))
+        return cls._from_native(
+            _native.PyBurnTrigger.event(_unwrap_event_trigger(trigger))
+        )
 
     def __repr__(self) -> str:
         return repr(self._native_trigger)
@@ -407,7 +446,9 @@ class ManeuverCommand:
                 throttle=throttle,
                 duration_seconds=duration_seconds,
                 stop_trigger=(
-                    None if stop_trigger is None else _unwrap_event_trigger(stop_trigger)
+                    None
+                    if stop_trigger is None
+                    else _unwrap_event_trigger(stop_trigger)
                 ),
                 until_depletion=until_depletion,
                 body=body,
@@ -430,7 +471,9 @@ class ManeuverPlan:
     """Executable maneuver plan that can be handed directly to propagation."""
 
     def __init__(self) -> None:
-        raise TypeError("ManeuverPlan objects are produced by Planner or native results")
+        raise TypeError(
+            "ManeuverPlan objects are produced by Planner or native results"
+        )
 
     @classmethod
     def _from_native(cls, native_plan: object) -> ManeuverPlan:
@@ -448,7 +491,10 @@ class ManeuverPlan:
 
     @property
     def commands(self) -> list[ManeuverCommand]:
-        return [ManeuverCommand._from_native(command) for command in self._native_plan.commands]
+        return [
+            ManeuverCommand._from_native(command)
+            for command in self._native_plan.commands
+        ]
 
     @property
     def is_empty(self) -> bool:
@@ -605,7 +651,12 @@ class PlanningResult:
 
 
 class Planner:
-    """Maneuver planner for a spacecraft using explicit context and typed state."""
+    """Maneuver planner for a spacecraft using explicit context and typed state.
+
+    Commands added before objectives are treated as executable prior commands.
+    :meth:`solve` returns one complete plan from the supplied state: prior
+    commands first, followed by commands generated for the objectives.
+    """
 
     def __init__(self) -> None:
         self._commands: list[_native.PyManeuverCommand] = []
@@ -618,11 +669,15 @@ class Planner:
 
     @property
     def maneuver_plan(self) -> ManeuverPlan:
-        return ManeuverPlan._from_native(_native.PyManeuverPlan(commands=list(self._commands)))
+        return ManeuverPlan._from_native(
+            _native.PyManeuverPlan(commands=list(self._commands))
+        )
 
     @property
     def objectives(self) -> list[ManeuverObjective]:
-        return [ManeuverObjective._from_native(objective) for objective in self._objectives]
+        return [
+            ManeuverObjective._from_native(objective) for objective in self._objectives
+        ]
 
     @property
     def has_burns(self) -> bool:
@@ -766,6 +821,16 @@ class Planner:
         ctx: Context,
         strategy: str = "auto",
     ) -> PlanningResult:
+        """Solve the objectives and return a complete executable plan.
+
+        Any commands already on this planner are replayed before objective
+        design and remain at the front of both the returned plan and report
+        steps. Executing ``result.plan`` therefore starts from ``state``; callers
+        must not execute the prior commands separately. Burn-count and total
+        delta-v caps apply to the complete plan. Objective timing constraints
+        and primer refinement apply only to the generated suffix; supplied
+        commands keep their explicit triggers and remain fixed.
+        """
         if not self._objectives:
             raise ValidationError("No objectives to solve. Call add_objective() first.")
         if scenario.dynamics is None:
@@ -815,7 +880,9 @@ class Planner:
         return [
             RecipeInfo(
                 name=item["name"] if isinstance(item, dict) else item.name,
-                description=item["description"] if isinstance(item, dict) else item.description,
+                description=item["description"]
+                if isinstance(item, dict)
+                else item.description,
                 score=item["score"] if isinstance(item, dict) else item.score,
             )
             for item in result
@@ -841,7 +908,9 @@ class Planner:
         )
 
     def __repr__(self) -> str:
-        return f"Planner({len(self._commands)} burns, {len(self._objectives)} objectives)"
+        return (
+            f"Planner({len(self._commands)} burns, {len(self._objectives)} objectives)"
+        )
 
 
 __all__ = [

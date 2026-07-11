@@ -272,10 +272,11 @@ impl ZohCommandSchedule {
     /// [`crate::dynamics::propagation::time_axis::is_absolute_axis_time`].
     ///
     /// Part of the FROZEN input time-axis normalization
-    /// (`dynamics/propagation/time_axis.rs`): when `t_eval` was absolute, only
-    /// co-absolute schedule ticks rebase with it. `span_s` is the
-    /// epoch-relative grid span, used to REJECT ticks that are ambiguous
-    /// under the magnitude heuristic (see
+    /// (`dynamics/propagation/time_axis.rs`): every request with a non-zero
+    /// epoch anchor selectively rebases absolute schedule ticks,
+    /// independently of whether `t_eval` arrived on the absolute or relative
+    /// axis. `span_s` is the epoch-relative grid span, used to REJECT ticks
+    /// that are ambiguous under the magnitude heuristic (see
     /// [`crate::dynamics::propagation::time_axis::is_ambiguous_axis_time`])
     /// instead of silently misclassifying them. A selective shift preserves
     /// finiteness for realistic inputs, but a MIX of rebased and
@@ -286,6 +287,13 @@ impl ZohCommandSchedule {
     /// deliberately NOT inherited.
     pub(crate) fn rebased_by_s(&self, shift_s: f64, span_s: f64) -> LeibnizResult<Self> {
         use crate::dynamics::propagation::time_axis::rebase_time_checked;
+        // A schedule whose first tick is exactly the runtime origin declares
+        // its axis collectively: all strictly increasing ticks are relative.
+        // Classifying later ticks independently would corrupt an ordinary
+        // `[0, epoch]` schedule by rebasing its last tick onto zero.
+        if self.tick_times_s.first() == Some(&0.0) {
+            return Ok(self.clone());
+        }
         let tick_times_s: Vec<f64> = self
             .tick_times_s
             .iter()

@@ -6,8 +6,9 @@
 
 /// Dense BFGS approximation stored as a flat row-major n x n matrix.
 use crate::math::numerics::math::dot;
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
-pub struct BfgsHessian {
+pub(crate) struct BfgsHessian {
     /// Row-major n x n matrix.
     pub data: Vec<f64>,
     pub n: usize,
@@ -15,12 +16,26 @@ pub struct BfgsHessian {
 
 impl BfgsHessian {
     /// Initialize to a scaled identity matrix.
-    pub fn identity(n: usize, scale: f64) -> Self {
-        let mut data = vec![0.0; n * n];
+    pub(crate) fn identity(n: usize, scale: f64) -> LeibnizResult<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(LeibnizError::validation(
+                "BFGS identity scale must be finite and positive",
+            ));
+        }
+        let cells = n
+            .checked_mul(n)
+            .ok_or_else(|| LeibnizError::validation("BFGS Hessian shape arithmetic overflowed"))?;
+        if cells > super::budget::MAX_OPTIMIZATION_DENSE_CELLS {
+            return Err(LeibnizError::validation(format!(
+                "BFGS Hessian has {cells} cells, exceeding ceiling {}",
+                super::budget::MAX_OPTIMIZATION_DENSE_CELLS
+            )));
+        }
+        let mut data = vec![0.0; cells];
         for i in 0..n {
             data[i * n + i] = scale;
         }
-        Self { data, n }
+        Ok(Self { data, n })
     }
 
     /// Access element (i, j).
@@ -104,11 +119,9 @@ impl BfgsHessian {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::numerics::math::dot;
-
     #[test]
     fn identity_matvec() {
-        let b = BfgsHessian::identity(3, 1.0);
+        let b = BfgsHessian::identity(3, 1.0).unwrap();
         let v = [2.0, 3.0, 4.0];
         let result = b.matvec(&v);
         assert!((result[0] - 2.0).abs() < 1.0e-15);
@@ -118,7 +131,7 @@ mod tests {
 
     #[test]
     fn update_preserves_symmetry() {
-        let mut b = BfgsHessian::identity(3, 1.0);
+        let mut b = BfgsHessian::identity(3, 1.0).unwrap();
         let s = [1.0, 0.5, -0.3];
         let y = [2.0, 1.0, 0.5];
         b.update(&s, &y, 0.2);
@@ -134,7 +147,7 @@ mod tests {
 
     #[test]
     fn update_preserves_positive_definiteness() {
-        let mut b = BfgsHessian::identity(2, 1.0);
+        let mut b = BfgsHessian::identity(2, 1.0).unwrap();
         // Negative curvature case: s^T y < 0
         let s = [1.0, 0.0];
         let y = [-0.5, 0.0];

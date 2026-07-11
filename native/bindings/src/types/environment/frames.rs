@@ -4,7 +4,10 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // Variant names are part of the public Python API; keep the flight-dynamics
 // acronym spelling (LVLH) rather than the clippy-preferred casing.
-#[expect(clippy::upper_case_acronyms)]
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "The Python API preserves canonical frame acronyms in these exported enum variants."
+)]
 pub enum FrameType {
     SunInertial = 0,
     BodyInertial = 1,

@@ -9,7 +9,10 @@ use super::{
     common::{compute_stages_sparse, rk_error_norm},
     validate_steps, validate_tol,
 };
-use crate::runtime::errors::LeibnizResult;
+use crate::{
+    dynamics::propagation::events::validate_event_tolerances,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 const S: usize = 6;
 const P_COLS: usize = 4;
@@ -223,7 +226,12 @@ fn rk45_refine_in_step(
         alpha_tol,
         128,
     )?
-    .unwrap_or(1.0);
+    .ok_or_else(|| {
+        LeibnizError::integration(format!(
+            "RK45 event refinement failed to converge inside bracket [{t0}, {}]",
+            t0 + h
+        ))
+    })?;
 
     rk45_eval_dense_flat(y0, q_cache, alpha, h, y_buf);
     Ok(t0 + alpha * h)
@@ -297,18 +305,16 @@ impl AdaptiveKernel for Rk45Kernel {
         )
     }
 
-    fn check_trial_debug(&self) -> LeibnizResult<()> {
-        #[cfg(debug_assertions)]
-        {
-            super::utils::ensure_finite_vec(
-                &self.y_high,
-                "RK45 produced a non-finite trial state",
-            )?;
-            super::utils::ensure_finite_vec(
-                &self.err_vec,
-                "RK45 produced a non-finite error estimate",
-            )?;
-        }
+    fn validate_trial(&self) -> LeibnizResult<()> {
+        super::utils::ensure_finite_vec(&self.y_high, "RK45 produced a non-finite trial state")?;
+        super::utils::ensure_finite_vec(
+            &self.err_vec,
+            "RK45 produced a non-finite error estimate",
+        )?;
+        super::utils::ensure_finite_vec(
+            &self.k_flat[S * self.dim..(S + 1) * self.dim],
+            Self::MSG_NONFINITE_DERIV,
+        )?;
         Ok(())
     }
 
@@ -368,7 +374,7 @@ impl AdaptiveKernel for Rk45Kernel {
             seg.h,
             &self.k_flat[..(S + 1) * self.dim],
             self.dim,
-            opts.direction,
+            opts.direction.as_i32(),
             opts.xtol,
             opts.gtol,
             y_hit,
@@ -407,6 +413,17 @@ pub fn integrate_rk45(
     xtol: f64,
     gtol: f64,
 ) -> LeibnizResult<IntegrationResult> {
+    validate_tol(rtol, atol)?;
+    validate_steps(max_step, min_step, max_steps)?;
+    validate_event_tolerances(xtol, gtol)?;
+    super::budget::IntegrationWorkBudget.validate_request(
+        y0,
+        t_eval,
+        max_steps,
+        7,
+        event_fn.is_some(),
+        retain_internal_history,
+    )?;
     let mut kernel = Rk45Kernel::new(y0.len());
     let opts = AdaptiveOptions {
         rtol,
@@ -415,7 +432,7 @@ pub fn integrate_rk45(
         min_step,
         max_steps,
         retain_internal_history,
-        direction,
+        direction: crate::dynamics::events::CrossingDirection::try_from(direction)?,
         terminal,
         xtol,
         gtol,

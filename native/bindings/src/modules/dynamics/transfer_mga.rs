@@ -36,8 +36,8 @@ pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution 
         .legs
         .iter()
         .map(|leg| MgaLeg {
-            departure_body: leg.departure_body.clone(),
-            arrival_body: leg.arrival_body.clone(),
+            departure_body: leg.departure_body.to_string(),
+            arrival_body: leg.arrival_body.to_string(),
             departure_epoch: leg.departure_epoch,
             arrival_epoch: leg.arrival_epoch,
             dsm_epoch: leg.dsm_epoch,
@@ -70,7 +70,7 @@ pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution 
         .flybys
         .iter()
         .map(|flyby| MgaSolutionFlyby {
-            body: flyby.body_id.clone(),
+            body: flyby.body_id.to_string(),
             body_index: flyby.body_index,
             epoch: flyby.epoch,
             body_state: flyby.body_state.to_state_vector(),
@@ -93,7 +93,7 @@ pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution 
 
     MgaSolution {
         runtime: solution.clone(),
-        central_body: Some(solution.central_body.clone()),
+        central_body: Some(solution.central_body.to_string()),
         mu_central: Some(solution.mu),
         trajectory_model: solution.trajectory_model.as_str().to_owned(),
         mission_mode: solution.mission_mode.as_str().to_owned(),

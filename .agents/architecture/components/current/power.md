@@ -2429,6 +2429,17 @@ Frozen at P0 for the whole plan; violations are defects.
    attitude-first via the telemetry seam (`AttitudeSource`), analytic
    `SunTracking` / `BodyFixedLvlh` fallback for translational-only
    runs.
+10. **Frozen raw helper; fallible service boundary** (the C11 audit
+    hardening, merged into P0's relocation): `solar_input_w`
+    (`power/energy.rs`) keeps the frozen factor order and valid-input
+    bits but is FALLIBLE — invalid raw or derived geometry (non-finite
+    vectors/radius, degenerate Sun range, undefined `BodyFixedLvlh`
+    basis) is a loud error, never publishable darkness. Neither comms
+    service calls it directly: both use the one crate-private
+    `validated_solar_input_w` authority, which additionally rejects a
+    non-finite or negative computed sample (and an exact zero that is
+    NOT physical eclipse or non-illuminated incidence) before
+    publishing a solar sample or entering a battery march.
 
 ## Fidelity-Tier Semantics
 

@@ -5,12 +5,16 @@ use native_core::dynamics::{
         Cr3bpDynamicSystem, Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId,
         Cr3bpLibrationPointsRequest, Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest,
         Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpStateGeometryRequest, Cr3bpZenith,
-        OrbitFamilySeedRequest, list_named_systems,
+        NormalFormDegree, OrbitFamilySeedRequest, list_named_systems,
         service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
 };
 use numpy::PyReadonlyArray1;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+    types::PyModule,
+};
 
 use crate::{
     support::{
@@ -36,7 +40,7 @@ use crate::{
 
 #[pyfunction]
 fn cr3bp_mu_for_system(system: PyCr3bpSystemInput) -> PyResult<f64> {
-    Ok(system.to_core()?.mu)
+    Ok(system.to_core()?.mu.raw())
 }
 
 #[pyfunction]
@@ -46,10 +50,10 @@ fn cr3bp_system_info(system: PyCr3bpSystemInput) -> PyResult<Cr3bpSystemInfo> {
         key: system.key(),
         primary: system.primary.to_string(),
         secondary: system.secondary.to_string(),
-        mu_primary: system.mu_primary,
-        mu_secondary: system.mu_secondary,
+        mu_primary: system.mu_primary.raw(),
+        mu_secondary: system.mu_secondary.raw(),
         mu_total: system.mu_total(),
-        mu: system.mu,
+        mu: system.mu.raw(),
         distance_scale_km: system.distance_scale_km,
         time_scale_s: system.time_scale_s(),
         velocity_scale_km_s: system.velocity_scale_km_s(),
@@ -65,7 +69,7 @@ fn cr3bp_state_geometry<'py>(
     ctx: &PyContext,
 ) -> PyResult<Cr3bpStateGeometry> {
     let system = system.to_core()?;
-    let full = parse_state_vector_6("state", state, 3)?;
+    let full = parse_state_vector_6("state", state)?;
     let request = Cr3bpStateGeometryRequest {
         system,
         state: full,
@@ -117,14 +121,17 @@ fn generate_cr3bp_libration_points(
         system: system.key(),
         primary: system.primary.to_string(),
         secondary: system.secondary.to_string(),
-        mu: system.mu,
+        mu: system.mu.raw(),
         points: typed_points,
     })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn generate_cr3bp_initial_condition(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -162,7 +169,7 @@ fn generate_cr3bp_initial_condition(
         system: system.key(),
         family: family_name,
         libration_point: libration_point.index(),
-        mu: system.mu,
+        mu: system.mu.raw(),
         initial_state: PySpacecraftState::from_core(result.initial_state),
         period_nd: result.period_nd,
         jacobi: Some(result.jacobi),
@@ -171,7 +178,10 @@ fn generate_cr3bp_initial_condition(
 
 #[pyfunction]
 #[pyo3(signature = (system, seed, ctx, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn generate_cr3bp_orbit_family(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -204,6 +214,19 @@ fn generate_cr3bp_orbit_family(
         .iter()
         .map(|member| Trajectory::from_core(member.trajectory.clone()))
         .collect::<PyResult<Vec<_>>>()?;
+    let member_convergence = result
+        .continuation
+        .points
+        .iter()
+        .map(|point| point.convergence().stable_tag().to_string())
+        .collect::<Vec<_>>();
+    if trajectories.len() != member_convergence.len() {
+        return Err(PyRuntimeError::new_err(format!(
+            "CR3BP orbit-family result has {} trajectories for {} accepted continuation points",
+            trajectories.len(),
+            member_convergence.len()
+        )));
+    }
     Ok(Cr3bpOrbitFamilyResult {
         system: system.key(),
         family: family.as_str().to_string(),
@@ -212,6 +235,8 @@ fn generate_cr3bp_orbit_family(
         rejected_count: result.continuation.rejected_count,
         success_rate: result.continuation.success_rate,
         iterations: result.continuation.iterations,
+        termination: result.continuation.termination().stable_tag().to_string(),
+        member_convergence,
         trajectories,
     })
 }
@@ -242,7 +267,7 @@ fn manifold_request(
         eigenvector_index: config.eigenvector_index,
         displacement: config.displacement,
         dt: config.dt,
-        method: config.manifold_integrator(),
+        method: config.manifold_integrator()?,
         order: config.order,
         propagation_steps: config.propagation_steps,
     })
@@ -279,6 +304,7 @@ fn generate_cr3bp_manifold(
         libration_point: libration_point.index(),
         stable,
         direction: direction_str,
+        integrator: result.integrator.as_str().to_string(),
         success_rate: result.success_rate,
         trajectories,
     })
@@ -297,10 +323,11 @@ fn generate_cr3bp_center_manifold(
     let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
+    let normal_form_degree = NormalFormDegree::new(degree).map_err(to_py_err)?;
     let request = Cr3bpCenterManifoldRequest {
         system: system.clone(),
         libration_point,
-        degree,
+        degree: normal_form_degree,
         energy,
         section_coord,
     };
@@ -324,7 +351,10 @@ fn generate_cr3bp_center_manifold(
 
 #[pyfunction]
 #[pyo3(signature = (system, libration_point, degree=6, energy=0.7, section_coord="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn generate_cr3bp_center_manifold_map(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -339,10 +369,11 @@ fn generate_cr3bp_center_manifold_map(
     let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
+    let normal_form_degree = NormalFormDegree::new(degree).map_err(to_py_err)?;
     let request = Cr3bpCenterManifoldMapRequest {
         system: system.clone(),
         libration_point,
-        degree,
+        degree: normal_form_degree,
         energy,
         section_coord,
         seeding_strategy: seeding_strategy
@@ -390,11 +421,12 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
     let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
-    let plane_point: [f64; 2] = parse_fixed_array("point", point, 2)?;
+    let plane_point: [f64; 2] = parse_fixed_array("point", point)?;
+    let normal_form_degree = NormalFormDegree::new(degree).map_err(to_py_err)?;
     let request = Cr3bpCenterManifoldLiftRequest {
         system: system.clone(),
         libration_point,
-        degree,
+        degree: normal_form_degree,
         energy,
         section_coord,
         point: plane_point,
@@ -415,7 +447,10 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (system, source_seed, target_seed, source_config, target_config, section, ctx))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn generate_cr3bp_heteroclinic_connections(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -434,19 +469,14 @@ fn generate_cr3bp_heteroclinic_connections(
     let source_request = manifold_request(&system, &source_seed_request, source_config)?;
     let target_request = manifold_request(&system, &target_seed_request, target_config)?;
 
-    let plane_coord0 = section.plane_coord0.clone();
-    let plane_coord1 = section.plane_coord1.clone();
-    let section_component = coord_component(&section.section_axis)?;
-    let projection = [
-        coord_component(&section.plane_coord0)?,
-        coord_component(&section.plane_coord1)?,
-    ];
-    let section_offset = section.section_offset.unwrap_or(1.0 - system.mu);
+    let section_component = section.section_component;
+    let projection = section.projection;
+    let section_offset = section.section_offset.unwrap_or(1.0 - system.mu.raw());
     let section_direction = section.section_direction;
     let delta_v_tol = section.delta_v_tol;
     let ballistic_tol = section.ballistic_tol;
     let eps2d = section.eps2d;
-    let labels_for_closure = (plane_coord0, plane_coord1);
+    let projection_labels = section.projection_labels.clone();
 
     let request = Cr3bpHeteroclinicConnectionsRequest {
         source: source_request,
@@ -455,7 +485,7 @@ fn generate_cr3bp_heteroclinic_connections(
         projection,
         section_offset,
         section_direction,
-        labels: labels_for_closure,
+        projection_labels,
         delta_v_tol,
         ballistic_tol,
         eps2d,
@@ -571,20 +601,6 @@ fn coefficients_to_rows(
     rows
 }
 
-fn coord_component(axis: &str) -> PyResult<usize> {
-    match axis.to_ascii_lowercase().as_str() {
-        "x" => Ok(0),
-        "y" => Ok(1),
-        "z" => Ok(2),
-        "vx" => Ok(3),
-        "vy" => Ok(4),
-        "vz" => Ok(5),
-        _ => Err(PyValueError::new_err(
-            "coordinate must be one of x, y, z, vx, vy, vz",
-        )),
-    }
-}
-
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = list_named_systems();
     m.add_function(wrap_pyfunction!(cr3bp_mu_for_system, m)?)?;
@@ -624,11 +640,17 @@ mod tests {
         runtime::{
             context::Context,
             errors::{LeibnizError, LeibnizResult},
+            units::GravitationalParameterKm3S2,
         },
     };
     use numpy::PyArrayMethods;
 
     use super::*;
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
 
     #[derive(Clone, Copy)]
     struct MockSpice;
@@ -795,7 +817,8 @@ mod tests {
 
             let system = Cr3bpDynamicSystem::from_static(
                 &named_system("earth_moon").expect("earth_moon should resolve"),
-            );
+            )
+            .expect("registered CR3BP system should validate");
             let core_result =
                 Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
                     system: system.clone(),
@@ -841,8 +864,14 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let system = crate::types::dynamics::cr3bp::PyCr3bpSystem {
-                inner: Cr3bpDynamicSystem::new("mars", "phobos", 42828.375816, 0.0007112, 9376.0)
-                    .expect("dynamic system should build"),
+                inner: Cr3bpDynamicSystem::new(
+                    "mars".into(),
+                    "phobos".into(),
+                    grav(42828.375816),
+                    grav(0.0007112),
+                    9376.0,
+                )
+                .expect("dynamic system should build"),
             };
 
             let result = generate_cr3bp_initial_condition(
@@ -910,7 +939,8 @@ mod tests {
 
             let system = Cr3bpDynamicSystem::from_static(
                 &named_system("earth_moon").expect("earth_moon should resolve"),
-            );
+            )
+            .expect("registered CR3BP system should validate");
             let core_result = Cr3bpService::generate_orbit_family(
                 CoreOrbitFamilyRequest {
                     system: system.clone(),
@@ -930,6 +960,19 @@ mod tests {
             assert_eq!(
                 binding_result.accepted_count,
                 core_result.continuation.accepted_count
+            );
+            assert_eq!(
+                binding_result.termination,
+                core_result.continuation.termination().stable_tag()
+            );
+            assert_eq!(
+                binding_result.member_convergence,
+                core_result
+                    .continuation
+                    .points
+                    .iter()
+                    .map(|point| point.convergence().stable_tag().to_string())
+                    .collect::<Vec<_>>()
             );
             assert_eq!(binding_result.trajectories.len(), core_result.members.len());
             assert_eq!(
@@ -970,7 +1013,7 @@ mod tests {
                 dt: 1.0e-2,
                 method: "adaptive".to_string(),
                 order: 8,
-                propagation_steps: 200,
+                propagation_steps: 1_000,
             };
 
             let binding_result = generate_cr3bp_manifold(
@@ -982,7 +1025,8 @@ mod tests {
             .expect("binding manifold call should succeed");
             let system = Cr3bpDynamicSystem::from_static(
                 &named_system("earth_moon").expect("earth_moon should resolve"),
-            );
+            )
+            .expect("registered CR3BP system should validate");
             let trajectory = &binding_result.trajectories[0].inner;
 
             assert_eq!(trajectory.units(), UnitSystem::Nondimensional);
@@ -991,6 +1035,7 @@ mod tests {
                 StateLayout::Translational6
             );
             assert!(trajectory.frame().is_synodic());
+            assert_eq!(binding_result.integrator, "dop853");
 
             let state: [f64; 6] = trajectory
                 .state_at_index(0)
@@ -1055,6 +1100,16 @@ mod tests {
                 .expect("serialized result should include trajectories")
                 .cast_into::<pyo3::types::PyList>()
                 .expect("trajectories should serialize as a Python list");
+            let termination = payload
+                .get_item("termination")
+                .expect("serialized result should include termination")
+                .extract::<String>()
+                .expect("termination should be a stable string tag");
+            let member_convergence = payload
+                .get_item("member_convergence")
+                .expect("serialized result should include member convergence")
+                .extract::<Vec<String>>()
+                .expect("member convergence should be aligned string tags");
             let first = trajectories
                 .get_item(0)
                 .expect("serialized trajectories should be non-empty");
@@ -1062,6 +1117,16 @@ mod tests {
             assert!(
                 first.get_item("times").is_ok(),
                 "embedded trajectories should serialize to canonical payload dicts"
+            );
+            assert!(matches!(
+                termination.as_str(),
+                "target_reached" | "member_budget_exhausted" | "corrector_failure"
+            ));
+            assert_eq!(member_convergence.len(), trajectories.len());
+            assert!(
+                member_convergence
+                    .iter()
+                    .all(|convergence| convergence == "corrector_converged")
             );
         });
     }
@@ -1089,7 +1154,7 @@ mod tests {
                 dt: 1.0e-2,
                 method: "adaptive".to_string(),
                 order: 8,
-                propagation_steps: 200,
+                propagation_steps: 1_000,
             };
 
             let binding_result = generate_cr3bp_manifold(
@@ -1110,6 +1175,11 @@ mod tests {
                 .expect("serialized result should include trajectories")
                 .cast_into::<pyo3::types::PyList>()
                 .expect("trajectories should serialize as a Python list");
+            let integrator = payload
+                .get_item("integrator")
+                .expect("serialized result should include exact integrator provenance")
+                .extract::<String>()
+                .expect("integrator provenance should be a stable string");
             let first = trajectories
                 .get_item(0)
                 .expect("serialized trajectories should be non-empty");
@@ -1118,6 +1188,7 @@ mod tests {
                 first.get_item("times").is_ok(),
                 "embedded trajectories should serialize to canonical payload dicts"
             );
+            assert_eq!(integrator, "dop853");
         });
     }
 
@@ -1142,9 +1213,10 @@ mod tests {
                 Cr3bpService::generate_center_manifold_map(CoreCenterManifoldMapRequest {
                     system: Cr3bpDynamicSystem::from_static(
                         &named_system("earth_moon").expect("earth_moon should resolve"),
-                    ),
+                    )
+                    .expect("registered CR3BP system should validate"),
                     libration_point: Cr3bpLibrationPointId::L1,
-                    degree: 4,
+                    degree: NormalFormDegree::new(4).unwrap(),
                     energy: 0.7,
                     section_coord: CenterSectionCoord::Q3,
                     seeding_strategy: None,
@@ -1248,6 +1320,48 @@ mod tests {
     }
 
     #[test]
+    fn cr3bp_state_geometry_accepts_exact_position_cardinality() {
+        Python::initialize();
+        Python::attach(|py| {
+            let state = numpy::PyArray1::from_vec(py, vec![1.0, 0.1, -0.2]);
+            let result = cr3bp_state_geometry(
+                py,
+                crate::types::dynamics::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                state.readonly(),
+                &test_context(),
+            )
+            .expect("an exact three-component position should be accepted");
+
+            assert_eq!([result.x, result.y, result.z], [1.0, 0.1, -0.2]);
+        });
+    }
+
+    #[test]
+    fn cr3bp_state_geometry_rejects_ambiguous_or_overlong_cardinality() {
+        Python::initialize();
+        Python::attach(|py| {
+            for length in [4, 5, 7] {
+                let state = numpy::PyArray1::from_vec(py, vec![0.0; length]);
+                let Err(error) = cr3bp_state_geometry(
+                    py,
+                    crate::types::dynamics::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                    state.readonly(),
+                    &test_context(),
+                ) else {
+                    panic!("only exact position or state cardinality should be accepted");
+                };
+
+                assert!(
+                    error
+                        .to_string()
+                        .contains("exactly 3 position components or exactly 6"),
+                    "unexpected error for length {length}: {error}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn lift_cr3bp_center_manifold_map_point_returns_typed_seed_state_surface() {
         Python::initialize();
         Python::attach(|py| {
@@ -1295,6 +1409,30 @@ mod tests {
                     .state_vector()
                     .iter()
                     .all(|value| value.is_finite())
+            );
+        });
+    }
+
+    #[test]
+    fn lift_cr3bp_center_manifold_map_point_rejects_overlong_point() {
+        Python::initialize();
+        Python::attach(|py| {
+            let point = numpy::PyArray1::from_vec(py, vec![0.1, 0.2, 0.3]);
+            let Err(error) = lift_cr3bp_center_manifold_map_point(
+                py,
+                crate::types::dynamics::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                1,
+                4,
+                0.7,
+                "q3",
+                point.readonly(),
+            ) else {
+                panic!("a center-manifold map point must be exactly two-dimensional");
+            };
+
+            assert!(
+                error.to_string().contains("exactly 2 components"),
+                "unexpected error: {error}"
             );
         });
     }

@@ -35,4 +35,6 @@ def test_validation_case_catalog_ids_are_referenced_by_tests():
     implemented_text = _implemented_test_text()
     missing = [case_id for case_id in _catalog_ids() if case_id not in implemented_text]
 
-    assert not missing, f"validation cases are cataloged but not referenced by tests: {missing}"
+    assert not missing, (
+        f"validation cases are cataloged but not referenced by tests: {missing}"
+    )

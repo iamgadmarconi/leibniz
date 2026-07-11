@@ -1,6 +1,13 @@
-use native_core::dynamics::cr3bp::{
-    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldIntegrator,
-    Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
+use native_core::{
+    dynamics::{
+        cr3bp::{
+            Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
+            Cr3bpManifoldIntegrator, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
+        },
+        events::{CrossingDirection, StateProjection2},
+    },
+    environment::bodies::BodyRegistryKey,
+    runtime::units::GravitationalParameterKm3S2,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -21,6 +28,14 @@ impl PyCr3bpSystem {
         mu_secondary: f64,
         distance_scale_km: f64,
     ) -> PyResult<Self> {
+        let mu_primary = GravitationalParameterKm3S2::new(mu_primary)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let mu_secondary = GravitationalParameterKm3S2::new(mu_secondary)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let primary =
+            BodyRegistryKey::new(primary).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let secondary = BodyRegistryKey::new(secondary)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
         Ok(Self {
             inner: Cr3bpDynamicSystem::new(
                 primary,
@@ -48,12 +63,12 @@ impl PyCr3bpSystem {
 
     #[getter]
     fn primary(&self) -> &str {
-        &self.inner.primary
+        self.inner.primary.as_str()
     }
 
     #[getter]
     fn secondary(&self) -> &str {
-        &self.inner.secondary
+        self.inner.secondary.as_str()
     }
 
     #[getter]
@@ -63,17 +78,17 @@ impl PyCr3bpSystem {
 
     #[getter]
     fn mu_primary(&self) -> f64 {
-        self.inner.mu_primary
+        self.inner.mu_primary.raw()
     }
 
     #[getter]
     fn mu_secondary(&self) -> f64 {
-        self.inner.mu_secondary
+        self.inner.mu_secondary.raw()
     }
 
     #[getter]
     fn mu(&self) -> f64 {
-        self.inner.mu
+        self.inner.mu.raw()
     }
 
     #[getter]
@@ -232,7 +247,7 @@ impl OrbitSeed {
         let libration_point = Cr3bpLibrationPointId::parse(self.libration_point)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(OrbitFamilySeedRequest {
-            mu: system.mu,
+            mu: system.mu.raw(),
             family: self.family.to_core(),
             libration_point,
             amplitude_x: self.amplitude_x,
@@ -262,8 +277,11 @@ pub struct ManifoldConfig {
 #[pymethods]
 impl ManifoldConfig {
     #[new]
-    #[pyo3(signature = (stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=1000))]
-    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=10_000))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         stable: bool,
         direction: &str,
@@ -309,11 +327,14 @@ impl ManifoldConfig {
         }
     }
 
-    pub(crate) fn manifold_integrator(&self) -> Cr3bpManifoldIntegrator {
-        match self.method.as_str() {
-            "fixed" => Cr3bpManifoldIntegrator::Fixed,
-            "symplectic" => Cr3bpManifoldIntegrator::Symplectic,
-            _ => Cr3bpManifoldIntegrator::Adaptive,
+    pub(crate) fn manifold_integrator(&self) -> PyResult<Cr3bpManifoldIntegrator> {
+        match self.method.to_ascii_lowercase().as_str() {
+            "fixed" => Ok(Cr3bpManifoldIntegrator::Fixed),
+            "adaptive" => Ok(Cr3bpManifoldIntegrator::Adaptive),
+            "symplectic" => Ok(Cr3bpManifoldIntegrator::Symplectic),
+            _ => Err(PyValueError::new_err(
+                "method must be 'fixed', 'adaptive', or 'symplectic'",
+            )),
         }
     }
 }
@@ -322,10 +343,11 @@ impl ManifoldConfig {
 #[derive(Debug, Clone)]
 pub struct HeteroclinicSectionConfig {
     pub(crate) section_axis: String,
+    pub(crate) section_component: usize,
     pub(crate) section_offset: Option<f64>,
-    pub(crate) plane_coord0: String,
-    pub(crate) plane_coord1: String,
-    pub(crate) section_direction: Option<i8>,
+    pub(crate) projection: StateProjection2,
+    pub(crate) projection_labels: (String, String),
+    pub(crate) section_direction: CrossingDirection,
     pub(crate) delta_v_tol: f64,
     pub(crate) ballistic_tol: f64,
     pub(crate) eps2d: f64,
@@ -335,7 +357,10 @@ pub struct HeteroclinicSectionConfig {
 impl HeteroclinicSectionConfig {
     #[new]
     #[pyo3(signature = (section_axis, plane_coord0, plane_coord1, delta_v_tol=0.01, ballistic_tol=0.001, eps2d=0.01, section_offset=None, section_direction=None))]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+    )]
     fn new(
         section_axis: &str,
         plane_coord0: &str,
@@ -345,23 +370,98 @@ impl HeteroclinicSectionConfig {
         eps2d: f64,
         section_offset: Option<f64>,
         section_direction: Option<i8>,
-    ) -> Self {
-        Self {
-            section_axis: section_axis.to_string(),
+    ) -> PyResult<Self> {
+        let section_component = cr3bp_state_component(section_axis)?;
+        let projection = StateProjection2::new(
+            6,
+            [
+                cr3bp_state_component(plane_coord0)?,
+                cr3bp_state_component(plane_coord1)?,
+            ],
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let section_direction = CrossingDirection::try_from(section_direction.unwrap_or(0))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if section_offset.is_some_and(|value| !value.is_finite()) {
+            return Err(PyValueError::new_err(
+                "section_offset must be finite when provided",
+            ));
+        }
+        if !delta_v_tol.is_finite() || delta_v_tol <= 0.0 {
+            return Err(PyValueError::new_err(
+                "delta_v_tol must be finite and positive",
+            ));
+        }
+        if !ballistic_tol.is_finite() || ballistic_tol <= 0.0 || ballistic_tol > delta_v_tol {
+            return Err(PyValueError::new_err(
+                "ballistic_tol must be finite, positive, and no greater than delta_v_tol",
+            ));
+        }
+        if !eps2d.is_finite() || eps2d <= 0.0 {
+            return Err(PyValueError::new_err("eps2d must be finite and positive"));
+        }
+        Ok(Self {
+            section_axis: section_axis.to_ascii_lowercase(),
+            section_component,
             section_offset,
-            plane_coord0: plane_coord0.to_string(),
-            plane_coord1: plane_coord1.to_string(),
+            projection,
+            projection_labels: (
+                plane_coord0.to_ascii_lowercase(),
+                plane_coord1.to_ascii_lowercase(),
+            ),
             section_direction,
             delta_v_tol,
             ballistic_tol,
             eps2d,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
         format!(
             "HeteroclinicSectionConfig(axis='{}', coords=[{}, {}])",
-            self.section_axis, self.plane_coord0, self.plane_coord1
+            self.section_axis, self.projection_labels.0, self.projection_labels.1
         )
+    }
+}
+
+fn cr3bp_state_component(label: &str) -> PyResult<usize> {
+    match label.to_ascii_lowercase().as_str() {
+        "x" => Ok(0),
+        "y" => Ok(1),
+        "z" => Ok(2),
+        "vx" => Ok(3),
+        "vy" => Ok(4),
+        "vz" => Ok(5),
+        _ => Err(PyValueError::new_err(
+            "coordinate must be one of x, y, z, vx, vy, vz",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PyCr3bpSystem;
+
+    #[test]
+    fn python_system_adapter_rejects_nonfinite_gravitational_parameter() {
+        assert!(PyCr3bpSystem::new("earth", "moon", f64::NAN, 4_902.800_066, 384_400.0).is_err());
+    }
+
+    #[test]
+    fn python_system_adapter_rejects_reversed_primary_secondary_order() {
+        assert!(PyCr3bpSystem::new("earth", "moon", 1.0, 2.0, 384_400.0).is_err());
+    }
+
+    #[test]
+    fn python_system_adapter_round_trip_preserves_quantities() {
+        let system = PyCr3bpSystem::new("earth", "moon", 398_600.435_507, 4_902.800_066, 384_400.0)
+            .expect("Earth-Moon quantities should validate");
+
+        assert_eq!(system.mu_primary().to_bits(), 398_600.435_507_f64.to_bits());
+        assert_eq!(system.mu_secondary().to_bits(), 4_902.800_066_f64.to_bits());
+        assert_eq!(
+            system.mu().to_bits(),
+            (4_902.800_066_f64 / (398_600.435_507 + 4_902.800_066)).to_bits()
+        );
     }
 }

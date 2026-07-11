@@ -73,11 +73,11 @@ fn p4_panel_spec_rejections_name_field_and_bound() {
     // Area: zero / negative / NaN / infinity, each naming 'area_m2'.
     expect_rejects(
         PanelSpec::new("p", unit, 0.0),
-        &["panel area_m2", "positive"],
+        &["panel area_m2", "> 0"],
     );
     expect_rejects(
         PanelSpec::new("p", unit, -1.0),
-        &["panel area_m2", "positive"],
+        &["panel area_m2", "> 0"],
     );
     expect_rejects(
         PanelSpec::new("p", unit, f64::NAN),
@@ -95,7 +95,7 @@ fn p4_panel_spec_rejections_name_field_and_bound() {
     );
     expect_rejects(
         PanelSpec::new("p", [0.0, 0.0, 0.0], 1.0),
-        &["panel normal_b", "non-zero"],
+        &["panel normal_b", "unit vector"],
     );
     expect_rejects(
         PanelSpec::new("p", [f64::NAN, 0.0, 1.0], 1.0),

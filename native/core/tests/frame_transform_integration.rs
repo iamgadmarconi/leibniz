@@ -11,7 +11,7 @@ use native_core::{
             Frame, FrameTransformService,
             frame::{FrameAxes, FrameOrigin, InertialAxes},
         },
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     runtime::{context::Context, errors::LeibnizResult},
 };
@@ -23,6 +23,11 @@ use native_core::{
 struct IntegrationMockSpice;
 
 impl SpiceBackend for IntegrationMockSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::EphemerisStates)
+            .with(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }

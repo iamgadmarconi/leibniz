@@ -9,38 +9,26 @@ if TYPE_CHECKING:
     from .planner import EventTrigger
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _normalize_element_targets(
-    targets: Sequence[tuple[str, float] | dict[str, object]],
-) -> list[tuple[str, float]]:
-    """Accept both list-of-tuples and list-of-dicts forms for element targets."""
-    out: list[tuple[str, float]] = []
-    for entry in targets:
-        if isinstance(entry, tuple) and len(entry) == 2:
-            element, value = entry
-        elif isinstance(entry, dict):
-            element = entry.get("element")
-            value = entry.get("value")
-            if element is None or value is None:
-                raise ValueError(
-                    "element target dict must include 'element' and 'value' keys"
-                )
-        else:
-            raise TypeError(
-                "element target entries must be (str, float) tuples or "
-                "{'element': str, 'value': float} dicts"
-            )
-        out.append((str(element), float(value)))
-    return out
+def _collect_bounded_native_items(
+    values: Iterable[object],
+    *,
+    limit: int,
+    label: str,
+    unwrap,
+) -> list[object]:
+    """Lower at most ``limit`` iterable entries without consuming an excess tail."""
+    lowered: list[object] = []
+    for index, value in enumerate(values):
+        if index >= limit:
+            raise ValueError(f"{label} exceeds the supported limit of {limit}")
+        lowered.append(unwrap(value))
+    return lowered
 
 
 def _unwrap_event_trigger(trigger: "EventTrigger") -> _native.PyEventTrigger:
     # Deferred import to break the planner.py <-> objectives.py cycle.
     from .planner import EventTrigger as _EventTrigger
+
     if isinstance(trigger, _EventTrigger):
         return trigger.native
     raise TypeError("trigger must be an EventTrigger")
@@ -55,7 +43,9 @@ class TourLeg:
     """One body in a multi-body tour, paired with an arrival type and window."""
 
     def __init__(self) -> None:
-        raise TypeError("Use TourLeg.flyby / TourLeg.rendezvous / TourLeg.orbit_insertion")
+        raise TypeError(
+            "Use TourLeg.flyby / TourLeg.rendezvous / TourLeg.orbit_insertion"
+        )
 
     @classmethod
     def _from_native(cls, native_leg: object) -> TourLeg:
@@ -90,9 +80,7 @@ class TourLeg:
         window: tuple[float, float],
     ) -> TourLeg:
         return cls._from_native(
-            _native.PyTourLeg.orbit_insertion(
-                body, _normalize_element_targets(target_orbit), window
-            )
+            _native.PyTourLeg.orbit_insertion(body, target_orbit, window)
         )
 
     def __repr__(self) -> str:
@@ -143,12 +131,16 @@ class ManeuverObjective:
         is_altitude: bool = False,
     ) -> ManeuverObjective:
         return cls._from_native(
-            _native.PyManeuverObjective.set_periapsis(target_km, is_altitude=is_altitude)
+            _native.PyManeuverObjective.set_periapsis(
+                target_km, is_altitude=is_altitude
+            )
         )
 
     @classmethod
     def set_semi_major_axis(cls, target_km: float) -> ManeuverObjective:
-        return cls._from_native(_native.PyManeuverObjective.set_semi_major_axis(target_km))
+        return cls._from_native(
+            _native.PyManeuverObjective.set_semi_major_axis(target_km)
+        )
 
     @classmethod
     def set_eccentricity(cls, target: float) -> ManeuverObjective:
@@ -164,7 +156,9 @@ class ManeuverObjective:
 
     @classmethod
     def set_arg_periapsis(cls, target_deg: float) -> ManeuverObjective:
-        return cls._from_native(_native.PyManeuverObjective.set_arg_periapsis(target_deg))
+        return cls._from_native(
+            _native.PyManeuverObjective.set_arg_periapsis(target_deg)
+        )
 
     @classmethod
     def set_period(cls, target_seconds: float) -> ManeuverObjective:
@@ -183,7 +177,7 @@ class ManeuverObjective:
     ) -> ManeuverObjective:
         return cls._from_native(
             _native.PyManeuverObjective.target_orbit(
-                _normalize_element_targets(targets),
+                targets,
                 repr=repr,
             )
         )
@@ -198,7 +192,9 @@ class ManeuverObjective:
         is_altitude: bool = False,
     ) -> ManeuverObjective:
         return cls._from_native(
-            _native.PyManeuverObjective.hohmann_transfer(target_km, is_altitude=is_altitude)
+            _native.PyManeuverObjective.hohmann_transfer(
+                target_km, is_altitude=is_altitude
+            )
         )
 
     @classmethod
@@ -227,7 +223,9 @@ class ManeuverObjective:
         n_revs: int | None = None,
     ) -> ManeuverObjective:
         return cls._from_native(
-            _native.PyManeuverObjective.phasing_maneuver(target_phase_deg, n_revs=n_revs)
+            _native.PyManeuverObjective.phasing_maneuver(
+                target_phase_deg, n_revs=n_revs
+            )
         )
 
     @classmethod
@@ -236,9 +234,7 @@ class ManeuverObjective:
         target_orbit: Sequence[tuple[str, float] | dict[str, object]],
     ) -> ManeuverObjective:
         return cls._from_native(
-            _native.PyManeuverObjective.general_transfer(
-                _normalize_element_targets(target_orbit)
-            )
+            _native.PyManeuverObjective.general_transfer(target_orbit)
         )
 
     # -- Tier 3: Body-relative ------------------------------------------------
@@ -267,7 +263,9 @@ class ManeuverObjective:
         epoch: float | None = None,
     ) -> ManeuverObjective:
         return cls._from_native(
-            _native.PyManeuverObjective.match_plane(body, epoch_ref=epoch_ref, epoch=epoch)
+            _native.PyManeuverObjective.match_plane(
+                body, epoch_ref=epoch_ref, epoch=epoch
+            )
         )
 
     @classmethod
@@ -309,7 +307,7 @@ class ManeuverObjective:
         return cls._from_native(
             _native.PyManeuverObjective.orbit_insertion(
                 body,
-                _normalize_element_targets(target_orbit),
+                target_orbit,
                 window,
             )
         )
@@ -337,10 +335,14 @@ class ManeuverObjective:
     @classmethod
     def capture(
         cls,
+        body: str,
         target_orbit: Sequence[tuple[str, float] | dict[str, object]],
     ) -> ManeuverObjective:
         return cls._from_native(
-            _native.PyManeuverObjective.capture(_normalize_element_targets(target_orbit))
+            _native.PyManeuverObjective.capture(
+                body,
+                target_orbit,
+            )
         )
 
     # -- Conditions -----------------------------------------------------------
@@ -365,7 +367,9 @@ class ManeuverObjective:
 
     @classmethod
     def wait_for_epoch(cls, epoch_seconds: float) -> ManeuverObjective:
-        return cls._from_native(_native.PyManeuverObjective.wait_for_epoch(epoch_seconds))
+        return cls._from_native(
+            _native.PyManeuverObjective.wait_for_epoch(epoch_seconds)
+        )
 
     # -- Composite ------------------------------------------------------------
 
@@ -376,7 +380,12 @@ class ManeuverObjective:
     ) -> ManeuverObjective:
         return cls._from_native(
             _native.PyManeuverObjective.sequence(
-                [_unwrap_objective(objective) for objective in objectives]
+                _collect_bounded_native_items(
+                    objectives,
+                    limit=int(_native.MAX_OBJECTIVE_TREE_NODES),
+                    label="objective sequence size",
+                    unwrap=_unwrap_objective,
+                )
             )
         )
 
@@ -384,7 +393,12 @@ class ManeuverObjective:
     def multi_body_tour(cls, legs: Iterable[TourLeg]) -> ManeuverObjective:
         return cls._from_native(
             _native.PyManeuverObjective.multi_body_tour(
-                [_unwrap_tour_leg(leg) for leg in legs]
+                _collect_bounded_native_items(
+                    legs,
+                    limit=int(_native.MAX_OBJECTIVE_TREE_LEAVES),
+                    label="multi-body tour size",
+                    unwrap=_unwrap_tour_leg,
+                )
             )
         )
 
@@ -473,6 +487,13 @@ def constraints(
     burn_timing_near_epoch_tolerance_s: float | None = None,
     burn_timing_window: tuple[float, float] | None = None,
 ) -> ObjectiveConstraints:
+    """Build constraints for the complete returned maneuver plan.
+
+    ``max_burns`` and ``max_total_dv_km_s`` include commands already supplied
+    to the planner as well as commands generated for its objectives. Timing
+    constraints and primer refinement apply to the objective-generated suffix;
+    supplied commands retain their explicit triggers and remain fixed.
+    """
     return ObjectiveConstraints._from_native(
         _native.PyObjectiveConstraints(
             max_burns=max_burns,

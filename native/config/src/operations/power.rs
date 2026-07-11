@@ -62,9 +62,9 @@ use crate::{
         },
     },
     error::CliError,
-    operations::analysis::{absolute_trajectory_span, propagate_trajectory},
-    registry::{Backend, OperationOutput},
-    translate::analysis_propagation_into_core,
+    operations::analysis::{absolute_trajectory_span, run_simulation_trajectory},
+    registry::{Backend, OperationOutput, OutputProjection},
+    translate::analysis_simulation_into_core,
 };
 
 // ── Backend guard ────────────────────────────────────────────────────────────
@@ -684,6 +684,7 @@ fn build_simulate_power_output(
     soc_floor: f64,
     orbit_period_s: Option<f64>,
     telemetry: &PowerTelemetry,
+    projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
     let n = telemetry.times_s.len();
     // Group presences per the empty-Vec-means-absent telemetry
@@ -775,9 +776,9 @@ fn build_simulate_power_output(
         "time_span_et_s": [time_span.0, time_span.1],
         "summary": summary,
     });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
+    Ok(match projection {
+        OutputProjection::CanonicalJson => OperationOutput::single(json),
+        OutputProjection::NdjsonRows => OperationOutput::row_stream(true, rows),
     })
 }
 
@@ -797,6 +798,7 @@ fn run_simulate_power(
     spec: Value,
     ctx: Context<'_>,
     backend: Backend,
+    projection: OutputProjection,
 ) -> Result<OperationOutput, CliError> {
     require_full_backend("simulate-power", backend)?;
     let dto: SimulatePowerDto =
@@ -826,7 +828,8 @@ fn run_simulate_power(
     let soc_floor = subsystem.battery().soc_floor();
     let fidelity = fidelity_as_str(subsystem.fidelity());
 
-    let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
+    let (trajectory, scenario) =
+        run_simulation_trajectory(dto.propagation, "/spec/propagation", ctx.clone())?;
     drop(scenario);
     // The frozen comms let-else guard: the power march's shadow/solar
     // geometry assumes the occulting body sits at the trajectory frame
@@ -847,7 +850,7 @@ fn run_simulate_power(
     let request = PowerSimulationRequest {
         // Trajectory implements StateProvider (J2000 km, km/s).
         state_provider: Arc::new(trajectory),
-        central_body,
+        central_body: central_body.as_str().to_string(),
         time_span,
         step_s: dto.sample_step_s,
         power: Some(subsystem),
@@ -864,20 +867,39 @@ fn run_simulate_power(
         soc_floor,
         dto.orbit_period_s,
         &response.telemetry,
+        projection,
     )
 }
 
 // ── Dispatch entry point ─────────────────────────────────────────────────────
 
-/// Route a power operation by name.
+/// Route a power operation by name (the canonical-JSON projection).
 pub fn run(
     operation: &str,
     spec: Value,
     ctx: Context<'_>,
     backend: Backend,
 ) -> Result<OperationOutput, CliError> {
+    run_with_projection(
+        operation,
+        spec,
+        ctx,
+        backend,
+        OutputProjection::CanonicalJson,
+    )
+}
+
+/// Route a power operation by name while constructing only the
+/// selected output projection.
+pub(crate) fn run_with_projection(
+    operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     match operation {
-        "simulate-power" => run_simulate_power(spec, ctx, backend),
+        "simulate-power" => run_simulate_power(spec, ctx, backend, projection),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a power operation"
         ))),
@@ -919,7 +941,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
             validate_orbit_period(dto.orbit_period_s)?;
             // Lower the scenario / options / spacecraft / state constructors.
-            analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
+            analysis_simulation_into_core(dto.propagation, "/spec/propagation")?;
             Ok(())
         }
         other => Err(CliError::unsupported(format!(
@@ -1342,11 +1364,28 @@ mod tests {
         };
 
         // Group absent: explicit nulls, flag false.
-        let out = build_simulate_power_output("electrical", (0.0, 10.0), 0.2, None, &base)
-            .expect("output should build");
+        let out = build_simulate_power_output(
+            "electrical",
+            (0.0, 10.0),
+            0.2,
+            None,
+            &base,
+            OutputProjection::CanonicalJson,
+        )
+        .expect("output should build");
         assert_eq!(out.json["degradation_modeled"], json!(false));
         assert_eq!(out.json["ok"], json!(true), "ok framing stays untouched");
-        let rows = out.rows.expect("rows are always emitted");
+        let rows = build_simulate_power_output(
+            "electrical",
+            (0.0, 10.0),
+            0.2,
+            None,
+            &base,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("row output should build")
+        .rows
+        .expect("the row projection carries rows");
         for row in &rows {
             for column in [
                 "array_degradation_factor",
@@ -1367,10 +1406,27 @@ mod tests {
             battery_fec: vec![120.0, 120.5],
             ..base
         };
-        let out = build_simulate_power_output("electrical", (0.0, 10.0), 0.2, None, &degraded)
-            .expect("output should build");
+        let out = build_simulate_power_output(
+            "electrical",
+            (0.0, 10.0),
+            0.2,
+            None,
+            &degraded,
+            OutputProjection::CanonicalJson,
+        )
+        .expect("output should build");
         assert_eq!(out.json["degradation_modeled"], json!(true));
-        let rows = out.rows.expect("rows are always emitted");
+        let rows = build_simulate_power_output(
+            "electrical",
+            (0.0, 10.0),
+            0.2,
+            None,
+            &degraded,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("row output should build")
+        .rows
+        .expect("the row projection carries rows");
         assert_eq!(rows[1]["array_degradation_factor"], json!(0.98));
         assert_eq!(rows[1]["battery_capacity_factor"], json!(0.99));
         assert_eq!(rows[1]["battery_fec"], json!(120.5));

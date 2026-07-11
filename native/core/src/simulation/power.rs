@@ -140,7 +140,7 @@ pub fn trajectory_central_body(trajectory: &Trajectory) -> LeibnizResult<String>
              (FrameOrigin::CentralBody), got frame origin {origin:?}"
         )));
     };
-    Ok(name.clone())
+    Ok(name.as_str().to_string())
 }
 
 /// Build an [`AttitudeSource`] from sampled optional quaternions

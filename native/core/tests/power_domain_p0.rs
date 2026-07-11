@@ -81,8 +81,12 @@ fn p0_power_reexports_identity() {
     let sc_vel = [0.0, 7.5, 0.0];
     let sun_pos = [1.5e8, 0.0, 0.0];
     assert_eq!(
-        power::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137).to_bits(),
-        power::energy::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137).to_bits()
+        power::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137)
+            .expect("valid solar-input geometry")
+            .to_bits(),
+        power::energy::solar_input_w(&array, sc_pos, sc_vel, sun_pos, [0.0; 3], 6378.137)
+            .expect("valid solar-input geometry")
+            .to_bits()
     );
 }
 
@@ -198,7 +202,10 @@ fn p0_energy_math_reachable_at_new_home() {
         6378.137,
     );
     let expected = power::solar_irradiance_w_m2(d) * 2.5 * 0.3;
-    assert_eq!(got.to_bits(), expected.to_bits());
+    assert_eq!(
+        got.expect("valid solar-input geometry").to_bits(),
+        expected.to_bits()
+    );
 }
 
 /// Rust-lexer-aware source stripper for the layering audit: blanks out

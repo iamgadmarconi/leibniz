@@ -21,7 +21,7 @@
 //!
 //! Determinism: all sensor noise comes from `SeededRng` substreams
 //! (`math/rng.rs`); bit-identical replay is a test invariant. Each sensor
-//! draws ONLY from its own named substream (see [`FswPipeline::new`]), so
+//! draws ONLY from its own named substream (during pipeline assembly), so
 //! adding, removing, or reordering one sensor — or a dropout that skips
 //! draws — never perturbs any other sensor's noise sequence.
 
@@ -31,16 +31,17 @@ use super::{
     allocation::{AllocationFeedback, AllocationResult, TorqueAllocator},
     control::{AttitudeController, ControlInputs, ControllerOutput, MomentumManager},
     estimation::{AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, NavigationState},
+    fsw_control::{SensorCadence, SensorCadencePlan},
     guidance::{AttitudeReference, GuidanceContext, ModeManager, RpoGuidanceTarget},
-    sensors::{AocsEnvironment, AttitudeSensor, Measurement, SensorDropoutRecord},
+    sensors::{
+        AocsEnvironment, AttitudeSensor, Measurement, MeasurementKind, SensorDropoutRecord,
+        SensorKind, SensorTickSample,
+    },
 };
 use crate::{
     analysis::adcs::{DesatEventRecord, ModeTransitionRecord},
     math::{numerics::quaternion::quat_rotate_inv, rng::SeededRng},
-    runtime::{
-        errors::{LeibnizError, LeibnizResult},
-        validation::require_positive_finite,
-    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Everything one FSW tick produced (recorded into telemetry).
@@ -54,6 +55,12 @@ pub struct FswTickOutput {
     pub active_mode: &'static str,
     /// Commanded body torque, N*m.
     pub torque_cmd_b_nm: [f64; 3],
+    /// Commanded TOTAL body-frame magnetorquer dipole, A*m^2: the dipole
+    /// component of the POST-momentum controller output (the exact request
+    /// the MTQ allocator distributes). Zeros when the output carries no
+    /// dipole this tick — mirroring `torque_cmd_b_nm`, which records zeros
+    /// for a pure Dipole command.
+    pub mtq_dipole_cmd_b_a_m2: [f64; 3],
     /// Allocation result (commands, achieved torque, saturation).
     pub allocation: AllocationResult,
     /// Mode transition that occurred this tick, if any.
@@ -61,6 +68,12 @@ pub struct FswTickOutput {
     /// Sensor dropouts this tick (scheduled samples the sensors did not
     /// produce), logged for navigation telemetry.
     pub dropouts: Vec<SensorDropoutRecord>,
+    /// Raw per-sensor measurement outcomes this tick, in sensor declaration
+    /// order: one entry per sensor DUE this tick, carrying the measurement
+    /// of its LAST due truth sample (or `None` when that sample dropped
+    /// out). Recorded at the point the FSW consumed the samples — the
+    /// exported sensor telemetry mirrors what the estimator experienced.
+    pub sensor_samples: Vec<SensorTickSample>,
     /// Estimator per-update diagnostics drained this tick.
     pub update_records: Vec<EstimatorUpdateRecord>,
     /// Momentum-manager desaturation events completed this tick (REUSED
@@ -70,102 +83,6 @@ pub struct FswTickOutput {
     /// True while a momentum-manager desaturation window is open this
     /// tick. Always false when no momentum manager is configured.
     pub desat_active: bool,
-}
-
-/// Absolute tolerance for the integer cadence checks: the rate ratio
-/// `sample_rate_hz * control_dt_s` must sit within this tolerance of its
-/// rounded interior multiplicity (gyro-style), or its reciprocal within
-/// this tolerance of the rounded divisor (divisor-style).
-const CADENCE_INTEGRALITY_TOL: f64 = 1.0e-6;
-
-/// Maximum interior gyro multiplicity `m` (FROZEN cadence model: every
-/// gyro shares one rate `m x` the control rate, integer `m` in `1..=100`).
-const MAX_INTERIOR_MULTIPLICITY: f64 = 100.0;
-
-/// Maximum cadence divisor `d` for slower-than-control sensors (FROZEN
-/// cadence model: integer `d` in `1..=1_000_000`).
-const MAX_CADENCE_DIVISOR: f64 = 1_000_000.0;
-
-/// Per-channel sample cadence, derived once at pipeline assembly from
-/// `sample_rate_hz()` (FROZEN cadence model; due-ness at tick time is pure
-/// INDEX arithmetic — no floating time comparisons).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SensorCadence {
-    /// Gyro-style: due at EVERY truth sub-sample handed to `tick` (rate is
-    /// `m x` the control rate with interior multiplicity `m >= 2`).
-    EverySubSample,
-    /// Divisor-style: due ONLY at the tick-boundary (last) truth sample of
-    /// ticks whose index is a multiple of `d`. Tick 0 is due for every
-    /// `d`, so TRIAD can initialize at `t_start`.
-    EveryDTicks(u64),
-}
-
-/// Classify one channel's cadence from its declared sample rate.
-///
-/// `r = sample_rate_hz * control_dt_s`. `r` within `1e-6` of an integer
-/// `m >= 2` (at most 100) is gyro-style: due at every truth sub-sample,
-/// and `m` is returned so the caller can enforce ONE interior sub-grid.
-/// `r` within the same tolerance of exactly 1 is stored as divisor 1:
-/// multiplicity 1 and divisor 1 describe the same schedule (due once per
-/// tick), and the divisor form keeps a control-rate sensor (e.g. a 10 Hz
-/// star tracker under 10 Hz ticks) due only at the tick boundary even when
-/// a faster gyro adds interior sub-samples. Otherwise `1/r` must sit
-/// within `1e-6` of an integer divisor `d` (at most 1_000_000).
-fn classify_cadence(
-    name: &str,
-    sample_rate_hz: f64,
-    control_dt_s: f64,
-) -> LeibnizResult<(SensorCadence, Option<u32>)> {
-    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "fsw pipeline: sensor {name:?} sample_rate_hz must be a finite \
-             positive number, got {sample_rate_hz}",
-        )));
-    }
-    let ratio = sample_rate_hz * control_dt_s;
-    if ratio >= 1.0 - CADENCE_INTEGRALITY_TOL {
-        let multiplicity = ratio.round();
-        if (ratio - multiplicity).abs() > CADENCE_INTEGRALITY_TOL {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} sample_rate_hz \
-                 {sample_rate_hz} Hz is not an integer multiple of the \
-                 control rate (rate * control_dt_s = {ratio} must be an \
-                 integer within {CADENCE_INTEGRALITY_TOL:e})",
-            )));
-        }
-        if multiplicity > MAX_INTERIOR_MULTIPLICITY {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} interior multiplicity \
-                 {multiplicity} exceeds the supported maximum \
-                 {MAX_INTERIOR_MULTIPLICITY}",
-            )));
-        }
-        if multiplicity <= 1.0 {
-            // Multiplicity 1 == divisor 1: due once per tick, at the
-            // boundary sample only.
-            Ok((SensorCadence::EveryDTicks(1), None))
-        } else {
-            Ok((SensorCadence::EverySubSample, Some(multiplicity as u32)))
-        }
-    } else {
-        let inverse = 1.0 / ratio;
-        let divisor = inverse.round();
-        if (inverse - divisor).abs() > CADENCE_INTEGRALITY_TOL {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} sample_rate_hz \
-                 {sample_rate_hz} Hz does not divide the control rate \
-                 (1 / (rate * control_dt_s) = {inverse} must be an integer \
-                 within {CADENCE_INTEGRALITY_TOL:e})",
-            )));
-        }
-        if divisor > MAX_CADENCE_DIVISOR {
-            return Err(LeibnizError::validation(format!(
-                "fsw pipeline: sensor {name:?} cadence divisor {divisor} \
-                 exceeds the supported maximum {MAX_CADENCE_DIVISOR}",
-            )));
-        }
-        Ok((SensorCadence::EveryDTicks(divisor as u64), None))
-    }
 }
 
 /// One attitude sensor paired with its private noise substream and its
@@ -228,15 +145,16 @@ impl FswPipeline {
     /// sensor's noise sequence. Sensor names must therefore be unique;
     /// duplicates are rejected with a validation error.
     ///
-    /// Cadence derivation (FROZEN, see [`classify_cadence`]): each
-    /// channel's cadence comes from `sample_rate_hz() * control_dt_s` —
-    /// gyro-style multiplicity `m` (due at every truth sub-sample) or
-    /// divisor `d` (due at the boundary sample of every `d`-th tick).
-    /// Non-integer ratios are rejected, and at most ONE distinct interior
-    /// multiplicity may appear across gyro-cadenced channels (the service
-    /// derives ONE interior sub-grid from the gyro rate).
-    #[allow(clippy::too_many_arguments)] // House precedent: StarTrackerSpec::new.
-    pub fn new(
+    /// Low-level callers compile their sensor rates through the shared
+    /// [`SensorCadencePlan`]. Production ADCS/RPO compilers instead pass the
+    /// already-validated plan from `FswControlSpec` to
+    /// [`Self::new_with_cadence_plan`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )] // House precedent: StarTrackerSpec::new.
+    #[cfg(test)]
+    pub(crate) fn new(
         sensors: Vec<Box<dyn AttitudeSensor>>,
         estimator: Box<dyn AttitudeEstimator>,
         mode_manager: ModeManager,
@@ -247,7 +165,39 @@ impl FswPipeline {
         control_dt_s: f64,
         master_seed: u64,
     ) -> LeibnizResult<Self> {
-        require_positive_finite(control_dt_s, "fsw pipeline control_dt_s")?;
+        let cadence =
+            SensorCadencePlan::compile_runtime_sensors(&sensors, control_dt_s, "fsw pipeline")?;
+        Self::new_with_cadence_plan(
+            sensors,
+            estimator,
+            mode_manager,
+            controller,
+            allocator,
+            momentum,
+            environment,
+            &cadence,
+            master_seed,
+        )
+    }
+
+    /// Assemble a production pipeline from the cadence plan already validated
+    /// with the shared ADCS/RPO FSW control specification.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
+    pub(crate) fn new_with_cadence_plan(
+        sensors: Vec<Box<dyn AttitudeSensor>>,
+        estimator: Box<dyn AttitudeEstimator>,
+        mode_manager: ModeManager,
+        controller: Box<dyn AttitudeController>,
+        allocator: Box<dyn TorqueAllocator>,
+        momentum: Option<MomentumManager>,
+        environment: Arc<dyn AocsEnvironment>,
+        cadence: &SensorCadencePlan,
+        master_seed: u64,
+    ) -> LeibnizResult<Self> {
+        cadence.validate_runtime_channel_count(sensors.len())?;
         for (index, sensor) in sensors.iter().enumerate() {
             if sensors[..index]
                 .iter()
@@ -261,35 +211,14 @@ impl FswPipeline {
                 )));
             }
         }
-        let mut interior_multiplicity: Option<(String, u32)> = None;
         let mut channels = Vec::with_capacity(sensors.len());
-        for sensor in sensors {
-            let (cadence, multiplicity) =
-                classify_cadence(sensor.name(), sensor.sample_rate_hz(), control_dt_s)?;
-            if let Some(m) = multiplicity {
-                match &interior_multiplicity {
-                    Some((first_name, first_m)) if *first_m != m => {
-                        return Err(LeibnizError::validation(format!(
-                            "fsw pipeline: sensor {:?} declares interior \
-                             multiplicity {m} but sensor {first_name:?} \
-                             already fixed it at {first_m}; every \
-                             gyro-cadenced sensor must share one \
-                             multiplicity (the pipeline is fed ONE interior \
-                             sub-grid derived from the gyro rate)",
-                            sensor.name(),
-                        )));
-                    }
-                    None => {
-                        interior_multiplicity = Some((sensor.name().to_string(), m));
-                    }
-                    Some(_) => {}
-                }
-            }
+        for (index, sensor) in sensors.into_iter().enumerate() {
+            let channel_cadence = cadence.channel_cadence(index, sensor.name())?;
             let rng = SeededRng::substream(master_seed, &format!("adcs.sensors.{}", sensor.name()));
             channels.push(SensorChannel {
                 sensor,
                 rng,
-                cadence,
+                cadence: channel_cadence,
             });
         }
         Ok(Self {
@@ -405,17 +334,20 @@ impl FswPipeline {
         let last_sample_index = truths.len() - 1;
         let mut queued: Vec<Measurement> = Vec::with_capacity(self.sensors.len());
         let mut dropouts: Vec<SensorDropoutRecord> = Vec::new();
+        // Per-channel raw-measurement outcome at the channel's LAST due
+        // truth sample this tick: outer `None` = never due, `Some(None)` =
+        // due but dropped out, `Some(Some(kind))` = measurement produced.
+        // Later due samples overwrite earlier ones, so the recorded outcome
+        // is the tick-boundary sample for every due channel.
+        let mut tick_outcomes: Vec<Option<Option<MeasurementKind>>> =
+            vec![None; self.sensors.len()];
         for (sample_index, sample_truth) in truths.iter().enumerate() {
             let is_boundary = sample_index == last_sample_index;
             let mut gyro: Option<Measurement> = None;
-            for channel in &mut self.sensors {
-                let due = match channel.cadence {
-                    SensorCadence::EverySubSample => true,
-                    // Due-ness is pure INDEX arithmetic (frozen): a
-                    // divisor-d channel is due only at the tick-boundary
-                    // sample of every d-th tick (tick 0 due for every d).
-                    SensorCadence::EveryDTicks(d) => is_boundary && tick_index.is_multiple_of(d),
-                };
+            for (channel_index, channel) in self.sensors.iter_mut().enumerate() {
+                // Due-ness is pure INDEX arithmetic (frozen): divisor-d
+                // channels run only at the boundary of every d-th tick.
+                let due = channel.cadence.is_due(tick_index, is_boundary);
                 if !due {
                     continue;
                 }
@@ -423,18 +355,22 @@ impl FswPipeline {
                     sample_truth,
                     self.environment.as_ref(),
                     &mut channel.rng,
-                ) {
+                )? {
                     Some(measurement) => {
+                        tick_outcomes[channel_index] = Some(Some(measurement.kind.clone()));
                         if gyro.is_none() && measurement.kind.drives_propagation() {
                             gyro = Some(measurement);
                         } else {
                             queued.push(measurement);
                         }
                     }
-                    None => dropouts.push(SensorDropoutRecord {
-                        t_s: sample_truth.t_s,
-                        sensor: channel.sensor.name().to_string(),
-                    }),
+                    None => {
+                        tick_outcomes[channel_index] = Some(None);
+                        dropouts.push(SensorDropoutRecord {
+                            t_s: sample_truth.t_s,
+                            sensor: channel.sensor.name().to_string(),
+                        });
+                    }
                 }
             }
             if let Some(gyro) = &gyro {
@@ -452,6 +388,21 @@ impl FswPipeline {
         let update_records = self.estimator.drain_update_records();
         let nav = self.estimator.navigation_state()?;
 
+        // Raw per-sensor telemetry: one record per DUE channel, declaration
+        // order, carrying the boundary-sample outcome collected above.
+        let sensor_samples: Vec<SensorTickSample> = self
+            .sensors
+            .iter()
+            .zip(tick_outcomes)
+            .filter_map(|(channel, outcome)| {
+                outcome.map(|measurement| SensorTickSample {
+                    sensor: channel.sensor.name().to_string(),
+                    kind: channel.sensor.kind(),
+                    measurement,
+                })
+            })
+            .collect();
+
         // FSW-side environment channels (both computed from the ESTIMATED
         // attitude / the AOCS environment, never from raw truth attitude):
         // the sun direction for guidance and the body-frame magnetic field
@@ -459,7 +410,7 @@ impl FswPipeline {
         let sun_direction_i = self.environment.sun_direction_i(truth.t_s);
         let b_field_b_t = self
             .environment
-            .b_field_i_t(truth.t_s, truth.position_i_km)
+            .b_field_i_t(truth.t_s, truth.position_i_km)?
             .map(|b_i_t| quat_rotate_inv(nav.q_bi, b_i_t));
 
         // (3) GUIDE.
@@ -526,6 +477,15 @@ impl FswPipeline {
             | ControllerOutput::Both { torque_b_nm, .. } => *torque_b_nm,
             ControllerOutput::Dipole { .. } => [0.0; 3],
         };
+        // Commanded-dipole telemetry is the dipole component of the SAME
+        // post-momentum output (the desat dipole merged by the momentum
+        // stage is included). A pure BodyTorque command carries no dipole
+        // and records zeros — the mirror of torque_cmd_b_nm above.
+        let mtq_dipole_cmd_b_a_m2 = match &output {
+            ControllerOutput::Dipole { dipole_a_m2 }
+            | ControllerOutput::Both { dipole_a_m2, .. } => *dipole_a_m2,
+            ControllerOutput::BodyTorque { .. } => [0.0; 3],
+        };
 
         // (6) ALLOCATE.
         let allocation = self.allocator.allocate(
@@ -544,13 +504,25 @@ impl FswPipeline {
             reference,
             active_mode,
             torque_cmd_b_nm,
+            mtq_dipole_cmd_b_a_m2,
             allocation,
             mode_transition,
             dropouts,
+            sensor_samples,
             update_records,
             desat_events,
             desat_active,
         })
+    }
+
+    /// Name and kind of every assembled sensor channel, in declaration
+    /// order — the seam the sensor-telemetry recorder is initialized from
+    /// (`adcs/simulation/sensor_telemetry.rs`).
+    pub(crate) fn sensor_channel_summaries(&self) -> Vec<(String, SensorKind)> {
+        self.sensors
+            .iter()
+            .map(|channel| (channel.sensor.name().to_string(), channel.sensor.kind()))
+            .collect()
     }
 
     /// Diagnostic TRUTH channel for 6-dof NEES telemetry: the true
@@ -736,6 +708,10 @@ mod tests {
             &self.name
         }
 
+        fn kind(&self) -> SensorKind {
+            self.kind.sensor_kind()
+        }
+
         fn sample_rate_hz(&self) -> f64 {
             self.rate_hz
         }
@@ -745,16 +721,16 @@ mod tests {
             truth: &AttitudeTruth,
             _env: &dyn AocsEnvironment,
             rng: &mut SeededRng,
-        ) -> Option<Measurement> {
+        ) -> LeibnizResult<Option<Measurement>> {
             self.draws
                 .lock()
                 .expect("draw log lock")
                 .push(rng.uniform());
-            Some(Measurement {
+            Ok(Some(Measurement {
                 t_s: truth.t_s,
                 sensor: self.name.clone(),
                 kind: self.kind.clone(),
-            })
+            }))
         }
     }
 
@@ -793,6 +769,10 @@ mod tests {
             &self.name
         }
 
+        fn kind(&self) -> SensorKind {
+            SensorKind::StarTracker
+        }
+
         fn sample_rate_hz(&self) -> f64 {
             self.rate_hz
         }
@@ -802,8 +782,8 @@ mod tests {
             _truth: &AttitudeTruth,
             _env: &dyn AocsEnvironment,
             _rng: &mut SeededRng,
-        ) -> Option<Measurement> {
-            None
+        ) -> LeibnizResult<Option<Measurement>> {
+            Ok(None)
         }
     }
 
@@ -1234,6 +1214,66 @@ mod tests {
     }
 
     #[test]
+    fn tick_records_raw_sensor_samples_with_cadence_and_dropout_validity() {
+        // Three channels: a control-rate star tracker (divisor 1), a
+        // divisor-2 star tracker, and an always-dropping sensor. The raw
+        // sensor-sample records must carry declaration order, kind, the
+        // boundary measurement for produced samples, `None` for dropouts,
+        // and OMIT channels that were not due this tick.
+        let (fast, _) = logging_sensor_at_rate("fast", star_kind(), 1.0);
+        let (slow, _) = logging_sensor_at_rate("slow", star_kind(), 0.5);
+        let mut pipeline = FswPipeline::new(
+            vec![
+                fast,
+                slow,
+                Box::new(AlwaysDropoutSensor {
+                    name: "drop".to_string(),
+                    rate_hz: 1.0,
+                }),
+            ],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            None,
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+
+        assert_eq!(
+            pipeline.sensor_channel_summaries(),
+            vec![
+                ("fast".to_string(), SensorKind::StarTracker),
+                ("slow".to_string(), SensorKind::StarTracker),
+                ("drop".to_string(), SensorKind::StarTracker),
+            ],
+        );
+
+        // Tick 0: every channel is due (tick 0 is due for every divisor).
+        let tick0 = pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick 0");
+        assert_eq!(tick0.sensor_samples.len(), 3);
+        assert_eq!(tick0.sensor_samples[0].sensor, "fast");
+        assert_eq!(tick0.sensor_samples[0].kind, SensorKind::StarTracker);
+        assert_eq!(tick0.sensor_samples[0].measurement, Some(star_kind()));
+        assert_eq!(tick0.sensor_samples[1].sensor, "slow");
+        assert_eq!(tick0.sensor_samples[1].measurement, Some(star_kind()));
+        assert_eq!(tick0.sensor_samples[2].sensor, "drop");
+        assert_eq!(
+            tick0.sensor_samples[2].measurement, None,
+            "a due sample that dropped out records None",
+        );
+
+        // Tick 1: the divisor-2 channel is NOT due and must be omitted.
+        let tick1 = pipeline.tick(&[truth_at(1.0)], 1.0).expect("tick 1");
+        assert_eq!(tick1.sensor_samples.len(), 2);
+        assert_eq!(tick1.sensor_samples[0].sensor, "fast");
+        assert_eq!(tick1.sensor_samples[1].sensor, "drop");
+    }
+
+    #[test]
     fn non_increasing_truth_times_rejected() {
         let mut pipeline = FswPipeline::new(
             Vec::new(),
@@ -1324,12 +1364,12 @@ mod tests {
             None
         }
 
-        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
-            1.0
+        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<f64> {
+            Ok(1.0)
         }
 
-        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-            Some(self.b_i_t)
+        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+            Ok(Some(self.b_i_t))
         }
     }
 
@@ -1457,6 +1497,15 @@ mod tests {
             "desat dipole on +z, got {}",
             dipoles[2],
         );
+        // The commanded-dipole telemetry carries the post-momentum TOTAL
+        // body dipole (the identity MTQ triad realizes it bit-for-bit).
+        for (commanded, realized) in over.mtq_dipole_cmd_b_a_m2.iter().zip(dipoles) {
+            assert_eq!(
+                commanded.to_bits(),
+                realized.to_bits(),
+                "mtq_dipole_cmd_b_a_m2 is the merged desat dipole command",
+            );
+        }
 
         // Tick 1: |h| = 0.5 under the target 1 closes the window; the
         // completed event surfaces on THIS tick.
@@ -1464,6 +1513,10 @@ mod tests {
             .tick(&[truth_with_momenta(1.0, vec![0.5, 0.0, 0.0])], 1.0)
             .expect("tick 1");
         assert!(!closing.desat_active);
+        assert_eq!(
+            closing.mtq_dipole_cmd_b_a_m2, [0.0; 3],
+            "a pure BodyTorque tick records a zero commanded dipole",
+        );
         assert_eq!(
             closing.desat_events.len(),
             1,

@@ -1,47 +1,44 @@
 //! Serializable response DTOs for the RPO component nested under `simulate`.
 //!
-//! Reads the core response's public fields into serde DTOs and surfaces
-//! per-sample rows through `OperationOutput.rows` for ndjson emission. The
-//! chaser attitude telemetry summary reuses the ADCS `TelemetryDto` shape
-//! (empty-equals-absent convention preserved); the RPO relative-motion telemetry
-//! becomes the ndjson rows, one per sample, with the delta-v keys added on burn
-//! samples.
+//! The canonical JSON builder mirrors every core response field and reuses the
+//! ADCS telemetry/navigation DTOs for the embedded chaser FSW record. The
+//! optional NDJSON row projection is generated separately from the RPO
+//! relative-motion series, with delta-v keys added on burn samples.
 
 use native_core::dynamics::rpo::{
-    BurnKind, ExitReason, RpoComponentRunResponse, RpoRunOutcome, SafetyEventKind, ViolationPolicy,
+    BurnKind, ExitReason, RpoComponentRunResponse, RpoRunOutcome, RpoTelemetry, SafetyEventKind,
+    ViolationPolicy,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{error::CliError, registry::OperationOutput};
+use super::adcs::{NavDto, SensorDto, TelemetryDto as AdcsTelemetryDto, nav_dto, telemetry_dto};
+use crate::{
+    error::CliError,
+    registry::{OperationOutput, OutputProjection},
+};
 
-/// Chaser attitude telemetry channels (frozen `AdcsTelemetryView` SoA
-/// contract, `analysis/adcs/telemetry.rs`; the same shape as the ADCS component
-/// telemetry body). Per-wheel flat channels are sample-major
-/// (`[sample * wheel_count + wheel]`); optional channels follow the frozen
-/// empty-equals-absent convention.
+/// Complete RPO relative-motion telemetry SoA.
 #[derive(Debug, Serialize)]
-struct TelemetryDto {
-    /// Sample times, seconds.
+struct RpoTelemetryDto {
     times_s: Vec<f64>,
-    /// True body-to-inertial quaternion per sample, scalar-first Hamilton.
-    q_true_bi: Vec<[f64; 4]>,
-    /// Reference (commanded) attitude per sample.
-    q_ref_bi: Vec<[f64; 4]>,
-    /// True body angular rate per sample, rad/s.
-    omega_true_b_rad_s: Vec<[f64; 3]>,
-    /// Reference body angular rate per sample, rad/s (empty = absent).
-    omega_ref_b_rad_s: Vec<[f64; 3]>,
-    /// Commanded body control torque per sample, N*m (empty = absent).
-    torque_cmd_b_nm: Vec<[f64; 3]>,
-    /// Achieved body control torque per sample, N*m (empty = absent).
-    torque_achieved_b_nm: Vec<[f64; 3]>,
-    /// Number of reaction wheels (columns of the flat wheel channels).
-    wheel_count: usize,
-    /// Per-wheel momentum, N*m*s, sample-major flat (empty = absent).
-    wheel_momentum_nms: Vec<f64>,
-    /// Per-wheel torque, N*m, sample-major flat (empty = absent).
-    wheel_torque_nm: Vec<f64>,
+    rel_position_lvlh_km: Vec<[f64; 3]>,
+    rel_velocity_lvlh_km_s: Vec<[f64; 3]>,
+    range_km: Vec<f64>,
+    range_rate_km_s: Vec<f64>,
+    active_phase: Vec<usize>,
+    target_r_i_km: Vec<[f64; 3]>,
+    target_v_i_km_s: Vec<[f64; 3]>,
+    chaser_r_i_km: Vec<[f64; 3]>,
+    chaser_v_i_km_s: Vec<[f64; 3]>,
+    port_axial_offset_m: Vec<f64>,
+    port_lateral_offset_m: Vec<f64>,
+    port_closing_rate_m_s: Vec<f64>,
+    port_misalignment_rad: Vec<f64>,
+    port_roll_error_rad: Vec<f64>,
+    passive_abort_margin: Vec<Option<f64>>,
+    safety_condition_ids: Vec<String>,
+    safety_margins_flat: Vec<f64>,
 }
 
 /// One executed burn (delta-v ledger entry).
@@ -49,6 +46,8 @@ struct TelemetryDto {
 struct BurnDto {
     /// Burn time (tick boundary), seconds.
     t_s: f64,
+    /// Index of the phase that commanded the burn.
+    phase_index: usize,
     /// Name of the RPO phase that commanded the burn.
     phase: String,
     /// How the burn was realized (`impulse`, `velocity_match`, or
@@ -70,6 +69,8 @@ struct BurnDto {
 struct SafetyEventDto {
     /// Event time, seconds.
     t_s: f64,
+    /// Index of the condition in the declared safety-condition list.
+    condition_index: usize,
     /// Frozen condition id (`koz[i]` / `corridor[i]` / `closing_rate[i]`
     /// / `range_crossing[i]` / `passive_abort`).
     condition_id: String,
@@ -146,20 +147,23 @@ struct FinalRelativeStateDto {
     phase_index: usize,
 }
 
-/// Navigation summary counts (one nav row per control tick).
+/// Provenance of the target attitude and angular rate consumed by RPO.
 #[derive(Debug, Serialize)]
-struct NavSummaryDto {
-    /// Number of control ticks run (the nav telemetry row count).
-    tick_count: usize,
-    /// Number of estimator updates over the run.
-    update_count: usize,
-    /// Number of sensor dropouts over the run.
-    dropout_count: usize,
+struct TargetAttitudeProvenanceDto {
+    /// Stable source label.
+    source: &'static str,
+    /// Target simulation object id.
+    object_id: String,
+    /// Scripted override mode, present only for a scripted source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
 }
 
 /// Full RPO component response body.
 #[derive(Debug, Serialize)]
 struct RpoResponseDto {
+    /// Target attitude/rate source selected by this run.
+    target_attitude_provenance: TargetAttitudeProvenanceDto,
     /// Master determinism seed the run used.
     seed: u64,
     /// Final simulation time, seconds.
@@ -180,25 +184,29 @@ struct RpoResponseDto {
     t_violation_s: Option<f64>,
     /// Total commanded delta-v magnitude, km/s.
     total_dv_km_s: f64,
+    /// Complete relative-motion telemetry.
+    telemetry: RpoTelemetryDto,
     /// Executed-burn ledger, chronological.
     burns: Vec<BurnDto>,
     /// Phase transitions, chronological.
     phase_transitions: Vec<PhaseTransitionDto>,
     /// Safety event records, chronological (`[]` when none fired).
     safety_events: Vec<SafetyEventDto>,
-    /// Frozen safety condition ids in the per-row `safety_margins` column
-    /// order (skipped when no safety conditions were declared).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    safety_condition_ids: Vec<String>,
     /// Capture summary (skipped when no docking config was declared).
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<CaptureSummaryDto>,
     /// Final relative state (the last RPO telemetry row).
     final_relative_state: FinalRelativeStateDto,
-    /// Chaser attitude telemetry summary (frozen adcs telemetry shape).
-    attitude_telemetry: TelemetryDto,
-    /// Navigation summary counts.
-    nav: NavSummaryDto,
+    /// Complete chaser attitude telemetry using the exact ADCS schema.
+    adcs: AdcsTelemetryDto,
+    /// Complete chaser navigation telemetry using the exact ADCS schema.
+    nav: NavDto,
+    /// Raw per-sensor measurement telemetry of the chaser's configured
+    /// attitude sensors, one entry per sensor (empty = no sensors
+    /// configured). This reuses the ADCS component's exact per-sensor
+    /// schema. Sensor rows have their own due-tick grids and therefore do
+    /// not join the optional RPO row projection.
+    sensors: Vec<SensorDto>,
 }
 
 /// Serialize an [`ExitReason`] as a tagged JSON object.
@@ -215,10 +223,7 @@ fn exit_reason_json(reason: &ExitReason) -> Value {
     }
 }
 
-/// Shape a core RPO component response into a nested output (JSON body plus
-/// per-sample ndjson rows).
-///
-/// The ndjson rows carry one object per RPO telemetry sample with the
+/// The optional NDJSON rows carry one object per RPO telemetry sample with the
 /// frozen keys (`i`, `t_s`, `position_lvlh_km`, `velocity_lvlh_km_s`,
 /// `range_km`, `range_rate_km_s`, `phase_index`); samples coinciding with
 /// executed burns additionally carry `dv_lvlh_km_s` and `dv_mag_km_s`
@@ -231,112 +236,37 @@ fn exit_reason_json(reason: &ExitReason) -> Value {
 /// declared every row carries `safety_margins` (positive-safe, one entry
 /// per condition in the JSON body's `safety_condition_ids` order — the
 /// continuously recorded corridor / KOZ / rate-envelope margin channels).
-pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOutput, CliError> {
+fn rpo_telemetry_dto(telemetry: &RpoTelemetry) -> RpoTelemetryDto {
+    RpoTelemetryDto {
+        times_s: telemetry.times_s.clone(),
+        rel_position_lvlh_km: telemetry.rel_position_lvlh_km.clone(),
+        rel_velocity_lvlh_km_s: telemetry.rel_velocity_lvlh_km_s.clone(),
+        range_km: telemetry.range_km.clone(),
+        range_rate_km_s: telemetry.range_rate_km_s.clone(),
+        active_phase: telemetry.active_phase.clone(),
+        target_r_i_km: telemetry.target_r_i_km.clone(),
+        target_v_i_km_s: telemetry.target_v_i_km_s.clone(),
+        chaser_r_i_km: telemetry.chaser_r_i_km.clone(),
+        chaser_v_i_km_s: telemetry.chaser_v_i_km_s.clone(),
+        port_axial_offset_m: telemetry.port_axial_offset_m.clone(),
+        port_lateral_offset_m: telemetry.port_lateral_offset_m.clone(),
+        port_closing_rate_m_s: telemetry.port_closing_rate_m_s.clone(),
+        port_misalignment_rad: telemetry.port_misalignment_rad.clone(),
+        port_roll_error_rad: telemetry.port_roll_error_rad.clone(),
+        passive_abort_margin: telemetry.passive_abort_margin.clone(),
+        safety_condition_ids: telemetry.safety_condition_ids.clone(),
+        safety_margins_flat: telemetry.safety_margins_flat.clone(),
+    }
+}
+
+fn rpo_response_dto(response: &RpoComponentRunResponse) -> Result<RpoResponseDto, CliError> {
     let telemetry = &response.telemetry;
     if telemetry.is_empty() {
         return Err(CliError::runtime(
-            "RPO component produced no telemetry samples (the recorder \
-             guarantees at least the terminal sample)",
+            "RPO component produced no telemetry samples (the recorder guarantees at least the terminal sample)",
         ));
     }
-
-    // Rows: one per RPO telemetry sample; burn samples carry the delta-v
-    // keys. Burns are chronological and land exactly on tick times, so a
-    // single forward cursor pairs them with rows.
-    let has_port_channels = !telemetry.port_axial_offset_m.is_empty();
-    let has_passive_abort = !telemetry.passive_abort_margin.is_empty();
-    // Sample-major flat margins: row i holds columns
-    // [i * condition_count, (i + 1) * condition_count).
-    let safety_condition_count = telemetry.safety_condition_ids.len();
-    let mut rows: Vec<Value> = Vec::with_capacity(telemetry.len());
-    let mut burn_cursor = 0usize;
-    for (i, &t) in telemetry.times_s.iter().enumerate() {
-        let mut row = json!({
-            "i": i,
-            "t_s": t,
-            "position_lvlh_km": telemetry.rel_position_lvlh_km[i],
-            "velocity_lvlh_km_s": telemetry.rel_velocity_lvlh_km_s[i],
-            "range_km": telemetry.range_km[i],
-            "range_rate_km_s": telemetry.range_rate_km_s[i],
-            "phase_index": telemetry.active_phase[i],
-        });
-        if has_port_channels {
-            let fields = row.as_object_mut().expect("row is a JSON object");
-            fields.insert(
-                "port_axial_offset_m".into(),
-                json!(telemetry.port_axial_offset_m[i]),
-            );
-            fields.insert(
-                "port_lateral_offset_m".into(),
-                json!(telemetry.port_lateral_offset_m[i]),
-            );
-            fields.insert(
-                "port_closing_rate_m_s".into(),
-                json!(telemetry.port_closing_rate_m_s[i]),
-            );
-            fields.insert(
-                "port_misalignment_rad".into(),
-                json!(telemetry.port_misalignment_rad[i]),
-            );
-            fields.insert(
-                "port_roll_error_rad".into(),
-                json!(telemetry.port_roll_error_rad[i]),
-            );
-        }
-        if has_passive_abort {
-            let fields = row.as_object_mut().expect("row is a JSON object");
-            fields.insert(
-                "passive_abort_margin".into(),
-                json!(telemetry.passive_abort_margin[i]),
-            );
-        }
-        if safety_condition_count > 0 {
-            let start = i * safety_condition_count;
-            let margins = telemetry
-                .safety_margins_flat
-                .get(start..start + safety_condition_count)
-                .ok_or_else(|| {
-                    CliError::runtime(format!(
-                        "RPO component telemetry safety_margins_flat is shorter \
-                         than sample {i} times {safety_condition_count} \
-                         conditions (validated telemetry cannot reach this)",
-                    ))
-                })?;
-            let fields = row.as_object_mut().expect("row is a JSON object");
-            fields.insert("safety_margins".into(), json!(margins));
-        }
-        let mut dv_lvlh = [0.0f64; 3];
-        let mut dv_mag = 0.0f64;
-        let mut burned = false;
-        while burn_cursor < response.burns.len() && response.burns[burn_cursor].t_s <= t {
-            let burn = &response.burns[burn_cursor];
-            if burn.t_s == t {
-                for (axis, component) in dv_lvlh.iter_mut().zip(burn.dv_lvlh_km_s) {
-                    *axis += component;
-                }
-                dv_mag += burn.dv_mag_km_s;
-                burned = true;
-            }
-            burn_cursor += 1;
-        }
-        if burned {
-            let fields = row.as_object_mut().expect("row is a JSON object");
-            fields.insert("dv_lvlh_km_s".into(), json!(dv_lvlh));
-            fields.insert("dv_mag_km_s".into(), json!(dv_mag));
-        }
-        rows.push(row);
-    }
-
     let last = telemetry.len() - 1;
-    let final_relative_state = FinalRelativeStateDto {
-        t_s: telemetry.times_s[last],
-        position_lvlh_km: telemetry.rel_position_lvlh_km[last],
-        velocity_lvlh_km_s: telemetry.rel_velocity_lvlh_km_s[last],
-        range_km: telemetry.range_km[last],
-        range_rate_km_s: telemetry.range_rate_km_s[last],
-        phase_index: telemetry.active_phase[last],
-    };
-
     let mut t_capture_s = None;
     let mut t_violation_s = None;
     let (outcome, outcome_reason) = match &response.outcome {
@@ -356,8 +286,15 @@ pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOu
         }
     };
 
-    let adcs = &response.adcs;
-    let dto = RpoResponseDto {
+    Ok(RpoResponseDto {
+        target_attitude_provenance: TargetAttitudeProvenanceDto {
+            source: response.target_attitude_provenance.source(),
+            object_id: response.target_attitude_provenance.object_id().to_string(),
+            mode: response
+                .target_attitude_provenance
+                .scripted_mode()
+                .map(str::to_string),
+        },
         seed: response.seed,
         t_final_s: response.t_final_s,
         outcome,
@@ -365,11 +302,13 @@ pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOu
         t_capture_s,
         t_violation_s,
         total_dv_km_s: response.total_dv_km_s,
+        telemetry: rpo_telemetry_dto(telemetry),
         burns: response
             .burns
             .iter()
             .map(|burn| BurnDto {
                 t_s: burn.t_s,
+                phase_index: burn.phase_index,
                 phase: burn.phase_name.clone(),
                 kind: match burn.kind {
                     BurnKind::Impulse => "impulse",
@@ -397,54 +336,223 @@ pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOu
             .iter()
             .map(|event| SafetyEventDto {
                 t_s: event.t_s,
+                condition_index: event.condition_index,
                 condition_id: event.condition_id.clone(),
                 margin: event.margin,
                 policy: policy_str(event.policy),
                 kind: kind_str(event.kind),
             })
             .collect(),
-        safety_condition_ids: telemetry.safety_condition_ids.clone(),
         capture: response.capture.as_ref().map(|capture| CaptureSummaryDto {
             captured: capture.captured,
             t_capture_s: capture.t_capture_s,
             hold_entry_t_s: capture.hold_entry_t_s,
             last_violated: capture.last_violated.clone(),
         }),
-        final_relative_state,
-        attitude_telemetry: TelemetryDto {
-            times_s: adcs.times_s.clone(),
-            q_true_bi: adcs.q_true_bi.clone(),
-            q_ref_bi: adcs.q_ref_bi.clone(),
-            omega_true_b_rad_s: adcs.omega_true_b_rad_s.clone(),
-            omega_ref_b_rad_s: adcs.omega_ref_b_rad_s.clone(),
-            torque_cmd_b_nm: adcs.torque_cmd_b_nm.clone(),
-            torque_achieved_b_nm: adcs.torque_achieved_b_nm.clone(),
-            wheel_count: adcs.wheel_count,
-            wheel_momentum_nms: adcs.wheel_momentum_nms.clone(),
-            wheel_torque_nm: adcs.wheel_torque_nm.clone(),
+        final_relative_state: FinalRelativeStateDto {
+            t_s: telemetry.times_s[last],
+            position_lvlh_km: telemetry.rel_position_lvlh_km[last],
+            velocity_lvlh_km_s: telemetry.rel_velocity_lvlh_km_s[last],
+            range_km: telemetry.range_km[last],
+            range_rate_km_s: telemetry.range_rate_km_s[last],
+            phase_index: telemetry.active_phase[last],
         },
-        nav: NavSummaryDto {
-            tick_count: response.nav.times_s.len(),
-            update_count: response.nav.update_records.len(),
-            dropout_count: response.nav.dropouts.len(),
-        },
-    };
-
-    let json = serde_json::to_value(&dto).map_err(CliError::from)?;
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
+        adcs: telemetry_dto(&response.adcs),
+        nav: nav_dto(&response.nav),
+        sensors: response.sensors.iter().map(SensorDto::from_core).collect(),
     })
+}
+
+/// Canonical, lossless RPO component payload shared by all transports.
+pub fn rpo_response_value(response: &RpoComponentRunResponse) -> Result<Value, CliError> {
+    serde_json::to_value(rpo_response_dto(response)?).map_err(CliError::from)
+}
+
+pub(crate) fn validate_rpo_rows(response: &RpoComponentRunResponse) -> Result<(), CliError> {
+    let telemetry = &response.telemetry;
+    if telemetry.is_empty() {
+        return Err(CliError::runtime(
+            "RPO component produced no telemetry samples (the recorder guarantees at least the terminal sample)",
+        ));
+    }
+    telemetry.validate().map_err(CliError::from)
+}
+
+/// Number of rows in the optional RPO projection.
+pub(crate) fn rpo_row_count(response: &RpoComponentRunResponse) -> usize {
+    response.telemetry.len()
+}
+
+/// Construct one optional RPO row without materializing the surrounding row
+/// stream. `burn_cursor` is source-local state and makes burn aggregation
+/// linear across successive calls.
+pub(crate) fn rpo_row(
+    response: &RpoComponentRunResponse,
+    i: usize,
+    burn_cursor: &mut usize,
+) -> Result<Value, CliError> {
+    let telemetry = &response.telemetry;
+    let has_port_channels = !telemetry.port_axial_offset_m.is_empty();
+    let has_passive_abort = !telemetry.passive_abort_margin.is_empty();
+    let safety_condition_count = telemetry.safety_condition_ids.len();
+    let t = telemetry.times_s[i];
+    let mut fields = serde_json::Map::with_capacity(15);
+    fields.insert("i".into(), json!(i));
+    fields.insert("t_s".into(), json!(t));
+    fields.insert(
+        "position_lvlh_km".into(),
+        json!(telemetry.rel_position_lvlh_km[i]),
+    );
+    fields.insert(
+        "velocity_lvlh_km_s".into(),
+        json!(telemetry.rel_velocity_lvlh_km_s[i]),
+    );
+    fields.insert("range_km".into(), json!(telemetry.range_km[i]));
+    fields.insert(
+        "range_rate_km_s".into(),
+        json!(telemetry.range_rate_km_s[i]),
+    );
+    fields.insert("phase_index".into(), json!(telemetry.active_phase[i]));
+    if has_port_channels {
+        fields.insert(
+            "port_axial_offset_m".into(),
+            json!(telemetry.port_axial_offset_m[i]),
+        );
+        fields.insert(
+            "port_lateral_offset_m".into(),
+            json!(telemetry.port_lateral_offset_m[i]),
+        );
+        fields.insert(
+            "port_closing_rate_m_s".into(),
+            json!(telemetry.port_closing_rate_m_s[i]),
+        );
+        fields.insert(
+            "port_misalignment_rad".into(),
+            json!(telemetry.port_misalignment_rad[i]),
+        );
+        fields.insert(
+            "port_roll_error_rad".into(),
+            json!(telemetry.port_roll_error_rad[i]),
+        );
+    }
+    if has_passive_abort {
+        fields.insert(
+            "passive_abort_margin".into(),
+            json!(telemetry.passive_abort_margin[i]),
+        );
+    }
+    if safety_condition_count > 0 {
+        let start = i * safety_condition_count;
+        let margins = telemetry
+            .safety_margins_flat
+            .get(start..start + safety_condition_count)
+            .ok_or_else(|| CliError::runtime(format!(
+                "RPO component telemetry safety_margins_flat is shorter than sample {i} times {safety_condition_count} conditions"
+            )))?;
+        fields.insert("safety_margins".into(), json!(margins));
+    }
+    let mut dv_lvlh = [0.0; 3];
+    let mut dv_mag = 0.0;
+    let mut burned = false;
+    while *burn_cursor < response.burns.len() && response.burns[*burn_cursor].t_s <= t {
+        let burn = &response.burns[*burn_cursor];
+        if burn.t_s == t {
+            for (axis, component) in dv_lvlh.iter_mut().zip(burn.dv_lvlh_km_s) {
+                *axis += component;
+            }
+            dv_mag += burn.dv_mag_km_s;
+            burned = true;
+        }
+        *burn_cursor += 1;
+    }
+    if burned {
+        fields.insert("dv_lvlh_km_s".into(), json!(dv_lvlh));
+        fields.insert("dv_mag_km_s".into(), json!(dv_mag));
+    }
+    Ok(Value::Object(fields))
+}
+
+/// Optional RPO row projection, generated independently from canonical JSON.
+pub fn rpo_rows(response: &RpoComponentRunResponse) -> Result<Vec<Value>, CliError> {
+    validate_rpo_rows(response)?;
+    let mut burn_cursor = 0;
+    (0..rpo_row_count(response))
+        .map(|i| rpo_row(response, i, &mut burn_cursor))
+        .collect()
+}
+
+pub fn build_rpo_output(
+    response: RpoComponentRunResponse,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    match projection {
+        OutputProjection::CanonicalJson => {
+            rpo_response_value(&response).map(OperationOutput::single)
+        }
+        OutputProjection::NdjsonRows => {
+            rpo_rows(&response).map(|rows| OperationOutput::row_stream(true, rows))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use native_core::{
-        analysis::adcs::AdcsTelemetryView,
-        dynamics::rpo::{RpoTelemetry, SafetyEventRecord},
+        adcs::{
+            EstimatorUpdateRecord, NavTelemetry, SensorDropoutRecord, SensorKind, SensorTelemetry,
+            SensorTelemetryData,
+        },
+        analysis::adcs::{AdcsTelemetryView, ModeTransitionRecord},
+        dynamics::rpo::{PhaseTransitionRecord, RpoTelemetry, SafetyEventRecord},
     };
 
     use super::*;
+
+    fn both_projections(response: RpoComponentRunResponse) -> OperationOutput {
+        let mut canonical = build_rpo_output(response.clone(), OutputProjection::CanonicalJson)
+            .expect("canonical output");
+        let rows = build_rpo_output(response, OutputProjection::NdjsonRows).expect("row output");
+        assert!(canonical.rows.is_none());
+        canonical.rows = rows.rows;
+        canonical
+    }
+
+    fn sorted_keys(value: &Value) -> Vec<&str> {
+        let mut keys = value
+            .as_object()
+            .expect("JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Gyro + star-tracker chaser sensor channels (the RPO mirror of the
+    /// ADCS sensors fixture: one valid gyro row, one dropped-out star row
+    /// holding the identity seed).
+    fn chaser_sensors() -> Vec<SensorTelemetry> {
+        vec![
+            SensorTelemetry {
+                id: "imu".to_string(),
+                kind: SensorKind::Gyro,
+                times_s: vec![0.0],
+                valid: vec![true],
+                data: SensorTelemetryData::Gyro {
+                    omega_meas_b_rad_s: vec![[0.011, 0.0, 0.0]],
+                },
+            },
+            SensorTelemetry {
+                id: "st".to_string(),
+                kind: SensorKind::StarTracker,
+                times_s: vec![0.0],
+                valid: vec![false],
+                data: SensorTelemetryData::StarTracker {
+                    q_meas_bi: vec![[1.0, 0.0, 0.0, 0.0]],
+                },
+            },
+        ]
+    }
 
     /// A synthetic Captured response with one RcsFinite burn, one safety
     /// event, and full port channels shapes into the frozen M10 JSON:
@@ -471,7 +579,7 @@ mod tests {
             port_closing_rate_m_s: vec![0.05, 0.04],
             port_misalignment_rad: vec![0.02, 0.01],
             port_roll_error_rad: vec![-0.01, -0.005],
-            passive_abort_margin: vec![0.3, 0.2],
+            passive_abort_margin: vec![Some(0.3), None],
             safety_condition_ids: vec!["koz[0]".to_string()],
             safety_margins_flat: vec![0.3, 0.2],
         };
@@ -494,11 +602,45 @@ mod tests {
             kind: SafetyEventKind::RangeCrossing,
         };
         let response = RpoComponentRunResponse {
+            target_attitude_provenance:
+                native_core::dynamics::rpo::RpoTargetAttitudeProvenance::ScriptedOverride {
+                    object_id: "target".to_string(),
+                    mode: "lvlh_hold".to_string(),
+                },
             telemetry,
-            adcs: AdcsTelemetryView::default(),
-            nav: Default::default(),
+            adcs: AdcsTelemetryView {
+                mode_transitions: vec![ModeTransitionRecord {
+                    time_s: 1.0,
+                    from_mode: "hold".into(),
+                    to_mode: "dock".into(),
+                    q_from_bi: [0.1, 0.2, 0.3, 0.4],
+                    q_to_bi: [0.5, 0.6, 0.7, 0.8],
+                }],
+                ..Default::default()
+            },
+            nav: NavTelemetry {
+                update_records: vec![EstimatorUpdateRecord {
+                    t_s: 1.0,
+                    sensor: "star".into(),
+                    innovation: vec![41.0],
+                    s_diag: vec![42.0],
+                    nis: 43.0,
+                    accepted: true,
+                }],
+                dropouts: vec![SensorDropoutRecord {
+                    t_s: 1.5,
+                    sensor: "gyro".into(),
+                }],
+                ..Default::default()
+            },
+            sensors: chaser_sensors(),
             burns: vec![burn],
-            transitions: vec![],
+            transitions: vec![PhaseTransitionRecord {
+                t_s: 2.0,
+                from_phase: "approach".into(),
+                to_phase: "capture".into(),
+                reason: ExitReason::RuleSatisfied { rule_index: 4 },
+            }],
             safety_events: vec![event],
             capture: Some(CaptureSummary {
                 captured: true,
@@ -512,7 +654,7 @@ mod tests {
             seed: 7,
         };
 
-        let output = build_rpo_output(response).expect("synthetic response shapes");
+        let output = both_projections(response);
         let body = &output.json;
 
         // Outcome mapping: captured + t_capture_s, no reason / violation
@@ -526,11 +668,13 @@ mod tests {
         let burns = body["burns"].as_array().expect("burns array");
         assert_eq!(burns.len(), 1);
         assert_eq!(burns[0]["kind"], "rcs_finite");
+        assert_eq!(burns[0]["phase_index"], 0);
         assert_eq!(burns[0]["duration_s"], 12.5);
 
         // Safety events: one record with the frozen strings.
         let events = body["safety_events"].as_array().expect("events array");
         assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["condition_index"], 0);
         assert_eq!(events[0]["condition_id"], "koz[0]");
         assert_eq!(events[0]["margin"], 0.2);
         assert_eq!(events[0]["policy"], "log");
@@ -541,13 +685,93 @@ mod tests {
         assert_eq!(body["capture"]["t_capture_s"], 2.0);
         assert_eq!(body["capture"]["hold_entry_t_s"], 0.0);
         assert_eq!(body["capture"]["last_violated"], "lateral");
+        // The embedded ADCS telemetry uses the canonical ADCS schema,
+        // including the commanded-dipole channel (empty = absent serializes
+        // as []).
+        assert_eq!(
+            body["adcs"]["mtq_dipole_cmd_b_a_m2"],
+            serde_json::json!([]),
+            "embedded ADCS telemetry must carry the mtq_dipole_cmd_b_a_m2 key",
+        );
+
+        // PINNED sensors block on the RPO body: EXACTLY the ADCS
+        // component's per-sensor shape (shared SensorDto) — the common
+        // keys (`id`, `kind`, `times_s`, `valid`) plus exactly the
+        // kind-specific measurement family, with the frozen kind strings.
+        let sensors = body["sensors"].as_array().expect("sensors array");
+        assert_eq!(sensors.len(), 2);
+        let gyro = &sensors[0];
+        assert_eq!(gyro["id"], "imu");
+        assert_eq!(gyro["kind"], "gyro");
+        let mut expected_gyro = vec!["id", "kind", "times_s", "valid", "omega_meas_b_rad_s"];
+        expected_gyro.sort_unstable();
+        assert_eq!(sorted_keys(gyro), expected_gyro);
+        assert_eq!(gyro["valid"], serde_json::json!([true]));
+        assert_eq!(
+            gyro["omega_meas_b_rad_s"],
+            serde_json::json!([[0.011, 0.0, 0.0]]),
+        );
+        let star = &sensors[1];
+        assert_eq!(star["id"], "st");
+        assert_eq!(star["kind"], "star_tracker");
+        let mut expected_star = vec!["id", "kind", "times_s", "valid", "q_meas_bi"];
+        expected_star.sort_unstable();
+        assert_eq!(sorted_keys(star), expected_star);
+        assert_eq!(star["valid"], serde_json::json!([false]));
+        assert_eq!(
+            star["q_meas_bi"],
+            serde_json::json!([[1.0, 0.0, 0.0, 0.0]]),
+            "the dropped-out star row holds the identity seed",
+        );
 
         // The declared safety condition ids surface in the JSON body (the
         // per-row safety_margins column order).
         assert_eq!(
-            body["safety_condition_ids"],
+            body["target_attitude_provenance"],
+            serde_json::json!({
+                "source": "scripted_override",
+                "object_id": "target",
+                "mode": "lvlh_hold",
+            }),
+        );
+
+        // Every RPO telemetry channel, including inertial and port channels,
+        // has a canonical JSON home.
+        assert_eq!(
+            sorted_keys(&body["telemetry"]),
+            [
+                "active_phase",
+                "chaser_r_i_km",
+                "chaser_v_i_km_s",
+                "passive_abort_margin",
+                "port_axial_offset_m",
+                "port_closing_rate_m_s",
+                "port_lateral_offset_m",
+                "port_misalignment_rad",
+                "port_roll_error_rad",
+                "range_km",
+                "range_rate_km_s",
+                "rel_position_lvlh_km",
+                "rel_velocity_lvlh_km_s",
+                "safety_condition_ids",
+                "safety_margins_flat",
+                "target_r_i_km",
+                "target_v_i_km_s",
+                "times_s",
+            ]
+        );
+        assert_eq!(
+            body["telemetry"]["safety_condition_ids"],
             serde_json::json!(["koz[0]"]),
             "safety_condition_ids must surface in the response body",
+        );
+        assert_eq!(body["telemetry"]["target_r_i_km"][1][0], 7000.0);
+        assert_eq!(body["adcs"]["mode_transitions"][0]["q_to_bi"][3], 0.8);
+        assert_eq!(body["nav"]["update_records"][0]["nis"], 43.0);
+        assert_eq!(body["nav"]["dropouts"][0]["sensor"], "gyro");
+        assert_eq!(
+            body["phase_transitions"][0]["reason"],
+            serde_json::json!({"type": "rule_satisfied", "rule_index": 4})
         );
 
         // Rows carry the frozen M9 keys plus the M10 port, passive-abort,
@@ -578,11 +802,16 @@ mod tests {
             }
         }
         assert_eq!(rows[1]["port_axial_offset_m"], 400.0);
-        assert_eq!(rows[1]["passive_abort_margin"], 0.2);
+        assert_eq!(rows[1]["passive_abort_margin"], Value::Null);
         // The sample-major flat margin channel unflattens onto the rows
         // (one entry per condition, in safety_condition_ids order).
         assert_eq!(rows[0]["safety_margins"], serde_json::json!([0.3]));
         assert_eq!(rows[1]["safety_margins"], serde_json::json!([0.2]));
+        assert_eq!(
+            body["telemetry"]["passive_abort_margin"][1],
+            Value::Null,
+            "a configured screen with no active keep-out zone is explicit null"
+        );
         // The burn sample carries the delta-v keys.
         assert_eq!(rows[1]["dv_mag_km_s"], 0.001);
     }
@@ -606,9 +835,14 @@ mod tests {
             ..Default::default()
         };
         let response = RpoComponentRunResponse {
+            target_attitude_provenance:
+                native_core::dynamics::rpo::RpoTargetAttitudeProvenance::AuthoritativeObjectState {
+                    object_id: "target".to_string(),
+                },
             telemetry,
             adcs: AdcsTelemetryView::default(),
             nav: Default::default(),
+            sensors: vec![],
             burns: vec![],
             transitions: vec![],
             safety_events: vec![],
@@ -618,18 +852,30 @@ mod tests {
             t_final_s: 0.0,
             seed: 1,
         };
-        let output = build_rpo_output(response).expect("M9-shaped response shapes");
+        let output = both_projections(response);
         assert_eq!(output.json["outcome"], "span_complete");
+        assert_eq!(
+            output.json["target_attitude_provenance"],
+            serde_json::json!({
+                "source": "authoritative_object_state",
+                "object_id": "target",
+            }),
+        );
         assert!(output.json.get("capture").is_none());
         assert!(output.json.get("t_capture_s").is_none());
-        assert!(
-            output.json.get("safety_condition_ids").is_none(),
-            "safety_condition_ids must be skipped when no conditions were declared",
+        assert_eq!(
+            output.json["telemetry"]["safety_condition_ids"],
+            serde_json::json!([]),
         );
         assert_eq!(
             output.json["safety_events"],
             serde_json::json!([]),
             "safety_events must serialize as an empty array",
+        );
+        assert_eq!(
+            output.json["sensors"],
+            serde_json::json!([]),
+            "no chaser sensors must serialize as an empty sensors array",
         );
         let row = &output.rows.as_ref().expect("rows present")[0];
         let mut keys: Vec<&str> = row

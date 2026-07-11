@@ -85,7 +85,9 @@ use native_core::{
             worst_eclipse,
         },
     },
-    environment::{bodies::BodyRegistry, eclipse::EclipseModel, spice::SpiceBackend},
+    environment::{
+        bodies::BodyRegistry, eclipse::EclipseModel, frames::Frame, spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
     mission::power::{
         ArrayCircuitSpec, ArrayThermalSpec, BatteryCellSpec, BatteryPackSpec, BatterySpec,
         ElectricalPowerSpec, EpsSpec, EpsTopology, LoadSpec, PowerSubsystem, SolarArrayPointing,
@@ -156,6 +158,11 @@ fn identity6() -> [[f64; 6]; 6] {
 struct SunSpice;
 
 impl SpiceBackend for SunSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -163,7 +170,7 @@ impl SpiceBackend for SunSpice {
         Ok("IAU_EARTH".to_string())
     }
     fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        unimplemented!()
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
     fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         Ok(identity6())
@@ -193,6 +200,10 @@ impl SpiceBackend for SunSpice {
 struct CircularLeoProvider;
 
 impl StateProvider for CircularLeoProvider {
+    fn frame(&self) -> Frame {
+        Frame::body_j2000("earth")
+    }
+
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         let w = orbit_rate_rad_s();
         let (sin_wt, cos_wt) = (w * epoch_et).sin_cos();

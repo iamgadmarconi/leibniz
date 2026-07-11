@@ -10,8 +10,8 @@
 //! range_rate/c)` with positive range rate = opening; time is TDB `et`
 //! seconds past J2000; all dB arithmetic via the single-home helpers in
 //! `comms/link/units.rs`. Fully deterministic (no RNG): bit-identical
-//! replay is a test invariant. Constraints stay fail-safe
-//! `f64::INFINITY`; the service itself errors loudly.
+//! replay is a test invariant. Constraint failures propagate through the
+//! service instead of being encoded as no-access samples.
 //!
 //! Series columns per sample: `t_et_s` (absolute `et` s), `range_km`
 //! (km), `range_rate_km_s` (km/s, positive = opening), `doppler_hz` (Hz,
@@ -26,9 +26,12 @@
 //! from `comms/link/service.rs` (single home), never duplicated here.
 
 use crate::{
-    analysis::access::{
-        AccessConfig, AccessConstraint, AccessWindow, OcclusionConstraint, StateProvider,
-        compute_access,
+    analysis::{
+        access::{
+            AccessConfig, AccessConstraint, AccessPass, OcclusionConstraint, StateProvider,
+            compute_access,
+        },
+        budget::validate_occluder_count,
     },
     comms::{
         constraints::LinkClosureConstraint,
@@ -47,7 +50,7 @@ use crate::{
     dynamics::{dynamics::context::UnitSystem, trajectory::Trajectory},
     environment::frames::FrameOrigin,
     math::numerics::math::{dot3, norm3, sub3},
-    mission::scenario::BodyId,
+    mission::scenario::BodyRegistryKey,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -56,7 +59,7 @@ use crate::{
     },
 };
 
-// The DEGENERATE-range fail-soft threshold is imported from
+// The degenerate-range threshold is imported from
 // `comms/modem/doppler.rs` (single home, mirroring `topocentric.rs`),
 // and the per-end acceleration of the documented v1 Doppler-rate model —
 // a two-body point mass about the shared frame center, applied at BOTH
@@ -71,10 +74,10 @@ use crate::{
 /// `comms/link/service.rs`).
 fn same_frame_origin(a: &FrameOrigin, b: &FrameOrigin) -> bool {
     match (a, b) {
-        (FrameOrigin::CentralBody(x), FrameOrigin::CentralBody(y)) => x.eq_ignore_ascii_case(y),
+        (FrameOrigin::CentralBody(x), FrameOrigin::CentralBody(y)) => x == y,
         (FrameOrigin::Sun, FrameOrigin::Sun) => true,
         (FrameOrigin::CentralBody(name), FrameOrigin::Sun)
-        | (FrameOrigin::Sun, FrameOrigin::CentralBody(name)) => name.eq_ignore_ascii_case("sun"),
+        | (FrameOrigin::Sun, FrameOrigin::CentralBody(name)) => name.as_str() == "sun",
         (
             FrameOrigin::SystemBarycenter {
                 primary: pa,
@@ -84,7 +87,7 @@ fn same_frame_origin(a: &FrameOrigin, b: &FrameOrigin) -> bool {
                 primary: pb,
                 secondary: sb,
             },
-        ) => pa.eq_ignore_ascii_case(pb) && sa.eq_ignore_ascii_case(sb),
+        ) => pa == pb && sa == sb,
         (FrameOrigin::Opaque(x), FrameOrigin::Opaque(y)) => x == y,
         // Mixed kinds (and any future variant: FrameOrigin is
         // non-exhaustive) are conservatively DIFFERENT centers.
@@ -125,8 +128,8 @@ pub struct CrosslinkContactRequest {
     pub link: LinkSpec,
     /// Bodies that occlude the line of sight between the two ends; an
     /// empty list means the geometry is never blocked
-    /// ([`OcclusionConstraint`] returns `f64::NEG_INFINITY`).
-    pub occluders: Vec<BodyId>,
+    /// ([`OcclusionConstraint`] returns the finite sentinel `-f64::MAX`).
+    pub occluders: Vec<BodyRegistryKey>,
     /// Grazing altitude added to each occluder radius, km (line-of-sight
     /// skimming margin).
     pub skimming_altitude_km: f64,
@@ -151,6 +154,7 @@ impl Validatable for CrosslinkContactRequest {
     /// matching frame origins at both ends, span containment in both
     /// trajectories).
     fn validate(self) -> LeibnizResult<Validated<Self>> {
+        validate_occluder_count(self.occluders.len())?;
         // (a) The heavy lifting: full C5 link-spec validation, then the
         //     crosslink direction gate (naming the actual direction).
         self.link.validate()?;
@@ -213,11 +217,7 @@ impl Validatable for CrosslinkContactRequest {
             )));
         }
 
-        // (f) Occluders must resolve against the global body registry
-        //     (the constraint's not-found message propagates).
-        let _ = OcclusionConstraint::new(&self.occluders)?;
-
-        // (g) Frame-origin rules. FIRST, unconditionally: both end
+        // (f) Frame-origin rules. FIRST, unconditionally: both end
         //     trajectories must share ONE frame origin — the series and
         //     the access constraints difference the two ends' raw states
         //     (`StateProvider` normalizes AXES to J2000 but preserves
@@ -237,30 +237,6 @@ impl Validatable for CrosslinkContactRequest {
                  frame origins"
             )));
         }
-        //     SECOND, the FROZEN v1 occlusion frame rule:
-        //     `OcclusionConstraint`'s default source frame is
-        //     earth-centered J2000, so occlusion is meaningful only for
-        //     earth-centered end trajectories (non-earth-centered ISL
-        //     occlusion arrives with a later `with_source_frame`
-        //     extension).
-        if !self.occluders.is_empty() {
-            for (trajectory, end_name) in [(tx_trajectory, "tx"), (rx_trajectory, "rx")] {
-                let origin = &trajectory.frame().origin;
-                let earth_centered = matches!(
-                    origin,
-                    FrameOrigin::CentralBody(name) if name.eq_ignore_ascii_case("earth")
-                );
-                if !earth_centered {
-                    return Err(LeibnizError::validation(format!(
-                        "crosslink request {end_name} trajectory frame origin '{origin}' must \
-                         be the earth central body when occluders are configured: the occlusion \
-                         source frame is earth-centered J2000 (non-earth-centered ISL occlusion \
-                         arrives with a later with_source_frame extension)"
-                    )));
-                }
-            }
-        }
-
         // (h) Time span, step, containment in BOTH trajectories, units.
         let (start, end) = self.time_span;
         if !start.is_finite() || !end.is_finite() || start >= end {
@@ -346,7 +322,7 @@ pub struct CrosslinkSamplePoint {
 pub struct CrosslinkContactResult {
     /// RF-feasible crosslink windows (line-of-sight AND link closure,
     /// AND semantics through the access engine).
-    pub windows: Vec<AccessWindow>,
+    pub windows: Vec<AccessPass>,
     /// The full evaluated per-sample series.
     pub series: Vec<CrosslinkSamplePoint>,
 }
@@ -363,15 +339,26 @@ impl CrosslinkContactService {
     /// FROZEN choices: observer = the TRANSMIT end (so `tca_range_km` is
     /// the inter-satellite slant range); `max_elevation_rad` stays `None`
     /// (no elevation for an ISL) and `observer_id`/`target_id` stay
-    /// `None`. Errors propagate loudly in the series loop (service
-    /// convention; the fail-safe plus-infinity convention is for
-    /// constraints only).
+    /// `None`. Provider, frame, and constraint errors propagate loudly.
     pub fn compute(
         request: CrosslinkContactRequest,
         ctx: Context<'_>,
     ) -> LeibnizResult<CrosslinkContactResult> {
         run_observed("comms.crosslink", || {
             let request = request.validate()?.into_inner();
+
+            let (tx_trajectory, rx_trajectory) = crosslink_trajectories(&request.link)?;
+
+            // Catalog resolution is a runtime dependency: validate against
+            // the registry snapshot supplied by this evaluation, never a
+            // process-global registry. The transmit provider's exact output
+            // frame is the canonical access/series coordinate system.
+            let occlusion = OcclusionConstraint::new_in(
+                &request.occluders,
+                StateProvider::frame(tx_trajectory),
+                request.skimming_altitude_km,
+                &ctx,
+            )?;
 
             // Resolve ends once (same FROZEN resolution as validation)
             // and build the budget once for the whole span (mirroring
@@ -390,15 +377,12 @@ impl CrosslinkContactService {
             // first, the RF link-closure gate second. The gate's
             // FreeSpaceOnly default is already correct — LinkSpec::validate
             // enforced the v1 crosslink rule.
-            let occlusion = OcclusionConstraint::new(&request.occluders)?
-                .with_skimming_altitude(request.skimming_altitude_km);
             let link_gate =
                 LinkClosureConstraint::new(budget.clone(), request.closure_threshold_db)?;
             let constraints: [&dyn AccessConstraint; 2] = [&occlusion, &link_gate];
 
             // Windows: observer = the TRANSMIT end (FROZEN choice), so
             // tca_range_km is the inter-satellite slant range.
-            let (tx_trajectory, rx_trajectory) = crosslink_trajectories(&request.link)?;
             let windows = compute_access(
                 tx_trajectory,
                 rx_trajectory,
@@ -426,8 +410,7 @@ impl CrosslinkContactService {
             let mut series = Vec::with_capacity(n);
             for i in 0..n {
                 let t_et_s = start + (i as f64) * request.sample_step_s;
-                // Errors propagate loudly (service convention; fail-safe
-                // +infinity is for constraints only).
+                // Provider and constraint errors propagate loudly.
                 let state_tx = StateProvider::state_at(tx_trajectory, t_et_s, &ctx)?;
                 let state_rx = StateProvider::state_at(rx_trajectory, t_et_s, &ctx)?;
                 let r_tx = [state_tx[0], state_tx[1], state_tx[2]];
@@ -438,9 +421,8 @@ impl CrosslinkContactService {
                     [state_tx[3], state_tx[4], state_tx[5]],
                 );
                 let range_km = norm3(r_rel);
-                // Fail-soft 0.0 at coincident geometry (the DEGENERATE
-                // convention); the margin still collapses through fspl_db
-                // +infinity on such rows.
+                // Range-rate is defined only after the executable link sample
+                // validates a strictly positive finite range below.
                 let range_rate_km_s = if range_km <= DEGENERATE_RANGE_KM {
                     0.0
                 } else {
@@ -448,12 +430,16 @@ impl CrosslinkContactService {
                 };
                 // IdealPointing (zero off-boresight at both ends — the C9
                 // seam), free space (the FROZEN v1 crosslink rule).
-                let breakdown = budget.evaluate(&LinkSample {
-                    range_km,
-                    tx_off_boresight_rad: 0.0,
-                    rx_off_boresight_rad: 0.0,
-                    atmospheric_db: 0.0,
-                });
+                let link_sample = LinkSample::ideal_free_space(range_km).map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "crosslink sample validation failed at epoch {t_et_s}: {error}"
+                    ))
+                })?;
+                let breakdown = budget.evaluate(&link_sample).map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "crosslink budget evaluation failed at epoch {t_et_s}: {error}"
+                    ))
+                })?;
                 // C4 Doppler columns through the shared single-home
                 // helpers: first-order shift from the projected range rate
                 // and the exact analytic rate from the relative-
@@ -470,14 +456,14 @@ impl CrosslinkContactService {
                 );
                 // Occlusion flag from the SAME constraint instance as the
                 // windows (g above 0 = blocked).
-                let occluded = occlusion.g(t_et_s, &state_tx, &state_rx, &ctx) > 0.0;
+                let occluded = occlusion.g(t_et_s, &state_tx, &state_rx, &ctx)? > 0.0;
                 // C4 modem columns: the modem layer only READS the
                 // evaluated C/N0, so every pre-modem column and the
                 // windows stay bit-identical with the modem present or
                 // absent.
                 let (selected_modcod, achieved_info_rate_bps) = match modem_state.as_mut() {
                     Some(modem) => {
-                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz);
+                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz)?;
                         (Some(id), Some(achieved_bps))
                     }
                     None => (None, None),
@@ -546,6 +532,12 @@ mod tests {
     /// occlusion geometry has a closed-form oracle in J2000.
     struct IdentitySpice;
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -568,6 +560,12 @@ mod tests {
     /// occluders are configured.
     struct NullSpice;
     impl SpiceBackend for NullSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -588,6 +586,12 @@ mod tests {
     /// SPICE stub whose frame queries fail (loud-failure test).
     struct FailSpice;
     impl SpiceBackend for FailSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -758,13 +762,13 @@ mod tests {
         }
     }
 
-    fn earth_occluders() -> Vec<BodyId> {
-        vec![BodyId::new("earth").expect("earth id should build")]
+    fn earth_occluders() -> Vec<BodyRegistryKey> {
+        vec![BodyRegistryKey::new("earth").expect("earth id should build")]
     }
 
     fn circular_request(
         (tx_trajectory, rx_trajectory): (Trajectory, Trajectory),
-        occluders: Vec<BodyId>,
+        occluders: Vec<BodyRegistryKey>,
         closure_threshold_db: f64,
         time_span: (f64, f64),
     ) -> CrosslinkContactRequest {
@@ -807,7 +811,8 @@ mod tests {
     /// range under IdealPointing free space): margin >= T iff
     /// range <= r_star with `fspl_db(r_star, f) = M0 - T`.
     fn m0_of(budget: &LinkBudget) -> f64 {
-        let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+        let sample = LinkSample::ideal_free_space(1000.0).expect("valid probe sample");
+        let probe = budget.evaluate(&sample).expect("valid probe evaluation");
         probe.margin_db + probe.fspl_db
     }
 
@@ -815,7 +820,7 @@ mod tests {
         request: CrosslinkContactRequest,
     ) -> LeibnizResult<CrosslinkContactResult> {
         let spice = IdentitySpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         CrosslinkContactService::compute(request, ctx)
     }
@@ -832,36 +837,36 @@ mod tests {
         );
     }
 
-    fn assert_windows_bit_identical(got: &[AccessWindow], oracle: &[AccessWindow]) {
+    fn assert_windows_bit_identical(got: &[AccessPass], oracle: &[AccessPass]) {
         assert_eq!(got.len(), oracle.len(), "window counts differ");
         for (i, (a, b)) in got.iter().zip(oracle.iter()).enumerate() {
             assert_eq!(
-                a.start_epoch_et.to_bits(),
-                b.start_epoch_et.to_bits(),
+                a.start_epoch_et().to_bits(),
+                b.start_epoch_et().to_bits(),
                 "window {i} start: {} vs {}",
-                a.start_epoch_et,
-                b.start_epoch_et
+                a.start_epoch_et(),
+                b.start_epoch_et()
             );
             assert_eq!(
-                a.end_epoch_et.to_bits(),
-                b.end_epoch_et.to_bits(),
+                a.end_epoch_et().to_bits(),
+                b.end_epoch_et().to_bits(),
                 "window {i} end: {} vs {}",
-                a.end_epoch_et,
-                b.end_epoch_et
+                a.end_epoch_et(),
+                b.end_epoch_et()
             );
             assert_eq!(
-                a.duration_s.to_bits(),
-                b.duration_s.to_bits(),
+                a.duration_s().to_bits(),
+                b.duration_s().to_bits(),
                 "window {i} duration"
             );
             assert_eq!(
-                a.tca_epoch_et.to_bits(),
-                b.tca_epoch_et.to_bits(),
+                a.tca_epoch_et().map(f64::to_bits),
+                b.tca_epoch_et().map(f64::to_bits),
                 "window {i} tca epoch"
             );
             assert_eq!(
-                a.tca_range_km.to_bits(),
-                b.tca_range_km.to_bits(),
+                a.tca_range_km().map(f64::to_bits),
+                b.tca_range_km().map(f64::to_bits),
                 "window {i} tca range"
             );
         }
@@ -901,7 +906,7 @@ mod tests {
     #[test]
     fn isl_windows_equal_access_windows_when_rf_unconstrained() {
         let spice = IdentitySpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
 
         let request = circular_request(
@@ -914,9 +919,12 @@ mod tests {
         // Direct access-engine oracle: same trajectories, one
         // identically-configured occlusion constraint, same span/step/
         // config, same ctx.
-        let oracle_occlusion = OcclusionConstraint::new(&request.occluders)
-            .expect("oracle occlusion should build")
-            .with_skimming_altitude(request.skimming_altitude_km);
+        let oracle_occlusion = OcclusionConstraint::new(
+            &request.occluders,
+            Frame::body_j2000("earth"),
+            request.skimming_altitude_km,
+        )
+        .expect("oracle occlusion should build");
         let oracle_constraints: [&dyn AccessConstraint; 1] = [&oracle_occlusion];
         let (tx_trajectory, rx_trajectory) =
             crosslink_trajectories(&request.link).expect("crosslink ends");
@@ -947,7 +955,7 @@ mod tests {
             result.series.iter().any(|sample| !sample.occluded),
             "no clear sample: the equivalence would be vacuous"
         );
-        let total_window_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
+        let total_window_s: f64 = result.windows.iter().map(|w| w.duration_s()).sum();
         assert!(
             total_window_s < SPAN_END_S - STEP_S,
             "windows cover the whole span ({total_window_s} s): no blocked gap"
@@ -993,10 +1001,10 @@ mod tests {
             result.windows
         );
         let edges = [
-            (result.windows[0].start_epoch_et, 0.0, "window 0 start"),
-            (result.windows[0].end_epoch_et, t1, "window 0 end"),
-            (result.windows[1].start_epoch_et, t2, "window 1 start"),
-            (result.windows[1].end_epoch_et, SPAN_END_S, "window 1 end"),
+            (result.windows[0].start_epoch_et(), 0.0, "window 0 start"),
+            (result.windows[0].end_epoch_et(), t1, "window 0 end"),
+            (result.windows[1].start_epoch_et(), t2, "window 1 start"),
+            (result.windows[1].end_epoch_et(), SPAN_END_S, "window 1 end"),
         ];
         for (got, expected, what) in edges {
             assert!(
@@ -1047,7 +1055,7 @@ mod tests {
 
         // Empty occluders: the whole run needs no SPICE at all.
         let spice = NullSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let result =
             CrosslinkContactService::compute(request, ctx).expect("compute should succeed");
@@ -1121,8 +1129,11 @@ mod tests {
 
             // Margin: bit-equal to the direct budget evaluation at the
             // sample's own range (IdealPointing free space).
+            let link_sample =
+                LinkSample::ideal_free_space(sample.range_km).expect("valid free-space sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.margin_db.to_bits(),
@@ -1158,7 +1169,7 @@ mod tests {
         let frequency_hz = budget.frequency_hz();
 
         let spice = NullSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let result =
             CrosslinkContactService::compute(request, ctx).expect("compute should succeed");
@@ -1215,12 +1226,13 @@ mod tests {
         // closure iff range <= 5000 km (the geometry sweeps ~2782 km up
         // through 14000 km and back down to ~817 km).
         let budget = request.link.budget().expect("budget should build");
-        let threshold_db = m0_of(&budget) - fspl_db(5000.0, budget.frequency_hz());
+        let threshold_db = m0_of(&budget)
+            - fspl_db(5000.0, budget.frequency_hz()).expect("valid closure path loss");
         let mut request = request;
         request.closure_threshold_db = threshold_db;
 
         let spice = NullSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
 
         // Pure link-gate oracle on the identical inputs.
@@ -1245,7 +1257,7 @@ mod tests {
 
         assert_windows_bit_identical(&result.windows, &oracle_windows);
         assert!(!result.windows.is_empty(), "the link gate should open");
-        let total_window_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
+        let total_window_s: f64 = result.windows.iter().map(|w| w.duration_s()).sum();
         assert!(
             total_window_s < SPAN_END_S - STEP_S,
             "the link gate should also close somewhere inside the span"
@@ -1302,8 +1314,11 @@ mod tests {
             // Public recompute of the achieved rate at the selected rung.
             let id = b.selected_modcod.expect("modem column should be populated");
             let modcod = ModCodRegistry::find(id).expect("selected id should resolve");
+            let link_sample =
+                LinkSample::ideal_free_space(b.range_km).expect("valid free-space sample");
             let cn0_dbhz = budget
-                .evaluate(&LinkSample::ideal_free_space(b.range_km))
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .cn0_dbhz;
             let ebn0_db = cn0_dbhz - db(MODEM_SYMBOL_RATE_HZ * modcod.spectral_efficiency_bits_hz);
             let fer = frame_error_rate(ber_for_modcod(modcod, ebn0_db), modcod.frame_bits);
@@ -1334,29 +1349,32 @@ mod tests {
         // A non-crosslink link names the actual direction.
         let mut request = base();
         request.link.rx = LinkEnd::GroundTerminal {
-            terminal: GroundTerminalSpec::new(GroundStationSpec::new("gs", 0.0, 0.0))
-                .with_antennas(vec![
-                    AntennaSpec::new(
-                        "dish",
-                        [0.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0],
-                        [1.0, 0.0, 0.0],
-                        gaussian(60.0, 0.01),
-                        Polarization::Rhcp,
-                    )
-                    .expect("antenna should build"),
-                ])
-                .expect("antennas should validate")
-                .with_receivers(vec![
-                    ReceiverSpec::new(
-                        "sc-rx",
-                        "dish",
-                        ReceiverNoise::SystemNoiseTemperature { temp_k: 100.0 },
-                        0.0,
-                    )
-                    .expect("receiver should build"),
-                ])
-                .expect("receivers should validate"),
+            terminal: GroundTerminalSpec::new(
+                GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+                    .expect("test ground station should be valid"),
+            )
+            .with_antennas(vec![
+                AntennaSpec::new(
+                    "dish",
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    gaussian(60.0, 0.01),
+                    Polarization::Rhcp,
+                )
+                .expect("antenna should build"),
+            ])
+            .expect("antennas should validate")
+            .with_receivers(vec![
+                ReceiverSpec::new(
+                    "sc-rx",
+                    "dish",
+                    ReceiverNoise::SystemNoiseTemperature { temp_k: 100.0 },
+                    0.0,
+                )
+                .expect("receiver should build"),
+            ])
+            .expect("receivers should validate"),
         };
         expect_rejection(request, "downlink");
 
@@ -1370,10 +1388,17 @@ mod tests {
         request.access_config.brent_tol_s = 0.0;
         expect_rejection(request, "brent_tol_s");
 
-        // Unknown occluder body is named by the constraint message.
+        // Catalog membership is not a structural request property; the
+        // service resolves it against the evaluation context.
         let mut request = base();
-        request.occluders = vec![BodyId::new("xplanet").expect("id should build")];
-        expect_rejection(request, "xplanet");
+        request.occluders = vec![BodyRegistryKey::new("xplanet").expect("id should build")];
+        request
+            .clone()
+            .validate()
+            .expect("a canonical body identity is structurally valid");
+        let error = compute_with_identity_spice(request)
+            .expect_err("a body absent from the caller context must be rejected");
+        assert!(error.to_string().contains("xplanet"));
 
         // Negative skimming altitude names the field.
         let mut request = base();
@@ -1424,7 +1449,9 @@ mod tests {
                 earth_trajectory.states_flat().to_vec(),
                 6,
                 Frame {
-                    origin: FrameOrigin::CentralBody(origin.into()),
+                    origin: FrameOrigin::CentralBody(
+                        BodyRegistryKey::new(origin).expect("fixture origin must be valid"),
+                    ),
                     axes: FrameAxes::Inertial(InertialAxes::J2000),
                 },
                 UnitSystem::DimensionalKm,
@@ -1446,9 +1473,9 @@ mod tests {
         };
         expect_rejection(request, "frame origins");
 
-        // Non-earth-centered origin with non-empty occluders is rejected
-        // (FROZEN v1 frame rule; both ends mars-centered so the
-        // origin-equality rule passes and the occlusion rule fires)...
+        // Same non-Earth origin with non-empty occluders is valid: the
+        // occlusion source frame is derived from the transmit provider rather
+        // than defaulting to Earth.
         let mut request = base();
         request.link.tx = LinkEnd::SpacecraftAntenna {
             trajectory: recentered(N_A_RAD_S, 0.0, "mars"),
@@ -1458,10 +1485,11 @@ mod tests {
             trajectory: recentered(N_B_RAD_S, DELTA0_RAD, "mars"),
             comms: spacecraft_subsystem(),
         };
-        expect_rejection(request, "earth central body");
+        request
+            .validate()
+            .expect("same Mars origin with explicit occluders should validate");
 
-        // ...while the same-origin mars pair with EMPTY occluders
-        // validates (no occlusion geometry is derived).
+        // The same-origin Mars pair with EMPTY occluders also validates.
         let mut request = base();
         request.occluders = Vec::new();
         request.link.tx = LinkEnd::SpacecraftAntenna {
@@ -1489,14 +1517,10 @@ mod tests {
             .expect("case-insensitive matching origins should validate");
     }
 
-    /// Constraint fail-safe under a failing SPICE backend: the occlusion
-    /// constraint maps frame failures to `f64::INFINITY` (maximally
-    /// violated, never an error — the AccessConstraint contract), so the
-    /// run completes with NO windows and every occluded flag raised.
-    /// Only the service's own state queries error loudly; the trajectory
-    /// provider needs no SPICE here.
+    /// A frame failure in the occlusion constraint is distinct from a valid
+    /// run with no access windows.
     #[test]
-    fn spice_failure_is_fail_safe_no_access() {
+    fn spice_failure_is_an_error_not_no_access() {
         let request = circular_request(
             circular_pair(SPAN_END_S, 60.0, false),
             earth_occluders(),
@@ -1504,17 +1528,10 @@ mod tests {
             (0.0, SPAN_END_S),
         );
         let spice = FailSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let result = CrosslinkContactService::compute(request, ctx)
-            .expect("constraint failures are fail-safe, not errors");
-        assert!(
-            result.windows.is_empty(),
-            "fail-safe +infinity must mean no access"
-        );
-        for (i, sample) in result.series.iter().enumerate() {
-            assert!(sample.occluded, "sample {i}: fail-safe g = +infinity");
-        }
+        let error = CrosslinkContactService::compute(request, ctx).unwrap_err();
+        assert!(error.to_string().contains("spice frame data unavailable"));
     }
 
     /// MILESTONE KEY TEST (determinism invariant): two identical computes

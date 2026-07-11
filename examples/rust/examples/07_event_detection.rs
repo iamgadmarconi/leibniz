@@ -10,20 +10,20 @@
 
 use std::f64::consts::PI;
 
-use leibniz_examples::{NullSpice, default_bodies};
+use leibniz_examples::{NullSpice, default_bodies, run_single_spacecraft};
 use native_core::{
     dynamics::{
         integrators::{IntegratorConfig, IntegratorMethod},
         propagation::{
-            DiagnosticsOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
-            PropagationService, events::EventOptions,
+            DiagnosticsOptions, NativeEventConfig, PropagationOptions, events::EventOptions,
         },
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::context::Context,
+    simulation::LaneDynamicsSpec,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,8 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )?;
     let spacecraft = Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 2.2, 1.5)?)?;
@@ -90,11 +90,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let request =
-        PropagationRequest::new(spacecraft.clone(), state.clone(), scenario.clone(), options)?;
-    let response = PropagationService::propagate(request, ctx)?;
+    let plane_run = run_single_spacecraft(
+        "plane-crossing",
+        spacecraft.clone(),
+        state.clone(),
+        scenario.clone(),
+        options,
+        LaneDynamicsSpec::scenario(),
+        ctx.clone(),
+    )?;
+    let plane_trajectory = plane_run
+        .trajectory_analysis()
+        .trajectory("plane-crossing")?;
 
-    if let Some(event) = &response.event {
+    if let Some(event) = plane_run
+        .spacecraft_by_id("plane-crossing")
+        .and_then(|spacecraft| spacecraft.event())
+    {
         println!(
             "  Event detected at t = {:.4} s ({:.2} min)",
             event.time,
@@ -105,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Switching function value: {:.2e}", event.value);
         println!(
             "  Trajectory points until event: {}",
-            response.trajectory.n_points()
+            plane_trajectory.n_points()
         );
     } else {
         println!("  No event detected (unexpected for 2 orbits with inclined orbit)");
@@ -151,15 +163,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let request_sphere = PropagationRequest::new(
+    let sphere_run = run_single_spacecraft(
+        "sphere-crossing",
         spacecraft.clone(),
         state_ecc,
         scenario.clone(),
         options_sphere,
+        LaneDynamicsSpec::scenario(),
+        ctx.clone(),
     )?;
-    let response_sphere = PropagationService::propagate(request_sphere, ctx)?;
 
-    if let Some(event) = &response_sphere.event {
+    if let Some(event) = sphere_run
+        .spacecraft_by_id("sphere-crossing")
+        .and_then(|spacecraft| spacecraft.event())
+    {
         let r_event =
             (event.state[0].powi(2) + event.state[1].powi(2) + event.state[2].powi(2)).sqrt();
         let alt_event = r_event - earth.radius_km;
@@ -200,14 +217,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let request_nt = PropagationRequest::new(spacecraft, state, scenario, options_nt)?;
-    let response_nt = PropagationService::propagate(request_nt, ctx)?;
+    let non_terminal_run = run_single_spacecraft(
+        "non-terminal",
+        spacecraft,
+        state,
+        scenario,
+        options_nt,
+        LaneDynamicsSpec::scenario(),
+        ctx,
+    )?;
+    let non_terminal_trajectory = non_terminal_run
+        .trajectory_analysis()
+        .trajectory("non-terminal")?;
     println!(
         "  Trajectory spans {} points over {:.1} s",
-        response_nt.trajectory.n_points(),
-        response_nt.trajectory.times().last().unwrap_or(&0.0)
+        non_terminal_trajectory.n_points(),
+        non_terminal_trajectory.times().last().unwrap_or(&0.0)
     );
-    if let Some(event) = &response_nt.event {
+    if let Some(event) = non_terminal_run
+        .spacecraft_by_id("non-terminal")
+        .and_then(|spacecraft| spacecraft.event())
+    {
         println!("  First event at t = {:.4} s", event.time);
     }
 

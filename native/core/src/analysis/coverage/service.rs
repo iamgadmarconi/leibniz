@@ -1,6 +1,7 @@
 use crate::{
     analysis::{
-        access::{self, StateProvider},
+        access::{self, AccessConstraint, ConstraintWork, StateProvider},
+        budget::{AnalysisBudget, SampleGrid},
         coverage::{
             CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest,
             GroundTrackService,
@@ -14,7 +15,7 @@ use crate::{
         trajectory::{Trajectory, TrajectoryMetadata},
     },
     environment::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-    mission::scenario::BodyId,
+    mission::scenario::BodyRegistryKey,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -38,6 +39,16 @@ impl CoverageService {
         request: &CoverageGridRequest,
         ctx: Context<'_>,
     ) -> LeibnizResult<CoverageResult> {
+        Self::coverage_grid_with_budget(request, AnalysisBudget::default(), ctx)
+    }
+
+    /// Compute a scenario-backed coverage grid under an explicit checked
+    /// resource budget.
+    pub fn coverage_grid_with_budget(
+        request: &CoverageGridRequest,
+        budget: AnalysisBudget,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<CoverageResult> {
         let reference_body = request
             .reference_body
             .as_ref()
@@ -49,9 +60,23 @@ impl CoverageService {
                 "scenario-backed coverage grid requires scenario epoch_et to prepare runtime metadata",
             )
         })?;
-        let time_span = request
-            .time_span
-            .unwrap_or_else(|| absolute_trajectory_time_span(&request.trajectory));
+        let time_span = match request.time_span {
+            Some(time_span) => time_span,
+            None => request.trajectory.absolute_time_span()?,
+        };
+        let dimensions = request.grid.dimensions_with_budget(budget)?;
+        let sample_grid = SampleGrid::with_budget(time_span, request.sample_step_s, budget)?;
+        let supplied_work = ConstraintWork::sum(std::iter::empty::<&dyn AccessConstraint>())?;
+        let constraint_work =
+            ConstraintWork::for_coverage(std::iter::once(&request.sensor), supplied_work)?;
+        budget.checked_total_work(&[
+            ("samples", sample_grid.sample_count()),
+            ("cells", dimensions.n_cells()),
+            (
+                "constraint leaf evaluations per cell",
+                constraint_work.leaf_evaluations(),
+            ),
+        ])?;
         let resolve_times = [time_span.0 - scenario_epoch, time_span.1 - scenario_epoch];
         let requirements =
             coverage_grid_environment_requirements(&request.trajectory, reference_body)?;
@@ -87,7 +112,7 @@ impl CoverageService {
         };
         let normalized_trajectory = reference_body_centered_j2000_trajectory(
             &request.trajectory,
-            reference_body.as_str(),
+            reference_body,
             &environment,
             scenario_epoch,
             trajectory_epoch,
@@ -97,14 +122,15 @@ impl CoverageService {
         let assets: Vec<(Box<dyn StateProvider>, _)> =
             vec![(Box::new(normalized_trajectory), request.sensor.clone())];
 
-        access::compute_coverage_grid(
+        access::compute_coverage_grid_with_budget(
             &assets,
-            reference_body.as_str(),
+            reference_body,
             resolved_body.radius_km,
             &request.grid,
             &[],
             time_span,
             request.sample_step_s,
+            budget,
             &ctx,
         )
     }
@@ -124,6 +150,18 @@ impl CoverageService {
         request: &GroundTrackRequest,
         ctx: Context<'_>,
     ) -> LeibnizResult<GroundTrack> {
+        Self::ground_track_with_budget(request, AnalysisBudget::default(), ctx)
+    }
+
+    /// Compute a scenario-backed ground track under an explicit checked
+    /// resource budget.
+    pub fn ground_track_with_budget(
+        request: &GroundTrackRequest,
+        budget: AnalysisBudget,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<GroundTrack> {
+        budget.validate_sample_count(request.trajectory.n_points())?;
+        budget.checked_total_work(&[("ground-track samples", request.trajectory.n_points())])?;
         let reference_body = request
             .reference_body
             .as_ref()
@@ -168,40 +206,42 @@ impl CoverageService {
         )?;
         let body_fixed_states = trajectory_body_fixed_states(
             trajectory,
-            reference_body.as_str(),
+            reference_body,
             &environment,
             scenario_epoch,
             trajectory_epoch,
             scenario_axes,
         )?;
 
-        GroundTrackService::from_body_fixed(Some(&body_fixed_states))
+        GroundTrackService::from_body_fixed(Some(&body_fixed_states))?
             .ok_or_else(|| LeibnizError::runtime("ground track computation returned no result"))
     }
 }
 
 /// Where the trajectory's frame origin sits relative to the coverage reference body.
-enum TrajectoryOriginRelation<'a> {
+enum TrajectoryOriginRelation {
     /// Origin already coincides with the reference body — no offset needed.
     SameAsReference,
     /// Origin is the named body, distinct from the reference body.
-    OtherBody(&'a str),
+    OtherBody(BodyRegistryKey),
 }
 
 /// Classify the trajectory frame origin against the reference body, rejecting
 /// origins coverage cannot resolve (opaque / barycentric).
-fn classify_trajectory_origin<'a>(
-    trajectory: &'a Trajectory,
-    reference_body: &str,
-) -> LeibnizResult<TrajectoryOriginRelation<'a>> {
+fn classify_trajectory_origin(
+    trajectory: &Trajectory,
+    reference_body: &BodyRegistryKey,
+) -> LeibnizResult<TrajectoryOriginRelation> {
     match &trajectory.frame().origin {
         FrameOrigin::CentralBody(name)
-            if name.eq_ignore_ascii_case(reference_body) || is_unspecified_origin_name(name) =>
+            if name == reference_body || is_unspecified_origin_name(name) =>
         {
             Ok(TrajectoryOriginRelation::SameAsReference)
         }
-        FrameOrigin::CentralBody(name) => Ok(TrajectoryOriginRelation::OtherBody(name.as_str())),
-        FrameOrigin::Sun => Ok(TrajectoryOriginRelation::OtherBody("sun")),
+        FrameOrigin::CentralBody(name) => Ok(TrajectoryOriginRelation::OtherBody(name.clone())),
+        FrameOrigin::Sun => Ok(TrajectoryOriginRelation::OtherBody(
+            BodyRegistryKey::from_static("sun"),
+        )),
         FrameOrigin::Opaque(_) => Err(LeibnizError::validation(
             "coverage grid does not support opaque trajectory origins",
         )),
@@ -213,22 +253,21 @@ fn classify_trajectory_origin<'a>(
 
 fn coverage_grid_environment_requirements(
     trajectory: &Trajectory,
-    reference_body: &BodyId,
+    reference_body: &BodyRegistryKey,
 ) -> LeibnizResult<EnvironmentResolutionRequirements> {
     let mut requirements =
         EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
     if let TrajectoryOriginRelation::OtherBody(name) =
-        classify_trajectory_origin(trajectory, reference_body.as_str())?
+        classify_trajectory_origin(trajectory, reference_body)?
     {
-        let body_id = BodyId::new(name.to_string())?;
-        requirements = requirements.with_vector_body(&body_id);
+        requirements = requirements.with_vector_body(&name);
     }
     Ok(requirements)
 }
 
 fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Sized>(
     trajectory: &Trajectory,
-    reference_body: &str,
+    reference_body: &BodyRegistryKey,
     environment: &E,
     scenario_epoch: f64,
     trajectory_epoch: f64,
@@ -251,7 +290,7 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
 
     let origin_body = match origin {
         TrajectoryOriginRelation::SameAsReference => None,
-        TrajectoryOriginRelation::OtherBody(name) => Some(name),
+        TrajectoryOriginRelation::OtherBody(ref name) => Some(name),
     };
 
     // When the trajectory is already reference-centered (no origin shift),
@@ -310,8 +349,8 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
     )
 }
 
-fn is_unspecified_origin_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("UNSPECIFIED")
+fn is_unspecified_origin_name(name: &BodyRegistryKey) -> bool {
+    name.as_str() == "unspecified"
 }
 
 /// True when the coverage reference body is the resolved environment's
@@ -319,11 +358,11 @@ fn is_unspecified_origin_name(name: &str) -> bool {
 /// environment origin need no further reference-body offset.
 fn reference_body_is_environment_origin<E: BodyQuery + ?Sized>(
     environment: &E,
-    reference_body: &str,
+    reference_body: &BodyRegistryKey,
 ) -> bool {
     environment
         .central_body_id()
-        .is_some_and(|body_id| body_id.as_str().eq_ignore_ascii_case(reference_body))
+        .is_some_and(|body_id| body_id == reference_body)
 }
 
 /// Shift one trajectory sample into reference-body-relative coordinates.
@@ -342,8 +381,8 @@ fn reference_body_is_environment_origin<E: BodyQuery + ?Sized>(
 /// scenario frame.
 fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
     environment: &E,
-    origin_body: Option<&str>,
-    reference_body: &str,
+    origin_body: Option<&BodyRegistryKey>,
+    reference_body: &BodyRegistryKey,
     subtract_reference: bool,
     sample_time: f64,
     offset_rotation: Option<&[[f64; 3]; 3]>,
@@ -353,13 +392,13 @@ fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
 
     if let Some(origin_body) = origin_body {
         let origin_provider = environment
-            .body_provider_by_name(origin_body)
+            .body_provider(origin_body)
             .ok_or_else(|| {
                 LeibnizError::validation(format!(
                     "coverage trajectory origin '{origin_body}' is missing a resolved ephemeris provider"
                 ))
             })?;
-        let origin_state = origin_provider.state_at(sample_time);
+        let origin_state = origin_provider.try_state_at(sample_time)?;
         for (slot, origin_value) in offset.iter_mut().zip(origin_state) {
             *slot += origin_value;
         }
@@ -367,13 +406,13 @@ fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
 
     if subtract_reference {
         let reference_provider = environment
-            .body_provider_by_name(reference_body)
+            .body_provider(reference_body)
             .ok_or_else(|| {
                 LeibnizError::validation(format!(
                     "coverage reference body '{reference_body}' is missing a resolved ephemeris provider"
                 ))
             })?;
-        let reference_state = reference_provider.state_at(sample_time);
+        let reference_state = reference_provider.try_state_at(sample_time)?;
         for (slot, reference_value) in offset.iter_mut().zip(reference_state) {
             *slot -= reference_value;
         }
@@ -423,27 +462,18 @@ fn scenario_inertial_axes(
     }
 }
 
-fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
-    let times = trajectory.times();
-    match trajectory.metadata().epoch_et {
-        Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
-        None => (times[0], times[times.len() - 1]),
-    }
-}
-
 fn ground_track_environment_requirements(
     trajectory: &Trajectory,
-    reference_body: &BodyId,
+    reference_body: &BodyRegistryKey,
 ) -> LeibnizResult<EnvironmentResolutionRequirements> {
     let mut requirements =
         EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
     match &trajectory.frame().origin {
         FrameOrigin::CentralBody(name) => {
-            let body_id = BodyId::new(name.clone())?;
-            requirements = requirements.with_vector_body(&body_id);
+            requirements = requirements.with_vector_body(name);
         }
         FrameOrigin::Sun => {
-            let sun = BodyId::new("sun").expect("static body ids should always be valid");
+            let sun = BodyRegistryKey::from_static("sun");
             requirements = requirements.with_vector_body(&sun);
         }
         FrameOrigin::Opaque(_) | FrameOrigin::SystemBarycenter { .. } => {}
@@ -453,7 +483,7 @@ fn ground_track_environment_requirements(
 
 fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
     trajectory: &Trajectory,
-    reference_body: &str,
+    reference_body: &BodyRegistryKey,
     environment: &E,
     scenario_epoch: f64,
     trajectory_epoch: f64,
@@ -473,7 +503,7 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
     }
 
     let rotation_provider = environment
-        .rotation_provider_by_name(reference_body)
+        .rotation_provider(reference_body)
         .ok_or_else(|| {
             LeibnizError::validation(format!(
                 "coverage reference body '{}' is missing a resolved rotation provider",
@@ -481,10 +511,11 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
             ))
         })?;
 
+    let sun_key = BodyRegistryKey::from_static("sun");
     let reference_origin = match &trajectory.frame().origin {
-        FrameOrigin::CentralBody(name) if name.eq_ignore_ascii_case(reference_body) => None,
-        FrameOrigin::CentralBody(name) => Some(name.as_str()),
-        FrameOrigin::Sun => Some("sun"),
+        FrameOrigin::CentralBody(name) if name == reference_body => None,
+        FrameOrigin::CentralBody(name) => Some(name),
+        FrameOrigin::Sun => Some(&sun_key),
         FrameOrigin::Opaque(_) => {
             return Err(LeibnizError::validation(
                 "coverage ground track does not support opaque trajectory origins",
@@ -497,10 +528,13 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
         }
     };
 
-    // Unlike the coverage-grid path, this path has always subtracted the
-    // reference body whenever it is not the environment origin, regardless
-    // of the trajectory origin.
-    let subtract_reference = !reference_body_is_environment_origin(environment, reference_body);
+    // Match the coverage-grid path: only subtract the reference body when the
+    // trajectory origin still needs an origin shift. SameAsReference trajectories
+    // are already reference-relative, so subtracting again would double-count
+    // the reference ephemeris (e.g. lunar orbiter tracks under an Earth-central
+    // scenario).
+    let subtract_reference = reference_origin.is_some()
+        && !reference_body_is_environment_origin(environment, reference_body);
 
     (0..trajectory.n_points())
         .map(|index| {
@@ -523,14 +557,15 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
                 &mut inertial_position,
             )?;
 
-            let body_fixed = rotation_provider.inertial_to_fixed(sample_time, &inertial_position);
+            let body_fixed =
+                rotation_provider.inertial_to_fixed(sample_time, &inertial_position)?;
             Ok(vec![body_fixed[0], body_fixed[1], body_fixed[2]])
         })
         .collect()
 }
 
 fn require_body_in_scenario(
-    body: &BodyId,
+    body: &BodyRegistryKey,
     scenario: &crate::mission::scenario::ScenarioSpec,
 ) -> LeibnizResult<()> {
     if scenario
@@ -549,20 +584,195 @@ fn require_body_in_scenario(
 #[cfg(test)]
 mod tests {
     use crate::{
-        analysis::coverage::{
-            CoverageGridRequest, CoverageGridSpec, CoverageService, GroundTrackRequest, SensorSpec,
+        analysis::{
+            budget::AnalysisBudget,
+            coverage::{
+                CoverageGridRequest, CoverageGridSpec, CoverageService, GroundTrackRequest,
+                SensorSpec,
+            },
         },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
             trajectory::{Trajectory, TrajectoryMetadata},
         },
         environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
-        mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        mission::scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         runtime::{
             context::Context,
             errors::{LeibnizError, LeibnizResult},
+            validation::Validatable,
         },
     };
+
+    struct ForbiddenBudgetProbeSpice;
+
+    impl SpiceBackend for ForbiddenBudgetProbeSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn validate_body_fixed_frame(&self, _body_name: &str) -> LeibnizResult<String> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            panic!("coverage budget rejection reached environment resolution")
+        }
+    }
+
+    #[test]
+    fn coverage_service_charges_both_builtin_leaves_before_environment_work() {
+        let request = CoverageGridRequest {
+            scenario: two_body_scenario(),
+            trajectory: y_axis_trajectory(),
+            sensor: SensorSpec::circular("cam", 10.0_f64.to_radians())
+                .validate()
+                .unwrap(),
+            reference_body: Some(body("earth")),
+            grid: CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0),
+            time_span: Some((0.0, 60.0)),
+            sample_step_s: 60.0,
+        };
+        let defaults = AnalysisBudget::default();
+        let budget = AnalysisBudget::new(
+            defaults.max_samples(),
+            defaults.max_cells(),
+            3,
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let ctx = Context::new(
+            &ForbiddenBudgetProbeSpice,
+            crate::environment::bodies::global_body_registry(),
+        );
+
+        let error = CoverageService::coverage_grid_with_budget(&request, budget, ctx)
+            .expect_err("two samples x one cell x two built-in leaves must exceed cap three");
+        assert!(error.to_string().contains("analysis total work 4"));
+    }
+
+    #[test]
+    fn all_public_coverage_entrypoints_delegate_to_one_kernel_and_metric_reducer() {
+        fn production(source: &str) -> &str {
+            source
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(source)
+        }
+
+        let service = production(include_str!("service.rs"));
+        let access_kernel = production(include_str!("../access/grid.rs"));
+        let grid_types = production(include_str!("grid.rs"));
+        let scan = production(include_str!("scan.rs"));
+        let batch = production(include_str!("batch.rs"));
+        let scenario_binding = production(include_str!(
+            "../../../../bindings/src/modules/analysis/coverage.rs"
+        ));
+        let provider_binding = production(include_str!(
+            "../../../../bindings/src/modules/analysis/access.rs"
+        ));
+
+        assert_eq!(
+            service
+                .matches("access::compute_coverage_grid_with_budget(")
+                .count(),
+            1,
+            "CoverageService must delegate exactly once to the access kernel"
+        );
+        assert_eq!(
+            access_kernel
+                .matches("pub fn compute_coverage_grid_with_budget(")
+                .count(),
+            1,
+            "there must be one configurable public native coverage kernel"
+        );
+        assert_eq!(
+            access_kernel.matches("find_switching_windows(").count(),
+            1,
+            "the kernel must own one pass-construction call site"
+        );
+        assert_eq!(
+            access_kernel.matches("scan::cell_from_windows(").count(),
+            1,
+            "the kernel must use the shared per-cell metric reducer"
+        );
+        assert_eq!(
+            scan.matches("fn cell_from_windows(").count(),
+            1,
+            "there must be one per-cell metric reducer"
+        );
+        assert_eq!(
+            scan.matches("fn build_summary(").count(),
+            1,
+            "there must be one grid-summary reducer"
+        );
+
+        for removed_engine_symbol in [
+            "struct CellScan",
+            "fn scan_sample(",
+            "pub fn compute_coverage_grid(",
+            "pub fn compute_coverage_grid_multi(",
+        ] {
+            assert!(
+                !grid_types.contains(removed_engine_symbol),
+                "legacy grid engine symbol remains: {removed_engine_symbol}"
+            );
+        }
+        for removed_batch_capability in ["grid_spec", "CoverageResult", "compute_coverage_grid("] {
+            assert!(
+                !batch.contains(removed_batch_capability),
+                "raw batch still owns coverage-grid capability: {removed_batch_capability}"
+            );
+        }
+
+        assert_eq!(
+            scenario_binding
+                .matches("CoverageService::coverage_grid_with_budget(")
+                .count(),
+            1,
+            "the scenario binding must enter through CoverageService"
+        );
+        assert_eq!(
+            provider_binding
+                .matches("access::compute_coverage_grid_with_budget(")
+                .count(),
+            1,
+            "the provider binding must enter the same access kernel"
+        );
+        assert!(
+            scenario_binding.contains("reject_legacy_batch_grid(dict)?"),
+            "the raw batch boundary must reject its retired grid capability"
+        );
+    }
 
     #[derive(Clone, Copy)]
     struct MockSpice;
@@ -595,6 +805,12 @@ mod tests {
     struct OffsetMoonSpice;
 
     impl SpiceBackend for CentralBodyOnlyBatchSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -686,6 +902,12 @@ mod tests {
     }
 
     impl SpiceBackend for MockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -741,6 +963,12 @@ mod tests {
     }
 
     impl SpiceBackend for TiltedAxesSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -848,6 +1076,12 @@ mod tests {
     }
 
     impl SpiceBackend for OffsetMoonSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -923,8 +1157,8 @@ mod tests {
         }
     }
 
-    fn body(id: &str) -> BodyId {
-        BodyId::new(id).expect("body id should build")
+    fn body(id: &str) -> BodyRegistryKey {
+        BodyRegistryKey::new(id).expect("body id should build")
     }
 
     fn test_context() -> Context<'static> {
@@ -1083,6 +1317,40 @@ mod tests {
     }
 
     #[test]
+    fn explicit_ground_track_budget_rejects_before_environment_and_accepts_exact_limit() {
+        let defaults = AnalysisBudget::default();
+        let low = AnalysisBudget::new(
+            2,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: sample_trajectory(),
+            reference_body: None,
+        };
+        let forbidden = Context::new(
+            &ForbiddenBudgetProbeSpice,
+            crate::environment::bodies::global_body_registry(),
+        );
+        CoverageService::ground_track_with_budget(&request, low, forbidden)
+            .expect_err("a two-sample ceiling must reject three trajectory rows");
+
+        let exact = AnalysisBudget::new(
+            3,
+            defaults.max_cells(),
+            defaults.max_total_work(),
+            defaults.max_refinement_iterations(),
+        )
+        .unwrap();
+        let track = CoverageService::ground_track_with_budget(&request, exact, test_context())
+            .expect("the exact custom ground-track sample ceiling must run");
+        assert_eq!(track.sc_lat.len(), 3);
+    }
+
+    #[test]
     fn coverage_service_uses_resolved_environment_body_handles() {
         let ctx = central_body_batch_context();
         let request = GroundTrackRequest {
@@ -1209,7 +1477,9 @@ mod tests {
         let request = CoverageGridRequest {
             scenario: two_body_scenario(),
             trajectory: moon_centered_visible_earth_trajectory(),
-            sensor: SensorSpec::circular("cam", 10.0_f64.to_radians()),
+            sensor: SensorSpec::circular("cam", 10.0_f64.to_radians())
+                .validate()
+                .unwrap(),
             reference_body: Some(body("earth")),
             grid: CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0),
             time_span: Some((0.0, 60.0)),
@@ -1221,6 +1491,34 @@ mod tests {
 
         assert_eq!(grid.cells.len(), 1);
         assert_eq!(grid.cells[0].num_passes, 1);
+    }
+
+    #[test]
+    fn ground_track_skips_reference_subtraction_for_same_as_reference_trajectories() {
+        // Earth-central scenario + moon-centered trajectory + moon reference:
+        // the states are already moon-relative. Subtracting the lunar ephemeris
+        // again would shift a 7000 km equatorial point by ~100_000 km.
+        let ctx = offset_moon_context();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: moon_centered_trajectory(),
+            reference_body: Some(body("moon")),
+        };
+
+        let track = CoverageService::ground_track(&request, ctx)
+            .expect("moon-centered ground track under an Earth-central scenario should compute");
+
+        assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
+        assert!(
+            track.sc_lat[0].abs() < 1.0e-6,
+            "expected equatorial latitude for a moon-relative +X state, got {}",
+            track.sc_lat[0]
+        );
+        assert!(
+            (track.sc_r[0] - 7000.0).abs() < 1.0e-6,
+            "expected moon-relative radius 7000 km, got {} (double-subtracted ephemeris?)",
+            track.sc_r[0]
+        );
     }
 
     #[test]

@@ -1,7 +1,9 @@
 pub mod access;
 pub mod adcs;
+pub mod budget;
 pub mod comms;
 pub mod coverage;
+pub mod interval;
 pub mod power;
 
 /// Same rationale as the error re-export above: the frozen P0 layering
@@ -27,10 +29,11 @@ pub use crate::runtime::context::Context;
 /// ONE crate-wide error type. It is a re-export of the same items, never a
 /// second home.
 pub use crate::runtime::errors::{LeibnizError, LeibnizResult};
-/// Deprecated location: the crate-wide telemetry facility lives in
-/// [`crate::runtime::observability`]. This re-export keeps the historical
-/// `analysis::observability` path compiling for external consumers
-/// (e.g. the Python bindings crate).
+/// Same rationale as the error re-export above: the frozen P0 layering
+/// audit forbids `crate::runtime` inside `power/`, so the crate-wide
+/// telemetry facility ([`crate::runtime::observability`]) is re-exported
+/// at the `analysis` root to give `power/simulation` (P6) a legal import
+/// path. It is a re-export of the same module, never a second home.
 pub use crate::runtime::observability;
 /// Same rationale as the error re-export above: the frozen P0 layering
 /// audit forbids `crate::runtime` inside `power/`, so the crate-wide

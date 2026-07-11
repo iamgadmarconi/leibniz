@@ -10,9 +10,8 @@
 //! per field. Pure validated configuration data — no serde/PyO3.
 
 use crate::{
-    mission::{
-        attitude::{validate_finite_non_negative, validate_finite_positive},
-        power::validate_fraction_in_unit_interval,
+    mission::power::{
+        require_non_negative_finite, require_positive_finite, validate_fraction_in_unit_interval,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -51,7 +50,7 @@ use crate::{
 /// `power_specs_solar_p3.rs`.
 // Negated comparisons are deliberate: `!(a < b)` also rejects NaN
 // operands, unlike the positive `a >= b` rewrite clippy suggests.
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::neg_cmp_op_on_partial_ord, reason = "the negated comparison also rejects NaN operands, unlike the positive rewrite clippy suggests")]
 #[expect(
     clippy::too_many_arguments,
     reason = "frozen P3 shared-validation shape: the eight reference-condition \
@@ -67,12 +66,12 @@ pub(crate) fn validate_solar_cell_values(
     alpha_isc_a_per_k: f64,
     beta_voc_v_per_k: f64,
 ) -> LeibnizResult<()> {
-    validate_finite_positive(voc_v, "solar cell datasheet voc_v")?;
-    validate_finite_positive(isc_a, "solar cell datasheet isc_a")?;
-    validate_finite_positive(vmp_v, "solar cell datasheet vmp_v")?;
-    validate_finite_positive(imp_a, "solar cell datasheet imp_a")?;
-    validate_finite_positive(g_ref_w_m2, "solar cell datasheet g_ref_w_m2")?;
-    validate_finite_positive(t_ref_k, "solar cell datasheet t_ref_k")?;
+    require_positive_finite(voc_v, "solar cell datasheet voc_v")?;
+    require_positive_finite(isc_a, "solar cell datasheet isc_a")?;
+    require_positive_finite(vmp_v, "solar cell datasheet vmp_v")?;
+    require_positive_finite(imp_a, "solar cell datasheet imp_a")?;
+    require_positive_finite(g_ref_w_m2, "solar cell datasheet g_ref_w_m2")?;
+    require_positive_finite(t_ref_k, "solar cell datasheet t_ref_k")?;
     if !(vmp_v < voc_v) {
         return Err(LeibnizError::validation(format!(
             "solar cell datasheet vmp_v ({vmp_v}) must be strictly less than voc_v ({voc_v})"
@@ -164,8 +163,8 @@ pub(crate) fn validate_flat_plate_thermal_values(
              (two faces of emissivity at most 1 each), got {emissivity_effective}"
         )));
     }
-    validate_finite_non_negative(sink_temperature_k, "flat-plate thermal sink_temperature_k")?;
-    validate_finite_positive(
+    require_non_negative_finite(sink_temperature_k, "flat-plate thermal sink_temperature_k")?;
+    require_positive_finite(
         areal_heat_capacity_j_per_m2_k,
         "flat-plate thermal areal_heat_capacity_j_per_m2_k",
     )?;

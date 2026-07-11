@@ -12,13 +12,15 @@ use super::{
     flyby::types::FlybyResult,
     lambert::{LambertPorkchopSolution, LambertSolution},
     manifold::ManifoldConnectionsSpec,
-    mga::{MgaMissionMode, MgaTrajectoryModel},
+    mga::{MgaMissionMode, MgaOptimizationTermination, MgaTrajectoryModel},
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
 use crate::{
     dynamics::trajectory::Trajectory,
+    environment::bodies::BodyRegistryKey,
     mission::spacecraft::{FrameSpec, SpacecraftState},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Inertial axes every transfer scenario rides in: the heliocentric
@@ -42,13 +44,16 @@ impl TransferSpec {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn lambert_body_lookup(
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_et: f64,
         arrival_et: f64,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
@@ -69,7 +74,10 @@ impl TransferSpec {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn lambert_trajectory_lookup(
         departure_trajectory: Trajectory,
         arrival_trajectory: Trajectory,
@@ -96,13 +104,16 @@ impl TransferSpec {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn lambert_porkchop_body_lookup(
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_epochs: Vec<f64>,
         arrival_epochs: Vec<f64>,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
@@ -124,7 +135,7 @@ impl TransferSpec {
     }
 
     pub fn flyby_body_lookup(
-        body: String,
+        body: BodyRegistryKey,
         v_inf_in: [f64; 3],
         periapsis_radius_km: Option<f64>,
         beta: f64,
@@ -140,7 +151,7 @@ impl TransferSpec {
     }
 
     pub fn tisserand_body_lookup(
-        body_names: Vec<String>,
+        body_names: Vec<BodyRegistryKey>,
         v_inf_range: [f64; 2],
         n_vinf: usize,
         n_points: usize,
@@ -156,9 +167,9 @@ impl TransferSpec {
     }
 
     pub fn mga_sequence_enumeration(
-        departure_body: String,
-        arrival_body: String,
-        flyby_candidates: Vec<String>,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
+        flyby_candidates: Vec<BodyRegistryKey>,
         max_flybys: usize,
         allow_resonant: bool,
     ) -> Self {
@@ -185,13 +196,16 @@ impl TransferSpec {
     /// Solve a named-body Lambert AND render the resulting two-body arc plus
     /// body ephemeris over the transfer window. Mirrors
     /// [`Self::mga_solution_propagation`] for the single-leg Lambert case.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn lambert_propagation_body_lookup(
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_et: f64,
         arrival_et: f64,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
@@ -220,11 +234,11 @@ impl TransferSpec {
 pub enum TransferStrategySpec {
     ManifoldConnections(ManifoldConnectionsSpec),
     LambertBodyLookup {
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_et: f64,
         arrival_et: f64,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
@@ -242,40 +256,40 @@ pub enum TransferStrategySpec {
         branch: super::MultiRevBranch,
     },
     LambertPorkchopBodyLookup {
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_epochs: Vec<f64>,
         arrival_epochs: Vec<f64>,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
         branch: super::MultiRevBranch,
     },
     FlybyBodyLookup {
-        body: String,
+        body: BodyRegistryKey,
         v_inf_in: [f64; 3],
         periapsis_radius_km: Option<f64>,
         beta: f64,
     },
     TisserandBodyLookup {
-        body_names: Vec<String>,
+        body_names: Vec<BodyRegistryKey>,
         v_inf_range: [f64; 2],
         n_vinf: usize,
         n_points: usize,
     },
     MgaSequenceEnumeration {
-        departure_body: String,
-        arrival_body: String,
-        flyby_candidates: Vec<String>,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
+        flyby_candidates: Vec<BodyRegistryKey>,
         max_flybys: usize,
         allow_resonant: bool,
     },
     MgaNamedSequence {
-        sequence: Vec<String>,
+        sequence: Vec<BodyRegistryKey>,
         t0_bounds: [f64; 2],
         total_tof_upper_seconds: f64,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         launch_vinf_bounds: [f64; 2],
         tof_bounds_days: [f64; 2],
         launch_dir_u_bounds: [f64; 2],
@@ -301,11 +315,11 @@ pub enum TransferStrategySpec {
         samples_per_leg: usize,
     },
     LambertPropagationBodyLookup {
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_et: f64,
         arrival_et: f64,
-        central_body: Option<String>,
+        central_body: Option<BodyRegistryKey>,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
@@ -361,7 +375,7 @@ pub struct TransferDiagnostics {
 #[derive(Debug, Clone)]
 pub struct LambertBodyLookupTransferResult {
     pub solution: LambertSolution,
-    pub central_body: String,
+    pub central_body: BodyRegistryKey,
     pub mu: f64,
     pub departure_state: SpacecraftState,
     pub arrival_state: SpacecraftState,
@@ -380,7 +394,7 @@ pub struct LambertTrajectoryLookupTransferResult {
 #[derive(Debug, Clone)]
 pub struct LambertPorkchopBodyLookupTransferResult {
     pub solution: LambertPorkchopSolution,
-    pub central_body: String,
+    pub central_body: BodyRegistryKey,
     pub mu: f64,
 }
 
@@ -394,12 +408,12 @@ pub struct FlybyBodyLookupTransferResult {
 /// Result of enumerating candidate MGA flyby sequences between two bodies.
 #[derive(Debug, Clone)]
 pub struct MgaSequenceEnumerationTransferResult {
-    pub departure_body: String,
-    pub arrival_body: String,
-    pub flyby_candidates: Vec<String>,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
+    pub flyby_candidates: Vec<BodyRegistryKey>,
     pub max_flybys: usize,
     pub allow_resonant: bool,
-    pub sequences: Vec<Vec<String>>,
+    pub sequences: Vec<Vec<BodyRegistryKey>>,
     pub count: usize,
 }
 
@@ -420,8 +434,8 @@ pub struct MgaTransferDecision {
 /// A single interplanetary leg of a solved MGA trajectory.
 #[derive(Debug, Clone)]
 pub struct MgaTransferLeg {
-    pub departure_body: String,
-    pub arrival_body: String,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
     pub departure_epoch: f64,
     pub arrival_epoch: f64,
     pub dsm_epoch: Option<f64>,
@@ -448,7 +462,7 @@ pub struct MgaTransferLeg {
 /// A gravity-assist flyby between two adjacent MGA legs.
 #[derive(Debug, Clone)]
 pub struct MgaTransferFlyby {
-    pub body_id: String,
+    pub body_id: BodyRegistryKey,
     pub body_index: usize,
     pub epoch: f64,
     pub body_state: SpacecraftState,
@@ -470,8 +484,8 @@ pub struct MgaTransferFlyby {
 /// per-flyby detail, and materialized boundary states.
 #[derive(Debug, Clone)]
 pub struct MgaTransferSolution {
-    pub sequence_body_ids: Vec<String>,
-    pub central_body: String,
+    pub sequence_body_ids: Vec<BodyRegistryKey>,
+    pub central_body: BodyRegistryKey,
     /// Inertial axes ([`TRANSFER_FRAME_NAME`]) that every state and vector in
     /// this solution — including the raw `v_inf_*` and `dsm_delta_v` arrays —
     /// is expressed in, centered on `central_body`.
@@ -504,22 +518,103 @@ pub struct MgaTransferSolution {
 #[derive(Debug, Clone)]
 pub struct MgaNamedSequenceTransferResult {
     pub solutions: Vec<MgaTransferSolution>,
-    pub sequence_body_ids: Vec<String>,
-    pub central_body: String,
+    pub sequence_body_ids: Vec<BodyRegistryKey>,
+    pub central_body: BodyRegistryKey,
     pub mu: f64,
     pub trajectory_model: MgaTrajectoryModel,
     pub mission_mode: MgaMissionMode,
     pub algorithm_used: String,
-    pub best_dv: f64,
+    /// Minimum total delta-v among `solutions`, or `None` when no feasible
+    /// solution was published.
+    pub best_dv: Option<f64>,
     pub f_evals: usize,
     pub family_assignments_considered: usize,
+    /// Whether at least one physically feasible solution is published.
+    pub has_feasible_solution: bool,
+    /// Aggregate solver termination, independent of physical feasibility.
+    pub termination: MgaOptimizationTermination,
+    /// Aggregate outer MBH stop across family assignments, present only for
+    /// the MBH/SQP algorithm.
+    pub mbh_outer_termination: Option<MgaOptimizationTermination>,
+    /// Aggregate termination of the inner solve that produced each retained
+    /// MBH incumbent, present only for the MBH/SQP algorithm.
+    pub mbh_incumbent_termination: Option<MgaOptimizationTermination>,
+    /// True only when every solver stage represented by `termination`
+    /// formally converged.
     pub converged: bool,
+}
+
+impl MgaNamedSequenceTransferResult {
+    /// Validate the public optimization summary as one coherent result.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if self
+            .solutions
+            .iter()
+            .any(|solution| !solution.feasible || !solution.total_dv.is_finite())
+        {
+            return Err(LeibnizError::runtime(
+                "named MGA public solutions must all be feasible with finite total delta-v",
+            ));
+        }
+        if self
+            .solutions
+            .windows(2)
+            .any(|pair| pair[0].total_dv > pair[1].total_dv)
+        {
+            return Err(LeibnizError::runtime(
+                "named MGA public solutions must be ranked by nondecreasing total delta-v",
+            ));
+        }
+
+        let expected_best_dv = self.solutions.first().map(|solution| solution.total_dv);
+        if self.best_dv.map(f64::to_bits) != expected_best_dv.map(f64::to_bits) {
+            return Err(LeibnizError::runtime(
+                "named MGA best delta-v must equal the first ranked feasible solution and be absent when no solution exists",
+            ));
+        }
+        if self.has_feasible_solution != expected_best_dv.is_some() {
+            return Err(LeibnizError::runtime(
+                "named MGA feasibility must agree with the presence of a feasible public solution",
+            ));
+        }
+        if self.converged != self.termination.is_converged() {
+            return Err(LeibnizError::runtime(
+                "named MGA convergence must agree with the aggregate solver termination",
+            ));
+        }
+        match (
+            self.algorithm_used.as_str(),
+            self.mbh_outer_termination,
+            self.mbh_incumbent_termination,
+        ) {
+            ("mbh_sqp", Some(outer), Some(incumbent)) => {
+                let expected = MgaOptimizationTermination::aggregate_statuses(&[outer, incumbent])?;
+                if self.termination != expected {
+                    return Err(LeibnizError::runtime(
+                        "named MGA aggregate termination must preserve both MBH outer and incumbent termination",
+                    ));
+                }
+            }
+            ("mbh_sqp", _, _) => {
+                return Err(LeibnizError::runtime(
+                    "named MBH/SQP result requires outer and incumbent termination",
+                ));
+            }
+            (_, None, None) => {}
+            _ => {
+                return Err(LeibnizError::runtime(
+                    "named non-MBH result must not publish MBH termination fields",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A trajectory tagged with the body identifier it represents.
 #[derive(Debug, Clone)]
 pub struct NamedTrajectory {
-    pub body_id: String,
+    pub body_id: BodyRegistryKey,
     pub trajectory: Trajectory,
 }
 
@@ -529,10 +624,10 @@ pub struct NamedTrajectory {
 pub struct MgaSolutionPropagationTransferResult {
     pub trajectory: Trajectory,
     pub body_ephemeris: Vec<NamedTrajectory>,
-    pub sequence_body_ids: Vec<String>,
+    pub sequence_body_ids: Vec<BodyRegistryKey>,
     pub launch_epoch: f64,
     pub total_tof_days: f64,
-    pub central_body: String,
+    pub central_body: BodyRegistryKey,
     pub mu: f64,
 }
 
@@ -542,10 +637,10 @@ pub struct MgaSolutionPropagationTransferResult {
 #[derive(Debug, Clone)]
 pub struct LambertPropagationBodyLookupTransferResult {
     pub solution: LambertSolution,
-    pub central_body: String,
+    pub central_body: BodyRegistryKey,
     pub mu: f64,
-    pub departure_body: String,
-    pub arrival_body: String,
+    pub departure_body: BodyRegistryKey,
+    pub arrival_body: BodyRegistryKey,
     pub departure_epoch: f64,
     pub arrival_epoch: f64,
     pub departure_state: SpacecraftState,
@@ -597,7 +692,7 @@ impl TransferResult {
 
     pub(crate) fn with_lambert_body_lookup(
         solution: LambertSolution,
-        central_body: String,
+        central_body: BodyRegistryKey,
         mu: f64,
         departure_state: SpacecraftState,
         arrival_state: SpacecraftState,
@@ -633,7 +728,7 @@ impl TransferResult {
 
     pub(crate) fn with_lambert_porkchop_body_lookup(
         solution: LambertPorkchopSolution,
-        central_body: String,
+        central_body: BodyRegistryKey,
         mu: f64,
     ) -> Self {
         Self::new(
@@ -664,12 +759,12 @@ impl TransferResult {
     }
 
     pub(crate) fn with_mga_sequence_enumeration(
-        departure_body: String,
-        arrival_body: String,
-        flyby_candidates: Vec<String>,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
+        flyby_candidates: Vec<BodyRegistryKey>,
         max_flybys: usize,
         allow_resonant: bool,
-        sequences: Vec<Vec<String>>,
+        sequences: Vec<Vec<BodyRegistryKey>>,
     ) -> Self {
         let count = sequences.len();
         Self::new(
@@ -688,42 +783,50 @@ impl TransferResult {
 
     pub(crate) fn with_mga_named_sequence(
         solutions: Vec<MgaTransferSolution>,
-        sequence_body_ids: Vec<String>,
-        central_body: String,
+        sequence_body_ids: Vec<BodyRegistryKey>,
+        central_body: BodyRegistryKey,
         mu: f64,
         trajectory_model: MgaTrajectoryModel,
         mission_mode: MgaMissionMode,
         algorithm_used: String,
-        best_dv: f64,
         f_evals: usize,
         family_assignments_considered: usize,
-        converged: bool,
-    ) -> Self {
-        Self::new(
+        termination: MgaOptimizationTermination,
+        mbh_outer_termination: Option<MgaOptimizationTermination>,
+        mbh_incumbent_termination: Option<MgaOptimizationTermination>,
+    ) -> LeibnizResult<Self> {
+        let best_dv = solutions.first().map(|solution| solution.total_dv);
+        let payload = MgaNamedSequenceTransferResult {
+            solutions,
+            sequence_body_ids,
+            central_body,
+            mu,
+            trajectory_model,
+            mission_mode,
+            algorithm_used,
+            best_dv,
+            f_evals,
+            family_assignments_considered,
+            has_feasible_solution: best_dv.is_some(),
+            termination,
+            mbh_outer_termination,
+            mbh_incumbent_termination,
+            converged: termination.is_converged(),
+        };
+        payload.validate()?;
+        Ok(Self::new(
             TransferStrategyId::MgaNamedSequence,
-            TransferOutcome::MgaNamedSequence(MgaNamedSequenceTransferResult {
-                solutions,
-                sequence_body_ids,
-                central_body,
-                mu,
-                trajectory_model,
-                mission_mode,
-                algorithm_used,
-                best_dv,
-                f_evals,
-                family_assignments_considered,
-                converged,
-            }),
-        )
+            TransferOutcome::MgaNamedSequence(payload),
+        ))
     }
 
     pub(crate) fn with_mga_solution_propagation(
         trajectory: Trajectory,
         body_ephemeris: Vec<NamedTrajectory>,
-        sequence_body_ids: Vec<String>,
+        sequence_body_ids: Vec<BodyRegistryKey>,
         launch_epoch: f64,
         total_tof_days: f64,
-        central_body: String,
+        central_body: BodyRegistryKey,
         mu: f64,
     ) -> Self {
         Self::new(
@@ -740,13 +843,16 @@ impl TransferResult {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub(crate) fn with_lambert_propagation_body_lookup(
         solution: LambertSolution,
-        central_body: String,
+        central_body: BodyRegistryKey,
         mu: f64,
-        departure_body: String,
-        arrival_body: String,
+        departure_body: BodyRegistryKey,
+        arrival_body: BodyRegistryKey,
         departure_epoch: f64,
         arrival_epoch: f64,
         departure_state: SpacecraftState,
@@ -776,5 +882,71 @@ impl TransferResult {
 
     pub fn outcome(&self) -> &TransferOutcome {
         &self.outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_named_mga_summary() -> MgaNamedSequenceTransferResult {
+        MgaNamedSequenceTransferResult {
+            solutions: Vec::new(),
+            sequence_body_ids: vec![
+                BodyRegistryKey::from_static("earth"),
+                BodyRegistryKey::from_static("mars"),
+            ],
+            central_body: BodyRegistryKey::from_static("sun"),
+            mu: 132_712_440_041.94,
+            trajectory_model: MgaTrajectoryModel::Mga,
+            mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
+            algorithm_used: "jde_sqp".to_owned(),
+            best_dv: None,
+            f_evals: 12,
+            family_assignments_considered: 1,
+            has_feasible_solution: false,
+            termination: MgaOptimizationTermination::MaxIterations,
+            mbh_outer_termination: None,
+            mbh_incumbent_termination: None,
+            converged: false,
+        }
+    }
+
+    #[test]
+    fn named_mga_summary_rejects_best_or_convergence_without_feasible_solution() {
+        let summary = empty_named_mga_summary();
+        summary
+            .validate()
+            .expect("coherent empty summary should validate");
+
+        let mut fabricated_best = summary.clone();
+        fabricated_best.best_dv = Some(f64::INFINITY);
+        assert!(fabricated_best.validate().is_err());
+
+        let mut fabricated_feasibility = summary.clone();
+        fabricated_feasibility.has_feasible_solution = true;
+        assert!(fabricated_feasibility.validate().is_err());
+
+        let mut fabricated_convergence = summary;
+        fabricated_convergence.converged = true;
+        assert!(fabricated_convergence.validate().is_err());
+    }
+
+    #[test]
+    fn named_mbh_summary_preserves_outer_and_incumbent_termination() {
+        let mut summary = empty_named_mga_summary();
+        summary.algorithm_used = "mbh_sqp".to_owned();
+        summary.termination = MgaOptimizationTermination::Mixed;
+        summary.mbh_outer_termination = Some(MgaOptimizationTermination::Stagnated);
+        summary.mbh_incumbent_termination = Some(MgaOptimizationTermination::NumericalFailure);
+        summary
+            .validate()
+            .expect("conflicting MBH reasons must remain explicit and aggregate to mixed");
+
+        summary.termination = MgaOptimizationTermination::Stagnated;
+        assert!(
+            summary.validate().is_err(),
+            "outer termination must not conceal the incumbent's numerical failure"
+        );
     }
 }

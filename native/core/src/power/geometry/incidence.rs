@@ -3,13 +3,15 @@
 //! FROZEN convention 9: incidence = max(0, dot of `R(q_bi)` applied to
 //! the body-frame unit panel normal with the inertial sun direction).
 //! Quaternions ONLY via `math/numerics/quaternion.rs` (scalar-first
-//! Hamilton, body-to-inertial). The LVLH branch is the single home of
-//! the `SolarArrayPointing::BodyFixedLvlh` incidence math —
-//! `power/energy.rs` `solar_input_w` delegates its LVLH branch here
-//! BIT-IDENTICALLY. Fully deterministic, no RNG.
+//! Hamilton, body-to-inertial). The LVLH branch is the Electrical
+//! tier's per-panel `BodyFixedLvlh` incidence home; the EnergyBalance
+//! tier's `power/energy.rs::solar_input_w` computes the same math
+//! inline through `LocalOrbitalBasis::rsw` under its post-audit
+//! fail-fast contract (bit-identical for valid inputs). Fully
+//! deterministic, no RNG.
 
 use crate::{
-    environment::frames::rsw_basis_from_rv,
+    environment::frames::LocalOrbitalBasis,
     math::numerics::{
         math::{cross3, dot3, is_finite_vec3, norm3},
         quaternion::{Quat, quat_rotate},
@@ -67,9 +69,9 @@ pub fn attitude_incidence(q_bi: Quat, normal_b: [f64; 3], sun_dir_i: [f64; 3]) -
 ///   bit-identity.)
 /// - Degenerate orbit geometry (radial or angular-momentum norm at most
 ///   `1e-12`) returns `0.0`, guarded FIRST per the
-///   `adcs/guidance/modes.rs` idiom — `rsw_basis_from_rv` silently
-///   returns identity on degenerate input, which would fabricate an
-///   incidence.
+///   `adcs/guidance/modes.rs` idiom; a basis-construction error behind
+///   that guard (unreachable for guarded inputs) also fail-softs to
+///   `0.0` rather than fabricating an incidence.
 pub fn lvlh_incidence(
     normal_lvlh: [f64; 3],
     sc_pos_rel_body_km: [f64; 3],
@@ -86,16 +88,22 @@ pub fn lvlh_incidence(
         return 0.0;
     }
     // (b) Guard degenerate geometry FIRST (the adcs/guidance/modes.rs
-    // idiom): `rsw_basis_from_rv` silently returns identity on
-    // degenerate input, which would fabricate an incidence.
+    // idiom), preserving this function's fail-soft contract in front of
+    // the fallible basis constructor.
     if norm3(sc_pos_rel_body_km) <= 1e-12
         || norm3(cross3(sc_pos_rel_body_km, sc_vel_i_km_s)) <= 1e-12
     {
         return 0.0;
     }
     // (c) Rows are R (radial), S (along-track), W (orbit-normal) — the
-    // frozen M4 LVLH triad.
-    let [r_hat, s_hat, w_hat] = rsw_basis_from_rv(sc_pos_rel_body_km, sc_vel_i_km_s);
+    // frozen M4 LVLH triad (`LocalOrbitalBasis::rsw`, bit-identical ops
+    // to the pre-audit `rsw_basis_from_rv` for non-degenerate input).
+    // The error arm is unreachable behind the step-(b) guard; fail-soft
+    // to darkness rather than fabricate an incidence.
+    let Ok(basis) = LocalOrbitalBasis::rsw(sc_pos_rel_body_km, sc_vel_i_km_s) else {
+        return 0.0;
+    };
+    let [r_hat, s_hat, w_hat] = basis.rows();
     // (d) LVLH normal into the inertial frame — the EXACT nine-term
     // expansion relocated verbatim from `solar_input_w` (frozen float
     // operation order).

@@ -205,7 +205,7 @@ fn bol_eol_window_rejections_name_field_and_bound() {
 
     // eol_years: 0.0 / negative / NaN rejected (finite strictly positive).
     for bad in [0.0, -3.0, f64::NAN] {
-        expect_rejects(bol_eol(0.98, 0.85, bad), &["eol_years", "positive"]);
+        expect_rejects(bol_eol(0.98, 0.85, bad), &["eol_years", "> 0"]);
     }
 }
 
@@ -233,7 +233,7 @@ fn battery_fade_window_rejections_name_field_and_bound() {
     for bad in [-1.0, f64::NAN] {
         expect_rejects(
             BatteryDegradationSpec::new(0.02, 1e-4, Some(bad)),
-            &["initial_fec", "non-negative"],
+            &["initial_fec", ">= 0"],
         );
     }
 }

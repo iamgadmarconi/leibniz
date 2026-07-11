@@ -51,7 +51,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -70,7 +70,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::{RainPolarization, RfPropagationConfig},
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
         comms::{
@@ -111,6 +111,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -150,6 +154,11 @@ struct SunSpice {
 }
 
 impl SpiceBackend for SunSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -280,7 +289,8 @@ fn circular_leo_trajectory(theta0_rad: f64) -> Trajectory {
 /// chain (antenna + transmitter + receiver) and the C8 capacity fields
 /// (1 antenna, 60 s setup, 60 s teardown).
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(10.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 10.0, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -501,25 +511,33 @@ fn assert_bits_identical(a: &[f64], b: &[f64], channel: &str) {
     }
 }
 
-fn assert_windows_bit_identical(a: &[AccessWindow], b: &[AccessWindow]) {
+fn assert_windows_bit_identical(a: &[AccessPass], b: &[AccessPass]) {
     assert_eq!(a.len(), b.len(), "window counts must match");
     for (i, (wa, wb)) in a.iter().zip(b).enumerate() {
         for (u, v) in [
-            (wa.start_epoch_et, wb.start_epoch_et),
-            (wa.end_epoch_et, wb.end_epoch_et),
-            (wa.duration_s, wb.duration_s),
-            (wa.tca_epoch_et, wb.tca_epoch_et),
-            (wa.tca_range_km, wb.tca_range_km),
+            (wa.start_epoch_et(), wb.start_epoch_et()),
+            (wa.end_epoch_et(), wb.end_epoch_et()),
+            (wa.duration_s(), wb.duration_s()),
         ] {
             assert_eq!(u.to_bits(), v.to_bits(), "window {i}");
         }
         assert_eq!(
-            wa.max_elevation_rad.map(f64::to_bits),
-            wb.max_elevation_rad.map(f64::to_bits),
+            wa.tca_epoch_et().map(f64::to_bits),
+            wb.tca_epoch_et().map(f64::to_bits),
+            "window {i} tca epoch"
+        );
+        assert_eq!(
+            wa.tca_range_km().map(f64::to_bits),
+            wb.tca_range_km().map(f64::to_bits),
+            "window {i} tca range"
+        );
+        assert_eq!(
+            wa.max_elevation_rad().map(f64::to_bits),
+            wb.max_elevation_rad().map(f64::to_bits),
             "window {i} max elevation"
         );
-        assert_eq!(wa.observer_id, wb.observer_id, "window {i} observer id");
-        assert_eq!(wa.target_id, wb.target_id, "window {i} target id");
+        assert_eq!(wa.observer_id(), wb.observer_id(), "window {i} observer id");
+        assert_eq!(wa.target_id(), wb.target_id(), "window {i} target id");
     }
 }
 
@@ -772,21 +790,21 @@ fn golden_contacts_bit_identical_replay_and_pinned_values() {
     assert_eq!(first.windows.len(), 1, "exactly one pass in the span");
     let window = &first.windows[0];
     assert_close(
-        window.start_epoch_et,
+        window.start_epoch_et(),
         golden::WINDOW_START_ET_S,
         EPOCH_TOL_S,
         "window start (1e-6 s)",
     );
     assert_close(
-        window.end_epoch_et,
+        window.end_epoch_et(),
         golden::WINDOW_END_ET_S,
         EPOCH_TOL_S,
         "window end (1e-6 s)",
     );
     // Ids exact: the station id rides target_id; the trajectory end has
     // no id.
-    assert_eq!(window.target_id.as_deref(), Some("gs"));
-    assert_eq!(window.observer_id, None);
+    assert_eq!(window.target_id(), Some("gs"));
+    assert_eq!(window.observer_id(), None);
 
     assert_eq!(first.series.len(), 91, "one sample per 60 s grid point");
     for (k, &i) in PINNED_SERIES_INDICES.iter().enumerate() {
@@ -851,13 +869,13 @@ fn golden_simulate_power_schedule_conservation_and_pinned_values() {
     assert_eq!(first.summary.sample_count, 91);
     let window = &first.windows[0];
     assert_close(
-        window.start_epoch_et,
+        window.start_epoch_et(),
         golden::WINDOW_START_ET_S,
         EPOCH_TOL_S,
         "raw RF window start (1e-6 s)",
     );
     assert_close(
-        window.end_epoch_et,
+        window.end_epoch_et(),
         golden::WINDOW_END_ET_S,
         EPOCH_TOL_S,
         "raw RF window end (1e-6 s)",
@@ -1042,11 +1060,11 @@ fn regen_print_golden_constants() {
     println!("    /// Case (a)/(b): the single RF-feasible pass, `et` seconds.");
     println!(
         "    pub const WINDOW_START_ET_S: f64 = {:?};",
-        window.start_epoch_et
+        window.start_epoch_et()
     );
     println!(
         "    pub const WINDOW_END_ET_S: f64 = {:?};",
-        window.end_epoch_et
+        window.end_epoch_et()
     );
     println!();
     println!("    /// Case (a): margin at the pinned series indices, dB.");

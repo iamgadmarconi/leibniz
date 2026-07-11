@@ -19,7 +19,7 @@ import math
 from leibniz.api import Context, IntegratorConfig, Scenario, Spacecraft, SpacecraftState, run_simulation
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 mu = earth.mu

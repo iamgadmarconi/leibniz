@@ -122,10 +122,12 @@ pub(crate) fn minmax_distances(
     }
 
     let pericenter = a * (1.0 - e);
+    // A hyperbolic transfer has no apocenter. Its finite Lambert arc is bounded
+    // by the endpoint radii unless it crosses periapsis.
     let apocenter = if e < 1.0 {
         a * (1.0 + e)
     } else {
-        f64::INFINITY
+        maximum_distance
     };
 
     if revolutions > 0 {

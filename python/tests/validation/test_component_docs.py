@@ -97,16 +97,16 @@ def _component_docs_text() -> str:
 
 
 def _implemented_operation_names() -> list[str]:
-    """Operation string literals of implemented registry catalog entries.
+    """Operation string literals of available registry catalog entries.
 
     Splits the registry source on the ``OperationInfo`` token, captures the
     string literal after the ``operation:`` token in each chunk, and skips
-    chunks flagged ``implemented: false``.
+    chunks flagged ``availability: OperationAvailability::Unavailable``.
     """
     content = REGISTRY_RS.read_text(encoding="utf-8")
     names: list[str] = []
     for chunk in content.split("OperationInfo"):
-        if "implemented: false" in chunk:
+        if "availability: OperationAvailability::Unavailable" in chunk:
             continue
         match = re.search(r'operation:\s*"([^"]+)"', chunk)
         if match:

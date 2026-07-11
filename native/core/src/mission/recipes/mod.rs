@@ -11,10 +11,30 @@ pub mod types;
 pub(crate) mod wait;
 
 pub(crate) use registry::RecipeRegistry;
-pub use types::{RecipeInfo, RecipeStep, StepKind};
+pub use types::RecipeInfo;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recipe_steps_are_constructible_executable_and_never_successful_noops() {
+        let types_source = include_str!("types.rs");
+        let planner_source = include_str!("../objectives/planner.rs");
+
+        assert!(
+            !types_source.contains("pub label: String")
+                && !types_source.contains("StepConstraints")
+                && !types_source.contains("AnalyticalPlaneChange")
+                && !types_source.contains("ScanVariable")
+                && !types_source.contains("    Scan {"),
+            "recipe vocabulary must not retain unread fields or unconstructible variants"
+        );
+        assert!(
+            !planner_source.contains("StepKind::Scan")
+                && !planner_source.contains("StepKind::AnalyticalPlaneChange"),
+            "the planner must not retain successful no-op or unreachable dispatch arms"
+        );
+    }
+
     #[test]
     fn recipes_module_does_not_define_transfer_scan_helpers() {
         let source = include_str!("mod.rs");

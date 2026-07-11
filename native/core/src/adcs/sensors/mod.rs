@@ -36,7 +36,40 @@ pub use suite::{SensorSuiteSpec, build_sensor_suite};
 pub use sun::SunSensor;
 
 use super::estimation::AttitudeTruth;
-use crate::math::{numerics::quaternion::Quat, rng::SeededRng};
+use crate::{
+    math::{numerics::quaternion::Quat, rng::SeededRng},
+    runtime::errors::LeibnizResult,
+};
+
+/// Frozen sensor-kind identifier for telemetry attribution (the exported
+/// per-sensor telemetry names its kind with [`SensorKind::as_str`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorKind {
+    /// Rate gyro (`MeasurementKind::GyroRate`).
+    Gyro,
+    /// Star tracker (`MeasurementKind::StarTrackerQuaternion`).
+    StarTracker,
+    /// Magnetometer (`MeasurementKind::MagnetometerField`).
+    Magnetometer,
+    /// Sun sensor (`MeasurementKind::SunVector`).
+    SunSensor,
+    /// Onboard orbit-knowledge channel (`MeasurementKind::OrbitState`).
+    Orbit,
+}
+
+impl SensorKind {
+    /// Frozen snake_case identifier used by every serialization surface
+    /// (JSON payloads, Python dicts).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SensorKind::Gyro => "gyro",
+            SensorKind::StarTracker => "star_tracker",
+            SensorKind::Magnetometer => "magnetometer",
+            SensorKind::SunSensor => "sun_sensor",
+            SensorKind::Orbit => "orbit",
+        }
+    }
+}
 
 /// Kind-tagged measurement payload.
 ///
@@ -77,6 +110,19 @@ pub enum MeasurementKind {
 }
 
 impl MeasurementKind {
+    /// The [`SensorKind`] that produces this measurement variant.
+    /// Exhaustive match, no wildcard: a new variant must decide its
+    /// telemetry attribution at compile time.
+    pub fn sensor_kind(&self) -> SensorKind {
+        match self {
+            MeasurementKind::GyroRate { .. } => SensorKind::Gyro,
+            MeasurementKind::StarTrackerQuaternion { .. } => SensorKind::StarTracker,
+            MeasurementKind::MagnetometerField { .. } => SensorKind::Magnetometer,
+            MeasurementKind::SunVector { .. } => SensorKind::SunSensor,
+            MeasurementKind::OrbitState { .. } => SensorKind::Orbit,
+        }
+    }
+
     /// True iff this measurement drives estimator propagation
     /// (`AttitudeEstimator::propagate_to`) rather than the measurement
     /// update path — the frozen tick skeleton propagates BY the gyro and
@@ -115,10 +161,29 @@ pub struct SensorDropoutRecord {
     pub sensor: String,
 }
 
+/// One sensor's raw-measurement outcome for one control tick, recorded by
+/// the pipeline at the point the FSW consumed (or missed) the sample: the
+/// measurement produced at the sensor's LAST due truth sample of the tick,
+/// or `None` when that due sample dropped out — exactly what the estimator
+/// experienced at the tick boundary. Emitted only for sensors that were
+/// due this tick (divisor-`d` sensors skip off-cadence ticks entirely).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SensorTickSample {
+    /// Sensor instance name.
+    pub sensor: String,
+    /// Sensor kind (telemetry attribution).
+    pub kind: SensorKind,
+    /// Measurement payload at the sensor's last due truth sample of the
+    /// tick; `None` = that due sample dropped out (dropout / eclipse /
+    /// exclusion / rate gate — the frozen per-sensor dropout semantics).
+    pub measurement: Option<MeasurementKind>,
+}
+
 /// Attitude sensor seam (SENSE -> estimate -> guide -> control -> allocate).
 ///
-/// `sample` returns `None` when the sensor produces no sample at this tick
-/// (off-cadence or dropout); the caller logs dropouts. Noise comes
+/// `sample` returns `Ok(None)` when the sensor produces no sample at this tick
+/// (off-cadence or dropout), while environment failures remain errors; the
+/// caller logs only physical dropouts. Noise comes
 /// exclusively from the supplied [`SeededRng`] substream (frozen
 /// determinism convention). Environmental references (sun direction,
 /// magnetic field, eclipse state) come exclusively from the supplied
@@ -126,6 +191,10 @@ pub struct SensorDropoutRecord {
 pub trait AttitudeSensor: Send {
     /// Sensor instance name.
     fn name(&self) -> &str;
+
+    /// Sensor kind (telemetry attribution). No default: every sensor —
+    /// including test doubles — must declare its kind at compile time.
+    fn kind(&self) -> SensorKind;
 
     /// Nominal sample rate, Hz.
     fn sample_rate_hz(&self) -> f64;
@@ -137,7 +206,7 @@ pub trait AttitudeSensor: Send {
         truth: &AttitudeTruth,
         env: &dyn AocsEnvironment,
         rng: &mut SeededRng,
-    ) -> Option<Measurement>;
+    ) -> LeibnizResult<Option<Measurement>>;
 
     /// Diagnostic TRUTH channel for NEES telemetry: the sensor's true
     /// (simulated) gyro bias, rad/s. Only the gyro overrides this; every
@@ -161,6 +230,10 @@ mod tests {
             "null"
         }
 
+        fn kind(&self) -> SensorKind {
+            SensorKind::Gyro
+        }
+
         fn sample_rate_hz(&self) -> f64 {
             1.0
         }
@@ -170,8 +243,8 @@ mod tests {
             _truth: &AttitudeTruth,
             _env: &dyn AocsEnvironment,
             _rng: &mut SeededRng,
-        ) -> Option<Measurement> {
-            None
+        ) -> LeibnizResult<Option<Measurement>> {
+            Ok(None)
         }
     }
 
@@ -195,6 +268,7 @@ mod tests {
         assert!(
             sensor
                 .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .expect("sampling should succeed")
                 .is_none()
         );
 

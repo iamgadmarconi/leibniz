@@ -14,7 +14,10 @@
 
 use crate::{
     dynamics::{
-        attitude::{ReferenceOrbit, torques::TorqueModelConfig},
+        attitude::{
+            ReferenceOrbit,
+            torques::{TorqueModelConfig, validate_torque_model_count},
+        },
         maneuvers::types::ManeuverPlan,
     },
     environment::magnetics::MagneticFieldConfig,
@@ -113,6 +116,7 @@ impl LaneDynamicsSpec {
     /// non-empty maneuver plan is rejected on non-[`Scenario`](LaneDynamicsModel::Scenario)
     /// models because only scenario-derived dynamics execute a plan.
     pub fn validate(&self) -> LeibnizResult<()> {
+        validate_torque_model_count(self.torques.len())?;
         match &self.model {
             LaneDynamicsModel::Scenario => {}
             LaneDynamicsModel::TwoBody { mu_km3_s2 } => {
@@ -201,6 +205,20 @@ mod tests {
                 "two-body mu = {mu} must be rejected",
             );
         }
+    }
+
+    #[test]
+    fn lane_dynamics_rejects_excessive_torques_before_other_nested_validation() {
+        let spec = LaneDynamicsSpec::two_body(f64::NAN).with_torques(vec![
+            TorqueModelConfig::GravityGradient {
+                mu_km3_s2: -1.0,
+            };
+            crate::dynamics::attitude::MAX_TORQUE_MODELS + 1
+        ]);
+        let error = spec
+            .validate()
+            .expect_err("torque count must be bounded before nested model validation");
+        assert!(error.to_string().contains("torque models"), "{error}");
     }
 
     #[test]

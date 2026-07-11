@@ -14,8 +14,7 @@ use super::interval::{MarchGrid, TimeInterval, interval_flags, validate_disjoint
 use crate::{
     analysis::LeibnizResult,
     mission::{
-        attitude::{validate_finite_non_negative, validate_name},
-        spacecraft::PayloadSpec,
+        attitude::validate_name, power::require_non_negative_finite, spacecraft::PayloadSpec,
     },
 };
 
@@ -39,7 +38,7 @@ impl PayloadDutySource {
     ) -> LeibnizResult<Self> {
         let name = name.into();
         validate_name(&name, "payload duty source")?;
-        validate_finite_non_negative(power_w, "payload power_w")?;
+        require_non_negative_finite(power_w, "payload power_w")?;
         validate_disjoint_sorted(&windows, "payload duty windows")?;
         Ok(Self {
             name,

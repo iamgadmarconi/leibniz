@@ -159,7 +159,7 @@ use super::{
         burns::{BurnExecutor, BurnKind, lvlh_to_inertial_dv},
         cw::CwModel,
         docking::CaptureDetector,
-        events::{SafetyEventKind, SafetyEventRecord},
+        events::{LocatedSafetyEvent, SafetyEventKind, SafetyEventRecord},
         guidance::{
             PhaseActivation, TranslationalCommand, TranslationalGuidance,
             TranslationalGuidanceContext, TranslationalGuidanceRegistry,
@@ -174,8 +174,11 @@ use super::{
         sequencer::{ExitReason, PhaseTransitionRecord, RpoSequencer},
         target_ephemeris::TargetEphemeris,
     },
-    request::RpoComponentRunRequest,
-    telemetry::{RpoComponentRunResponse, RpoRunOutcome, RpoSampleExtras, RpoTelemetryRecorder},
+    request::{RpoComponentRunRequest, RpoTargetAttitudeProvenance},
+    telemetry::{
+        PassiveAbortMarginSample, RpoComponentRunResponse, RpoRunOutcome, RpoSampleExtras,
+        RpoTelemetryRecorder,
+    },
 };
 use crate::{
     adcs::{
@@ -183,7 +186,8 @@ use crate::{
         RpoGuidanceTarget, SlewConfig, TargetPortGeometry,
         estimation::AttitudeTruth,
         simulation::{
-            AocsTelemetryRecorder, NavTelemetryRecorder, build_allocator_chain, build_fsw_pipeline,
+            AocsTelemetryRecorder, FswTrajectoryInterval, NavTelemetryRecorder,
+            SensorTelemetryRecorder, build_allocator_chain, build_fsw_pipeline,
             build_segment_t_eval, decode_truth, record_nav_tick, renormalize_quat_block,
         },
     },
@@ -195,7 +199,6 @@ use crate::{
         rigid_body_layout::RigidBodyLayout,
         validation::Validated,
     },
-    simulation::kernel::{LocatedEventSample, TrajectoryInterval},
 };
 
 /// Absolute tolerance for matching a kernel-supplied truth sample to the
@@ -215,6 +218,8 @@ const MIN_COMMAND_DV_KM_S: f64 = 1e-15;
 /// chaser truth dynamics, no initial truth state, and no target ephemeris
 /// (the target is a per-tick cross-object read set on the runtime).
 pub struct PreparedRpoComponentRun {
+    /// Provenance of the target attitude/rate policy selected by the request.
+    target_attitude_provenance: RpoTargetAttitudeProvenance,
     /// Assembled chaser FSW pipeline.
     pipeline: FswPipeline,
     /// Chaser rigid-body layout (always coupled).
@@ -259,8 +264,20 @@ pub struct PreparedRpoComponentRun {
     /// Interior gyro multiplicity `m` (truth sub-samples per control tick;
     /// 1 when no gyros).
     interior_multiplicity: usize,
+    /// Whether the chaser actuator suite declares magnetorquers (fixes the
+    /// commanded-dipole telemetry channel's presence mode — construction
+    /// truth, never inferred from tick evidence; a zero-tick terminal row
+    /// still records the channel when true).
+    has_mtq: bool,
     /// Master determinism seed.
     seed: u64,
+}
+
+impl PreparedRpoComponentRun {
+    /// Interior gyro cadence compiled into this immutable execution plan.
+    pub(crate) const fn interior_multiplicity(&self) -> usize {
+        self.interior_multiplicity
+    }
 }
 
 /// Pure-FSW runtime for one prepared RPO lane (K4).
@@ -274,6 +291,7 @@ pub struct RpoFswRuntime {
     /// Per-tick target ephemeris (set from the cross-object trajectory
     /// interval read before each advance; `None` until the first tick).
     ephemeris: Option<Box<dyn TargetEphemeris>>,
+    target_attitude_provenance: RpoTargetAttitudeProvenance,
     pipeline: FswPipeline,
     layout: RigidBodyLayout,
     sequencer: RpoSequencer,
@@ -290,11 +308,11 @@ pub struct RpoFswRuntime {
     burn_model: RpoBurnModelConfig,
     t_start: f64,
     dt: f64,
-    tick_count: usize,
     interior_multiplicity: usize,
     seed: u64,
     recorder: AocsTelemetryRecorder,
     nav_recorder: NavTelemetryRecorder,
+    sensor_recorder: SensorTelemetryRecorder,
     rpo_recorder: RpoTelemetryRecorder,
     transitions: Vec<PhaseTransitionRecord>,
     safety_events: Vec<SafetyEventRecord>,
@@ -316,7 +334,6 @@ pub struct RpoFswRuntime {
     last_translational_command: Option<TranslationalCommand>,
     last_resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
     last_actuator_commands: Option<ActuatorCommands>,
-    next_tick_index: usize,
 }
 
 /// Capture-detection context prepared from a docking configuration: the
@@ -348,6 +365,8 @@ impl RpoComponentCompiler {
         validated: Validated<RpoComponentRunRequest>,
     ) -> LeibnizResult<PreparedRpoComponentRun> {
         let request = validated.into_inner();
+        let fsw = request.fsw_control_spec()?;
+        let target_attitude_provenance = request.target.attitude_provenance();
         let mu = request.target.mu_km3_s2;
         let layout = request.chaser.rigid_body.layout;
 
@@ -379,7 +398,7 @@ impl RpoComponentCompiler {
         let mode_manager = build_phase_mode_manager(
             request.t_start_s,
             &request.phases[0].attitude,
-            request.chaser.slew.clone(),
+            fsw.slew.clone(),
         )?;
         let actuators = request
             .chaser
@@ -396,35 +415,22 @@ impl RpoComponentCompiler {
         let allocator = build_allocator_chain(
             actuators,
             layout,
-            request.chaser.cmg_allocator.as_ref(),
-            request.chaser.allocator,
-            request
-                .chaser
-                .momentum_manager
+            fsw.cmg_allocator.as_ref(),
+            fsw.allocator.clone(),
+            fsw.momentum_manager
                 .as_ref()
                 .and_then(|m| m.rcs.as_ref())
                 .is_some(),
             request.chaser.rigid_body.mass_properties.com_offset_b_m(),
         )?;
-        let pipeline = build_fsw_pipeline(
-            &request.chaser.estimator,
-            &request.chaser.sensors,
-            &request.chaser.environment,
-            &request.chaser.controller,
-            request.chaser.momentum_manager.as_ref(),
-            actuators,
-            mode_manager,
-            allocator,
-            request.control_dt_s,
-            request.seed,
-        )?;
+        let has_mtq = !actuators.magnetorquers.is_empty();
+        let pipeline = build_fsw_pipeline(&fsw, actuators, mode_manager, allocator)?;
 
         // (3) Sequencer, burn executor, relative navigation, and the initial
         // phase's translational guidance (activation anchored at t_start
         // with the request's LVLH relative state — the anchor comes straight
         // from the request; no inertial chaser realization is needed).
-        let mut sequencer = RpoSequencer::new(request.phases.clone(), request.abort.clone())?;
-        sequencer.initialize(request.t_start_s)?;
+        let sequencer = RpoSequencer::new(request.phases.clone(), request.abort.clone())?;
         let executor = BurnExecutor::new();
         let navigation = build_relative_navigation(&request.navigation, request.seed)?;
         let activation = PhaseActivation {
@@ -491,18 +497,10 @@ impl RpoComponentCompiler {
             }
         };
 
-        // Interior gyro multiplicity from the FIRST gyro, exactly as the
-        // adcs prepare (request/pipeline validation enforce integrality).
-        let interior_multiplicity = request
-            .chaser
-            .sensors
-            .gyros
-            .first()
-            .map(|gyro| (gyro.sample_rate_hz() * request.control_dt_s).round() as usize)
-            .unwrap_or(1)
-            .max(1);
+        let interior_multiplicity = fsw.cadence().interior_multiplicity();
 
         Ok(PreparedRpoComponentRun {
+            target_attitude_provenance,
             pipeline,
             layout,
             sequencer,
@@ -510,7 +508,7 @@ impl RpoComponentCompiler {
             navigation,
             cw,
             guidance,
-            slew: request.chaser.slew,
+            slew: fsw.slew,
             dv_budget_km_s: request.abort.dv_budget_km_s,
             safety: request.safety,
             monitor,
@@ -521,6 +519,7 @@ impl RpoComponentCompiler {
             control_dt_s: request.control_dt_s,
             tick_count: request.tick_count,
             interior_multiplicity,
+            has_mtq,
             seed: request.seed,
         })
     }
@@ -530,9 +529,10 @@ impl RpoFswRuntime {
     /// Create a pure-FSW RPO runtime from a prepared component run.
     pub fn new(prepared: PreparedRpoComponentRun) -> LeibnizResult<Self> {
         let PreparedRpoComponentRun {
+            target_attitude_provenance,
             mut pipeline,
             layout,
-            sequencer,
+            mut sequencer,
             executor,
             navigation,
             cw,
@@ -548,6 +548,7 @@ impl RpoFswRuntime {
             control_dt_s,
             tick_count,
             interior_multiplicity,
+            has_mtq,
             seed,
         } = prepared;
 
@@ -560,10 +561,17 @@ impl RpoFswRuntime {
             .map(|(index, condition)| condition.condition_id(index))
             .collect();
         pipeline.initialize(t_start_s)?;
+        sequencer.initialize(t_start_s)?;
+        // Raw-sensor recorder over the assembled pipeline's channels — the
+        // SAME seam as the ADCS component runtime (`AocsFswRuntime::new`),
+        // so due-tick grids, `valid`, and hold semantics are identical.
+        let sensor_recorder =
+            SensorTelemetryRecorder::new(pipeline.sensor_channel_summaries(), tick_count);
         let active_phase_name = sequencer.phases()[0].name.clone();
 
         Ok(Self {
             ephemeris: None,
+            target_attitude_provenance,
             pipeline,
             layout,
             sequencer,
@@ -580,11 +588,11 @@ impl RpoFswRuntime {
             burn_model,
             t_start: t_start_s,
             dt: control_dt_s,
-            tick_count,
             interior_multiplicity,
             seed,
-            recorder: AocsTelemetryRecorder::new(wheel_count, tick_count + 1),
+            recorder: AocsTelemetryRecorder::new(wheel_count, has_mtq, tick_count + 1),
             nav_recorder: NavTelemetryRecorder::new(tick_count),
+            sensor_recorder,
             rpo_recorder: RpoTelemetryRecorder::new(tick_count + 1, safety_condition_ids),
             transitions: Vec::new(),
             safety_events: Vec::new(),
@@ -600,7 +608,6 @@ impl RpoFswRuntime {
             last_translational_command: None,
             last_resolved_delta_v_inertial_km_s: None,
             last_actuator_commands: None,
-            next_tick_index: 0,
         })
     }
 
@@ -620,20 +627,51 @@ impl RpoFswRuntime {
     /// Abort-policy hit latches the condition in the monitor and sets the
     /// forced abort consumed by the next tick's step (d) (first-wins routing,
     /// frozen).
-    pub fn observe_located_safety_events(
+    pub fn observe_located_safety_events<'a>(
         &mut self,
-        events: &[LocatedEventSample],
+        events: impl IntoIterator<Item = LocatedSafetyEvent<'a>>,
     ) -> LeibnizResult<()> {
         for event in events {
             if self.early.is_some() {
                 break;
             }
-            if event.event_index >= self.safety.conditions.len() {
+            let time_s = event.time_s();
+            let event_index = event.event_index();
+            let event_id = event.event_id();
+            let value = event.value();
+            let state_flat = event.state_flat();
+            if !time_s.is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "rpo runtime observed a located safety event with non-finite time {}",
+                    time_s,
+                )));
+            }
+            if !value.is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "rpo runtime observed located safety event '{}' with non-finite margin {}",
+                    event_id, value,
+                )));
+            }
+            if state_flat.len() != self.layout.dim() {
+                return Err(LeibnizError::validation(format!(
+                    "rpo runtime observed located safety event '{}' with state length {}, expected {}",
+                    event_id,
+                    state_flat.len(),
+                    self.layout.dim(),
+                )));
+            }
+            if state_flat.iter().any(|value| !value.is_finite()) {
+                return Err(LeibnizError::validation(format!(
+                    "rpo runtime observed located safety event '{}' with a non-finite state",
+                    event_id,
+                )));
+            }
+            if event_index >= self.safety.conditions.len() {
                 return Err(LeibnizError::runtime(format!(
                     "rpo runtime observed located safety event '{}' with condition \
                      index {} outside the {} declared safety conditions",
-                    event.event_id,
-                    event.event_index,
+                    event_id,
+                    event_index,
                     self.safety.conditions.len(),
                 )));
             }
@@ -645,15 +683,36 @@ impl RpoFswRuntime {
                     )
                 })?;
                 (
-                    monitor.condition_id(event.event_index),
-                    monitor.policy(event.event_index),
+                    monitor.condition_id(event_index),
+                    monitor.policy(event_index),
                 )
             };
+            if event_id != condition_id {
+                return Err(LeibnizError::validation(format!(
+                    "rpo runtime observed located safety event id '{}' for condition index {}, expected '{}'",
+                    event_id, event_index, condition_id,
+                )));
+            }
+            if policy == ViolationPolicy::Log {
+                return Err(LeibnizError::validation(
+                    "rpo simulation: a Log-policy safety condition can never arm an in-segment event",
+                ));
+            }
+
+            // Prepare every fallible routing artifact before mutating event
+            // telemetry, monitor latches, or terminal/abort state.
+            let terminal_override = if policy == ViolationPolicy::Terminate {
+                let mut terminal = state_flat.to_vec();
+                renormalize_quat_block(&mut terminal, self.layout)?;
+                Some(terminal)
+            } else {
+                None
+            };
             self.safety_events.push(SafetyEventRecord {
-                t_s: event.time_s,
-                condition_index: event.event_index,
+                t_s: time_s,
+                condition_index: event_index,
                 condition_id: condition_id.clone(),
-                margin: event.value,
+                margin: value,
                 policy,
                 kind: SafetyEventKind::ArmedEventHit,
             });
@@ -662,33 +721,24 @@ impl RpoFswRuntime {
                     // Terminal rows at t_e on the refined event state (the
                     // renormalization touches only the quaternion block, so
                     // the translational terminal range is the refined value).
-                    let mut terminal = event.state_flat.clone();
-                    renormalize_quat_block(&mut terminal, self.layout)?;
-                    self.terminal_override_state = Some(terminal);
+                    self.terminal_override_state = terminal_override;
                     self.early = Some((
-                        event.time_s,
+                        time_s,
                         RpoRunOutcome::KozViolation {
                             condition_id,
-                            t_violation_s: event.time_s,
+                            t_violation_s: time_s,
                         },
                     ));
                 }
                 ViolationPolicy::Abort => {
                     if let Some(monitor) = self.monitor.as_mut() {
-                        monitor.latch(event.event_index);
+                        monitor.latch(event_index);
                     }
                     if self.forced_abort.is_none() {
                         self.forced_abort = Some(condition_id);
                     }
                 }
-                ViolationPolicy::Log => {
-                    // Unreachable through the arming contract: Log-policy
-                    // conditions never arm in-segment events.
-                    return Err(LeibnizError::validation(
-                        "rpo simulation: a Log-policy safety condition can never \
-                         arm an in-segment event",
-                    ));
-                }
+                ViolationPolicy::Log => unreachable!("Log policy rejected before commit"),
             }
         }
         Ok(())
@@ -713,23 +763,32 @@ impl RpoFswRuntime {
     /// `latest_interval` is the latest committed dense trajectory interval,
     /// required for tick `k > 0` with an interior sub-grid (it is the
     /// `[t_{k-1}, t_k]` interval the previous tick integrated). Returns
-    /// `false` when the runtime has no more ticks to execute because it
-    /// exhausted the span or latched an early terminal outcome.
-    pub fn advance_next_tick(
+    /// `false` when a terminal outcome is already latched or latches during
+    /// this tick. Tick identity comes from the kernel scheduler; this runtime
+    /// owns no shadow tick index.
+    pub fn advance_tick(
         &mut self,
+        tick_index: usize,
+        tick_time_s: f64,
         object_state_flat: &[f64],
         time_s: f64,
-        latest_interval: Option<&TrajectoryInterval>,
+        latest_interval: Option<&FswTrajectoryInterval<'_>>,
     ) -> LeibnizResult<bool> {
-        if self.early.is_some() || self.next_tick_index >= self.tick_count {
+        if self.early.is_some() {
             return Ok(false);
         }
 
         // (a) Multiplicative tick time (determinism contract), the boundary
         // authoritative state, and the PRE-burn pending truths for the FSW
         // pipeline tick.
-        let k = self.next_tick_index;
-        let t_k = self.t_start + k as f64 * self.dt;
+        let k = tick_index;
+        let t_k = tick_time_s;
+        let anchored_time_s = self.t_start + k as f64 * self.dt;
+        if (t_k - anchored_time_s).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
+            return Err(LeibnizError::runtime(format!(
+                "rpo runtime received scheduler tick {k} at {t_k} s, expected anchored time {anchored_time_s} s",
+            )));
+        }
         if (time_s - t_k).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
             return Err(LeibnizError::runtime(format!(
                 "rpo runtime expected authoritative object state at tick {k} time {t_k} s, got {time_s} s",
@@ -758,15 +817,17 @@ impl RpoFswRuntime {
                     "rpo runtime requires the latest trajectory interval at tick {k} (t={t_k} s) but none was published",
                 ))
             })?;
-            if (interval.end_time_s - t_k).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
+            if !interval.end_time_s().is_finite()
+                || (interval.end_time_s() - t_k).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S
+            {
                 return Err(LeibnizError::runtime(format!(
                     "rpo runtime trajectory interval is stale at tick {k}: interval end time {} s, tick time {t_k} s",
-                    interval.end_time_s,
+                    interval.end_time_s(),
                 )));
             }
             let t_eval =
                 build_segment_t_eval(self.t_start, self.dt, k - 1, self.interior_multiplicity);
-            let sampled = interval.trajectory.sample_at(&t_eval)?;
+            let sampled = interval.trajectory().sample_at(&t_eval)?;
             let dim = self.layout.dim();
             let states_flat = sampled.states_flat();
             let times = sampled.times();
@@ -852,7 +913,7 @@ impl RpoFswRuntime {
                     "rpo simulation: safety monitor exists without a truth relative state",
                 )
             })?;
-            let boundary_step = monitor.boundary_step(t_k, rel_truth);
+            let boundary_step = monitor.boundary_step(t_k, rel_truth)?;
             self.safety_events
                 .extend(boundary_step.events.iter().cloned());
             if let Some(index) = boundary_step.terminate {
@@ -897,15 +958,20 @@ impl RpoFswRuntime {
         // the NAV ESTIMATE (the screen is FSW-side prediction — frozen),
         // recorded every tick; the trigger fires on the falling crossing
         // to at or below zero.
-        let mut passive_margin_sample: Option<f64> = None;
+        let mut passive_margin_sample: Option<PassiveAbortMarginSample> = None;
         if let (Some(config), Some(monitor_ref)) =
             (self.safety.passive_abort.as_ref(), self.monitor.as_ref())
         {
             let margin = passive_abort_min_margin(&self.cw, &rel, monitor_ref, config)?;
-            passive_margin_sample = Some(margin);
-            let crossed = margin <= 0.0 && self.prev_passive_margin.is_none_or(|prev| prev > 0.0);
-            self.prev_passive_margin = Some(margin);
-            if crossed {
+            passive_margin_sample = Some(match margin {
+                Some(value) => PassiveAbortMarginSample::Evaluated(value),
+                None => PassiveAbortMarginSample::NoActiveKeepOutZone,
+            });
+            let crossed = margin.is_some_and(|value| {
+                value <= 0.0 && self.prev_passive_margin.is_none_or(|prev| prev > 0.0)
+            });
+            self.prev_passive_margin = margin;
+            if let Some(margin) = margin.filter(|_| crossed) {
                 self.safety_events.push(SafetyEventRecord {
                     t_s: t_k,
                     condition_index: self.safety.conditions.len(),
@@ -1061,7 +1127,8 @@ impl RpoFswRuntime {
         self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
 
         // (g) Recorders: adcs row from the boundary truth, nav row plus
-        // events, and the RPO row.
+        // events, raw sensor rows (the same seam as the ADCS component
+        // runtime), and the RPO row.
         self.recorder.record_tick(
             t_k,
             boundary.q_bi,
@@ -1080,6 +1147,8 @@ impl RpoFswRuntime {
             std::mem::take(&mut tick_output.update_records),
             std::mem::take(&mut tick_output.dropouts),
         );
+        self.sensor_recorder
+            .record_tick(t_k, &tick_output.sensor_samples)?;
         self.rpo_recorder.record(
             t_k,
             &rel,
@@ -1095,13 +1164,12 @@ impl RpoFswRuntime {
             },
         );
 
-        self.next_tick_index += 1;
         Ok(true)
     }
 
-    /// Whether this runtime still needs another scheduler tick.
-    pub(crate) fn has_pending_tick(&self) -> bool {
-        self.early.is_none() && self.next_tick_index < self.tick_count
+    /// Whether a terminal domain outcome has latched.
+    pub(crate) fn terminal_outcome_latched(&self) -> bool {
+        self.early.is_some()
     }
 
     /// Last translational guidance command issued at the most recently completed tick.
@@ -1122,10 +1190,6 @@ impl RpoFswRuntime {
 
     /// Interior sensor sub-grid multiplicity: the number of interior points the
     /// runtime samples per control tick (1 means no sub-grid).
-    pub(crate) fn interior_multiplicity(&self) -> usize {
-        self.interior_multiplicity
-    }
-
     /// Finish after all ticks or after an early terminal outcome and emit the
     /// frozen RPO response.
     ///
@@ -1152,25 +1216,11 @@ impl RpoFswRuntime {
                 };
                 (t_early_s, outcome, state)
             }
-            None => {
-                if self.next_tick_index != self.tick_count {
-                    return Err(LeibnizError::runtime(format!(
-                        "rpo runtime finish called after {} of {} ticks",
-                        self.next_tick_index, self.tick_count
-                    )));
-                }
-                let t_final_s = self.t_start + self.tick_count as f64 * self.dt;
-                if (time_s - t_final_s).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
-                    return Err(LeibnizError::runtime(format!(
-                        "rpo runtime expected terminal authoritative object state at {t_final_s} s, got {time_s} s",
-                    )));
-                }
-                (
-                    t_final_s,
-                    RpoRunOutcome::SpanComplete,
-                    terminal_state_flat.to_vec(),
-                )
-            }
+            None => (
+                time_s,
+                RpoRunOutcome::SpanComplete,
+                terminal_state_flat.to_vec(),
+            ),
         };
 
         // Terminal (span exhausted, sequence complete, aborted, captured,
@@ -1197,7 +1247,7 @@ impl RpoFswRuntime {
             target_w,
             ephemeris.docking_port(),
         )));
-        if self.next_tick_index == 0 {
+        if self.last_actuator_commands.is_none() {
             // The terminal outcome latched AT tick 0 (a Terminate-policy
             // safety condition, capture criterion, or sequencer exit already
             // satisfied at the start epoch): the FSW pipeline never ticked,
@@ -1239,9 +1289,13 @@ impl RpoFswRuntime {
         };
         let terminal_passive_margin =
             match (self.safety.passive_abort.as_ref(), self.monitor.as_ref()) {
-                (Some(config), Some(monitor)) => Some(passive_abort_min_margin(
-                    &self.cw, &rel_final, monitor, config,
-                )?),
+                (Some(config), Some(monitor)) => {
+                    let margin = passive_abort_min_margin(&self.cw, &rel_final, monitor, config)?;
+                    Some(match margin {
+                        Some(value) => PassiveAbortMarginSample::Evaluated(value),
+                        None => PassiveAbortMarginSample::NoActiveKeepOutZone,
+                    })
+                }
                 _ => None,
             };
         let terminal_margins: Option<Vec<f64>> = if self.monitor.is_some() {
@@ -1260,7 +1314,7 @@ impl RpoFswRuntime {
                     .conditions
                     .iter()
                     .map(|condition| condition_margin(condition, &rel_truth))
-                    .collect(),
+                    .collect::<LeibnizResult<Vec<_>>>()?,
             )
         } else {
             None
@@ -1283,13 +1337,16 @@ impl RpoFswRuntime {
         let telemetry = self.rpo_recorder.finish()?;
         let adcs = self.recorder.finish()?;
         let nav = self.nav_recorder.finish()?;
+        let sensors = self.sensor_recorder.finish()?;
         let total_dv_km_s = self.executor.total_dv_km_s();
         let burns = self.executor.into_records();
 
         Ok(RpoComponentRunResponse {
+            target_attitude_provenance: self.target_attitude_provenance,
             telemetry,
             adcs,
             nav,
+            sensors,
             burns,
             transitions: self.transitions,
             safety_events: self.safety_events,
@@ -1314,7 +1371,10 @@ impl RpoFswRuntime {
 /// active burn. A nonnull `Impulse` PREEMPTS an active burn; a
 /// `VelocitySetpoint` correction DEFERS to one. Commands below
 /// `MIN_COMMAND_DV_KM_S` coast.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)]
 fn execute_translational_command(
     command: TranslationalCommand,
     burn_model: &RpoBurnModelConfig,
@@ -1413,7 +1473,7 @@ fn execute_translational_command(
                 }
             };
             if let Some(dv_lvlh) = dv_lvlh {
-                let dv_inertial = lvlh_to_inertial_dv(target_r, target_v, dv_lvlh);
+                let dv_inertial = lvlh_to_inertial_dv(target_r, target_v, dv_lvlh)?;
                 let planner = planner.ok_or_else(|| {
                     // Unreachable: prepare pairs RcsFinite with a
                     // planner.

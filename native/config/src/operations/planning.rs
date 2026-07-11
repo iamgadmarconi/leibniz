@@ -17,17 +17,19 @@
 //! SPICE backend; the analytic `NullSpice` backend is rejected up front with an
 //! actionable message (the same guard `propagate` applies).
 
+mod raw_preflight;
+
 use native_core::{
     dynamics::maneuvers::types::{
-        BurnFrame, BurnTrigger, EventCondition, FrameOriginRef, ImpulsiveBurnSpec, ManeuverCommand,
-        ManeuverPlan,
+        BurnFrame, BurnTrigger, FrameOriginRef, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
     },
+    environment::bodies::BodyRegistryKey,
     mission::{
         objectives::{
             AltitudeOrRadius, ArrivalType, BurnTimingHint, C3OrVinf, CircularizeLocation,
             DepartureDirection, ElementRepr, ElementTarget, EpochRef, ManeuverObjective,
-            ObjectiveConstraints, OrbitalElement, PlanningRequest, PlanningResult, SolverStrategy,
-            TimeWindow, TourLeg, WaitCondition,
+            ObjectiveConstraints, ObjectiveTreeBudget, OrbitalElement, PlanningRequest,
+            PlanningResult, SolverStrategy, TimeWindow, TourLeg, WaitCondition,
         },
         recipes::types::RecipeInfo,
         scenario::ScenarioSpec,
@@ -35,22 +37,22 @@ use native_core::{
     },
     runtime::{context::Context, validation::Validated},
 };
+use raw_preflight::preflight_planning_spec;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
     dto::planning::{
         AltitudeOrRadiusDto, ArrivalTypeDto, BurnTimingHintDto, C3OrVinfDto,
-        CircularizeLocationDto, CrossingDirectionDto, DepartureDirectionDto, ElementReprDto,
-        ElementTargetDto, EpochRefDto, EventBodyRefDto, EventConditionDto, ManeuverObjectiveDto,
-        ObjectiveConstraintsDto, OrbitalElementDto, PlanningDto, SolverStrategyDto, TimeWindowDto,
-        TourLegDto, WaitConditionDto,
+        CircularizeLocationDto, DepartureDirectionDto, ElementReprDto, ElementTargetDto,
+        EpochRefDto, ManeuverObjectiveDto, ObjectiveConstraintsDto, OrbitalElementDto, PlanningDto,
+        SolverStrategyDto, TimeWindowDto, TourLegDto, WaitConditionDto,
     },
-    error::CliError,
-    registry::{Backend, OperationOutput},
+    error::{CliError, deserialize_spec},
+    registry::{Backend, OperationOutput, OutputProjection},
     translate::{
-        maneuver_plan_into_core, scenario_analytic_backend_gap, scenario_into_core,
-        spacecraft_into_core, state_into_core,
+        event_condition_into_core, maneuver_plan_into_core, scenario_analytic_backend_gap,
+        scenario_into_core, spacecraft_into_core, state_into_core,
     },
 };
 
@@ -153,92 +155,202 @@ fn arrival_into_core(dto: ArrivalTypeDto) -> ArrivalType {
     }
 }
 
-fn tour_leg_into_core(dto: TourLegDto) -> TourLeg {
-    TourLeg {
-        body: dto.body,
+fn body_key(name: String, path: &str) -> Result<BodyRegistryKey, CliError> {
+    BodyRegistryKey::new(name).map_err(|error| CliError::from(error).at(path))
+}
+
+fn tour_leg_into_core(dto: TourLegDto) -> Result<TourLeg, CliError> {
+    Ok(TourLeg {
+        body: body_key(dto.body, "/spec/objective/legs/body")?,
         arrival: arrival_into_core(dto.arrival),
         window: time_window_into_core(dto.window),
-    }
+    })
 }
 
-// ── Event conditions ──────────────────────────────────────────────────────────
-
-fn crossing_direction_into_core(
-    dto: CrossingDirectionDto,
-) -> native_core::dynamics::maneuvers::types::CrossingDirection {
-    use native_core::dynamics::maneuvers::types::CrossingDirection;
-    match dto {
-        CrossingDirectionDto::Either => CrossingDirection::Either,
-        CrossingDirectionDto::Ascending => CrossingDirection::Ascending,
-        CrossingDirectionDto::Descending => CrossingDirection::Descending,
-    }
-}
-
-fn event_body_ref_into_core(
-    dto: EventBodyRefDto,
-) -> native_core::dynamics::maneuvers::types::EventBodyRef {
-    use native_core::dynamics::maneuvers::types::EventBodyRef;
-    match dto {
-        EventBodyRefDto::Index { index } => EventBodyRef::Index(index),
-        EventBodyRefDto::Name { name } => EventBodyRef::Name(name),
-    }
-}
-
-fn event_condition_into_core(dto: EventConditionDto) -> EventCondition {
-    match dto {
-        EventConditionDto::Periapsis => EventCondition::Periapsis,
-        EventConditionDto::Apoapsis => EventCondition::Apoapsis,
-        EventConditionDto::AscendingNode => EventCondition::AscendingNode,
-        EventConditionDto::DescendingNode => EventCondition::DescendingNode,
-        EventConditionDto::TrueAnomaly { angle_deg } => EventCondition::TrueAnomaly { angle_deg },
-        EventConditionDto::Radius {
-            radius_km,
-            direction,
-        } => EventCondition::Radius {
-            radius_km,
-            direction: crossing_direction_into_core(direction),
-        },
-        EventConditionDto::ClosestApproach { body } => EventCondition::ClosestApproach {
-            body: event_body_ref_into_core(body),
-        },
-        EventConditionDto::SoiEntry { body } => EventCondition::SoiEntry {
-            body: event_body_ref_into_core(body),
-        },
-        EventConditionDto::SoiExit { body } => EventCondition::SoiExit {
-            body: event_body_ref_into_core(body),
-        },
-        EventConditionDto::EclipseEntry {
-            occulting_body,
-            sun,
-        } => EventCondition::EclipseEntry {
-            occulting_body: event_body_ref_into_core(occulting_body),
-            sun: event_body_ref_into_core(sun),
-        },
-        EventConditionDto::EclipseExit {
-            occulting_body,
-            sun,
-        } => EventCondition::EclipseExit {
-            occulting_body: event_body_ref_into_core(occulting_body),
-            sun: event_body_ref_into_core(sun),
-        },
-    }
-}
-
-fn wait_condition_into_core(dto: WaitConditionDto) -> WaitCondition {
-    match dto {
+fn wait_condition_into_core(dto: WaitConditionDto) -> Result<WaitCondition, CliError> {
+    Ok(match dto {
         WaitConditionDto::Event { event, occurrence } => WaitCondition::Event {
-            event: event_condition_into_core(event),
+            event: event_condition_into_core(event, "/spec/objective/condition/event")?,
             occurrence,
         },
         WaitConditionDto::Duration { seconds } => WaitCondition::Duration(seconds),
         WaitConditionDto::Epoch { epoch_s } => WaitCondition::Epoch(epoch_s),
-    }
+    })
 }
 
 // ── Objective ─────────────────────────────────────────────────────────────────
 
-fn objective_into_core(dto: ManeuverObjectiveDto) -> ManeuverObjective {
-    match dto {
+fn objective_into_core(dto: ManeuverObjectiveDto) -> Result<ManeuverObjective, CliError> {
+    validate_objective_dto_tree(&dto)?;
+    lower_objective_into_core(dto)?
+        .validated()
+        .map_err(|error| CliError::from(error).at("/spec/objective"))
+}
+
+fn charge_objective_dto_target_payload(
+    element_target_count: &mut usize,
+    payload_count: usize,
+    node_count: usize,
+    leaf_work_count: usize,
+    max_depth: usize,
+) -> Result<(), CliError> {
+    let to_cli_error = |error| CliError::from(error).at("/spec/objective");
+    ObjectiveTreeBudget::validate_element_target_count(payload_count).map_err(&to_cli_error)?;
+    *element_target_count = (*element_target_count)
+        .checked_add(payload_count)
+        .ok_or_else(|| {
+            to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                "objective DTO tree element-target count overflowed usize",
+            ))
+        })?;
+    ObjectiveTreeBudget::try_new_with_work(
+        node_count,
+        leaf_work_count,
+        max_depth,
+        *element_target_count,
+        0,
+    )
+    .map_err(to_cli_error)?;
+    Ok(())
+}
+
+fn validate_objective_dto_tree(
+    root: &ManeuverObjectiveDto,
+) -> Result<ObjectiveTreeBudget, CliError> {
+    let to_cli_error = |error| CliError::from(error).at("/spec/objective");
+    let mut node_count = 0usize;
+    let mut leaf_work_count = 0usize;
+    let mut max_depth = 0usize;
+    let mut element_target_count = 0usize;
+    let mut pending = vec![(root, 1usize)];
+
+    while let Some((objective, depth)) = pending.pop() {
+        node_count = node_count.checked_add(1).ok_or_else(|| {
+            to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                "objective DTO tree node count overflowed usize",
+            ))
+        })?;
+        max_depth = max_depth.max(depth);
+        ObjectiveTreeBudget::try_new_with_work(
+            node_count,
+            leaf_work_count,
+            max_depth,
+            element_target_count,
+            0,
+        )
+        .map_err(&to_cli_error)?;
+
+        match objective {
+            ManeuverObjectiveDto::Sequence { objectives } => {
+                ObjectiveTreeBudget::validate_sequence_width(objectives.len())
+                    .map_err(&to_cli_error)?;
+                let child_depth = depth.checked_add(1).ok_or_else(|| {
+                    to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                        "objective DTO tree depth overflowed usize",
+                    ))
+                })?;
+                let projected_nodes = node_count
+                    .checked_add(pending.len())
+                    .and_then(|count| count.checked_add(objectives.len()))
+                    .ok_or_else(|| {
+                        to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                            "objective DTO tree pending node count overflowed usize",
+                        ))
+                    })?;
+                ObjectiveTreeBudget::try_new_with_work(
+                    projected_nodes,
+                    leaf_work_count,
+                    child_depth,
+                    element_target_count,
+                    0,
+                )
+                .map_err(&to_cli_error)?;
+                pending.extend(
+                    objectives
+                        .iter()
+                        .rev()
+                        .map(|objective| (objective, child_depth)),
+                );
+            }
+            ManeuverObjectiveDto::MultiBodyTour { legs } => {
+                ObjectiveTreeBudget::validate_tour_width(legs.len()).map_err(&to_cli_error)?;
+                leaf_work_count = leaf_work_count.checked_add(legs.len()).ok_or_else(|| {
+                    to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                        "objective DTO tree leaf work overflowed usize",
+                    ))
+                })?;
+                for leg in legs {
+                    if let ArrivalTypeDto::OrbitInsertion { orbit } = &leg.arrival {
+                        charge_objective_dto_target_payload(
+                            &mut element_target_count,
+                            orbit.len(),
+                            node_count,
+                            leaf_work_count,
+                            max_depth,
+                        )?;
+                    }
+                }
+            }
+            ManeuverObjectiveDto::TargetOrbit { targets, .. } => {
+                leaf_work_count = leaf_work_count.checked_add(1).ok_or_else(|| {
+                    to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                        "objective DTO tree leaf work overflowed usize",
+                    ))
+                })?;
+                charge_objective_dto_target_payload(
+                    &mut element_target_count,
+                    targets.len(),
+                    node_count,
+                    leaf_work_count,
+                    max_depth,
+                )?;
+            }
+            ManeuverObjectiveDto::GeneralTransfer { target_orbit }
+            | ManeuverObjectiveDto::OrbitInsertion { target_orbit, .. }
+            | ManeuverObjectiveDto::Capture { target_orbit, .. } => {
+                leaf_work_count = leaf_work_count.checked_add(1).ok_or_else(|| {
+                    to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                        "objective DTO tree leaf work overflowed usize",
+                    ))
+                })?;
+                charge_objective_dto_target_payload(
+                    &mut element_target_count,
+                    target_orbit.len(),
+                    node_count,
+                    leaf_work_count,
+                    max_depth,
+                )?;
+            }
+            _ => {
+                leaf_work_count = leaf_work_count.checked_add(1).ok_or_else(|| {
+                    to_cli_error(native_core::runtime::errors::LeibnizError::validation(
+                        "objective DTO tree leaf work overflowed usize",
+                    ))
+                })?;
+                ObjectiveTreeBudget::try_new_with_work(
+                    node_count,
+                    leaf_work_count,
+                    max_depth,
+                    element_target_count,
+                    0,
+                )
+                .map_err(&to_cli_error)?;
+            }
+        }
+    }
+
+    ObjectiveTreeBudget::try_new_with_work(
+        node_count,
+        leaf_work_count,
+        max_depth,
+        element_target_count,
+        0,
+    )
+    .map_err(to_cli_error)
+}
+
+fn lower_objective_into_core(dto: ManeuverObjectiveDto) -> Result<ManeuverObjective, CliError> {
+    let objective = match dto {
         ManeuverObjectiveDto::SetApoapsis { target } => ManeuverObjective::SetApoapsis {
             target: altitude_or_radius_into_core(target),
         },
@@ -295,22 +407,22 @@ fn objective_into_core(dto: ManeuverObjectiveDto) -> ManeuverObjective {
             element,
             epoch_ref,
         } => ManeuverObjective::MatchElement {
-            body,
+            body: body_key(body, "/spec/objective/body")?,
             element: orbital_element_into_core(element),
             epoch_ref: epoch_ref_into_core(epoch_ref),
         },
         ManeuverObjectiveDto::MatchPlane { body, epoch_ref } => ManeuverObjective::MatchPlane {
-            body,
+            body: body_key(body, "/spec/objective/body")?,
             epoch_ref: epoch_ref_into_core(epoch_ref),
         },
         ManeuverObjectiveDto::CoplanarTransfer { body, epoch_ref } => {
             ManeuverObjective::CoplanarTransfer {
-                body,
+                body: body_key(body, "/spec/objective/body")?,
                 epoch_ref: epoch_ref_into_core(epoch_ref),
             }
         }
         ManeuverObjectiveDto::Rendezvous { body, window } => ManeuverObjective::Rendezvous {
-            body,
+            body: body_key(body, "/spec/objective/body")?,
             window: time_window_into_core(window),
         },
         ManeuverObjectiveDto::Flyby {
@@ -318,7 +430,7 @@ fn objective_into_core(dto: ManeuverObjectiveDto) -> ManeuverObjective {
             periapsis_km,
             window,
         } => ManeuverObjective::Flyby {
-            body,
+            body: body_key(body, "/spec/objective/body")?,
             periapsis_km,
             window: time_window_into_core(window),
         },
@@ -327,7 +439,7 @@ fn objective_into_core(dto: ManeuverObjectiveDto) -> ManeuverObjective {
             target_orbit,
             window,
         } => ManeuverObjective::OrbitInsertion {
-            body,
+            body: body_key(body, "/spec/objective/body")?,
             target_orbit: element_targets_into_core(target_orbit),
             window: time_window_into_core(window),
         },
@@ -335,29 +447,38 @@ fn objective_into_core(dto: ManeuverObjectiveDto) -> ManeuverObjective {
             energy: c3_or_vinf_into_core(energy),
             direction: direction.map(departure_direction_into_core),
         },
-        ManeuverObjectiveDto::Capture { target_orbit } => ManeuverObjective::Capture {
+        ManeuverObjectiveDto::Capture { body, target_orbit } => ManeuverObjective::Capture {
+            body: body_key(body, "/spec/objective/body")?,
             target_orbit: element_targets_into_core(target_orbit),
         },
         ManeuverObjectiveDto::WaitFor { condition } => ManeuverObjective::WaitFor {
-            condition: wait_condition_into_core(condition),
+            condition: wait_condition_into_core(condition)?,
         },
         ManeuverObjectiveDto::Sequence { objectives } => ManeuverObjective::Sequence {
-            objectives: objectives.into_iter().map(objective_into_core).collect(),
+            objectives: objectives
+                .into_iter()
+                .map(lower_objective_into_core)
+                .collect::<Result<_, _>>()?,
         },
         ManeuverObjectiveDto::MultiBodyTour { legs } => ManeuverObjective::MultiBodyTour {
-            legs: legs.into_iter().map(tour_leg_into_core).collect(),
+            legs: legs
+                .into_iter()
+                .map(tour_leg_into_core)
+                .collect::<Result<_, _>>()?,
         },
-    }
+    };
+    Ok(objective)
 }
 
 // ── Constraints ───────────────────────────────────────────────────────────────
 
-fn burn_timing_into_core(dto: BurnTimingHintDto) -> BurnTimingHint {
-    match dto {
+fn burn_timing_into_core(dto: BurnTimingHintDto) -> Result<BurnTimingHint, CliError> {
+    Ok(match dto {
         BurnTimingHintDto::Free => BurnTimingHint::Free,
-        BurnTimingHintDto::AtEvent { event } => {
-            BurnTimingHint::AtEvent(event_condition_into_core(event))
-        }
+        BurnTimingHintDto::AtEvent { event } => BurnTimingHint::AtEvent(event_condition_into_core(
+            event,
+            "/spec/constraints/burn_timing/event",
+        )?),
         BurnTimingHintDto::NearEpoch {
             epoch_s,
             tolerance_s,
@@ -368,65 +489,63 @@ fn burn_timing_into_core(dto: BurnTimingHintDto) -> BurnTimingHint {
         BurnTimingHintDto::WithinWindow { window } => {
             BurnTimingHint::WithinWindow(time_window_into_core(window))
         }
-    }
+    })
 }
 
-fn constraints_into_core(dto: ObjectiveConstraintsDto) -> ObjectiveConstraints {
+fn constraints_into_core(dto: ObjectiveConstraintsDto) -> Result<ObjectiveConstraints, CliError> {
     ObjectiveConstraints {
         max_burns: dto.max_burns,
         max_total_dv_km_s: dto.max_total_dv_km_s,
         time_window: dto.time_window.map(time_window_into_core),
-        burn_timing: burn_timing_into_core(dto.burn_timing),
+        burn_timing: burn_timing_into_core(dto.burn_timing)?,
         primer_refine: dto.primer_refine,
     }
+    .validated()
+    .map_err(|error| CliError::from(error).at("/spec/constraints"))
 }
 
 // ── Backend guard ─────────────────────────────────────────────────────────────
 
-/// Objectives / constraints / prior-plan referencing a named body other than the
-/// scenario central body imply cross-body ephemeris resolution, which the
-/// analytic backend cannot supply. Rather than enumerate every body-referencing
-/// variant, reuse the guard already applied to the scenario and additionally
-/// reject the clearly body-relative objectives under the analytic backend.
-fn objective_needs_full_backend(objective: &ManeuverObjectiveDto) -> bool {
-    // Exhaustive (no wildcard) so that adding a body-referencing objective
-    // variant forces a compile-time decision here instead of silently defaulting
-    // to "analytic-safe" and running against zero ephemeris.
-    match objective {
-        // Body-relative: resolve cross-body ephemerides, need the full backend.
-        ManeuverObjectiveDto::MatchElement { .. }
-        | ManeuverObjectiveDto::MatchPlane { .. }
-        | ManeuverObjectiveDto::CoplanarTransfer { .. }
-        | ManeuverObjectiveDto::Rendezvous { .. }
-        | ManeuverObjectiveDto::Flyby { .. }
-        | ManeuverObjectiveDto::OrbitInsertion { .. }
-        | ManeuverObjectiveDto::MultiBodyTour { .. } => true,
-        // Composite: needs the full backend iff any nested objective does.
-        ManeuverObjectiveDto::Sequence { objectives } => {
-            objectives.iter().any(objective_needs_full_backend)
+/// Determine whether a preflighted objective needs cross-body ephemerides.
+///
+/// The match remains exhaustive so a new objective variant requires an
+/// explicit backend decision. The borrowed raw-value budget runs before this
+/// typed walk, so its explicit stack is bounded and no recursion is involved.
+fn objective_needs_full_backend(root: &ManeuverObjectiveDto) -> bool {
+    let mut pending = vec![root];
+    while let Some(objective) = pending.pop() {
+        match objective {
+            ManeuverObjectiveDto::MatchElement { .. }
+            | ManeuverObjectiveDto::MatchPlane { .. }
+            | ManeuverObjectiveDto::CoplanarTransfer { .. }
+            | ManeuverObjectiveDto::Rendezvous { .. }
+            | ManeuverObjectiveDto::Flyby { .. }
+            | ManeuverObjectiveDto::OrbitInsertion { .. }
+            | ManeuverObjectiveDto::Capture { .. }
+            | ManeuverObjectiveDto::MultiBodyTour { .. } => return true,
+            ManeuverObjectiveDto::Sequence { objectives } => {
+                pending.extend(objectives.iter().rev());
+            }
+            ManeuverObjectiveDto::SetApoapsis { .. }
+            | ManeuverObjectiveDto::SetPeriapsis { .. }
+            | ManeuverObjectiveDto::SetSemiMajorAxis { .. }
+            | ManeuverObjectiveDto::SetEccentricity { .. }
+            | ManeuverObjectiveDto::SetInclination { .. }
+            | ManeuverObjectiveDto::SetRaan { .. }
+            | ManeuverObjectiveDto::SetArgPeriapsis { .. }
+            | ManeuverObjectiveDto::SetPeriod { .. }
+            | ManeuverObjectiveDto::Circularize { .. }
+            | ManeuverObjectiveDto::TargetOrbit { .. }
+            | ManeuverObjectiveDto::HohmannTransfer { .. }
+            | ManeuverObjectiveDto::BiEllipticTransfer { .. }
+            | ManeuverObjectiveDto::PhasingManeuver { .. }
+            | ManeuverObjectiveDto::GeneralTransfer { .. }
+            | ManeuverObjectiveDto::Escape { .. }
+            | ManeuverObjectiveDto::WaitFor { .. } => {}
         }
-        // Element-targeting, standard transfers, escape/capture, and wait
-        // conditions integrate purely about the central body — analytic-safe.
-        ManeuverObjectiveDto::SetApoapsis { .. }
-        | ManeuverObjectiveDto::SetPeriapsis { .. }
-        | ManeuverObjectiveDto::SetSemiMajorAxis { .. }
-        | ManeuverObjectiveDto::SetEccentricity { .. }
-        | ManeuverObjectiveDto::SetInclination { .. }
-        | ManeuverObjectiveDto::SetRaan { .. }
-        | ManeuverObjectiveDto::SetArgPeriapsis { .. }
-        | ManeuverObjectiveDto::SetPeriod { .. }
-        | ManeuverObjectiveDto::Circularize { .. }
-        | ManeuverObjectiveDto::TargetOrbit { .. }
-        | ManeuverObjectiveDto::HohmannTransfer { .. }
-        | ManeuverObjectiveDto::BiEllipticTransfer { .. }
-        | ManeuverObjectiveDto::PhasingManeuver { .. }
-        | ManeuverObjectiveDto::GeneralTransfer { .. }
-        | ManeuverObjectiveDto::Escape { .. }
-        | ManeuverObjectiveDto::Capture { .. }
-        | ManeuverObjectiveDto::WaitFor { .. } => false,
     }
+    false
 }
-
 // ── Request builder ───────────────────────────────────────────────────────────
 
 /// Lower a [`PlanningDto`] into a validated [`PlanningRequest`].
@@ -439,8 +558,8 @@ fn planning_request_from_dto(
     dto: PlanningDto,
     ctx: Context<'_>,
 ) -> Result<PlanningRequest, CliError> {
-    let objective = objective_into_core(dto.objective);
-    let constraints = constraints_into_core(dto.constraints);
+    let objective = objective_into_core(dto.objective)?;
+    let constraints = constraints_into_core(dto.constraints)?;
     let strategy = solver_into_core(dto.solver);
     let spacecraft: Spacecraft = spacecraft_into_core(dto.spacecraft, "/spec/spacecraft")?;
     let initial_state: SpacecraftState = state_into_core(dto.initial_state, "/spec/initial_state")?;
@@ -519,9 +638,9 @@ fn burn_dto(index: usize, burn: &ImpulsiveBurnSpec) -> BurnDto {
 
 /// Collect the impulsive burns of a plan into row DTOs, and their total dv.
 ///
-/// The plan may also contain finite burns (the planner can emit them for some
-/// recipes); those are counted but not expanded into rows here, since their
-/// guidance is not serializable. `finite_count` reports how many were present.
+/// The plan may also contain finite burns; those are counted but not expanded
+/// into delta-V rows because their achieved delta-V is an execution result.
+/// `finite_count` reports how many were present.
 fn plan_burn_rows(plan: &ManeuverPlan) -> (Vec<BurnDto>, f64, usize) {
     let mut rows = Vec::new();
     let mut total_dv = 0.0;
@@ -554,8 +673,19 @@ fn termination_str(
 /// Build the `plan` output from a [`PlanningResult`]. Each impulsive burn in the
 /// produced plan becomes an ndjson row; the top-level object carries the plan
 /// summary and the planning report.
-fn build_plan_output(result: PlanningResult) -> Result<OperationOutput, CliError> {
+fn build_plan_output(
+    result: PlanningResult,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let (burn_rows, total_dv_kms, finite_count) = plan_burn_rows(&result.plan);
+    if projection == OutputProjection::NdjsonRows {
+        let rows = burn_rows
+            .into_iter()
+            .map(|burn| serde_json::to_value(burn).map_err(CliError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(OperationOutput::row_stream(true, rows));
+    }
+
     let report = &result.report;
 
     let diagnostics = report.diagnostics.as_ref().map(|d| {
@@ -580,8 +710,7 @@ fn build_plan_output(result: PlanningResult) -> Result<OperationOutput, CliError
         })
         .collect();
 
-    let rows = serde_json::to_value(&burn_rows).map_err(CliError::from)?;
-    let rows_vec = rows.as_array().cloned().unwrap_or_default();
+    let burns = serde_json::to_value(&burn_rows).map_err(CliError::from)?;
 
     let json = json!({
         "ok": true,
@@ -591,22 +720,19 @@ fn build_plan_output(result: PlanningResult) -> Result<OperationOutput, CliError
         "primer_refined": report.primer_refined,
         "plan": {
             "command_count": result.plan.len(),
-            "impulsive_burn_count": rows_vec.len(),
+            "impulsive_burn_count": burn_rows.len(),
             "finite_burn_count": finite_count,
             "total_delta_v_kms": total_dv_kms,
-            "burns": rows,
+            "burns": burns,
         },
         "report": {
             "diagnostics": diagnostics,
             "steps_completed": steps,
-            "capture_body": report.capture_body,
+            "capture_body": report.capture_body.as_ref().map(BodyRegistryKey::as_str),
         },
     });
 
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows_vec),
-    })
+    Ok(OperationOutput::single(json))
 }
 
 /// Mirror of [`RecipeInfo`].
@@ -626,20 +752,28 @@ fn recipe_info_dto(info: &RecipeInfo) -> RecipeInfoDto {
 }
 
 /// Build the `list-recipes` output. Each applicable recipe becomes an ndjson row.
-fn build_recipes_output(recipes: Vec<RecipeInfo>) -> Result<OperationOutput, CliError> {
+fn build_recipes_output(
+    recipes: Vec<RecipeInfo>,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let dtos: Vec<RecipeInfoDto> = recipes.iter().map(recipe_info_dto).collect();
-    let rows_value = serde_json::to_value(&dtos).map_err(CliError::from)?;
-    let rows_vec = rows_value.as_array().cloned().unwrap_or_default();
-    let json = json!({
-        "ok": true,
-        "operation": "list-recipes",
-        "count": rows_vec.len(),
-        "recipes": rows_value,
-    });
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows_vec),
-    })
+    match projection {
+        OutputProjection::CanonicalJson => {
+            let count = dtos.len();
+            let recipes = serde_json::to_value(dtos).map_err(CliError::from)?;
+            Ok(OperationOutput::single(json!({
+                "ok": true,
+                "operation": "list-recipes",
+                "count": count,
+                "recipes": recipes,
+            })))
+        }
+        OutputProjection::NdjsonRows => dtos
+            .into_iter()
+            .map(|recipe| serde_json::to_value(recipe).map_err(CliError::from))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|rows| OperationOutput::row_stream(true, rows)),
+    }
 }
 
 // ── Dispatch entry points ─────────────────────────────────────────────────────
@@ -652,8 +786,25 @@ pub fn run(
     ctx: Context<'_>,
     backend: Backend,
 ) -> Result<OperationOutput, CliError> {
-    let dto: PlanningDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    run_with_projection(
+        operation,
+        spec,
+        ctx,
+        backend,
+        OutputProjection::CanonicalJson,
+    )
+}
+
+/// Run a planning operation while constructing only the selected output.
+pub(crate) fn run_with_projection(
+    operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
+    preflight_planning_spec(&spec)?;
+    let dto: PlanningDto = deserialize_spec(spec)?;
 
     if !backend.is_full() {
         if let Some(reason) = scenario_analytic_backend_gap(&dto.scenario) {
@@ -682,12 +833,12 @@ pub fn run(
             let recipes =
                 native_core::mission::objectives::PlanningService::list_available_recipes(&request)
                     .map_err(CliError::from)?;
-            build_recipes_output(recipes)
+            build_recipes_output(recipes, projection)
         }
         "plan" => {
             let result = native_core::mission::objectives::PlanningService::plan(&request)
                 .map_err(CliError::from)?;
-            build_plan_output(result)
+            build_plan_output(result, projection)
         }
         other => Err(CliError::unsupported(format!(
             "planning dispatch received an unexpected operation '{other}'"
@@ -710,13 +861,17 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             "planning validation received an unexpected operation '{operation}'"
         )));
     }
-    let dto: PlanningDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    preflight_planning_spec(&spec)?;
+    let dto: PlanningDto = deserialize_spec(spec)?;
 
     // Lower the context-free components through their core validated constructors.
-    let _ = objective_into_core(dto.objective);
-    let _ = constraints_into_core(dto.constraints);
-    let _ = solver_into_core(dto.solver);
+    // Preserve the selected strategy so static validation charges the same
+    // aggregate solver work that request construction and execution will use.
+    let strategy = solver_into_core(dto.solver);
+    let objective = objective_into_core(dto.objective)?;
+    ObjectiveTreeBudget::for_objective_with_strategy(&objective, strategy)
+        .map_err(|error| CliError::from(error).at("/spec/objective"))?;
+    let _ = constraints_into_core(dto.constraints)?;
     let _ = spacecraft_into_core(dto.spacecraft, "/spec/spacecraft")?;
     let _ = state_into_core(dto.initial_state, "/spec/initial_state")?;
     let _ = scenario_into_core(dto.scenario, "/spec/scenario")?;
@@ -874,10 +1029,140 @@ mod tests {
     }
 
     #[test]
+    fn raw_tree_preflight_runs_before_typed_planning_deserialization() {
+        let children: Vec<Value> = (0..native_core::mission::objectives::MAX_OBJECTIVE_TREE_NODES)
+            .map(|_| {
+                json!({
+                    "type": "set_apoapsis",
+                    "target": {"type": "radius", "km": 7000.0}
+                })
+            })
+            .collect();
+        let spec = json!({
+            "objective": {"type": "sequence", "objectives": children}
+            // Every other required PlanningDto field is intentionally absent.
+        });
+
+        let error = validate("plan", spec)
+            .expect_err("aggregate raw-tree rejection must precede missing DTO fields");
+        assert_eq!(error.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(error.path.as_deref(), Some("/spec/objective"));
+        assert!(error.message.contains("node count"), "{error}");
+    }
+
+    #[test]
+    fn planning_lowering_uses_core_objective_and_constraint_invariants() {
+        let objective_error = objective_into_core(ManeuverObjectiveDto::SetPeriod {
+            target_seconds: -1.0,
+        })
+        .expect_err("negative period must fail during lowering");
+        assert_eq!(objective_error.path.as_deref(), Some("/spec/objective"));
+
+        let constraint_error = constraints_into_core(ObjectiveConstraintsDto {
+            max_burns: Some(0),
+            ..ObjectiveConstraintsDto::default()
+        })
+        .expect_err("zero max_burns must fail during lowering");
+        assert_eq!(constraint_error.path.as_deref(), Some("/spec/constraints"));
+    }
+
+    #[test]
+    fn planning_lowering_preflights_objective_depth_before_recursive_conversion() {
+        let mut objective = ManeuverObjectiveDto::SetPeriod {
+            target_seconds: 1.0,
+        };
+        for _ in 0..native_core::mission::objectives::MAX_OBJECTIVE_TREE_DEPTH {
+            objective = ManeuverObjectiveDto::Sequence {
+                objectives: vec![objective],
+            };
+        }
+
+        let error = objective_into_core(objective)
+            .expect_err("over-depth DTO tree must fail before recursive lowering");
+        assert_eq!(error.path.as_deref(), Some("/spec/objective"));
+        assert!(error.message.contains("objective tree depth"));
+    }
+
+    #[test]
+    fn planning_lowering_preflights_element_payloads_before_conversion() {
+        let objective = ManeuverObjectiveDto::TargetOrbit {
+            targets: vec![
+                ElementTargetDto {
+                    element: OrbitalElementDto::Eccentricity,
+                    value: 0.1,
+                };
+                native_core::mission::objectives::MAX_OBJECTIVE_ELEMENT_TARGETS + 1
+            ],
+            repr: ElementReprDto::Keplerian,
+        };
+
+        let error = objective_into_core(objective)
+            .expect_err("oversized DTO payload must fail before element conversion");
+        assert_eq!(error.path.as_deref(), Some("/spec/objective"));
+        assert!(error.message.contains("element-target count"));
+    }
+
+    #[test]
+    fn planning_lowering_preflights_tour_insertion_payloads() {
+        let objective = ManeuverObjectiveDto::MultiBodyTour {
+            legs: vec![TourLegDto {
+                body: "mars".to_string(),
+                arrival: ArrivalTypeDto::OrbitInsertion {
+                    orbit: vec![
+                        ElementTargetDto {
+                            element: OrbitalElementDto::Eccentricity,
+                            value: 0.1,
+                        };
+                        native_core::mission::objectives::MAX_OBJECTIVE_ELEMENT_TARGETS + 1
+                    ],
+                },
+                window: TimeWindowDto {
+                    earliest_s: 0.0,
+                    latest_s: 1.0,
+                },
+            }],
+        };
+
+        let error = objective_into_core(objective)
+            .expect_err("oversized tour insertion must fail before leg conversion");
+        assert_eq!(error.path.as_deref(), Some("/spec/objective"));
+        assert!(error.message.contains("element-target count"));
+    }
+
+    #[test]
+    fn planning_lowering_aggregates_element_payloads_across_sequences() {
+        let target_count = native_core::mission::objectives::MAX_OBJECTIVE_ELEMENT_TARGETS;
+        let child_count =
+            native_core::mission::objectives::MAX_OBJECTIVE_TREE_ELEMENT_TARGETS / target_count + 1;
+        let child = || ManeuverObjectiveDto::TargetOrbit {
+            targets: vec![
+                ElementTargetDto {
+                    element: OrbitalElementDto::Eccentricity,
+                    value: 0.1,
+                };
+                target_count
+            ],
+            repr: ElementReprDto::Keplerian,
+        };
+        let objective = ManeuverObjectiveDto::Sequence {
+            objectives: (0..child_count).map(|_| child()).collect(),
+        };
+
+        let error = objective_into_core(objective)
+            .expect_err("sequence payloads must share one aggregate retained-data budget");
+        assert_eq!(error.path.as_deref(), Some("/spec/objective"));
+        assert!(
+            error
+                .message
+                .contains("objective tree element-target count")
+        );
+    }
+
+    #[test]
     fn objective_lowers_from_example() {
         let dto: PlanningDto =
             serde_json::from_value(plan_spec_value()).expect("example spec should deserialize");
-        let objective = objective_into_core(dto.objective);
+        let objective = objective_into_core(dto.objective).expect("objective should lower");
         match objective {
             ManeuverObjective::SetApoapsis {
                 target: AltitudeOrRadius::Radius(r),
@@ -887,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn solver_aliases_map_to_core() {
+    fn canonical_solver_strategies_map_to_core() {
         assert!(matches!(
             solver_into_core(SolverStrategyDto::Optimize),
             SolverStrategy::Local
@@ -903,16 +1188,23 @@ mod tests {
     }
 
     #[test]
-    fn solver_string_aliases_deserialize() {
-        for (text, expect_local) in [(r#""local""#, true), (r#""optimize""#, true)] {
-            let dto: SolverStrategyDto = serde_json::from_str(text).expect("solver should parse");
-            assert_eq!(
-                matches!(solver_into_core(dto), SolverStrategy::Local),
-                expect_local
+    fn retired_solver_aliases_are_rejected() {
+        for alias in ["local", "global"] {
+            let error = serde_json::from_value::<SolverStrategyDto>(json!(alias))
+                .expect_err("retired solver aliases must not deserialize");
+            assert!(
+                error.to_string().contains("unknown variant"),
+                "unexpected error for alias '{alias}': {error}",
             );
         }
-        let dto: SolverStrategyDto = serde_json::from_str(r#""global""#).expect("global");
-        assert!(matches!(solver_into_core(dto), SolverStrategy::Global));
+
+        let optimize: SolverStrategyDto =
+            serde_json::from_value(json!("optimize")).expect("canonical optimize strategy");
+        assert!(matches!(solver_into_core(optimize), SolverStrategy::Local));
+
+        let sample: SolverStrategyDto =
+            serde_json::from_value(json!("sample")).expect("canonical sample strategy");
+        assert!(matches!(solver_into_core(sample), SolverStrategy::Global));
     }
 
     #[test]
@@ -935,6 +1227,23 @@ mod tests {
     }
 
     #[test]
+    fn static_validation_charges_the_selected_solver_strategy() {
+        let mut spec = plan_spec_value();
+        spec["solver"] = json!("hybrid");
+        spec["objective"] = json!({
+            "type": "sequence",
+            "objectives": (0..489)
+                .map(|_| json!({"type": "set_eccentricity", "target": 0.1}))
+                .collect::<Vec<_>>()
+        });
+
+        let error = validate("plan", spec)
+            .expect_err("hybrid aggregate work must fail during static validation");
+        assert_eq!(error.path.as_deref(), Some("/spec/objective"));
+        assert!(error.message.contains("aggregate solver work"), "{error}");
+    }
+
+    #[test]
     fn list_recipes_returns_applicable_recipes() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -942,13 +1251,23 @@ mod tests {
         let out = run(
             "list-recipes",
             list_recipes_spec_value(),
-            ctx,
+            ctx.clone(),
             Backend::AnalyticOnly,
         )
         .expect("list-recipes should succeed under the analytic backend");
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "list-recipes");
-        let rows = out.rows.expect("list-recipes emits rows");
+        assert!(out.rows.is_none());
+        let rows = run_with_projection(
+            "list-recipes",
+            list_recipes_spec_value(),
+            ctx,
+            Backend::AnalyticOnly,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("list-recipes rows should succeed")
+        .rows
+        .expect("list-recipes emits rows");
         assert!(
             !rows.is_empty(),
             "circularize should have applicable recipes"
@@ -961,12 +1280,27 @@ mod tests {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let out = run("plan", plan_spec_value(), ctx, Backend::AnalyticOnly)
-            .expect("two-body apoapsis-raise plan should succeed under the analytic backend");
+        let out = run(
+            "plan",
+            plan_spec_value(),
+            ctx.clone(),
+            Backend::AnalyticOnly,
+        )
+        .expect("two-body apoapsis-raise plan should succeed under the analytic backend");
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "plan");
         assert!(out.json["plan"]["total_delta_v_kms"].as_f64().unwrap() > 0.0);
-        let rows = out.rows.expect("plan emits burn rows");
+        assert!(out.rows.is_none());
+        let rows = run_with_projection(
+            "plan",
+            plan_spec_value(),
+            ctx,
+            Backend::AnalyticOnly,
+            OutputProjection::NdjsonRows,
+        )
+        .expect("plan rows should succeed")
+        .rows
+        .expect("plan emits burn rows");
         assert!(
             !rows.is_empty(),
             "apoapsis raise should require at least one burn"

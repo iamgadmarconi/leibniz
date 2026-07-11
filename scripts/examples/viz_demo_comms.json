@@ -1,0 +1,185 @@
+{
+ "schema_version": "1",
+ "operation": "comms-contacts",
+ "spec": {
+  "attitude": {
+   "epoch_et_s": 833544069.1849113,
+   "q_true_bi": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   ],
+   "times_s": [
+    0.0,
+    5828.0
+   ]
+  },
+  "closure_threshold_db": 0.0,
+  "extra_constraints": [
+   {
+    "bodies": [
+     "earth"
+    ],
+    "type": "occlusion"
+   }
+  ],
+  "ground_terminals": [
+   {
+    "antennas": [
+     {
+      "boresight_b": [
+       0.0,
+       0.0,
+       1.0
+      ],
+      "name": "dish-34m",
+      "pattern": {
+       "aperture_efficiency": 0.7,
+       "diameter_m": 34.0,
+       "type": "parabolic"
+      },
+      "polarization": "rhcp",
+      "reference_b": [
+       1.0,
+       0.0,
+       0.0
+      ]
+     }
+    ],
+    "receivers": [
+     {
+      "antenna": "dish-34m",
+      "line_loss_db": 0.2,
+      "name": "x-down",
+      "noise": {
+       "temp_k": 21.0,
+       "type": "system_noise_temperature"
+      }
+     }
+    ],
+    "station": {
+     "alt_km": 1.002,
+     "id": "dss-14",
+     "lat_deg": 35.426,
+     "lon_deg": -116.89,
+     "min_elevation_deg": 6.0
+    }
+   }
+  ],
+  "link": {
+   "bit_rate_bps": 1000000.0,
+   "direction": "downlink",
+   "receiver": "x-down",
+   "required_ebn0_db": 4.4,
+   "transmitter": "x-tx"
+  },
+  "propagation": {
+   "initial_state": {
+    "frame": {
+     "name": "J2000",
+     "semantics": "physical_cartesian"
+    },
+    "layout": {
+     "position_km": [
+      6678.0,
+      0.0,
+      0.0
+     ],
+     "type": "translational",
+     "velocity_kms": [
+      0.0,
+      7.72585,
+      0.0
+     ]
+    },
+    "time": {
+     "epoch_et_s": 833544069.1849113,
+     "type": "ephemeris_time"
+    }
+   },
+   "options": {
+    "integrator": {
+     "atol": 1e-09,
+     "max_step": 60.0,
+     "max_steps": 100000,
+     "method": "dop853",
+     "min_step": 1e-06,
+     "order": 8,
+     "rtol": 1e-09
+    },
+    "t_eval_s": {
+     "start": 0.0,
+     "stop": 5828.0,
+     "num": 300
+    }
+   },
+   "scenario": {
+    "body_ids": [
+     "earth"
+    ],
+    "central_body": "earth",
+    "dynamics": {
+     "type": "two_body"
+    },
+    "epoch_et_s": 833544069.1849113,
+    "frame": "J2000",
+    "perturbations": []
+   },
+   "spacecraft": {
+    "area_m2": 10.0,
+    "cd": 2.2,
+    "cr": 1.2,
+    "mass_kg": 500.0
+   }
+  },
+  "rf_propagation": {
+   "type": "free_space_only"
+  },
+  "sample_step_s": 20.0,
+  "spacecraft_comms": {
+   "antennas": [
+    {
+     "boresight_b": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "name": "hga",
+     "pattern": {
+      "type": "gaussian",
+      "half_power_beamwidth_deg": 170.0,
+      "peak_gain_dbi": 3.0
+     },
+     "polarization": "rhcp",
+     "reference_b": [
+      1.0,
+      0.0,
+      0.0
+     ]
+    }
+   ],
+   "transmitters": [
+    {
+     "antenna": "hga",
+     "frequency_hz": 8425000000.0,
+     "line_loss_db": 1.5,
+     "name": "x-tx",
+     "rf_power_w": 40.0
+    }
+   ]
+  },
+  "tracking_limits": {
+   "max_abs_doppler_hz": 250000.0
+  },
+  "_align_spacecraft_id": "sat"
+ }
+}

@@ -89,20 +89,9 @@ impl ReferenceOrbit {
                          to r0_km); rectilinear reference orbits are not supported",
                     )));
                 }
-                // Exactly parabolic states (e = 1) have an undefined
-                // semi-major axis; reject non-finite sma/ecc rather than let
-                // NaN propagate. Angle elements are deliberately NOT checked:
-                // ic2par legitimately leaves them undefined (NaN) for
-                // circular/equatorial orbits, which propagate_kep handles.
-                let elements = ic2par(*r0_km, *v0_km_s, *mu_km3_s2);
-                if !elements.sma.is_finite() || !elements.ecc.is_finite() {
-                    return Err(LeibnizError::validation(format!(
-                        "reference orbit initial conditions map to a non-finite \
-                         semi-major axis or eccentricity (sma = {}, ecc = {}); \
-                         exactly parabolic states are not supported",
-                        elements.sma, elements.ecc,
-                    )));
-                }
+                // The conversion service owns the singularity conventions and
+                // rejects parabolic/non-physical states before propagation.
+                ic2par(*r0_km, *v0_km_s, *mu_km3_s2)?;
                 Ok(())
             }
             Self::Sampled(trajectory) => {
@@ -162,7 +151,7 @@ impl ReferenceOrbit {
                 mu_km3_s2,
                 r0_km,
                 v0_km_s,
-            } => propagate_kep(*r0_km, *v0_km_s, t, *mu_km3_s2),
+            } => propagate_kep(*r0_km, *v0_km_s, t, *mu_km3_s2)?,
             Self::Sampled(trajectory) => trajectory.state_at(t)?.translational_components()?,
         };
         if r_km.iter().any(|c| !c.is_finite()) || v_km_s.iter().any(|c| !c.is_finite()) {
@@ -412,11 +401,11 @@ mod tests {
     }
 
     #[test]
-    fn kepler_state_at_rejects_non_finite_states_instead_of_returning_nan() {
+    fn kepler_state_at_rejects_degenerate_state_before_returning_nan() {
         // Bypass validate() and query a rectilinear orbit directly: the
-        // analytic propagation divides by |h| = 0 and produces NaN, which
-        // torque fail-soft guards downstream would silently map to zero
-        // torque. state_at must surface an explicit error instead.
+        // validated Kepler kernel rejects |h| = 0 before conversion can
+        // produce NaN (which torque fail-soft guards downstream would
+        // otherwise silently map to zero torque).
         let at_rest = ReferenceOrbit::Kepler {
             mu_km3_s2: MU_EARTH_KM3_S2,
             r0_km: [R_KM, 0.0, 0.0],
@@ -427,7 +416,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            err.to_string().contains("non-finite"),
+            err.to_string().contains("non-radial"),
             "unexpected error: {err}",
         );
     }

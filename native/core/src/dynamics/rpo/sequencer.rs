@@ -2,7 +2,7 @@
 //! guidance + exit rules) driven per tick with an abort policy (owned by
 //! the rpo-sequencer-nav-burns package; shapes frozen by the M9 scaffold).
 //!
-//! FROZEN conventions: target LVLH frame from `rsw_basis_from_rv`,
+//! FROZEN conventions: target LVLH frame from `LocalOrbitalBasis::rsw`,
 //! relative order `[x, y, z, vx, vy, vz]` in km and km/s; times seconds.
 //!
 //! FROZEN step semantics (see [`RpoSequencer::step`]): the delta-v-budget
@@ -25,6 +25,13 @@ use crate::{
         validation::{require_finite, require_optional_positive_finite, require_positive_finite},
     },
 };
+
+/// Maximum number of declarative phases in one RPO sequence.
+pub const MAX_RPO_PHASES: usize = 256;
+/// Maximum number of exit rules attached to one RPO phase.
+pub const MAX_RPO_EXIT_RULES_PER_PHASE: usize = 256;
+/// Maximum UTF-8 byte length of an RPO phase name.
+pub const MAX_RPO_PHASE_NAME_BYTES: usize = 128;
 
 /// Exit rule of an RPO phase: the phase exits when a rule is satisfied.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +138,19 @@ impl RpoPhaseSpec {
             return Err(LeibnizError::validation(
                 "RPO phase name must be non-empty after trimming",
             ));
+        }
+        if self.name.len() > MAX_RPO_PHASE_NAME_BYTES {
+            return Err(LeibnizError::validation(format!(
+                "RPO phase name is {} bytes, exceeding the supported limit of {MAX_RPO_PHASE_NAME_BYTES}",
+                self.name.len()
+            )));
+        }
+        if self.exit.len() > MAX_RPO_EXIT_RULES_PER_PHASE {
+            return Err(LeibnizError::validation(format!(
+                "RPO phase '{}' declares {} exit rules, exceeding the supported limit of {MAX_RPO_EXIT_RULES_PER_PHASE}",
+                self.name,
+                self.exit.len()
+            )));
         }
         self.translational.validate()?;
         self.attitude.validate()?;
@@ -286,6 +306,12 @@ impl RpoSequencer {
             return Err(LeibnizError::validation(
                 "RPO sequencer requires at least one phase",
             ));
+        }
+        if phases.len() > MAX_RPO_PHASES {
+            return Err(LeibnizError::validation(format!(
+                "RPO sequencer declares {} phases, exceeding the supported limit of {MAX_RPO_PHASES}",
+                phases.len()
+            )));
         }
         for phase in &phases {
             phase.validate()?;
@@ -562,5 +588,60 @@ impl RpoSequencer {
             aborted: false,
             abort_trigger: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    fn phase(name: String, exit: Vec<RpoExitRule>) -> RpoPhaseSpec {
+        RpoPhaseSpec {
+            name,
+            translational: TranslationalGuidanceConfig::Coast,
+            attitude: GuidanceModeConfig::LvlhHold,
+            exit,
+            max_duration_s: None,
+        }
+    }
+
+    #[test]
+    fn rpo_phase_and_exit_caps_accept_exact_and_reject_plus_one() {
+        let phases = (0..MAX_RPO_PHASES)
+            .map(|index| phase(format!("phase-{index}"), Vec::new()))
+            .collect::<Vec<_>>();
+        RpoSequencer::new(phases.clone(), RpoAbortPolicy::default())
+            .expect("the exact RPO phase ceiling should validate");
+        let mut too_many_phases = phases;
+        too_many_phases.push(phase("phase-over".to_string(), Vec::new()));
+        assert!(RpoSequencer::new(too_many_phases, RpoAbortPolicy::default()).is_err());
+
+        let exits = (0..MAX_RPO_EXIT_RULES_PER_PHASE)
+            .map(|index| RpoExitRule::ElapsedInPhase {
+                duration_s: index as f64 + 1.0,
+            })
+            .collect::<Vec<_>>();
+        phase("bounded".to_string(), exits.clone())
+            .validate()
+            .expect("the exact exit-rule ceiling should validate");
+        let mut too_many_exits = exits;
+        too_many_exits.push(RpoExitRule::ElapsedInPhase { duration_s: 1.0 });
+        assert!(
+            phase("overflow".to_string(), too_many_exits)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rpo_phase_name_is_byte_bounded() {
+        phase("x".repeat(MAX_RPO_PHASE_NAME_BYTES), Vec::new())
+            .validate()
+            .expect("the exact phase-name byte ceiling should validate");
+        assert!(
+            phase("x".repeat(MAX_RPO_PHASE_NAME_BYTES + 1), Vec::new())
+                .validate()
+                .is_err()
+        );
     }
 }

@@ -1,19 +1,19 @@
 //! VNB (Velocity-Normal-Binormal) frame.
 //!
 //! Production dispatch flows through `local_orbital::LocalOrbitalEngine`, which
-//! selects `vnb_basis_from_rv` for the VNB/TNW local-orbital types; there is no
+//! selects [`LocalOrbitalBasis::vnb`] for the VNB/TNW local-orbital types; there is no
 //! separate per-frame transform entry point.
 
 #[cfg(test)]
 mod tests {
-    use crate::{environment::frames::vnb_basis_from_rv, math::numerics::math::norm3};
+    use crate::{environment::frames::LocalOrbitalBasis, math::numerics::math::norm3};
 
     #[test]
     fn vnb_basis_is_orthonormal_for_circular_orbit() {
         // Circular orbit in x-y plane
         let r = [7000.0_f64, 0.0, 0.0];
         let v = [0.0, 7.5, 0.0];
-        let basis = vnb_basis_from_rv(r, v);
+        let basis = LocalOrbitalBasis::vnb(r, v).unwrap().rows();
 
         // Each row should be a unit vector
         for row in &basis {
@@ -37,7 +37,7 @@ mod tests {
     fn vnb_v_axis_aligns_with_velocity() {
         let r = [7000.0_f64, 0.0, 0.0];
         let v = [0.0, 7.5, 0.0];
-        let basis = vnb_basis_from_rv(r, v);
+        let basis = LocalOrbitalBasis::vnb(r, v).unwrap().rows();
         // V-hat should point along +y (velocity direction)
         assert!((basis[0][0]).abs() < 1e-12);
         assert!((basis[0][1] - 1.0).abs() < 1e-12);
@@ -45,10 +45,9 @@ mod tests {
     }
 
     #[test]
-    fn vnb_identity_for_degenerate_velocity() {
+    fn vnb_rejects_degenerate_velocity() {
         let r = [7000.0_f64, 0.0, 0.0];
         let v = [0.0, 0.0, 0.0];
-        let basis = vnb_basis_from_rv(r, v);
-        assert_eq!(basis, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(LocalOrbitalBasis::vnb(r, v).is_err());
     }
 }

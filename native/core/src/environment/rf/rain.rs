@@ -19,17 +19,17 @@
 use super::{ELEVATION_VALIDITY_FLOOR_RAD, RainPolarization};
 
 /// Lower edge, GHz, of the rain-coefficient table's flat frequency
-/// clamp (first table row). Pub so the request-boundary carrier check
+/// clamp (first table row). Visible to the parent so the request-boundary carrier check
 /// (`RfPropagationConfig::validate_carrier_frequency_hz`) shares the
 /// single source of truth.
-pub const RAIN_FREQUENCY_VALIDITY_MIN_GHZ: f64 = 1.0;
+pub(super) const RAIN_FREQUENCY_VALIDITY_MIN_GHZ: f64 = 1.0;
 
 /// Upper edge, GHz, of the rain-coefficient table's flat frequency
 /// clamp (last table row). Eval flat-clamps outside the window
 /// (fail-soft); the request boundary rejects out-of-window carriers
-/// loudly when the rain term is active. Pub so the carrier check shares
+/// loudly when the rain term is active. Visible to the parent so the carrier check shares
 /// the single source of truth.
-pub const RAIN_FREQUENCY_VALIDITY_MAX_GHZ: f64 = 40.0;
+pub(super) const RAIN_FREQUENCY_VALIDITY_MAX_GHZ: f64 = 40.0;
 
 /// Regression coefficients for rain specific attenuation, rows of
 /// `(f_ghz, k_h, alpha_h, k_v, alpha_v)`.
@@ -140,7 +140,7 @@ fn interpolate_coefficients(f_ghz: f64) -> (f64, f64, f64, f64) {
 /// elevation term dropped (documented v1 simplification; exact for
 /// circular polarization), applied AFTER interpolating the
 /// linear-polarization coefficients at `f`.
-pub fn rain_coefficients(frequency_hz: f64, polarization: RainPolarization) -> (f64, f64) {
+fn rain_coefficients(frequency_hz: f64, polarization: RainPolarization) -> (f64, f64) {
     // UNITS NOTE: the single named Hz-to-GHz conversion of this module.
     // Division by the exactly representable 1.0e9 (rather than
     // multiplication by the inexact 1.0e-9) so that spot frequencies
@@ -176,7 +176,7 @@ pub fn rain_coefficients(frequency_hz: f64, polarization: RainPolarization) -> (
 /// Fail-soft: returns exactly 0.0 when `frequency_hz` or
 /// `rain_rate_mm_h` is non-finite or not strictly positive (zero rain
 /// means zero rain loss); output is always finite and at least 0.0.
-pub fn rain_specific_attenuation_db_km(
+fn rain_specific_attenuation_db_km(
     frequency_hz: f64,
     rain_rate_mm_h: f64,
     polarization: RainPolarization,
@@ -204,7 +204,7 @@ pub fn rain_specific_attenuation_db_km(
 /// about 0.047). `p` is clamped defensively flat into `[0.001, 5.0]`;
 /// a NaN input clamps to the lower edge (fail-soft). Note `scale(0.01)`
 /// is about 0.998 - close to, but not exactly, 1.
-pub fn rain_exceedance_scale(rain_exceedance_percent: f64) -> f64 {
+fn rain_exceedance_scale(rain_exceedance_percent: f64) -> f64 {
     let p = rain_exceedance_percent.clamp(0.001, 5.0);
     let p = if p.is_nan() { 0.001 } else { p };
     0.12 * p.powf(-(0.546 + 0.043 * p.log10()))
@@ -214,8 +214,7 @@ pub fn rain_exceedance_scale(rain_exceedance_percent: f64) -> f64 {
 /// rain layer of height `rain_height_km` (km, the layer height ABOVE
 /// the station, so no station altitude enters the model) at
 /// station-local elevation `elevation_rad` (rad), times the P.618
-/// horizontal path-reduction factor. Exposed for tests and the doc
-/// page.
+/// horizontal path-reduction factor. Retained for private kernel tests.
 ///
 /// Geometry (legacy ITU-R P.618 closed form), with
 /// `el_eff = max(elevation_rad, ELEVATION_VALIDITY_FLOOR_RAD)` (the
@@ -226,12 +225,13 @@ pub fn rain_exceedance_scale(rain_exceedance_percent: f64) -> f64 {
 /// `L_G = h_R / tan(el_eff)` (horizontal projection, km),
 /// `L_0 = 35 * exp(-0.015 * min(R, 100))` (km, P.618 horizontal
 /// reduction reference length; rain rate capped at 100 mm/h per the
-/// recommendation), `r = 1 / (1 + L_G / L_0)`.
+/// recommendation), `r = 1 / (1 + L_G / L_0)`. Retained privately for
+/// analytic-kernel tests and composition.
 ///
 /// Fail-soft: returns exactly 0.0 when `elevation_rad` is non-finite
 /// or `rain_height_km` is non-finite or not strictly positive; output
 /// is always finite and at least 0.0.
-pub fn rain_effective_path_km(elevation_rad: f64, rain_height_km: f64, rain_rate_mm_h: f64) -> f64 {
+fn rain_effective_path_km(elevation_rad: f64, rain_height_km: f64, rain_rate_mm_h: f64) -> f64 {
     if !elevation_rad.is_finite() {
         return 0.0;
     }
@@ -258,7 +258,7 @@ pub fn rain_effective_path_km(elevation_rad: f64, rain_height_km: f64, rain_rate
 /// positive (zero rain means zero rain loss), or when `elevation_rad`
 /// or `rain_exceedance_percent` is non-finite; output is always finite
 /// and at least 0.0, never NaN.
-pub fn rain_slant_attenuation_db(
+pub(super) fn rain_slant_attenuation_db(
     frequency_hz: f64,
     elevation_rad: f64,
     rain_rate_mm_h: f64,

@@ -17,9 +17,8 @@
 //! call `validate()`, one getter per field. No serde/PyO3.
 
 use crate::{
-    mission::{
-        attitude::{validate_finite_non_negative, validate_finite_positive},
-        power::validate_fraction_in_unit_interval,
+    mission::power::{
+        require_non_negative_finite, require_positive_finite, validate_fraction_in_unit_interval,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -155,8 +154,8 @@ impl BatteryCellSpec {
     /// `soc_floor` twin in `mission/power/mod.rs`).
     pub fn validate(&self) -> LeibnizResult<()> {
         validate_voc_soc_points(&self.voc_points)?;
-        validate_finite_non_negative(self.r_int_ohm, "battery cell r_int_ohm")?;
-        validate_finite_positive(self.capacity_ah, "battery cell capacity_ah")?;
+        require_non_negative_finite(self.r_int_ohm, "battery cell r_int_ohm")?;
+        require_positive_finite(self.capacity_ah, "battery cell capacity_ah")?;
         validate_fraction_in_unit_interval(
             self.coulombic_efficiency,
             "battery cell coulombic_efficiency",

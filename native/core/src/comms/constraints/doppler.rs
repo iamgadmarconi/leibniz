@@ -5,9 +5,9 @@
 //! positive range rate = opening; the Doppler rate is its exact time
 //! derivative; the switching function `g` is continuous with `g < 0` =
 //! trackable = access (the max over the configured [`TrackingLimits`]
-//! excesses, AND semantics); constraints never panic and return
-//! `f64::INFINITY` on any backing failure (fail-safe: maximally violated,
-//! no access). All constants come from `comms/link/units.rs` (single
+//! excesses, AND semantics); constraints never panic and return backing
+//! failures as errors instead of no-access values. All constants come from
+//! `comms/link/units.rs` (single
 //! home); the Doppler shift/rate/rotation-vector math comes from
 //! `comms/modem/doppler.rs` (single home). The spacecraft acceleration
 //! for the rate term uses the analytic two-body `central_mu_km3_s2`
@@ -20,7 +20,10 @@ use crate::{
         TrackingLimits, doppler_rate_hz_s, doppler_shift_hz, range_acceleration_km_s2,
         rotation_vector_j2000,
     },
-    environment::frames::{FrameAxes, orientation::j2000_to_axes_rotation},
+    environment::{
+        bodies::{BodyRegistryKey, IntoBodyRegistryKey},
+        frames::{FrameAxes, orientation::j2000_to_axes_rotation},
+    },
     math::numerics::math::{cross3, dot3, norm3, scale3, sub3},
     runtime::{
         context::Context,
@@ -56,7 +59,7 @@ pub struct DopplerTrackableConstraint {
     /// Optional station parent-body name for the ground-side
     /// uniform-rotation contribution to the rate term; `None` = the
     /// target is treated as inertially fixed.
-    station_body: Option<String>,
+    station_body: Option<BodyRegistryKey>,
 }
 
 impl DopplerTrackableConstraint {
@@ -98,8 +101,8 @@ impl DopplerTrackableConstraint {
 
     /// Select the station parent body for the ground-side uniform-rotation
     /// contribution to the rate term.
-    pub fn with_station_body(mut self, body_name: impl Into<String>) -> Self {
-        self.station_body = Some(body_name.into());
+    pub fn with_station_body(mut self, body_name: impl IntoBodyRegistryKey) -> Self {
+        self.station_body = Some(body_name.into_body_registry_key());
         self
     }
 
@@ -121,8 +124,8 @@ impl DopplerTrackableConstraint {
 
     /// Optional station parent-body name; `None` = inertially fixed
     /// target.
-    pub fn station_body(&self) -> Option<&str> {
-        self.station_body.as_deref()
+    pub fn station_body(&self) -> Option<&BodyRegistryKey> {
+        self.station_body.as_ref()
     }
 }
 
@@ -150,17 +153,23 @@ impl AccessConstraint for DopplerTrackableConstraint {
     ///   uniform-rotation assumption); `a_tgt = 0` (inertially fixed
     ///   target) when `None`.
     ///
-    /// Never panics; returns `f64::INFINITY` fail-safe (maximally
-    /// violated, no access) on any non-finite state component, on any
-    /// frame-transform failure, or if `g` would be NaN.
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
-        // Fail-safe: any non-finite state component = no access.
+    /// Never panics; returns an error on any non-finite state component,
+    /// frame-transform failure, or NaN switching value.
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
         if observer
             .iter()
             .chain(target.iter())
             .any(|component| !component.is_finite())
         {
-            return f64::INFINITY;
+            return Err(LeibnizError::runtime(
+                "doppler constraint received a non-finite observer or target state",
+            ));
         }
 
         let r_obs = [observer[0], observer[1], observer[2]];
@@ -204,14 +213,10 @@ impl AccessConstraint for DopplerTrackableConstraint {
 
             // Target: uniform-rotation model (omega_dot = 0) when
             // anchored to a rotating body; inertially fixed otherwise.
-            let a_tgt = match self.station_body.as_deref() {
+            let a_tgt = match self.station_body.as_ref() {
                 Some(body_name) => {
-                    let axes = FrameAxes::BodyFixed(body_name.to_string());
-                    let xf = match j2000_to_axes_rotation(&axes, epoch_et, ctx, None) {
-                        Ok(xf) => xf,
-                        // Fail-safe: frame data unavailable = no access.
-                        Err(_) => return f64::INFINITY,
-                    };
+                    let axes = FrameAxes::BodyFixed(body_name.clone());
+                    let xf = j2000_to_axes_rotation(&axes, epoch_et, ctx, None)?;
                     cross3(rotation_vector_j2000(&xf), v_tgt)
                 }
                 None => [0.0; 3],
@@ -224,11 +229,16 @@ impl AccessConstraint for DopplerTrackableConstraint {
             g_max = Some(g_max.map_or(term, |current| current.max(term)));
         }
 
-        // At least one limit is present by construction
-        // (`TrackingLimits::validate`); the fallback is pure fail-safe
-        // defensiveness, as is the final NaN guard.
-        let g = g_max.unwrap_or(f64::INFINITY);
-        if g.is_nan() { f64::INFINITY } else { g }
+        let g = g_max.ok_or_else(|| {
+            LeibnizError::runtime("doppler constraint has no configured tracking limit")
+        })?;
+        if g.is_nan() {
+            Err(LeibnizError::runtime(format!(
+                "doppler constraint produced NaN at epoch {epoch_et}"
+            )))
+        } else {
+            Ok(g)
+        }
     }
 
     fn name(&self) -> &str {
@@ -247,7 +257,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::environment::{bodies::BodyRegistry, spice::SpiceBackend};
+    use crate::environment::{
+        bodies::BodyRegistry,
+        spice::{SpiceBackend, SpiceCapabilities},
+    };
 
     // -----------------------------------------------------------------
     // Per-module SpiceBackend stubs (comms/contacts.rs test idiom)
@@ -273,9 +286,13 @@ mod tests {
         }
     }
 
-    /// SPICE stub whose frame queries fail (fail-safe test).
+    /// SPICE stub whose frame queries fail (error-propagation test).
     struct FailSpice;
     impl SpiceBackend for FailSpice {
+        fn capabilities(&self) -> SpiceCapabilities {
+            SpiceCapabilities::ALL
+        }
+
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -301,6 +318,10 @@ mod tests {
         omega_rad_s: f64,
     }
     impl SpiceBackend for RotatingSpice {
+        fn capabilities(&self) -> SpiceCapabilities {
+            SpiceCapabilities::ALL
+        }
+
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -382,7 +403,9 @@ mod tests {
             // Generous limit: trackable (g < 0).
             let generous = DopplerTrackableConstraint::new(F_HZ, limits(Some(3.0e5), None))
                 .expect("constraint should build");
-            let g = generous.g(0.0, &observer, &target, &ctx);
+            let g = generous
+                .g(0.0, &observer, &target, &ctx)
+                .expect("constraint evaluation should succeed");
             assert!(g < 0.0, "rate {radial_rate_km_s}: g {g} should be negative");
             let expected = shift_abs_hz - 3.0e5;
             assert!(
@@ -393,7 +416,9 @@ mod tests {
             // Tight limit: violated (g > 0).
             let tight = DopplerTrackableConstraint::new(F_HZ, limits(Some(1.0e5), None))
                 .expect("constraint should build");
-            let g = tight.g(0.0, &observer, &target, &ctx);
+            let g = tight
+                .g(0.0, &observer, &target, &ctx)
+                .expect("constraint evaluation should succeed");
             assert!(g > 0.0, "rate {radial_rate_km_s}: g {g} should be positive");
             let expected = shift_abs_hz - 1.0e5;
             assert!(
@@ -418,7 +443,9 @@ mod tests {
         // exactly 0 (term1 = -1e5 < 0) while rho_ddot = v^2/rho = 0.025
         // km/s^2 makes |rate| about 702.6 Hz/s (term2 > 0): g = term2.
         let observer = state([1000.0, 0.0, 0.0], [0.0, 5.0, 0.0]);
-        let g = constraint.g(0.0, &observer, &target, &ctx);
+        let g = constraint
+            .g(0.0, &observer, &target, &ctx)
+            .expect("constraint evaluation should succeed");
         let expected_rate_abs = F_HZ * (0.025 * 1.0e3) / C_M_S;
         let expected_term2 = expected_rate_abs - 100.0;
         assert!(g > 0.0, "case A: g {g} should be positive");
@@ -431,7 +458,9 @@ mod tests {
         // violates the 1e5 Hz limit (term1 > 0) while rho_ddot =
         // (v^2 - rho_dot^2)/rho is exactly 0 (term2 = -100 < 0): g = term1.
         let observer = state([1000.0, 0.0, 0.0], [7.5, 0.0, 0.0]);
-        let g = constraint.g(0.0, &observer, &target, &ctx);
+        let g = constraint
+            .g(0.0, &observer, &target, &ctx)
+            .expect("constraint evaluation should succeed");
         let expected_term1 = F_HZ * (7.5 * 1.0e3) / C_M_S - 1.0e5;
         assert!(g > 0.0, "case B: g {g} should be positive");
         assert!(
@@ -460,14 +489,18 @@ mod tests {
                 [1000.0, 0.0, 0.0],
                 [rho_dot_star_km_s * (1.0 - 1.0e-6), 0.0, 0.0],
             );
-            constraint.g(0.0, &observer, &target, &ctx)
+            constraint
+                .g(0.0, &observer, &target, &ctx)
+                .expect("constraint evaluation should succeed")
         };
         let g_above = {
             let observer = state(
                 [1000.0, 0.0, 0.0],
                 [rho_dot_star_km_s * (1.0 + 1.0e-6), 0.0, 0.0],
             );
-            constraint.g(0.0, &observer, &target, &ctx)
+            constraint
+                .g(0.0, &observer, &target, &ctx)
+                .expect("constraint evaluation should succeed")
         };
 
         assert!(g_below < 0.0, "just-below state: g {g_below}");
@@ -478,9 +511,9 @@ mod tests {
         assert!(g_above.abs() <= 1.0, "g above magnitude {}", g_above.abs());
     }
 
-    /// Fail-safe: any NaN state component gives `f64::INFINITY`.
+    /// Any NaN state component is invalid input.
     #[test]
-    fn nan_state_component_is_fail_safe_infinity() {
+    fn nan_state_component_is_an_error() {
         let spice = NullSpice;
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
@@ -490,24 +523,15 @@ mod tests {
         let good = state([1000.0, 0.0, 0.0], [7.5, 0.0, 0.0]);
         let mut bad_observer = good;
         bad_observer[0] = f64::NAN;
-        assert_eq!(
-            constraint.g(0.0, &bad_observer, &good, &ctx),
-            f64::INFINITY,
-            "NaN observer component"
-        );
+        assert!(constraint.g(0.0, &bad_observer, &good, &ctx).is_err());
         let mut bad_target = good;
         bad_target[4] = f64::NAN;
-        assert_eq!(
-            constraint.g(0.0, &good, &bad_target, &ctx),
-            f64::INFINITY,
-            "NaN target component"
-        );
+        assert!(constraint.g(0.0, &good, &bad_target, &ctx).is_err());
     }
 
-    /// Fail-safe: with a station body configured, a frame-transform
-    /// failure gives `f64::INFINITY` (no access), never a panic.
+    /// With a station body configured, a frame-transform failure is returned.
     #[test]
-    fn frame_failure_is_fail_safe_infinity() {
+    fn frame_failure_is_an_error() {
         let spice = FailSpice;
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
@@ -517,7 +541,7 @@ mod tests {
 
         let observer = state([7378.137, 0.0, 0.0], [0.0, 0.0, 0.0]);
         let target = state([6378.137, 0.0, 0.0], [0.0, 0.4665, 0.0]);
-        assert_eq!(constraint.g(0.0, &observer, &target, &ctx), f64::INFINITY);
+        assert!(constraint.g(0.0, &observer, &target, &ctx).is_err());
     }
 
     /// End-to-end uniform-rotation target acceleration: with the rotating
@@ -553,7 +577,9 @@ mod tests {
             );
 
             // Rate-only limits: g = |rate| - limit.
-            let g = constraint.g(epoch_et, &observer, &target, &ctx);
+            let g = constraint
+                .g(epoch_et, &observer, &target, &ctx)
+                .expect("constraint evaluation should succeed");
             let rate_abs_hz_s = g + RATE_LIMIT_HZ_S;
 
             // Independent trig closed form.
@@ -629,7 +655,9 @@ mod tests {
         let coincident = state([7000.0, 0.0, 0.0], [0.0, 7.5, 0.0]);
         let zeros = [0.0; 6];
         for st in [coincident, zeros] {
-            let g = constraint.g(0.0, &st, &st, &ctx);
+            let g = constraint
+                .g(0.0, &st, &st, &ctx)
+                .expect("constraint evaluation should succeed");
             assert!(!g.is_nan(), "g must never be NaN, got {g}");
         }
     }
@@ -650,6 +678,9 @@ mod tests {
             .expect("mu should validate")
             .with_station_body("earth");
         assert_eq!(built.central_mu_km3_s2(), 398600.4418);
-        assert_eq!(built.station_body(), Some("earth"));
+        assert_eq!(
+            built.station_body().map(BodyRegistryKey::as_str),
+            Some("earth")
+        );
     }
 }

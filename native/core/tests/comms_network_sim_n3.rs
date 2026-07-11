@@ -47,7 +47,7 @@
 
 use native_core::{
     analysis::{
-        access::{AccessConfig, AccessWindow},
+        access::{AccessConfig, AccessPass},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -70,7 +70,7 @@ use native_core::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
         rf::RfPropagationConfig,
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::comms::{
         AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -106,6 +106,10 @@ fn identity6() -> [[f64; 6]; 6] {
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -223,7 +227,8 @@ fn hover_trajectory(theta_rad: f64) -> Trajectory {
 /// Equatorial ground station (default 5 deg mask) with an X-band
 /// receive chain (the downlink sink).
 fn ground_terminal() -> GroundTerminalSpec {
-    let station = GroundStationSpec::new("gs", 0.0, 0.0);
+    let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+        .expect("test ground station should be valid");
     GroundTerminalSpec::new(station)
         .with_antennas(vec![
             AntennaSpec::new(
@@ -505,8 +510,12 @@ fn hover_fixture_is_feasible_over_the_whole_span() {
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
 
-    let ground = ContactService::compute(downlink_contact(THETA_B_RAD, BIT_RATE_BPS), &[], ctx)
-        .expect("ground hover contact should compute");
+    let ground = ContactService::compute(
+        downlink_contact(THETA_B_RAD, BIT_RATE_BPS),
+        &[],
+        ctx.clone(),
+    )
+    .expect("ground hover contact should compute");
     let isl = CrosslinkContactService::compute(crosslink_contact(THETA_A_RAD, THETA_B_RAD), ctx)
         .expect("hover crosslink should compute");
 
@@ -536,10 +545,10 @@ fn simulate(request: CommsNetworkDataFlowRequest) -> CommsNetworkDataFlowRespons
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
 /// FROZEN closure-gate rule).
-fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
+fn in_any_window(windows: &[AccessPass], t: f64) -> bool {
     windows
         .iter()
-        .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
+        .any(|w| t >= w.start_epoch_et() && t <= w.end_epoch_et())
 }
 
 /// The EXACT network conservation identity (u64 `==`, no tolerance;

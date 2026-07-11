@@ -69,11 +69,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    analysis::access::{AccessWindow, StateProvider},
+    analysis::{
+        access::{AccessPass, StateProvider},
+        interval::EphemerisInterval,
+    },
     comms::{
         contacts::{ContactRequest, ContactResult, ContactService},
         crosslink::{CrosslinkContactRequest, CrosslinkContactResult, CrosslinkContactService},
-        intervals::{intersect_windows, interval_window, schedule_gate_windows},
+        intervals::{intersect_windows, schedule_gate_windows},
         link::{budget::LinkDirection, service::sample_count},
         network::{
             channel::{
@@ -110,7 +113,7 @@ use crate::{
     dynamics::trajectory::Trajectory,
     environment::frames::FrameOrigin,
     mission::power::{PowerModelFidelity, PowerSubsystem},
-    power::energy::solar_input_w,
+    power::energy::validated_solar_input_w,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -786,7 +789,7 @@ pub struct NetworkEdgeReport {
     pub direction: LinkDirection,
     /// RAW contact windows (schedule-independent — the C6/C8
     /// convention; the schedule gate surfaces only through `closed`).
-    pub windows: Vec<AccessWindow>,
+    pub windows: Vec<AccessPass>,
     /// Per-sample throughput-convention rate, bit/s
     /// (`achieved * (1 - FER) * overhead_efficiency`).
     pub rate_bps: Vec<f64>,
@@ -910,12 +913,12 @@ struct PreparedEdge {
     /// Receiving node.
     to: NodeId,
     /// RAW contact/crosslink windows (no gate ever rewrites them).
-    windows: Vec<AccessWindow>,
+    windows: Vec<AccessPass>,
     /// Gate windows composed so far: `None` = the RAW windows (the
     /// schedule-free path, bit-identical), `Some` = the manual C8
     /// schedule intersection (and, after the contention pass, the
     /// scheduled-contact intersection on top).
-    gate_windows: Option<Vec<AccessWindow>>,
+    gate_windows: Option<Vec<AccessPass>>,
     /// The generic `(t_et_s, rate_bps)` sample view of the engine
     /// series (the FROZEN C8 per-sample rule: the C4 modem achieved
     /// rate when present, else the fallback) — the contention pass
@@ -1180,7 +1183,7 @@ fn prepare_edge(
     // (4a) Manual C8 schedule gate windows: the single-home
     //      `intervals::schedule_gate_windows` (report windows stay
     //      RAW; the N4 contention pass intersects further).
-    let gate_windows = schedule_gate_windows(&windows, schedule.as_deref());
+    let gate_windows = schedule_gate_windows(&windows, schedule.as_deref())?;
     Ok(PreparedEdge {
         from,
         to,
@@ -1201,7 +1204,7 @@ fn prepare_edge(
 fn lower_prepared(
     prepared: PreparedEdge,
     scalars: SharedScalars,
-) -> LeibnizResult<(DirectedChannel, Vec<AccessWindow>)> {
+) -> LeibnizResult<(DirectedChannel, Vec<AccessPass>)> {
     let PreparedEdge {
         from,
         to,
@@ -1211,7 +1214,7 @@ fn lower_prepared(
         fallback_rate_bps,
         engine,
     } = prepared;
-    let gate: &[AccessWindow] = gate_windows.as_deref().unwrap_or(&windows);
+    let gate: &[AccessPass] = gate_windows.as_deref().unwrap_or(&windows);
     let channel = match &engine {
         PreparedEngine::Ground { result, direction } => channel_from_contact(
             result,
@@ -1314,11 +1317,12 @@ fn powered_node_plans(
 /// sun registry lookups ONCE, then walk the shared grid (`t_i = start +
 /// i * dt` as the PRODUCT) sampling the spacecraft state through
 /// [`StateProvider::state_at`], the sun state through the SPICE-backed
-/// `CelestialBody::state_at` relative to the central body, and the C7
-/// single home [`solar_input_w`] with the central body — at the origin
-/// of the trajectory frame — as the occulting body (CYLINDRICAL shadow,
-/// the frozen v1 eclipse model). `None` when no node is powered (the
-/// bit-identical N3 path).
+/// `CelestialBody::state_at` relative to the central body, and the shared
+/// fallible [`validated_solar_input_w`] boundary with the central body — at
+/// the origin of the trajectory frame — as the occulting body (CYLINDRICAL
+/// shadow, the frozen v1 eclipse model). Invalid geometry aborts before a
+/// series is published or the network battery march begins. `None` when no
+/// node is powered (the bit-identical N3 path).
 fn build_power_input(
     plans: Vec<PoweredNodePlan>,
     grid: ChannelGrid,
@@ -1343,7 +1347,7 @@ fn build_power_input(
         };
         // Both body lookups hoisted out of the sample loop (the C6
         // step 2c rule).
-        let central = ctx.bodies().get(central_name).ok_or_else(|| {
+        let central = ctx.bodies().get_by_key(central_name).ok_or_else(|| {
             LeibnizError::validation(format!(
                 "network multihop simulation power evaluation: central body \
                  '{central_name}' of powered node '{}' is not in the body registry",
@@ -1369,14 +1373,22 @@ fn build_power_input(
             // path (spkezr, NAIF ids, abcorr NONE); errors propagate
             // loudly.
             let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
-            solar_series.push(solar_input_w(
+            let solar_input_w = validated_solar_input_w(
                 plan.subsystem.solar_array(),
                 [state[0], state[1], state[2]],
                 [state[3], state[4], state[5]],
                 [sun_state[0], sun_state[1], sun_state[2]],
                 [0.0; 3],
                 central.radius_km,
-            ));
+            )
+            .map_err(|error| {
+                LeibnizError::validation(format!(
+                    "comms network powered node '{}' solar-input sample {i} at epoch \
+                     {t_i} is invalid: {error}",
+                    plan.node
+                ))
+            })?;
+            solar_series.push(solar_input_w);
         }
         models.push(NodePowerModel {
             node: plan.node,
@@ -1445,7 +1457,7 @@ fn apply_contention(
         if !contended.contains(edge.to.as_str()) {
             continue;
         }
-        let base: &[AccessWindow] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
+        let base: &[AccessPass] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
         let rates = window_mean_peak_rates(base, &edge.samples, edge.fallback_rate_bps);
         for (window, &(mean_rate_bps, peak_rate_bps)) in base.iter().zip(&rates) {
             // A zero-duration (or inverted) gate window carries no
@@ -1454,14 +1466,11 @@ fn apply_contention(
             // `start >= end` — skip it HERE so one degenerate window
             // never aborts the whole multihop run (it contributes
             // nothing to the schedule or the gate either way).
-            if window.end_epoch_et <= window.start_epoch_et {
-                continue;
-            }
             opportunities.push(TxRxOpportunity {
                 tx_id: edge.from.as_str().to_string(),
                 rx_id: edge.to.as_str().to_string(),
-                start_et_s: window.start_epoch_et,
-                end_et_s: window.end_epoch_et,
+                start_et_s: window.start_epoch_et(),
+                end_et_s: window.end_epoch_et(),
                 mean_rate_bps,
                 peak_rate_bps,
                 priority: priorities[e],
@@ -1482,12 +1491,15 @@ fn apply_contention(
     // stays SHUT over its sibling's placed contact, so the marched
     // flows respect the scheduler's Tx-chain/antenna no-overlap
     // invariants exactly.
-    let mut scheduled: BTreeMap<usize, Vec<AccessWindow>> = BTreeMap::new();
+    let mut scheduled: BTreeMap<usize, Vec<AccessPass>> = BTreeMap::new();
     for contact in &contacts {
         scheduled
             .entry(contact.source_index)
             .or_default()
-            .push(interval_window(contact.start_et_s, contact.end_et_s));
+            .push(AccessPass::interval_only(EphemerisInterval::new(
+                contact.start_et_s,
+                contact.end_et_s,
+            )?));
     }
     for (e, edge) in prepared.iter_mut().enumerate() {
         if !contended.contains(edge.to.as_str()) {
@@ -1497,7 +1509,7 @@ fn apply_contention(
         // Both gates compose: the manual C8 schedule intersection (or
         // the RAW windows) intersected again with THIS edge's scheduled
         // contacts — the single-home interval math, never re-derived.
-        let base: &[AccessWindow] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
+        let base: &[AccessPass] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
         let composed = intersect_windows(base, scheduled_windows);
         edge.gate_windows = Some(composed);
     }
@@ -1623,7 +1635,7 @@ impl CommsNetworkDataFlowService {
             //     contention gates compose.
             let mut prepared = Vec::with_capacity(edges.len());
             for (index, edge) in edges.into_iter().enumerate() {
-                prepared.push(prepare_edge(edge, scalars, index, ctx)?);
+                prepared.push(prepare_edge(edge, scalars, index, ctx.clone())?);
             }
 
             // (4b) The P3 contention pass: txrx opportunities per
@@ -1995,7 +2007,8 @@ mod tests {
 
     /// Ground terminal with BOTH a transmit and a receive chain.
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -2704,18 +2717,16 @@ mod tests {
             .expect("a well-formed contention block should validate");
     }
 
-    /// Regression (N4 review): a contended edge whose gate-window set
-    /// includes a ZERO-DURATION window (the access engine can emit
-    /// degenerate `[t, t]` windows) must not abort the contention pass
-    /// — the P3 scheduler rejects `start >= end` opportunities loudly,
-    /// so the pass skips them: the run succeeds, the real window
-    /// schedules, and the degenerate window contributes nothing.
+    /// Zero-duration gates are rejected before contention scheduling.
     #[test]
-    fn apply_contention_skips_zero_duration_gate_windows() {
+    fn apply_contention_receives_only_validated_gate_intervals() {
+        assert!(EphemerisInterval::new(150.0, 150.0).is_err());
         let prepared_edge = PreparedEdge {
             from: NodeId::new("sc-a").expect("node id"),
             to: NodeId::new("gs").expect("node id"),
-            windows: vec![interval_window(0.0, 100.0), interval_window(150.0, 150.0)],
+            windows: vec![AccessPass::interval_only(
+                EphemerisInterval::new(0.0, 100.0).unwrap(),
+            )],
             gate_windows: None,
             samples: vec![(0.0, 1.0e6), (60.0, 1.0e6)],
             fallback_rate_bps: 1.0e6,
@@ -2734,20 +2745,19 @@ mod tests {
         let mut prepared = vec![prepared_edge];
 
         let report = apply_contention(&contention, &mut prepared, &[0.0])
-            .expect("a zero-duration window is skipped, never aborts the run");
+            .expect("a validated window should schedule");
         assert_eq!(report.contacts.len(), 1, "only the real window schedules");
         assert_eq!(report.contacts[0].start_et_s, 0.0);
         assert_eq!(report.contacts[0].end_et_s, 100.0);
         assert!(report.rejected.is_empty(), "nothing was rejected");
 
-        // The composed gate covers exactly the scheduled real window —
-        // the degenerate window contributed nothing.
+        // The composed gate covers exactly the scheduled interval.
         let gate = prepared[0]
             .gate_windows
             .as_deref()
             .expect("a contended edge always composes a gate");
         assert_eq!(gate.len(), 1);
-        assert_eq!(gate[0].start_epoch_et, 0.0);
-        assert_eq!(gate[0].end_epoch_et, 100.0);
+        assert_eq!(gate[0].start_epoch_et(), 0.0);
+        assert_eq!(gate[0].end_epoch_et(), 100.0);
     }
 }

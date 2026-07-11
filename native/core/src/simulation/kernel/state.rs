@@ -9,14 +9,12 @@ use std::{
 
 use super::component::{ComponentKind, SimulationPhase, StateChannel};
 use crate::{
+    adcs::AocsComponentRunResponse,
     dynamics::{
-        attitude::ActuatorCommands,
-        dynamics::{
-            cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
-            providers::ProviderCacheStats,
-        },
+        attitude::{ActuatorCommands, torques::TorqueDiagnostics},
+        dynamics::perturbations::diagnostics::AccelDiagnostics,
         propagation::{ManeuverExecutionReport, service::EventOutcome},
-        rpo::TranslationalCommand,
+        rpo::{RpoComponentRunResponse, TranslationalCommand},
         trajectory::Trajectory,
     },
     mission::spacecraft::SpacecraftState,
@@ -33,10 +31,9 @@ const TRANSLATIONAL_COMMAND_QUANTITY: &str = "translational_command";
 const LOCATED_EVENT_QUANTITY: &str = "located_event";
 const EVENT_ARMING_QUANTITY: &str = "event_arming";
 const ACCEL_DIAGNOSTICS_QUANTITY: &str = "accel_diagnostics";
-const PROVIDER_CACHE_STATS_QUANTITY: &str = "provider_cache_stats";
-const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
+const TORQUE_DIAGNOSTICS_QUANTITY: &str = "torque_diagnostics";
 const COMPONENT_OUTPUT_QUANTITY: &str = "component_output";
-const COMPONENT_STATE_QUANTITY: &str = "state";
+const LANE_VALIDITY_TOL_S: f64 = 1.0e-9;
 
 trait ErasedPayload: Any + Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
@@ -56,78 +53,104 @@ where
     }
 }
 
-/// Final payload produced by one simulation component.
-#[derive(Clone)]
-pub struct ComponentOutput {
-    component_id: String,
-    kind: ComponentKind,
-    channel: StateChannel,
-    payload: Arc<dyn ErasedPayload>,
+/// Exhaustive final result produced by a built-in simulation component.
+#[derive(Debug, Clone)]
+pub enum ComponentOutput {
+    /// Attitude determination and control result.
+    Adcs {
+        /// Stable component id that produced this result.
+        component_id: String,
+        /// Typed ADCS response.
+        response: AocsComponentRunResponse,
+    },
+    /// Rendezvous and proximity operations result.
+    Rpo {
+        /// Stable component id that produced this result.
+        component_id: String,
+        /// Typed RPO response.
+        response: RpoComponentRunResponse,
+    },
 }
 
 impl ComponentOutput {
-    /// Build a generic component output over a typed payload.
-    pub fn new<T>(
+    /// Build a typed ADCS result.
+    pub(crate) fn adcs(
         component_id: impl Into<String>,
-        kind: ComponentKind,
-        channel: StateChannel,
-        payload: T,
-    ) -> Self
-    where
-        T: Any + Send + Sync + fmt::Debug,
-    {
-        Self {
+        response: AocsComponentRunResponse,
+    ) -> Self {
+        Self::Adcs {
             component_id: component_id.into(),
-            kind,
-            channel,
-            payload: Arc::new(payload),
+            response,
+        }
+    }
+
+    /// Build a typed RPO result.
+    pub(crate) fn rpo(component_id: impl Into<String>, response: RpoComponentRunResponse) -> Self {
+        Self::Rpo {
+            component_id: component_id.into(),
+            response,
         }
     }
 
     /// Stable component id that produced this output.
     pub fn component_id(&self) -> &str {
-        &self.component_id
+        match self {
+            Self::Adcs { component_id, .. } | Self::Rpo { component_id, .. } => component_id,
+        }
     }
 
     /// Component family represented by this output.
     pub fn kind(&self) -> ComponentKind {
-        self.kind
+        match self {
+            Self::Adcs { .. } => ComponentKind::Adcs,
+            Self::Rpo { .. } => ComponentKind::Rpo,
+        }
     }
 
     /// State channel represented by this output.
     pub fn channel(&self) -> StateChannel {
-        self.channel
+        match self {
+            Self::Adcs { .. } => StateChannel::Attitude,
+            Self::Rpo { .. } => StateChannel::RelativeMotion,
+        }
     }
 
     /// Concrete Rust payload type name.
     pub fn payload_type_name(&self) -> &'static str {
-        self.payload.as_ref().type_name()
+        match self {
+            Self::Adcs { .. } => std::any::type_name::<AocsComponentRunResponse>(),
+            Self::Rpo { .. } => std::any::type_name::<RpoComponentRunResponse>(),
+        }
     }
 
-    /// Borrow the output payload as a concrete type, when it matches.
-    pub fn payload<T>(&self) -> Option<&T>
-    where
-        T: Any,
-    {
-        self.payload.as_ref().as_any().downcast_ref::<T>()
+    /// Stable transport tag for the concrete component payload.
+    pub fn wire_payload_tag(&self) -> &'static str {
+        match self {
+            Self::Adcs { .. } => "adcs_component_run",
+            Self::Rpo { .. } => "rpo_component_run",
+        }
     }
-}
 
-impl fmt::Debug for ComponentOutput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ComponentOutput")
-            .field("component_id", &self.component_id)
-            .field("kind", &self.kind)
-            .field("channel", &self.channel)
-            .field("payload_type", &self.payload_type_name())
-            .field("payload", &self.payload)
-            .finish()
+    /// Borrow the ADCS response when this is an ADCS result.
+    pub fn as_adcs(&self) -> Option<&AocsComponentRunResponse> {
+        match self {
+            Self::Adcs { response, .. } => Some(response),
+            Self::Rpo { .. } => None,
+        }
+    }
+
+    /// Borrow the RPO response when this is an RPO result.
+    pub fn as_rpo(&self) -> Option<&RpoComponentRunResponse> {
+        match self {
+            Self::Adcs { .. } => None,
+            Self::Rpo { response, .. } => Some(response),
+        }
     }
 }
 
 /// Stable address for one state channel value inside a spacecraft lane.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StateKey {
+pub(crate) struct StateKey {
     channel: StateChannel,
     component_id: Option<String>,
     quantity: String,
@@ -223,20 +246,199 @@ impl StateKey {
         Self::new(StateChannel::Diagnostics, ACCEL_DIAGNOSTICS_QUANTITY)
     }
 
-    pub(crate) fn provider_cache_stats() -> Self {
-        Self::new(StateChannel::Diagnostics, PROVIDER_CACHE_STATS_QUANTITY)
-    }
-
-    pub(crate) fn egm_cache_stats() -> Self {
-        Self::new(StateChannel::Diagnostics, EGM_CACHE_STATS_QUANTITY)
+    pub(crate) fn torque_diagnostics() -> Self {
+        Self::new(StateChannel::Diagnostics, TORQUE_DIAGNOSTICS_QUANTITY)
     }
 
     pub(crate) fn component_output(channel: StateChannel, component_id: impl Into<String>) -> Self {
         Self::for_component(channel, component_id, COMPONENT_OUTPUT_QUANTITY)
     }
 
-    pub(crate) fn component_state(channel: StateChannel, component_id: impl Into<String>) -> Self {
-        Self::for_component(channel, component_id, COMPONENT_STATE_QUANTITY)
+    /// Whether completed runs retain every payload written to this key.
+    ///
+    /// Trajectory samples, dense intervals, event arming, and located events
+    /// are scheduler projections. Their exhaustive write metadata remains in
+    /// the run record, while only the payload needed by live readers remains:
+    /// the latest sample for point projections and the dedicated append-only
+    /// located-event sequence for event consumers.
+    fn history_retention(&self) -> HistoryRetention {
+        if *self == Self::trajectory_sample()
+            || *self == Self::trajectory_interval()
+            || (self.channel == StateChannel::Actuation && self.quantity == EVENT_ARMING_QUANTITY)
+            || *self == Self::located_event()
+        {
+            HistoryRetention::LatestOnly
+        } else {
+            HistoryRetention::Retained
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryRetention {
+    Retained,
+    LatestOnly,
+}
+
+/// Exact state port advertised by a component contract.
+///
+/// A port names the logical producer, state key (channel, owner, and
+/// quantity), and concrete payload type. Runtime reads and staged writes must
+/// match all of these fields; channel-only declarations are intentionally not
+/// representable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct StatePort {
+    producer_id: String,
+    key: StateKey,
+    payload_type_name: &'static str,
+}
+
+impl StatePort {
+    fn typed<T>(producer_id: impl Into<String>, key: StateKey) -> Self
+    where
+        T: 'static,
+    {
+        Self {
+            producer_id: producer_id.into(),
+            key,
+            payload_type_name: std::any::type_name::<T>(),
+        }
+    }
+
+    pub(crate) fn from_value(
+        producer_id: impl Into<String>,
+        key: StateKey,
+        value: &StateValue,
+    ) -> Self {
+        Self {
+            producer_id: producer_id.into(),
+            key,
+            payload_type_name: value.port_payload_type_name(),
+        }
+    }
+
+    pub(crate) fn object_state(producer_id: impl Into<String>) -> Self {
+        Self::typed::<ObjectStateSample>(producer_id, StateKey::object_state())
+    }
+
+    pub(crate) fn trajectory_sample(producer_id: impl Into<String>) -> Self {
+        Self::typed::<TrajectorySample>(producer_id, StateKey::trajectory_sample())
+    }
+
+    pub(crate) fn trajectory_interval(producer_id: impl Into<String>) -> Self {
+        Self::typed::<TrajectoryInterval>(producer_id, StateKey::trajectory_interval())
+    }
+
+    pub(crate) fn trajectory(producer_id: impl Into<String>) -> Self {
+        Self::typed::<Trajectory>(producer_id, StateKey::trajectory())
+    }
+
+    pub(crate) fn actuator_command(producer_id: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        Self::typed::<ActuatorCommandSample>(
+            producer_id.clone(),
+            StateKey::actuator_command(producer_id),
+        )
+    }
+
+    pub(crate) fn translational_command(producer_id: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        Self::typed::<TranslationalCommandSample>(
+            producer_id.clone(),
+            StateKey::translational_command(producer_id),
+        )
+    }
+
+    pub(crate) fn located_event(producer_id: impl Into<String>) -> Self {
+        Self::typed::<LocatedEventSample>(producer_id, StateKey::located_event())
+    }
+
+    pub(crate) fn event_arming(producer_id: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        Self::typed::<EventArmingSample>(producer_id.clone(), StateKey::event_arming(producer_id))
+    }
+
+    pub(crate) fn event(producer_id: impl Into<String>) -> Self {
+        Self::typed::<EventOutcome>(producer_id, StateKey::event())
+    }
+
+    pub(crate) fn maneuver_report(producer_id: impl Into<String>) -> Self {
+        Self::typed::<ManeuverExecutionReport>(producer_id, StateKey::maneuver_report())
+    }
+
+    pub(crate) fn accel_diagnostics(producer_id: impl Into<String>) -> Self {
+        Self::typed::<AccelDiagnostics>(producer_id, StateKey::accel_diagnostics())
+    }
+
+    pub(crate) fn torque_diagnostics(producer_id: impl Into<String>) -> Self {
+        Self::typed::<TorqueDiagnostics>(producer_id, StateKey::torque_diagnostics())
+    }
+
+    pub(crate) fn adcs_output(producer_id: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        Self::typed::<AocsComponentRunResponse>(
+            producer_id.clone(),
+            StateKey::component_output(StateChannel::Attitude, producer_id),
+        )
+    }
+
+    pub(crate) fn rpo_output(producer_id: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        Self::typed::<RpoComponentRunResponse>(
+            producer_id.clone(),
+            StateKey::component_output(StateChannel::RelativeMotion, producer_id),
+        )
+    }
+
+    pub(crate) fn producer_id(&self) -> &str {
+        &self.producer_id
+    }
+
+    pub(crate) fn key(&self) -> &StateKey {
+        &self.key
+    }
+
+    pub(crate) fn channel(&self) -> StateChannel {
+        self.key.channel()
+    }
+
+    pub(crate) fn quantity(&self) -> &str {
+        self.key.quantity()
+    }
+
+    pub(crate) fn payload_type_name(&self) -> &'static str {
+        self.payload_type_name
+    }
+
+    pub(crate) fn is_object_state(&self) -> bool {
+        self.key == StateKey::object_state()
+    }
+
+    pub(crate) fn is_trajectory_interval(&self) -> bool {
+        self.key == StateKey::trajectory_interval()
+    }
+
+    pub(crate) fn is_actuator_command(&self) -> bool {
+        self.key.quantity() == ACTUATOR_COMMAND_QUANTITY
+            && self.key.channel() == StateChannel::Actuation
+    }
+
+    pub(crate) fn is_translational_command(&self) -> bool {
+        self.key.quantity() == TRANSLATIONAL_COMMAND_QUANTITY
+            && self.key.channel() == StateChannel::Actuation
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "producer='{}', channel='{}', owner={}, quantity='{}', payload='{}'",
+            self.producer_id,
+            self.channel().as_str(),
+            self.key
+                .component_id()
+                .map_or_else(|| "<channel>".to_string(), |owner| format!("'{owner}'")),
+            self.quantity(),
+            self.payload_type_name
+        )
     }
 }
 
@@ -248,7 +450,7 @@ pub struct ObjectStateSample {
     /// Sample time, seconds.
     pub time_s: f64,
     /// Typed spacecraft state at this sample.
-    pub state: SpacecraftState,
+    pub state: Arc<SpacecraftState>,
 }
 
 /// One sampled trajectory state published during kernel execution.
@@ -259,7 +461,7 @@ pub struct TrajectorySample {
     /// Sample time, seconds.
     pub time_s: f64,
     /// Typed spacecraft state at this sample.
-    pub state: SpacecraftState,
+    pub state: Arc<SpacecraftState>,
 }
 
 /// One integrated trajectory interval published during kernel execution.
@@ -275,7 +477,35 @@ pub struct TrajectoryInterval {
     pub trajectory: Arc<Trajectory>,
 }
 
-/// One actuator command set issued by a component during kernel execution.
+/// Explicit lifecycle state of a command port.
+///
+/// `Ceased` is a first-class write, not the absence of a new sample. This
+/// prevents a zero-order hold from silently reusing force, torque, throttle,
+/// or mass-flow commands after their producer completes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandState<T> {
+    /// The producer is active and publishes a new command payload.
+    Active(T),
+    /// The producer has explicitly ceased commanding.
+    Ceased,
+}
+
+impl<T> CommandState<T> {
+    /// Borrow the active payload, or `None` when command production ceased.
+    pub fn active(&self) -> Option<&T> {
+        match self {
+            Self::Active(payload) => Some(payload),
+            Self::Ceased => None,
+        }
+    }
+
+    /// Whether the producer explicitly ceased commanding.
+    pub fn is_ceased(&self) -> bool {
+        matches!(self, Self::Ceased)
+    }
+}
+
+/// One actuator command-port state issued by a component during kernel execution.
 #[derive(Debug, Clone)]
 pub struct ActuatorCommandSample {
     /// Component id that produced this command set.
@@ -284,11 +514,22 @@ pub struct ActuatorCommandSample {
     pub sample_index: usize,
     /// Command issue time, seconds.
     pub time_s: f64,
-    /// Canonical dynamics actuator command payload.
-    pub commands: ActuatorCommands,
+    /// Active canonical actuator command payload, or explicit cessation.
+    pub state: CommandState<ActuatorCommands>,
 }
 
-/// One translational guidance command issued by a component during kernel execution.
+/// Payload carried by an active translational command port.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TranslationalCommandPayload {
+    /// Canonical RPO translational guidance command.
+    pub command: TranslationalCommand,
+    /// Resolved instantaneous inertial delta-v for trajectory realization,
+    /// when this command mutates authoritative translational state at the
+    /// command boundary.
+    pub resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
+}
+
+/// One translational guidance command-port state issued by a component.
 #[derive(Debug, Clone)]
 pub struct TranslationalCommandSample {
     /// Component id that produced this command.
@@ -297,12 +538,8 @@ pub struct TranslationalCommandSample {
     pub sample_index: usize,
     /// Command issue time, seconds.
     pub time_s: f64,
-    /// Canonical RPO translational guidance command payload.
-    pub command: TranslationalCommand,
-    /// Resolved instantaneous inertial delta-v for trajectory realization,
-    /// when this command is intended to mutate the authoritative translational
-    /// state at the command boundary.
-    pub resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
+    /// Active translational command payload, or explicit cessation.
+    pub state: CommandState<TranslationalCommandPayload>,
 }
 
 /// Sub-tick event located by a lane's dynamics component while integrating one
@@ -336,151 +573,64 @@ pub struct EventArmingSample {
     pub armed_indices: Vec<usize>,
 }
 
-/// Component-owned state payload published during kernel execution.
+/// Stable public identity for a state-record payload.
+///
+/// This is deliberately independent of Rust module paths, type names, and
+/// `Debug` formatting so refactors cannot silently mutate the wire contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StatePayloadWireTag {
+    Trajectory,
+    ObjectStateSample,
+    TrajectorySample,
+    TrajectoryInterval,
+    EventOutcome,
+    ManeuverExecutionReport,
+    ActuatorCommandSample,
+    TranslationalCommandSample,
+    LocatedEventSample,
+    EventArmingSample,
+    AccelerationDiagnostics,
+    TorqueDiagnostics,
+    AdcsComponentRun,
+    RpoComponentRun,
+    Opaque,
+}
+
+impl StatePayloadWireTag {
+    /// Frozen snake-case transport spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trajectory => "trajectory",
+            Self::ObjectStateSample => "object_state_sample",
+            Self::TrajectorySample => "trajectory_sample",
+            Self::TrajectoryInterval => "trajectory_interval",
+            Self::EventOutcome => "event_outcome",
+            Self::ManeuverExecutionReport => "maneuver_execution_report",
+            Self::ActuatorCommandSample => "actuator_command_sample",
+            Self::TranslationalCommandSample => "translational_command_sample",
+            Self::LocatedEventSample => "located_event_sample",
+            Self::EventArmingSample => "event_arming_sample",
+            Self::AccelerationDiagnostics => "acceleration_diagnostics",
+            Self::TorqueDiagnostics => "torque_diagnostics",
+            Self::AdcsComponentRun => "adcs_component_run",
+            Self::RpoComponentRun => "rpo_component_run",
+            Self::Opaque => "opaque",
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct ComponentStateValue {
-    payload: Arc<dyn ErasedPayload>,
+enum StatePayload {
+    Erased(Arc<dyn ErasedPayload>),
+    ComponentOutput(Arc<ComponentOutput>),
+    LocatedEvent(Arc<LocatedEventSample>),
 }
-
-impl ComponentStateValue {
-    /// Build a generic component state value over a typed payload.
-    pub fn new<T>(payload: T) -> Self
-    where
-        T: Any + Send + Sync + fmt::Debug,
-    {
-        Self {
-            payload: Arc::new(payload),
-        }
-    }
-
-    /// Build a vector-valued component state payload.
-    pub fn from_numeric_vector(values: Vec<f64>) -> Self {
-        Self::new(values)
-    }
-
-    /// Concrete Rust payload type name.
-    pub fn payload_type_name(&self) -> &'static str {
-        self.payload.as_ref().type_name()
-    }
-
-    /// Borrow the component-state payload as a concrete type, when it matches.
-    pub fn payload<T>(&self) -> Option<&T>
-    where
-        T: Any,
-    {
-        self.payload.as_ref().as_any().downcast_ref::<T>()
-    }
-
-    /// Borrow the numeric vector payload, when this component state is vector-valued.
-    pub fn numeric_vector(&self) -> Option<&[f64]> {
-        self.payload::<Vec<f64>>().map(Vec::as_slice)
-    }
-}
-
-impl fmt::Debug for ComponentStateValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ComponentStateValue")
-            .field("payload_type", &self.payload_type_name())
-            .field("payload", &self.payload)
-            .finish()
-    }
-}
-
-/// One component-owned state sample published during kernel execution.
-#[derive(Debug, Clone)]
-pub struct ComponentState {
-    /// Channel represented by this component sample.
-    pub channel: StateChannel,
-    /// Component id that owns this state.
-    pub component_id: String,
-    /// Index in the component's execution history.
-    pub sample_index: usize,
-    /// Sample time, seconds.
-    pub time_s: f64,
-    /// Component-native state payload.
-    pub value: ComponentStateValue,
-}
-
-impl ComponentState {
-    /// Build a component-output envelope.
-    ///
-    /// Component outputs are final result payloads stored through the generic
-    /// component-state value path; the state key and record provenance identify
-    /// this as a final output rather than a per-tick component state sample.
-    pub fn from_component_output(output: ComponentOutput) -> Self {
-        Self {
-            channel: output.channel(),
-            component_id: output.component_id().to_string(),
-            sample_index: 0,
-            time_s: f64::NAN,
-            value: ComponentStateValue::new(output),
-        }
-    }
-
-    /// Build a numeric vector component-state sample.
-    pub fn numeric_vector(
-        channel: StateChannel,
-        component_id: impl Into<String>,
-        sample_index: usize,
-        time_s: f64,
-        values: Vec<f64>,
-    ) -> Self {
-        Self {
-            channel,
-            component_id: component_id.into(),
-            sample_index,
-            time_s,
-            value: ComponentStateValue::from_numeric_vector(values),
-        }
-    }
-
-    /// Build a component-state sample over an arbitrary typed payload.
-    pub fn new<T>(
-        channel: StateChannel,
-        component_id: impl Into<String>,
-        sample_index: usize,
-        time_s: f64,
-        value: T,
-    ) -> Self
-    where
-        T: Any + Send + Sync + fmt::Debug,
-    {
-        Self {
-            channel,
-            component_id: component_id.into(),
-            sample_index,
-            time_s,
-            value: ComponentStateValue::new(value),
-        }
-    }
-
-    /// Concrete Rust payload type name for this component state sample.
-    pub fn payload_type_name(&self) -> &'static str {
-        self.value.payload_type_name()
-    }
-
-    /// Borrow the component-state payload as a concrete type, when it matches.
-    pub fn payload<T>(&self) -> Option<&T>
-    where
-        T: Any,
-    {
-        self.value.payload::<T>()
-    }
-
-    /// Borrow the numeric vector payload, when this component state is vector-valued.
-    pub fn numeric_vector_values(&self) -> Option<&[f64]> {
-        self.value.numeric_vector()
-    }
-}
-
-/// Compatibility alias for vector-valued component state samples.
-pub type ComponentStateSample = ComponentState;
 
 /// Typed payload stored in a simulation state channel.
 #[derive(Clone)]
 pub struct StateValue {
     channel: StateChannel,
-    payload: Arc<dyn ErasedPayload>,
+    payload: StatePayload,
 }
 
 impl StateValue {
@@ -491,7 +641,24 @@ impl StateValue {
     {
         Self {
             channel,
-            payload: Arc::new(payload),
+            payload: StatePayload::Erased(Arc::new(payload)),
+        }
+    }
+
+    /// Build the closed component-result state value without type erasure.
+    pub(crate) fn from_component_output(output: ComponentOutput) -> Self {
+        Self {
+            channel: output.channel(),
+            payload: StatePayload::ComponentOutput(Arc::new(output)),
+        }
+    }
+
+    /// Build one shared located-event allocation for the generic latest value,
+    /// the dedicated append sequence, and all barrier snapshots.
+    pub(crate) fn from_located_event(sample: LocatedEventSample) -> Self {
+        Self {
+            channel: StateChannel::Events,
+            payload: StatePayload::LocatedEvent(Arc::new(sample)),
         }
     }
 
@@ -502,7 +669,82 @@ impl StateValue {
 
     /// Concrete Rust payload type name.
     pub fn payload_type_name(&self) -> &'static str {
-        self.payload.as_ref().type_name()
+        match &self.payload {
+            StatePayload::Erased(payload) => payload.as_ref().type_name(),
+            StatePayload::ComponentOutput(output) => output.payload_type_name(),
+            StatePayload::LocatedEvent(_) => std::any::type_name::<LocatedEventSample>(),
+        }
+    }
+
+    /// Stable public payload identity for serialized state metadata.
+    pub fn payload_wire_tag(&self) -> StatePayloadWireTag {
+        match &self.payload {
+            StatePayload::ComponentOutput(output) => match output.as_ref() {
+                ComponentOutput::Adcs { .. } => StatePayloadWireTag::AdcsComponentRun,
+                ComponentOutput::Rpo { .. } => StatePayloadWireTag::RpoComponentRun,
+            },
+            StatePayload::LocatedEvent(_) => StatePayloadWireTag::LocatedEventSample,
+            StatePayload::Erased(payload) => {
+                let payload = payload.as_ref().as_any();
+                if payload.is::<Trajectory>() {
+                    StatePayloadWireTag::Trajectory
+                } else if payload.is::<ObjectStateSample>() {
+                    StatePayloadWireTag::ObjectStateSample
+                } else if payload.is::<TrajectorySample>() {
+                    StatePayloadWireTag::TrajectorySample
+                } else if payload.is::<TrajectoryInterval>() {
+                    StatePayloadWireTag::TrajectoryInterval
+                } else if payload.is::<EventOutcome>() {
+                    StatePayloadWireTag::EventOutcome
+                } else if payload.is::<ManeuverExecutionReport>() {
+                    StatePayloadWireTag::ManeuverExecutionReport
+                } else if payload.is::<ActuatorCommandSample>() {
+                    StatePayloadWireTag::ActuatorCommandSample
+                } else if payload.is::<TranslationalCommandSample>() {
+                    StatePayloadWireTag::TranslationalCommandSample
+                } else if payload.is::<EventArmingSample>() {
+                    StatePayloadWireTag::EventArmingSample
+                } else if payload.is::<AccelDiagnostics>() {
+                    StatePayloadWireTag::AccelerationDiagnostics
+                } else if payload.is::<TorqueDiagnostics>() {
+                    StatePayloadWireTag::TorqueDiagnostics
+                } else {
+                    StatePayloadWireTag::Opaque
+                }
+            }
+        }
+    }
+
+    /// Payload identity used by exact state-port validation.
+    ///
+    /// Component-output envelopes expose their concrete inner payload identity;
+    /// every other value uses its stored Rust type.
+    pub(crate) fn port_payload_type_name(&self) -> &'static str {
+        match &self.payload {
+            StatePayload::Erased(payload) => payload.as_ref().type_name(),
+            StatePayload::ComponentOutput(output) => output.payload_type_name(),
+            StatePayload::LocatedEvent(_) => std::any::type_name::<LocatedEventSample>(),
+        }
+    }
+
+    /// Producer identity embedded in component-owned payloads, when present.
+    pub(crate) fn embedded_producer_id(&self) -> Option<&str> {
+        match &self.payload {
+            StatePayload::ComponentOutput(output) => Some(output.component_id()),
+            StatePayload::LocatedEvent(_) => None,
+            StatePayload::Erased(payload) => {
+                let payload = payload.as_ref().as_any();
+                if let Some(sample) = payload.downcast_ref::<ActuatorCommandSample>() {
+                    return Some(&sample.component_id);
+                }
+                if let Some(sample) = payload.downcast_ref::<TranslationalCommandSample>() {
+                    return Some(&sample.component_id);
+                }
+                payload
+                    .downcast_ref::<EventArmingSample>()
+                    .map(|sample| sample.source_component.as_str())
+            }
+        }
     }
 
     /// Borrow the state payload as a concrete type, when it matches.
@@ -510,17 +752,75 @@ impl StateValue {
     where
         T: Any,
     {
-        self.payload.as_ref().as_any().downcast_ref::<T>()
+        match &self.payload {
+            StatePayload::Erased(payload) => payload.as_ref().as_any().downcast_ref::<T>(),
+            StatePayload::LocatedEvent(sample) => (sample.as_ref() as &dyn Any).downcast_ref::<T>(),
+            StatePayload::ComponentOutput(_) => None,
+        }
+    }
+
+    /// Borrow the closed component result, when this value stores one.
+    pub fn component_output(&self) -> Option<&ComponentOutput> {
+        match &self.payload {
+            StatePayload::Erased(_) | StatePayload::LocatedEvent(_) => None,
+            StatePayload::ComponentOutput(output) => Some(output.as_ref()),
+        }
+    }
+
+    /// Clone the immutable component-result allocation without cloning any
+    /// response buffers.
+    pub(crate) fn component_output_shared(&self) -> Option<Arc<ComponentOutput>> {
+        match &self.payload {
+            StatePayload::ComponentOutput(output) => Some(Arc::clone(output)),
+            StatePayload::Erased(_) | StatePayload::LocatedEvent(_) => None,
+        }
+    }
+
+    fn located_event_shared(&self) -> Option<Arc<LocatedEventSample>> {
+        match &self.payload {
+            StatePayload::LocatedEvent(sample) => Some(Arc::clone(sample)),
+            StatePayload::Erased(_) | StatePayload::ComponentOutput(_) => None,
+        }
     }
 }
 
 impl fmt::Debug for StateValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StateValue")
+        let mut debug = f.debug_struct("StateValue");
+        debug
             .field("channel", &self.channel)
-            .field("payload_type", &self.payload_type_name())
-            .field("payload", &self.payload)
-            .finish()
+            .field("payload_type", &self.payload_type_name());
+        match &self.payload {
+            StatePayload::Erased(payload) => debug.field("payload", payload),
+            StatePayload::ComponentOutput(output) => debug.field("payload", output),
+            StatePayload::LocatedEvent(sample) => debug.field("payload", sample),
+        };
+        debug.finish()
+    }
+}
+
+/// Lifecycle stage that committed one state record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WriteStage {
+    /// Initial authoritative truth staged by the kernel for a lane producer.
+    KernelSeed,
+    /// Execution-start seed products staged by a component before tick zero.
+    ComponentSeed,
+    /// Products staged while executing one scheduler tick.
+    Tick,
+    /// Terminal products staged during exactly-once finalization.
+    Finalize,
+}
+
+impl WriteStage {
+    /// Stable serialized lifecycle-stage key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KernelSeed => "kernel_seed",
+            Self::ComponentSeed => "component_seed",
+            Self::Tick => "tick",
+            Self::Finalize => "finalize",
+        }
     }
 }
 
@@ -528,24 +828,18 @@ impl fmt::Debug for StateValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateProvenance {
     /// Component id that produced the value.
-    pub component_id: String,
+    pub component_id: Arc<str>,
     /// Scheduler phase in which the value was produced.
     pub phase: SimulationPhase,
+    /// Lifecycle stage that committed the value.
+    pub stage: WriteStage,
     /// Kernel tick index, when produced during a tick.
     pub tick_index: Option<usize>,
-    /// Kernel time, when known.
+    /// Logical value time, when known. For point samples produced by a
+    /// command-free lookahead lane this is the sample epoch, while
+    /// [`Self::tick_index`] still identifies the scheduler tick that committed
+    /// it.
     pub time_s: Option<f64>,
-}
-
-impl StateProvenance {
-    pub(crate) fn system() -> Self {
-        Self {
-            component_id: "kernel".to_string(),
-            phase: SimulationPhase::Environment,
-            tick_index: None,
-            time_s: None,
-        }
-    }
 }
 
 /// Stored state value plus write provenance.
@@ -569,31 +863,61 @@ impl StateRecord {
         self.value.payload::<T>()
     }
 
+    /// Borrow the closed component result, when this record stores one.
+    pub fn component_output(&self) -> Option<&ComponentOutput> {
+        self.value.component_output()
+    }
+
+    /// Clone the immutable component-result allocation without cloning its
+    /// response buffers.
+    pub(crate) fn component_output_shared(&self) -> Option<Arc<ComponentOutput>> {
+        self.value.component_output_shared()
+    }
+
     /// Borrow write provenance.
     pub fn provenance(&self) -> &StateProvenance {
         &self.provenance
     }
 }
 
-/// Public metadata index entry for one generic state-store record.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StateRecordMetadata {
+/// Borrowed public metadata view for one generic state-store record.
+///
+/// The view deliberately exposes only the stable wire payload tag. Internal
+/// Rust type names are runtime implementation details and are not duplicated
+/// into retained transient ledgers or public transports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StateRecordMetadata<'a> {
     channel: StateChannel,
-    component_id: Option<String>,
-    quantity: String,
-    payload_type_name: String,
-    provenance: StateProvenance,
+    component_id: Option<&'a str>,
+    quantity: &'a str,
+    payload_wire_tag: StatePayloadWireTag,
+    provenance: &'a StateProvenance,
     history_index: usize,
 }
 
-impl StateRecordMetadata {
-    fn new(key: &StateKey, record: &StateRecord, history_index: usize) -> Self {
+impl<'a> StateRecordMetadata<'a> {
+    fn new(key: &'a StateKey, record: &'a StateRecord, history_index: usize) -> Self {
         Self {
             channel: key.channel(),
-            component_id: key.component_id().map(str::to_string),
-            quantity: key.quantity().to_string(),
-            payload_type_name: record.value().payload_type_name().to_string(),
-            provenance: record.provenance().clone(),
+            component_id: key.component_id(),
+            quantity: key.quantity(),
+            payload_wire_tag: record.value().payload_wire_tag(),
+            provenance: record.provenance(),
+            history_index,
+        }
+    }
+
+    fn from_transient(
+        key: &'a StateKey,
+        record: &'a TransientStateRecordMetadata,
+        history_index: usize,
+    ) -> Self {
+        Self {
+            channel: key.channel(),
+            component_id: key.component_id(),
+            quantity: key.quantity(),
+            payload_wire_tag: record.payload_wire_tag,
+            provenance: &record.provenance,
             history_index,
         }
     }
@@ -605,28 +929,35 @@ impl StateRecordMetadata {
 
     /// Optional component owner for this state key.
     pub fn component_id(&self) -> Option<&str> {
-        self.component_id.as_deref()
+        self.component_id
     }
 
     /// Quantity name within the channel.
     pub fn quantity(&self) -> &str {
-        &self.quantity
+        self.quantity
     }
 
-    /// Concrete Rust payload type name stored in the record.
-    pub fn payload_type_name(&self) -> &str {
-        &self.payload_type_name
+    /// Stable payload tag suitable for public transport schemas.
+    pub fn payload_wire_tag(&self) -> StatePayloadWireTag {
+        self.payload_wire_tag
     }
 
     /// Write provenance attached to this record.
     pub fn provenance(&self) -> &StateProvenance {
-        &self.provenance
+        self.provenance
     }
 
     /// Zero-based index of this record within its key history.
     pub fn history_index(&self) -> usize {
         self.history_index
     }
+}
+
+/// Payload-free ledger entry for a latest-only scheduler projection.
+#[derive(Debug, Clone)]
+struct TransientStateRecordMetadata {
+    payload_wire_tag: StatePayloadWireTag,
+    provenance: StateProvenance,
 }
 
 /// K7 (FROZEN): one channel's copy-on-write latest-value map plus its
@@ -652,40 +983,28 @@ struct ChannelSlot {
 /// [`ObjectStateStore::snapshot_scoped`], NEVER by cloning the store.
 ///
 /// The derived `Clone` is NOT a cheap COW share. Only the per-channel
-/// latest-value maps and the located-event snapshot mirrors are `Arc`-shared;
-/// the `history` map (every record ever committed) and the authoritative
-/// located-event vector are deep-cloned, so cloning a store costs O(total
-/// committed records) — exactly the full-copy profile K7 removed from the
-/// barrier path. Do not clone the store per tick or per barrier. A clone
+/// latest-value maps and immutable located-event sequence are `Arc`-shared;
+/// the retained `history` map and compact transient provenance index are
+/// deep-cloned, so cloning a store costs O(total retained records plus record
+/// metadata) — exactly the full-copy profile K7 removed from the barrier path.
+/// Do not clone the store per tick or per barrier. A clone
 /// additionally shares the channel `Arc`s, so the next write on either copy
 /// counts as a real copy-on-write clone in the `cow_clones` instrumentation
 /// (K7 tests assert exact values on it). Pinned by
 /// `store_clone_deep_copies_history_and_shares_channel_arcs`.
 #[derive(Debug, Clone, Default)]
-pub struct ObjectStateStore {
+pub(crate) struct ObjectStateStore {
     latest: BTreeMap<StateChannel, ChannelSlot>,
     history: BTreeMap<StateKey, Vec<StateRecord>>,
-    /// Append-ordered dynamics-located event history, mirrored out of the
-    /// generic record history so consumers can keep a plain slice cursor and
-    /// so the full history survives the per-phase latest-value snapshot.
-    /// Authoritative and uniquely owned: every push is an O(1) append that
-    /// never re-clones already-recorded events.
-    located_events: Vec<LocatedEventSample>,
-    /// Snapshot-facing contiguous located-event buffer, handed to barrier
-    /// snapshots as a cheap `Arc` clone. Re-synced to `located_events` after
-    /// every event write, extending a buffer only while it is uniquely owned
-    /// (`Arc::get_mut`), so a snapshot taken before a write can never observe
-    /// that write. Ping-pongs with `located_events_spare` so the one buffer a
-    /// live barrier snapshot pins never forces a full-history re-clone (see
-    /// [`ObjectStateStore::sync_located_event_mirror`]).
-    located_events_mirror: Arc<Vec<LocatedEventSample>>,
-    /// Alternate snapshot-facing located-event buffer for the ping-pong sync.
-    located_events_spare: Arc<Vec<LocatedEventSample>>,
-    /// Total located-event payload clones performed by mirror maintenance
-    /// (suffix syncs plus full rebuilds): O(E) under the production
-    /// one-cached-snapshot sharing pattern; the growth test pins the linear
-    /// bound.
-    located_event_mirror_clones: u64,
+    /// Exhaustive provenance for latest-only scheduler projections. Payloads
+    /// are deliberately absent so completed runs do not retain every dense
+    /// interval and duplicate trajectory sample.
+    transient_record_index: BTreeMap<StateKey, Vec<TransientStateRecordMetadata>>,
+    /// Append-ordered dynamics-located event history. Each event payload has
+    /// one immutable allocation shared by the latest generic record, this
+    /// sequence, and every barrier snapshot. COW may clone the pointer list
+    /// while an older snapshot is live, but never an event payload.
+    located_events: Arc<Vec<Arc<LocatedEventSample>>>,
     /// K7: monotonic count of committed writes, bumped on every `set_channel`.
     /// Backs `store_version` so the scoped snapshot builder can skip re-cloning
     /// unchanged lanes at phase barriers.
@@ -693,20 +1012,24 @@ pub struct ObjectStateStore {
     /// K7: number of real copy-on-write channel-map clones (a live snapshot
     /// holding the channel `Arc` forces `Arc::make_mut` to clone the map).
     cow_clones: u64,
+    /// Inclusive time through which this lane's physical state is valid.
+    /// `None` while the lane remains active and unsealed.
+    valid_until_s: Option<f64>,
 }
 
 /// Read-only latest-value snapshot for one object at a scheduler barrier.
 ///
 /// K7 (FROZEN): holds per-channel `Arc` shares of the store's latest-value
-/// maps plus one `Arc` share of the store's located-event mirror. A snapshot
+/// maps plus one `Arc` share of the store's located-event sequence. A snapshot
 /// taken before a write can never observe that write — the channel maps
 /// mutate exclusively through `Arc::make_mut`, which clones any map a live
-/// snapshot still shares, and the located-event mirror is only extended while
-/// uniquely owned.
+/// snapshot still shares, and the event pointer list follows the same COW
+/// rule.
 #[derive(Debug, Clone, Default)]
-pub struct ObjectStateSnapshot {
+pub(crate) struct ObjectStateSnapshot {
     channels: BTreeMap<StateChannel, Arc<BTreeMap<StateKey, StateRecord>>>,
-    located_events: Arc<Vec<LocatedEventSample>>,
+    located_events: Arc<Vec<Arc<LocatedEventSample>>>,
+    valid_until_s: Option<f64>,
 }
 
 /// K7 (FINAL at scaffold time): set of state channels one lane's components
@@ -750,11 +1073,79 @@ impl ChannelReadScope {
 /// K7: per-object snapshots are `Arc`-shared so the scoped snapshot builder
 /// can reuse an unchanged lane's snapshot across barriers without re-cloning.
 #[derive(Debug, Clone, Default)]
-pub struct SimulationStateSnapshot {
+pub(crate) struct SimulationStateSnapshot {
     objects: BTreeMap<String, Arc<ObjectStateSnapshot>>,
 }
 
 impl ObjectStateStore {
+    /// Inclusive time through which this lane's state is valid. Active lanes
+    /// return `None` until the scheduler seals them at termination or run end.
+    pub(crate) fn valid_until_s(&self) -> Option<f64> {
+        self.valid_until_s
+    }
+
+    /// Seal lane validity at the earliest observed terminal/run boundary.
+    pub(in crate::simulation::kernel) fn seal_valid_until_s(
+        &mut self,
+        time_s: f64,
+    ) -> crate::runtime::errors::LeibnizResult<()> {
+        if !time_s.is_finite() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "lane valid-until time must be finite",
+            ));
+        }
+        let should_update = self
+            .valid_until_s
+            .is_none_or(|current| time_s < current - LANE_VALIDITY_TOL_S);
+        if should_update {
+            self.valid_until_s = Some(time_s);
+            // Validity is snapshot-visible state even though it is not a
+            // channel payload. Bump the store version so cached phase
+            // snapshots cannot retain the previous active-lane view.
+            self.write_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether state from this lane may be consumed at `time_s`.
+    pub(crate) fn is_valid_at(&self, time_s: f64) -> bool {
+        time_s.is_finite()
+            && self
+                .valid_until_s
+                .is_none_or(|valid_until| time_s <= valid_until + LANE_VALIDITY_TOL_S)
+    }
+
+    /// Validate the logical epoch of a staged write before any batch mutation.
+    /// Once a lane is sealed, every write must prove that it belongs at or
+    /// before the terminal boundary.
+    pub(crate) fn validate_write_time(
+        &self,
+        time_s: Option<f64>,
+        component_id: &str,
+    ) -> crate::runtime::errors::LeibnizResult<()> {
+        let Some(time_s) = time_s else {
+            if let Some(valid_until_s) = self.valid_until_s {
+                return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                    "component '{component_id}' attempted an un-timed write after lane validity was sealed at {valid_until_s} s"
+                )));
+            }
+            return Ok(());
+        };
+        if !time_s.is_finite() {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "component '{component_id}' state-write time must be finite"
+            )));
+        }
+        if let Some(valid_until_s) = self.valid_until_s
+            && time_s > valid_until_s + LANE_VALIDITY_TOL_S
+        {
+            return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                "component '{component_id}' attempted a state write at {time_s} s after lane validity ended at {valid_until_s} s"
+            )));
+        }
+        Ok(())
+    }
+
     /// Borrow the latest record for a state key.
     pub fn latest(&self, key: &StateKey) -> Option<&StateRecord> {
         self.latest
@@ -762,13 +1153,19 @@ impl ObjectStateStore {
             .and_then(|slot| slot.records.get(key))
     }
 
-    /// Borrow every record written for a state key, in commit order.
+    /// Borrow retained payload history for a state key, in commit order.
+    ///
+    /// Dense scheduler projections use latest-only retention and therefore
+    /// expose their exhaustive provenance through [`Self::record_index`]
+    /// instead of retaining every payload here.
     pub fn history(&self, key: &StateKey) -> Option<&[StateRecord]> {
         self.history.get(key).map(Vec::as_slice)
     }
 
-    /// Generic metadata for every state record in this object store.
-    pub fn record_index(&self) -> Vec<StateRecordMetadata> {
+    /// Allocation-free borrowed metadata for every state record in this
+    /// object store. Ordering is deterministic: retained keys in map order,
+    /// followed by latest-only projection keys in map order.
+    pub fn record_index(&self) -> impl Iterator<Item = StateRecordMetadata<'_>> + '_ {
         self.history
             .iter()
             .flat_map(|(key, records)| {
@@ -777,7 +1174,15 @@ impl ObjectStateStore {
                     .enumerate()
                     .map(move |(index, record)| StateRecordMetadata::new(key, record, index))
             })
-            .collect()
+            .chain(
+                self.transient_record_index
+                    .iter()
+                    .flat_map(|(key, records)| {
+                        records.iter().enumerate().map(move |(index, record)| {
+                            StateRecordMetadata::from_transient(key, record, index)
+                        })
+                    }),
+            )
     }
 
     /// Recorded translational trajectory, when a trajectory component exists.
@@ -795,68 +1200,13 @@ impl ObjectStateStore {
     /// Latest typed spacecraft state for this simulated object.
     pub fn latest_object_state(&self) -> Option<&SpacecraftState> {
         self.latest_object_state_sample()
-            .map(|sample| &sample.state)
-    }
-
-    /// Authoritative physical-state history for this simulated object.
-    pub fn object_state_samples(&self) -> Vec<&ObjectStateSample> {
-        self.history(&StateKey::object_state())
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(StateRecord::payload::<ObjectStateSample>)
-            .collect()
+            .map(|sample| sample.state.as_ref())
     }
 
     /// Latest sampled trajectory state published by the trajectory component.
     pub fn latest_trajectory_sample(&self) -> Option<&TrajectorySample> {
         self.latest(&StateKey::trajectory_sample())
             .and_then(StateRecord::payload::<TrajectorySample>)
-    }
-
-    /// Latest integrated trajectory interval published by the trajectory component.
-    pub fn latest_trajectory_interval(&self) -> Option<&TrajectoryInterval> {
-        self.latest(&StateKey::trajectory_interval())
-            .and_then(StateRecord::payload::<TrajectoryInterval>)
-    }
-
-    /// Recorded trajectory sample history.
-    pub fn trajectory_samples(&self) -> Vec<&TrajectorySample> {
-        self.history(&StateKey::trajectory_sample())
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(StateRecord::payload::<TrajectorySample>)
-            .collect()
-    }
-
-    /// Recorded trajectory interval history.
-    pub fn trajectory_intervals(&self) -> Vec<&TrajectoryInterval> {
-        self.history(&StateKey::trajectory_interval())
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(StateRecord::payload::<TrajectoryInterval>)
-            .collect()
-    }
-
-    /// Recorded component-native state sample history.
-    pub fn component_state_samples(
-        &self,
-        channel: StateChannel,
-        component_id: &str,
-    ) -> Vec<&ComponentStateSample> {
-        self.component_states(channel, component_id)
-    }
-
-    /// Recorded component-owned state history.
-    pub fn component_states(
-        &self,
-        channel: StateChannel,
-        component_id: &str,
-    ) -> Vec<&ComponentState> {
-        self.history(&StateKey::component_state(channel, component_id))
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(StateRecord::payload::<ComponentState>)
-            .collect()
     }
 
     /// Latest actuator command sample emitted by one component.
@@ -900,11 +1250,12 @@ impl ObjectStateStore {
 
     /// Append-ordered history of sub-tick events located by the lane
     /// dynamics component (consumers keep their own cursor).
-    pub fn located_event_samples(&self) -> &[LocatedEventSample] {
+    pub fn located_event_samples(&self) -> &[Arc<LocatedEventSample>] {
         self.located_events.as_slice()
     }
 
     /// Latest per-tick event-arming declaration published by one component.
+    #[cfg(test)]
     pub fn latest_event_arming_sample(&self, source_component: &str) -> Option<&EventArmingSample> {
         self.latest(&StateKey::event_arming(source_component))
             .and_then(StateRecord::payload::<EventArmingSample>)
@@ -928,16 +1279,10 @@ impl ObjectStateStore {
             .and_then(StateRecord::payload::<AccelDiagnostics>)
     }
 
-    /// Provider cache stats from the trajectory component.
-    pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
-        self.latest(&StateKey::provider_cache_stats())
-            .and_then(StateRecord::payload::<ProviderCacheStats>)
-    }
-
-    /// EGM cache stats from the trajectory component.
-    pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
-        self.latest(&StateKey::egm_cache_stats())
-            .and_then(StateRecord::payload::<CacheStats>)
+    /// Recorded body-frame rigid-body torque diagnostics.
+    pub fn torque_diagnostics(&self) -> Option<&TorqueDiagnostics> {
+        self.latest(&StateKey::torque_diagnostics())
+            .and_then(StateRecord::payload::<TorqueDiagnostics>)
     }
 
     /// Recorded component outputs keyed by component id.
@@ -954,8 +1299,7 @@ impl ObjectStateStore {
                     return None;
                 }
                 record
-                    .payload::<ComponentState>()
-                    .and_then(ComponentState::payload::<ComponentOutput>)
+                    .component_output()
                     .map(|output| (output.component_id().to_string(), output))
             })
             .collect()
@@ -975,28 +1319,50 @@ impl ObjectStateStore {
                 {
                     return None;
                 }
-                record
-                    .payload::<ComponentState>()
-                    .and_then(ComponentState::payload::<ComponentOutput>)
+                record.component_output()
             })
     }
 
-    /// Borrow one component output payload by component id and concrete type.
-    pub fn component_payload<T>(&self, id: &str) -> Option<&T>
-    where
-        T: Any,
-    {
-        self.component(id).and_then(ComponentOutput::payload::<T>)
+    /// Clone all immutable component-result allocations keyed by component id.
+    /// Cloning this map never clones response buffers.
+    pub(crate) fn components_shared(&self) -> BTreeMap<String, Arc<ComponentOutput>> {
+        self.latest
+            .values()
+            .flat_map(|slot| slot.records.iter())
+            .filter_map(|(key, record)| {
+                if key.quantity() != COMPONENT_OUTPUT_QUANTITY {
+                    return None;
+                }
+                record
+                    .component_output_shared()
+                    .map(|output| (output.component_id().to_string(), output))
+            })
+            .collect()
+    }
+
+    /// Clone one immutable component-result allocation without cloning its
+    /// response buffers.
+    pub(crate) fn component_shared(&self, component_id: &str) -> Option<Arc<ComponentOutput>> {
+        self.latest
+            .values()
+            .flat_map(|slot| slot.records.iter())
+            .find_map(|(key, record)| {
+                if key.quantity() != COMPONENT_OUTPUT_QUANTITY
+                    || key.component_id() != Some(component_id)
+                {
+                    return None;
+                }
+                record.component_output_shared()
+            })
     }
 
     /// K7 (FROZEN): full latest-value snapshot — O(channels) `Arc` clones of
-    /// every channel slot plus one `Arc` clone of the located-event mirror.
+    /// every channel slot plus one `Arc` clone of the located-event sequence.
     ///
     /// A snapshot taken before a write can never observe that write: the
     /// channel maps mutate exclusively through `Arc::make_mut`, which clones
-    /// any map this snapshot still shares, and the located-event mirror is
-    /// only extended while uniquely owned (the phase-barrier isolation
-    /// invariant rests on those uniqueness checks).
+    /// any map this snapshot still shares, and the located-event pointer list
+    /// follows the same copy-on-write rule.
     ///
     /// Production barriers take [`ObjectStateStore::snapshot_scoped`]; the
     /// full snapshot remains as the reference behavior for isolation tests.
@@ -1008,7 +1374,8 @@ impl ObjectStateStore {
                 .iter()
                 .map(|(channel, slot)| (*channel, Arc::clone(&slot.records)))
                 .collect(),
-            located_events: Arc::clone(&self.located_events_mirror),
+            located_events: Arc::clone(&self.located_events),
+            valid_until_s: self.valid_until_s,
         }
     }
 
@@ -1047,7 +1414,7 @@ impl ObjectStateStore {
     /// K7 (FROZEN): latest-value snapshot restricted to the channels in
     /// `scope` — O(channels-in-scope) `Arc` clones.
     ///
-    /// The located-event mirror is included only when the scope covers
+    /// The located-event sequence is included only when the scope covers
     /// [`StateChannel::Events`]; otherwise the snapshot carries an empty
     /// default `Arc`. The same isolation invariant as
     /// `ObjectStateStore::snapshot_latest` (test-only reference behavior)
@@ -1062,60 +1429,12 @@ impl ObjectStateStore {
                 .map(|(channel, slot)| (*channel, Arc::clone(&slot.records)))
                 .collect(),
             located_events: if scope.contains(StateChannel::Events) {
-                Arc::clone(&self.located_events_mirror)
+                Arc::clone(&self.located_events)
             } else {
                 Arc::default()
             },
+            valid_until_s: self.valid_until_s,
         }
-    }
-
-    /// Re-sync the snapshot-facing located-event buffer to the authoritative
-    /// `located_events` history after one event write.
-    ///
-    /// Invariant: on return, `located_events_mirror` is bit-identical to
-    /// `located_events`, and no buffer a live snapshot shares was mutated —
-    /// buffers are only extended while uniquely owned (`Arc::get_mut`), so a
-    /// snapshot taken before a write can never observe that write. Buffers
-    /// only ever hold prefixes of the append-only history, so a sync appends
-    /// the missing suffix.
-    ///
-    /// Cost: under the production sharing pattern (the `SnapshotBuilder`
-    /// cache plus the current phase snapshot pin exactly one buffer at write
-    /// time), the two buffers ping-pong and each event payload is copied at
-    /// most twice over the whole run — O(E) total, replacing the pre-fix
-    /// full-history re-clone on the first event write of every phase
-    /// (O(E^2)). Only when BOTH buffers are pinned by distinct live snapshots
-    /// (or store clones) does the sync fall back to one full rebuild — the
-    /// pre-fix cost, never worse.
-    fn sync_located_event_mirror(&mut self) {
-        if let Some(mirror) = Arc::get_mut(&mut self.located_events_mirror) {
-            let suffix = &self.located_events[mirror.len()..];
-            self.located_event_mirror_clones += suffix.len() as u64;
-            mirror.extend_from_slice(suffix);
-            return;
-        }
-        if let Some(spare) = Arc::get_mut(&mut self.located_events_spare) {
-            let suffix = &self.located_events[spare.len()..];
-            self.located_event_mirror_clones += suffix.len() as u64;
-            spare.extend_from_slice(suffix);
-            std::mem::swap(
-                &mut self.located_events_mirror,
-                &mut self.located_events_spare,
-            );
-            return;
-        }
-        self.located_event_mirror_clones += self.located_events.len() as u64;
-        self.located_events_mirror = Arc::new(self.located_events.clone());
-    }
-
-    /// Number of located-event payload clones performed by snapshot-mirror
-    /// maintenance (suffix syncs plus full rebuilds).
-    ///
-    /// Test-only introspection over the always-maintained
-    /// `located_event_mirror_clones` counter, backing the O(E) growth bound.
-    #[cfg(test)]
-    pub(in crate::simulation::kernel) fn located_event_mirror_clone_count(&self) -> u64 {
-        self.located_event_mirror_clones
     }
 
     pub(crate) fn set_channel(
@@ -1128,14 +1447,13 @@ impl ObjectStateStore {
         // no early-return path can skip it).
         self.write_count += 1;
         let record = StateRecord { value, provenance };
-        // Located-event mirror, byte-identical to the pre-COW behavior: the
-        // authoritative history takes an O(1) append, then the snapshot-facing
-        // buffer is re-synced without re-cloning events a live snapshot pins.
+        // Located events have one immutable payload allocation. The generic
+        // latest record and dedicated append sequence share that allocation;
+        // a live snapshot can force only a pointer-list COW clone.
         if key == StateKey::located_event()
-            && let Some(sample) = record.payload::<LocatedEventSample>()
+            && let Some(sample) = record.value.located_event_shared()
         {
-            self.located_events.push(sample.clone());
-            self.sync_located_event_mirror();
+            Arc::make_mut(&mut self.located_events).push(sample);
         }
         let slot = self.latest.entry(key.channel()).or_default();
         // Globally monotonic write count implies per-channel monotonic version.
@@ -1146,11 +1464,35 @@ impl ObjectStateStore {
             self.cow_clones += 1;
         }
         Arc::make_mut(&mut slot.records).insert(key.clone(), record.clone());
-        self.history.entry(key).or_default().push(record);
+        match key.history_retention() {
+            HistoryRetention::Retained => self.history.entry(key).or_default().push(record),
+            HistoryRetention::LatestOnly => {
+                self.transient_record_index.entry(key).or_default().push(
+                    TransientStateRecordMetadata {
+                        payload_wire_tag: record.value().payload_wire_tag(),
+                        provenance: record.provenance().clone(),
+                    },
+                );
+            }
+        }
     }
 }
 
 impl ObjectStateSnapshot {
+    /// Inclusive time through which this lane's state is valid in this
+    /// barrier snapshot. Active lanes remain unsealed (`None`).
+    pub(crate) fn valid_until_s(&self) -> Option<f64> {
+        self.valid_until_s
+    }
+
+    /// Whether state from this lane may be consumed at `time_s`.
+    pub(crate) fn is_valid_at(&self, time_s: f64) -> bool {
+        time_s.is_finite()
+            && self
+                .valid_until_s
+                .is_none_or(|valid_until| time_s <= valid_until + LANE_VALIDITY_TOL_S)
+    }
+
     /// Borrow the latest record for a state key in this barrier snapshot.
     pub fn latest(&self, key: &StateKey) -> Option<&StateRecord> {
         self.channels
@@ -1159,82 +1501,23 @@ impl ObjectStateSnapshot {
     }
 
     /// Latest authoritative object state in this barrier snapshot.
+    #[cfg(test)]
     pub fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
         self.latest(&StateKey::object_state())
             .and_then(StateRecord::payload::<ObjectStateSample>)
     }
 
-    /// Latest typed spacecraft state in this barrier snapshot.
-    pub fn latest_object_state(&self) -> Option<&SpacecraftState> {
-        self.latest_object_state_sample()
-            .map(|sample| &sample.state)
-    }
-
-    /// Latest sampled trajectory state in this barrier snapshot.
-    pub fn latest_trajectory_sample(&self) -> Option<&TrajectorySample> {
-        self.latest(&StateKey::trajectory_sample())
-            .and_then(StateRecord::payload::<TrajectorySample>)
-    }
-
-    /// Latest integrated trajectory interval in this barrier snapshot.
-    pub fn latest_trajectory_interval(&self) -> Option<&TrajectoryInterval> {
-        self.latest(&StateKey::trajectory_interval())
-            .and_then(StateRecord::payload::<TrajectoryInterval>)
-    }
-
-    /// Latest component-owned state in this barrier snapshot.
-    pub fn latest_component_state(
-        &self,
-        channel: StateChannel,
-        component_id: &str,
-    ) -> Option<&ComponentState> {
-        self.latest(&StateKey::component_state(channel, component_id))
-            .and_then(StateRecord::payload::<ComponentState>)
-    }
-
-    /// Latest vector-valued component state sample in this barrier snapshot.
-    pub fn latest_component_state_sample(
-        &self,
-        channel: StateChannel,
-        component_id: &str,
-    ) -> Option<&ComponentStateSample> {
-        self.latest_component_state(channel, component_id)
-    }
-
-    /// Latest actuator command sample in this barrier snapshot.
-    pub fn latest_actuator_command_sample(
-        &self,
-        component_id: &str,
-    ) -> Option<&ActuatorCommandSample> {
-        self.latest(&StateKey::actuator_command(component_id))
-            .and_then(StateRecord::payload::<ActuatorCommandSample>)
-    }
-
-    /// Latest translational guidance command sample in this barrier snapshot.
-    pub fn latest_translational_command_sample(
-        &self,
-        component_id: &str,
-    ) -> Option<&TranslationalCommandSample> {
-        self.latest(&StateKey::translational_command(component_id))
-            .and_then(StateRecord::payload::<TranslationalCommandSample>)
-    }
-
     /// Append-ordered history of dynamics-located sub-tick events in this
     /// barrier snapshot (consumers keep their own cursor).
-    pub fn located_event_samples(&self) -> &[LocatedEventSample] {
+    pub fn located_event_samples(&self) -> &[Arc<LocatedEventSample>] {
         self.located_events.as_slice()
     }
 
     /// Latest per-tick event-arming declaration in this barrier snapshot.
+    #[cfg(test)]
     pub fn latest_event_arming_sample(&self, source_component: &str) -> Option<&EventArmingSample> {
         self.latest(&StateKey::event_arming(source_component))
             .and_then(StateRecord::payload::<EventArmingSample>)
-    }
-
-    /// Latest full trajectory in this barrier snapshot, when already finalized.
-    pub fn trajectory(&self) -> Option<&Trajectory> {
-        self.latest(&StateKey::trajectory())
-            .and_then(StateRecord::payload::<Trajectory>)
     }
 }
 
@@ -1253,11 +1536,6 @@ impl SimulationStateSnapshot {
     pub fn object_state(&self, object_id: &str) -> Option<&ObjectStateSnapshot> {
         self.objects.get(object_id).map(Arc::as_ref)
     }
-
-    /// Iterate object ids present in this barrier snapshot.
-    pub fn object_ids(&self) -> impl Iterator<Item = &str> {
-        self.objects.keys().map(String::as_str)
-    }
 }
 
 #[cfg(test)]
@@ -1271,42 +1549,156 @@ mod tests {
     }
 
     #[test]
-    fn component_state_accepts_typed_payloads() {
-        let state = ComponentState::new(
-            StateChannel::Diagnostics,
-            "sensor",
-            7,
-            12.5,
-            SensorState {
-                sample_count: 3,
-                healthy: true,
-            },
-        );
+    fn canonical_simulation_schema_has_no_unreachable_numeric_component_state_variant() {
+        let production_prefix = |source: &'static str| {
+            source
+                .split("\n#[cfg(test)]")
+                .next()
+                .expect("production source prefix")
+        };
+        for (source_name, source, forbidden) in [
+            (
+                "state.rs",
+                production_prefix(include_str!("state.rs")),
+                &[
+                    "pub struct ComponentState",
+                    "StatePayload::ComponentState",
+                    "StatePayloadWireTag::ComponentState",
+                    "fn component_state(",
+                    "fn component_state_samples(",
+                ][..],
+            ),
+            (
+                "component.rs",
+                production_prefix(include_str!("component.rs")),
+                &[
+                    "latest_component_state_sample",
+                    "StatePort::component_state",
+                ][..],
+            ),
+            (
+                "unit_of_work.rs",
+                include_str!("unit_of_work.rs"),
+                &["put_component_state"][..],
+            ),
+            (
+                "simulation/mod.rs",
+                include_str!("../mod.rs"),
+                &["component_state_samples", "ComponentState,"][..],
+            ),
+            (
+                "kernel/mod.rs",
+                include_str!("mod.rs"),
+                &["ComponentState,"][..],
+            ),
+            (
+                "config/output/mod.rs",
+                include_str!("../../../../config/src/output/mod.rs"),
+                &["\"component_state\""][..],
+            ),
+        ] {
+            for spelling in forbidden {
+                assert!(
+                    !source.contains(spelling),
+                    "{source_name} reintroduced unreachable schema spelling {spelling:?}",
+                );
+            }
+        }
 
-        assert_eq!(state.component_id, "sensor");
-        assert_eq!(state.sample_index, 7);
-        assert_eq!(state.time_s, 12.5);
-        assert_eq!(state.numeric_vector_values(), None);
+        let pinned = [
+            (StatePayloadWireTag::Trajectory, "trajectory"),
+            (
+                StatePayloadWireTag::ObjectStateSample,
+                "object_state_sample",
+            ),
+            (StatePayloadWireTag::TrajectorySample, "trajectory_sample"),
+            (
+                StatePayloadWireTag::TrajectoryInterval,
+                "trajectory_interval",
+            ),
+            (StatePayloadWireTag::EventOutcome, "event_outcome"),
+            (
+                StatePayloadWireTag::ManeuverExecutionReport,
+                "maneuver_execution_report",
+            ),
+            (
+                StatePayloadWireTag::ActuatorCommandSample,
+                "actuator_command_sample",
+            ),
+            (
+                StatePayloadWireTag::TranslationalCommandSample,
+                "translational_command_sample",
+            ),
+            (
+                StatePayloadWireTag::LocatedEventSample,
+                "located_event_sample",
+            ),
+            (
+                StatePayloadWireTag::EventArmingSample,
+                "event_arming_sample",
+            ),
+            (
+                StatePayloadWireTag::AccelerationDiagnostics,
+                "acceleration_diagnostics",
+            ),
+            (StatePayloadWireTag::TorqueDiagnostics, "torque_diagnostics"),
+            (StatePayloadWireTag::AdcsComponentRun, "adcs_component_run"),
+            (StatePayloadWireTag::RpoComponentRun, "rpo_component_run"),
+            (StatePayloadWireTag::Opaque, "opaque"),
+        ];
+        for (tag, expected) in pinned {
+            assert_eq!(tag.as_str(), expected);
+        }
         assert_eq!(
-            state.payload::<SensorState>(),
-            Some(&SensorState {
-                sample_count: 3,
-                healthy: true,
-            })
+            StateValue::new(StateChannel::Diagnostics, TorqueDiagnostics::default())
+                .payload_wire_tag(),
+            StatePayloadWireTag::TorqueDiagnostics,
         );
-        assert!(state.payload_type_name().contains("SensorState"));
+        assert_eq!(
+            StateValue::new(
+                StateChannel::Diagnostics,
+                SensorState {
+                    sample_count: 1,
+                    healthy: true,
+                }
+            )
+            .payload_wire_tag(),
+            StatePayloadWireTag::Opaque
+        );
     }
 
     #[test]
-    fn vector_component_state_still_round_trips_through_generic_payload() {
-        let state =
-            ComponentState::numeric_vector(StateChannel::Attitude, "adcs", 1, 2.0, vec![1.0, 2.0]);
+    fn lane_validity_is_snapshot_isolated_and_keeps_the_earliest_boundary() {
+        let mut store = ObjectStateStore::default();
+        let active_snapshot = store.snapshot_latest();
+        let version_before_seal = store.store_version();
 
-        assert_eq!(state.numeric_vector_values(), Some(&[1.0, 2.0][..]));
-        assert_eq!(
-            state.payload::<Vec<f64>>().map(Vec::as_slice),
-            Some(&[1.0, 2.0][..])
-        );
+        assert_eq!(store.valid_until_s(), None);
+        assert!(active_snapshot.is_valid_at(1_000.0));
+
+        store
+            .seal_valid_until_s(35.0)
+            .expect("finite validity boundary should seal");
+        assert_eq!(store.valid_until_s(), Some(35.0));
+        assert_eq!(store.store_version(), version_before_seal + 1);
+        assert!(store.is_valid_at(35.0));
+        assert!(!store.is_valid_at(35.0 + 1.0e-6));
+
+        // A barrier snapshot taken before termination remains immutable; the
+        // next barrier observes the newly sealed lane.
+        assert!(active_snapshot.is_valid_at(1_000.0));
+        let sealed_snapshot = store.snapshot_latest();
+        assert_eq!(sealed_snapshot.valid_until_s(), Some(35.0));
+        assert!(!sealed_snapshot.is_valid_at(35.0 + 1.0e-6));
+
+        // Run-end finalization must not widen an earlier terminal boundary or
+        // invalidate the snapshot cache with a no-op version bump.
+        let version_after_terminal = store.store_version();
+        store
+            .seal_valid_until_s(60.0)
+            .expect("later run boundary should be a no-op");
+        assert_eq!(store.valid_until_s(), Some(35.0));
+        assert_eq!(store.store_version(), version_after_terminal);
     }
 
     #[test]
@@ -1334,52 +1726,136 @@ mod tests {
     fn record_index_exposes_generic_key_payload_and_provenance_metadata() {
         let mut store = ObjectStateStore::default();
         store.set_channel(
-            StateKey::component_state(StateChannel::Diagnostics, "sensor"),
+            StateKey::for_component(StateChannel::Diagnostics, "sensor", "sensor_state"),
             StateValue::new(
                 StateChannel::Diagnostics,
-                ComponentState::numeric_vector(
-                    StateChannel::Diagnostics,
-                    "sensor",
-                    0,
-                    1.0,
-                    vec![42.0],
-                ),
+                SensorState {
+                    sample_count: 42,
+                    healthy: true,
+                },
             ),
             StateProvenance {
-                component_id: "sensor".to_string(),
+                component_id: Arc::from("sensor"),
                 phase: SimulationPhase::Sensor,
+                stage: WriteStage::Tick,
                 tick_index: Some(7),
                 time_s: Some(1.0),
             },
         );
 
-        let records = store.record_index();
+        let records = store.record_index().collect::<Vec<_>>();
 
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(record.channel(), StateChannel::Diagnostics);
         assert_eq!(record.component_id(), Some("sensor"));
-        assert_eq!(record.quantity(), "state");
-        assert!(record.payload_type_name().contains("ComponentState"));
-        assert_eq!(record.provenance().component_id, "sensor");
+        assert_eq!(record.quantity(), "sensor_state");
+        assert_eq!(record.payload_wire_tag(), StatePayloadWireTag::Opaque);
+        assert_eq!(record.provenance().component_id.as_ref(), "sensor");
         assert_eq!(record.provenance().phase, SimulationPhase::Sensor);
+        assert_eq!(record.provenance().stage, WriteStage::Tick);
         assert_eq!(record.provenance().tick_index, Some(7));
         assert_eq!(record.provenance().time_s, Some(1.0));
         assert_eq!(record.history_index(), 0);
+    }
+
+    #[test]
+    fn high_volume_scheduler_projections_retain_latest_payloads_with_exhaustive_metadata() {
+        const WRITE_COUNT: usize = 4_096;
+        const RETAINED_TRANSIENT_PAYLOAD_CEILING: usize = 3;
+
+        let mut store = ObjectStateStore::default();
+        let sample_key = StateKey::trajectory_sample();
+        let interval_key = StateKey::trajectory_interval();
+        let arming_key = StateKey::event_arming("rpo");
+        for index in 0..WRITE_COUNT {
+            let provenance = StateProvenance {
+                component_id: Arc::from("trajectory"),
+                phase: SimulationPhase::Integrate,
+                stage: WriteStage::Tick,
+                tick_index: Some(index),
+                time_s: Some(index as f64),
+            };
+            store.set_channel(
+                sample_key.clone(),
+                StateValue::new(StateChannel::Trajectory, index),
+                provenance.clone(),
+            );
+            store.set_channel(
+                interval_key.clone(),
+                StateValue::new(StateChannel::Trajectory, index),
+                provenance.clone(),
+            );
+            store.set_channel(
+                arming_key.clone(),
+                StateValue::new(
+                    StateChannel::Actuation,
+                    EventArmingSample {
+                        source_component: "rpo".to_string(),
+                        tick_index: index,
+                        time_s: index as f64,
+                        armed_indices: vec![index % 3],
+                    },
+                ),
+                provenance,
+            );
+        }
+
+        assert!(store.history(&sample_key).is_none());
+        assert!(store.history(&interval_key).is_none());
+        assert!(store.history(&arming_key).is_none());
+        assert_eq!(
+            store
+                .latest(&sample_key)
+                .and_then(StateRecord::payload::<usize>),
+            Some(&(WRITE_COUNT - 1)),
+        );
+        assert_eq!(
+            store
+                .latest(&interval_key)
+                .and_then(StateRecord::payload::<usize>),
+            Some(&(WRITE_COUNT - 1)),
+        );
+        assert_eq!(
+            store
+                .latest_event_arming_sample("rpo")
+                .map(|sample| (sample.tick_index, sample.armed_indices.as_slice())),
+            Some((WRITE_COUNT - 1, &[(WRITE_COUNT - 1) % 3][..])),
+        );
+
+        let retained_transient_payloads = [&sample_key, &interval_key, &arming_key]
+            .into_iter()
+            .filter(|key| store.latest(key).is_some())
+            .count();
+        assert_eq!(
+            retained_transient_payloads,
+            RETAINED_TRANSIENT_PAYLOAD_CEILING,
+        );
+        let transient_metadata_count = store
+            .record_index()
+            .into_iter()
+            .filter(|record| {
+                record.quantity() == TRAJECTORY_SAMPLE_QUANTITY
+                    || record.quantity() == TRAJECTORY_INTERVAL_QUANTITY
+                    || record.quantity() == EVENT_ARMING_QUANTITY
+            })
+            .count();
+        assert_eq!(transient_metadata_count, WRITE_COUNT * 3);
     }
 
     // ---- K7 copy-on-write store tests (exact assertions, tolerance 0) ----
 
     fn test_provenance(component_id: &str) -> StateProvenance {
         StateProvenance {
-            component_id: component_id.to_string(),
+            component_id: Arc::from(component_id),
             phase: SimulationPhase::Sensor,
+            stage: WriteStage::Tick,
             tick_index: Some(0),
             time_s: Some(0.0),
         }
     }
 
-    /// Write a scalar component-state record on `channel` for `component_id`.
+    /// Write a typed test scalar record on `channel` for `component_id`.
     fn write_scalar(
         store: &mut ObjectStateStore,
         channel: StateChannel,
@@ -1387,19 +1863,9 @@ mod tests {
         value: f64,
     ) {
         store.set_channel(
-            StateKey::component_state(channel, component_id),
+            StateKey::for_component(channel, component_id, "test_scalar"),
             StateValue::new(channel, value),
             test_provenance(component_id),
-        );
-    }
-
-    /// Write a component output (the shape `components()` surfaces).
-    fn write_component_output(store: &mut ObjectStateStore, channel: StateChannel, id: &str) {
-        let output = ComponentOutput::new(id, ComponentKind::Extension, channel, 42.0_f64);
-        store.set_channel(
-            StateKey::component_output(channel, id),
-            StateValue::new(channel, ComponentState::new(channel, id, 0, 0.0, output)),
-            test_provenance(id),
         );
     }
 
@@ -1417,12 +1883,15 @@ mod tests {
     fn write_located_event(store: &mut ObjectStateStore, sample: LocatedEventSample) {
         store.set_channel(
             StateKey::located_event(),
-            StateValue::new(StateChannel::Events, sample),
+            StateValue::from_located_event(sample),
             test_provenance("trajectory"),
         );
     }
 
-    fn assert_located_events_equal(actual: &[LocatedEventSample], expected: &[LocatedEventSample]) {
+    fn assert_located_events_equal(
+        actual: &[Arc<LocatedEventSample>],
+        expected: &[LocatedEventSample],
+    ) {
         assert_eq!(actual.len(), expected.len());
         for (a, e) in actual.iter().zip(expected) {
             assert_eq!(a.tick_index, e.tick_index);
@@ -1437,7 +1906,7 @@ mod tests {
     #[test]
     fn cow_write_after_snapshot_preserves_snapshot() {
         let mut store = ObjectStateStore::default();
-        let key = StateKey::component_state(StateChannel::Diagnostics, "sensor");
+        let key = StateKey::for_component(StateChannel::Diagnostics, "sensor", "test_scalar");
         write_scalar(&mut store, StateChannel::Diagnostics, "sensor", 1.0);
 
         let snapshot = store.snapshot_latest();
@@ -1535,7 +2004,7 @@ mod tests {
     fn scoped_snapshot_filters_channels() {
         let mut store = ObjectStateStore::default();
         let object_state_key = StateKey::object_state();
-        let power_key = StateKey::component_state(StateChannel::Power, "eps");
+        let power_key = StateKey::for_component(StateChannel::Power, "eps", "test_scalar");
         store.set_channel(
             object_state_key.clone(),
             StateValue::new(StateChannel::ObjectState, 7.0_f64),
@@ -1560,11 +2029,9 @@ mod tests {
     }
 
     #[test]
-    fn iteration_order_matches_flat_key_order() {
+    fn channel_iteration_order_matches_flat_key_order() {
         let mut store = ObjectStateStore::default();
-        // Mixed component ids and quantities across four channels.
-        write_component_output(&mut store, StateChannel::Attitude, "zulu");
-        write_component_output(&mut store, StateChannel::Diagnostics, "alpha");
+        // Mixed component ids and quantities across channels.
         write_scalar(&mut store, StateChannel::Power, "eps", 1.0);
         write_scalar(&mut store, StateChannel::Diagnostics, "sensor", 2.0);
         store.set_channel(
@@ -1578,26 +2045,6 @@ mod tests {
             test_provenance("kernel"),
         );
 
-        // components() is the same map as before the restructure: keyed by
-        // component id, one entry per component-output record.
-        let components = store.components();
-        assert_eq!(
-            components.keys().cloned().collect::<Vec<_>>(),
-            vec!["alpha".to_string(), "zulu".to_string()]
-        );
-        assert_eq!(
-            components.get("zulu").map(|output| output.channel()),
-            Some(StateChannel::Attitude)
-        );
-        assert_eq!(
-            components.get("alpha").map(|output| output.channel()),
-            Some(StateChannel::Diagnostics)
-        );
-        assert_eq!(
-            store.component("zulu").map(ComponentOutput::component_id),
-            Some("zulu")
-        );
-
         // Channel-major flattening yields keys in globally sorted StateKey
         // order (channel is the first Ord field of StateKey).
         let flattened: Vec<StateKey> = store
@@ -1608,7 +2055,7 @@ mod tests {
         let reference: BTreeMap<StateKey, ()> =
             flattened.iter().cloned().map(|key| (key, ())).collect();
         let expected: Vec<StateKey> = reference.keys().cloned().collect();
-        assert_eq!(flattened.len(), 6);
+        assert_eq!(flattened.len(), 4);
         assert_eq!(flattened, expected);
     }
 
@@ -1622,7 +2069,7 @@ mod tests {
     #[test]
     fn store_clone_deep_copies_history_and_shares_channel_arcs() {
         let mut store = ObjectStateStore::default();
-        let key = StateKey::component_state(StateChannel::Diagnostics, "sensor");
+        let key = StateKey::for_component(StateChannel::Diagnostics, "sensor", "test_scalar");
         write_scalar(&mut store, StateChannel::Diagnostics, "sensor", 1.0);
         write_scalar(&mut store, StateChannel::Diagnostics, "sensor", 2.0);
 
@@ -1684,23 +2131,19 @@ mod tests {
         assert_located_events_equal(store.located_event_samples(), &all_three);
     }
 
-    /// Growth bound for the located-event mirror: with an event firing every
-    /// phase and a live Events-scoped barrier snapshot cached across phases
-    /// (the production `SnapshotBuilder` pattern — the cache slot replaces,
-    /// and thereby drops, the previous snapshot at every barrier), mirror
-    /// maintenance copies each event payload at most twice over the whole run
-    /// (once into each ping-pong buffer): O(E) total. It never re-clones the
-    /// full accumulated history on the phase-first write — the pre-fix
-    /// profile, which would cost PHASES*(PHASES+1)/2 = 2080 payload clones at
-    /// 64 phases.
+    /// With an event firing every phase and a live Events-scoped barrier
+    /// snapshot cached across phases, COW clones only the pointer list. Every
+    /// snapshot and the latest generic record continue to point at the one
+    /// durable allocation for each event payload.
     #[test]
-    fn located_event_mirror_clones_stay_linear_under_live_snapshots() {
+    fn located_event_payloads_remain_shared_under_live_snapshots() {
         let mut store = ObjectStateStore::default();
         let mut scope = ChannelReadScope::new();
         scope.insert(StateChannel::Events);
 
-        const PHASES: usize = 64;
+        const PHASES: usize = 4_096;
         let mut expected = Vec::with_capacity(PHASES);
+        let mut payloads = Vec::with_capacity(PHASES);
         // Barrier 0: the cache takes its first snapshot before any event.
         let mut cache = store.snapshot_scoped(&scope);
         for index in 0..PHASES {
@@ -1708,6 +2151,12 @@ mod tests {
             let event = test_located_event(index, index as f64);
             write_located_event(&mut store, event.clone());
             expected.push(event);
+            payloads.push(Arc::clone(
+                store
+                    .located_event_samples()
+                    .last()
+                    .expect("event append should retain its shared payload"),
+            ));
             // The snapshot taken BEFORE this write never observes it.
             assert_eq!(cache.located_event_samples().len(), index);
             assert_located_events_equal(cache.located_event_samples(), &expected[..index]);
@@ -1718,20 +2167,40 @@ mod tests {
         assert_eq!(store.located_event_samples().len(), PHASES);
         assert_located_events_equal(store.located_event_samples(), &expected);
 
-        let clones = store.located_event_mirror_clone_count();
-        assert!(
-            clones <= 2 * PHASES as u64,
-            "located-event mirror maintenance must stay O(E): {clones} payload \
-             clones for {PHASES} events exceeds the 2E ping-pong bound"
+        for (stored, pinned) in store.located_event_samples().iter().zip(&payloads) {
+            assert!(
+                Arc::ptr_eq(stored, pinned),
+                "event payload {}/{} was deep-cloned",
+                stored.event_index,
+                PHASES
+            );
+        }
+        let latest = store
+            .latest(&StateKey::located_event())
+            .and_then(|record| record.value.located_event_shared())
+            .expect("latest located-event record should retain the shared payload");
+        assert!(Arc::ptr_eq(
+            &latest,
+            store
+                .located_event_samples()
+                .last()
+                .expect("event sequence should be nonempty")
+        ));
+        assert!(store.history(&StateKey::located_event()).is_none());
+        assert_eq!(
+            store
+                .record_index()
+                .into_iter()
+                .filter(|record| record.quantity() == LOCATED_EVENT_QUANTITY)
+                .count(),
+            PHASES
         );
 
-        // Event-free barriers reuse the synced mirror without cloning any
-        // event payload, even while earlier snapshots stay live.
-        let before = store.located_event_mirror_clone_count();
+        // Event-free barriers share the same sequence allocation.
         let idle_a = store.snapshot_scoped(&scope);
         let idle_b = store.snapshot_scoped(&scope);
         assert_located_events_equal(idle_a.located_event_samples(), &expected);
         assert_located_events_equal(idle_b.located_event_samples(), &expected);
-        assert_eq!(store.located_event_mirror_clone_count(), before);
+        assert!(Arc::ptr_eq(&idle_a.located_events, &idle_b.located_events));
     }
 }

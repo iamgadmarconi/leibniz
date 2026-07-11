@@ -6,8 +6,7 @@
 //!   (`v_I = C_BI(q) v_B`); single home
 //!   [`crate::math::numerics::quaternion`].
 //! - Relative-state frame: target-centered RSW/LVLH built from
-//!   `rsw_basis_from_rv` (rows R radial, S along-track, W cross-track;
-//!   `environment/frames/math.rs:189`).
+//!   `LocalOrbitalBasis::rsw` (rows R radial, S along-track, W cross-track).
 //! - Relative translational state order `[x, y, z, vx, vy, vz]` in km and
 //!   km/s. CW axes: x radial, y along-track, z cross-track.
 //! - [`PortRelativeState`] quantities are SI meters; the km-to-meters factor
@@ -17,7 +16,7 @@
 //!   propagation.
 //! - Impulses are applied at tick boundaries, right-continuously.
 //! - Delta-v rotates LVLH-to-inertial via the TRANSPOSE of the
-//!   `rsw_basis_from_rv` rows.
+//!   `LocalOrbitalBasis::rsw` rows.
 //! - Burns plan from PRE-BURN relative-navigation estimates.
 
 pub mod attitude_modes;
@@ -42,10 +41,13 @@ pub use cw::{CwModel, CwTwoImpulseSolution, RelativeMotionModel};
 pub use docking::{
     CaptureCriteria, CaptureDetector, CaptureStep, CaptureSummary, RpoDockingConfig, first_violated,
 };
+pub(crate) use events::LocatedSafetyEvent;
 pub use events::{
     SafetyEventKind, SafetyEventRecord, bisect_margin_crossing, build_safety_event_fn,
 };
-pub use glideslope::{glideslope_duration, glideslope_range_at};
+pub use glideslope::{
+    GlideslopeImpulseCount, MAX_GLIDESLOPE_IMPULSES, glideslope_duration, glideslope_range_at,
+};
 pub use guidance::{
     PhaseActivation, TranslationalCommand, TranslationalGuidance, TranslationalGuidanceConfig,
     TranslationalGuidanceContext, TranslationalGuidanceRegistry,
@@ -58,17 +60,19 @@ pub use profiles::ApproachProfile;
 pub use rcs_burns::{ActiveRcsBurn, RcsFiniteBurnPlan, RcsFiniteBurnPlanner, RpoBurnModelConfig};
 pub use relative::{PortRelativeState, RelativeState};
 pub use safety::{
-    KeepOutZoneShape, PassiveAbortConfig, PreparedSafetyCondition, SafetyBoundaryStep,
-    SafetyConditionSpec, SafetyConfig, SafetyMonitor, ViolationPolicy, closing_rate_margin,
-    condition_margin, corridor_margin, koz_margin, passive_abort_min_margin, range_crossing_g,
+    KeepOutZoneShape, MAX_RPO_CLOSING_RATE_KNOTS, MAX_RPO_SAFETY_CONDITIONS, PassiveAbortConfig,
+    PreparedSafetyCondition, SafetyBoundaryStep, SafetyConditionSpec, SafetyConfig, SafetyMonitor,
+    ViolationPolicy, closing_rate_margin, condition_margin, corridor_margin, koz_margin,
+    passive_abort_min_margin, range_crossing_g,
 };
 pub use sequencer::{
-    ExitReason, PhaseTransitionRecord, RpoAbortPolicy, RpoExitRule, RpoPhaseSpec, RpoSequencer,
-    SequencerStep,
+    ExitReason, MAX_RPO_EXIT_RULES_PER_PHASE, MAX_RPO_PHASE_NAME_BYTES, MAX_RPO_PHASES,
+    PhaseTransitionRecord, RpoAbortPolicy, RpoExitRule, RpoPhaseSpec, RpoSequencer, SequencerStep,
 };
+pub(crate) use simulation::RpoComponentRunRequest;
 pub use simulation::{
-    RpoChaserConfig, RpoComponentRunRequest, RpoComponentRunResponse, RpoRunOutcome,
-    RpoTargetAttitudeConfig, RpoTargetConfig, RpoTelemetry,
+    RpoChaserConfig, RpoComponentRunResponse, RpoRunOutcome, RpoTargetAttitudeConfig,
+    RpoTargetAttitudeProvenance, RpoTargetConfig, RpoTelemetry,
 };
 pub use target_ephemeris::{
     RecordedAttitudeSource, ScriptedAttitudeMode, SunPositionFn, TargetAttitudeSource,

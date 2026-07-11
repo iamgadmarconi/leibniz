@@ -21,18 +21,21 @@ pub(crate) fn pack_result<'py>(
 ) -> PyResult<PyIntegrateReturn<'py>> {
     let n_pts = result.times.len();
     let dim = result.dim;
+    let event_hit = result.event_hit();
+    let event_time = result.event_time();
+    let event_state = result.event_state().map(<[f64]>::to_vec);
     let times_obj = PyArray1::from_vec(py, result.times);
     let states_obj = flat_to_pyarray2(py, result.states_flat, n_pts, dim)?;
     let derivs_obj = flat_to_pyarray2(py, result.derivatives_flat, n_pts, dim)?;
-    let event_state_obj = result.event_state.map(|v| PyArray1::from_vec(py, v));
+    let event_state_obj = event_state.map(|state| PyArray1::from_vec(py, state));
     Ok((
         times_obj,
         states_obj,
         derivs_obj,
         result.accepted_steps,
         result.rejected_steps,
-        result.event_hit,
-        result.event_time,
+        event_hit,
+        event_time,
         event_state_obj,
     ))
 }

@@ -5,8 +5,9 @@
 //! response via `output/assess.rs`.
 //!
 //! Like the embedded ADCS component, NO backend-capability gap check is needed:
-//! the truth orbit and target ephemeris are analytic, so the registry entry
-//! declares `needs_spice: false`.
+//! the observer comes from the embedded simulation run and the target is
+//! analytic, so the registry entry declares
+//! `backend_requirement: analytic_or_full`.
 //!
 //! # FROZEN op convention: the access epoch axis IS simulation time
 //!
@@ -20,7 +21,6 @@
 //! epoch in the output is a simulation-relative second.
 
 use native_core::{
-    adcs::AocsComponentRunResponse,
     analysis::{
         access::{AccessConfig, StateProvider},
         adcs::{
@@ -34,14 +34,13 @@ use native_core::{
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{Spacecraft, SpacecraftState},
     },
     runtime::{context::Context, errors::LeibnizResult},
     simulation::{
-        AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsModel, LaneDynamicsSpec,
-        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationSpec,
-        SpacecraftComponentSpec,
+        AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsSpec, SimulatedObjectId,
+        SimulatedSpacecraft, Simulation, SimulationRun, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 use serde_json::{Value, json};
@@ -50,44 +49,11 @@ use crate::{
     dto::assess::{AccessTargetDto, AssessLowered, assess_dto_from_value, assess_lowered_from_dto},
     error::CliError,
     output::assess::build_assess_output,
-    registry::{Backend, OperationOutput},
+    registry::{Backend, OperationOutput, OutputProjection},
 };
 
-/// Truth orbit the observer provider samples — `(orbit, epoch0_s)` where
-/// `epoch0_s` anchors the orbit's internal clock on the simulation-seconds
-/// axis — re-derived from the lane dynamics model BEFORE the lowered pieces
-/// move into the embedded run.
-///
-/// - Reference-orbit model: the declared orbit clone, anchored at 0 — exact by
-///   construction (the truth samples that same analytic orbit at absolute
-///   simulation time).
-/// - Two-body model: `ReferenceOrbit::Kepler` from the model `mu` and the
-///   coupled initial `r0/v0`, anchored at 0 — the coupled simulation seeds
-///   its translational state with `r0/v0` AT the run start, and the kernel's
-///   epoch-relative clock puts that start at telemetry time 0, so the flown
-///   truth at telemetry time `t` is `kepler(r0, v0, t)`. The Kepler
-///   reconstruction is exact: RCS desaturation under a two-body lane (the one
-///   configuration that would perturb the orbit away from this arc) is rejected
-///   with the access metric at the lowering gate (`dto/assess.rs`).
-/// - Scenario model: no analytic orbit (`None`); the access metric rejects a
-///   scenario-model lane at validate time.
-fn observer_orbit(lowered: &AssessLowered) -> LeibnizResult<Option<(ReferenceOrbit, f64)>> {
-    match &lowered.lane_dynamics.model {
-        LaneDynamicsModel::ReferenceOrbit { orbit } => Ok(Some((orbit.clone(), 0.0))),
-        LaneDynamicsModel::TwoBody { mu_km3_s2 } => {
-            let (r0_km, v0_km_s) = lowered.initial_state.translational_components()?;
-            Ok(Some((
-                ReferenceOrbit::Kepler {
-                    mu_km3_s2: *mu_km3_s2,
-                    r0_km,
-                    v0_km_s,
-                },
-                0.0,
-            )))
-        }
-        LaneDynamicsModel::Scenario => Ok(None),
-    }
-}
+const ASSESSED_SPACECRAFT_ID: &str = "assessed-spacecraft";
+const ADCS_COMPONENT_ID: &str = "adcs";
 
 /// Build the single-spacecraft simulated object for the embedded assessment
 /// run: the assessed spacecraft, its rigid-body initial state, the single ADCS
@@ -98,16 +64,16 @@ fn build_assessed_object(
     lane_dynamics: LaneDynamicsSpec,
     adcs: AdcsSpacecraftConfig,
 ) -> LeibnizResult<SimulatedSpacecraft> {
-    let object = SimulatedSpacecraft::new(
-        SimulatedObjectId::new("assessed-spacecraft")?,
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new(ASSESSED_SPACECRAFT_ID)?,
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::adcs(
-            "adcs",
+            ADCS_COMPONENT_ID,
             AdcsComponentConfig::from_spacecraft(adcs),
         )?],
-    )?;
-    object.with_dynamics(lane_dynamics)
+        lane_dynamics,
+    )
 }
 
 /// Run the embedded closed-loop ADCS simulation. `integrator` is the
@@ -128,7 +94,7 @@ fn run_embedded_adcs_component(
     t_end_s: f64,
     integrator: IntegratorConfig,
     ctx: Context<'_>,
-) -> LeibnizResult<AocsComponentRunResponse> {
+) -> LeibnizResult<SimulationRun> {
     let span_s = t_end_s - t_start_s;
     let options = PropagationOptions::new(
         vec![0.0, span_s],
@@ -140,38 +106,38 @@ fn run_embedded_adcs_component(
         DynamicsSpec::TwoBody,
         "J2000",
         Some(t_start_s),
-        Some(BodyId::new("earth")?),
-        vec![BodyId::new("earth")?],
+        Some(BodyRegistryKey::new("earth")?),
+        vec![BodyRegistryKey::new("earth")?],
         Vec::new(),
     )?;
     let spec = SimulationSpec::new(scenario, vec![object], options)?;
-    let run = SimulationKernel::run(spec, ctx, None)?;
-    run.spacecraft_by_id("assessed-spacecraft")
-        .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
-        .cloned()
-        .ok_or_else(|| {
-            native_core::runtime::errors::LeibnizError::runtime(
-                "assess-payload embedded ADCS component produced no ADCS output",
-            )
-        })
+    Simulation::run(spec, ctx, None)
 }
 
 /// Run an `assess-payload` operation: lower the spec through the frozen
 /// schema, run the embedded simulation (which re-validates the config
-/// internally), and assess the payload metrics.
+/// internally), and assess the payload metrics from that run's canonical
+/// trajectory and telemetry.
 pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<OperationOutput, CliError> {
+    run_with_projection(spec, ctx, _backend, OutputProjection::CanonicalJson)
+}
+
+/// Run an assessment while constructing only the selected transport output.
+pub(crate) fn run_with_projection(
+    spec: Value,
+    ctx: Context<'_>,
+    _backend: Backend,
+    projection: OutputProjection,
+) -> Result<OperationOutput, CliError> {
     let dto = assess_dto_from_value(spec)?;
     let lowered = assess_lowered_from_dto(dto)?;
 
-    // Capture the run clock and re-derive the observer orbit before the lowered
-    // pieces move into the embedded run.
+    // Capture the run clock before the lowered pieces move into the embedded
+    // run.
     let t_start_s = lowered.t_start_s;
     let control_dt_s = lowered.adcs.control_dt_s;
     let tick_count = lowered.adcs.tick_count;
     let t_end_s = t_start_s + tick_count as f64 * control_dt_s;
-    let truth_orbit =
-        observer_orbit(&lowered).map_err(|e| CliError::from(e).at("/spec/simulate"))?;
-
     let AssessLowered {
         spacecraft,
         initial_state,
@@ -188,27 +154,34 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
 
     let object = build_assessed_object(spacecraft, initial_state, lane_dynamics, adcs)
         .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
-    let response = run_embedded_adcs_component(object, t_start_s, t_end_s, integrator, ctx)
-        .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
+    let simulation_run =
+        run_embedded_adcs_component(object, t_start_s, t_end_s, integrator, ctx.clone())
+            .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
+    let telemetry = simulation_run
+        .spacecraft_by_id(ASSESSED_SPACECRAFT_ID)
+        .and_then(|object| object.adcs_component(ADCS_COMPONENT_ID))
+        .map(|response| response.telemetry.clone())
+        .ok_or_else(|| {
+            CliError::from(native_core::runtime::errors::LeibnizError::runtime(
+                "assess-payload embedded ADCS component produced no ADCS output",
+            ))
+            .at("/spec/simulate")
+        })?;
 
     let access = match access {
         Some(access) => {
             let access_path = "/spec/metrics/access";
-            let (orbit, orbit_epoch0_s) = truth_orbit.ok_or_else(|| {
-                CliError::validation(
-                    "the access metric needs an analytic observer orbit, but the lane \
-                     dynamics model is scenario-derived (assess stays analytic — use a \
-                     reference_orbit or two_body lane dynamics model)",
-                )
-                .at(access_path)
-            })?;
             // FROZEN op convention: the access epoch axis is RELATIVE
-            // simulation time in seconds (see the module docs) —
-            // `orbit_epoch0_s` anchors the reconstructed orbit's internal
-            // clock on that axis (0 for both lane models: the kernel's
-            // epoch-relative clock puts the run start at 0).
-            let observer = ReferenceOrbitProvider::new(orbit, orbit_epoch0_s)
+            // simulation time in seconds (see the module docs). The run
+            // adapter preserves the canonical flown trajectory and frame,
+            // changing only the analysis-axis epoch from the scenario anchor
+            // to zero. Attitude-only lanes resolve their run-retained
+            // reference-orbit truth through that same adapter.
+            let observer = simulation_run
+                .trajectory_analysis()
+                .state_provider_with_epoch(ASSESSED_SPACECRAFT_ID, 0.0)
                 .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
+            let access_frame = observer.frame();
             let target: Box<dyn StateProvider> = match access.target {
                 AccessTargetDto::Kepler {
                     mu_km3_s2,
@@ -222,11 +195,12 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
                             v0_km_s,
                         },
                         0.0,
+                        access_frame.clone(),
                     )
                     .map_err(|e| CliError::from(e).at(access_path))?,
                 ),
                 AccessTargetDto::Fixed { state } => Box::new(
-                    FixedTargetProvider::new(state)
+                    FixedTargetProvider::new(state, access_frame.clone())
                         .map_err(|e| CliError::from(e).at(access_path))?,
                 ),
             };
@@ -240,8 +214,11 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
             if let Some(brent_tol_s) = access.brent_tol_s {
                 config.brent_tol_s = brent_tol_s;
             }
+            config
+                .validate()
+                .map_err(|error| CliError::from(error).at(access_path))?;
             Some(AccessAssessmentSpec {
-                observer: Box::new(observer),
+                observer,
                 target,
                 time_span_et,
                 sample_step_s: access.sample_step_s,
@@ -252,7 +229,7 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
     };
 
     let request = PayloadAssessmentRequest {
-        telemetry: response.telemetry,
+        telemetry,
         payload,
         epoch0_et: 0.0,
         pointing,
@@ -262,34 +239,19 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
     };
     let report = PayloadAssessmentService::assess(request, &ctx)
         .map_err(|e| CliError::from(e).at("/spec/metrics"))?;
-    build_assess_output(report)
+    build_assess_output(report, projection)
 }
 
 /// Validate an `assess-payload` spec without running the service: the
 /// identical deserialize+lower chain (which enforces the metric
 /// prerequisites — pointing requires a boresight; access requires boresight
-/// plus FOV, the statically checkable access preconditions, and no
-/// two-body-lane RCS desaturation), the analytic-observer requirement for the
-/// access metric, plus the core ADCS/lane-dynamics validation gate (via
-/// building the simulated object), result discarded.
+/// plus FOV and the statically checkable access preconditions), plus the core
+/// ADCS/lane-dynamics validation gate (via building the simulated object),
+/// result discarded. The observer trajectory is an execution result, so its
+/// dynamic invariants remain owned by [`run`].
 pub fn validate(spec: Value) -> Result<(), CliError> {
     let dto = assess_dto_from_value(spec)?;
     let lowered = assess_lowered_from_dto(dto)?;
-
-    // The access metric needs an analytic observer orbit; a scenario-model lane
-    // cannot supply one (assess stays analytic). Reject at validate time.
-    if lowered.access.is_some()
-        && observer_orbit(&lowered)
-            .map_err(|e| CliError::from(e).at("/spec/simulate"))?
-            .is_none()
-    {
-        return Err(CliError::validation(
-            "the access metric needs an analytic observer orbit, but the lane dynamics \
-             model is scenario-derived (assess stays analytic — use a reference_orbit or \
-             two_body lane dynamics model)",
-        )
-        .at("/spec/metrics/access"));
-    }
 
     let AssessLowered {
         spacecraft,

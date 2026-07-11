@@ -187,8 +187,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", "-".repeat(50));
 
     for alt in &altitudes {
-        let _theta = earth_central_angle(*alt, min_el.to_radians(), r_eq);
-        let result = size_walker(*alt, min_el, inc_deg, r_eq);
+        let _theta = earth_central_angle(*alt, min_el.to_radians(), r_eq)?;
+        let result = size_walker(*alt, min_el, inc_deg, r_eq)?;
         println!(
             "{:>8.0} {:>8.2} {:>8.2} {:>6} {:>6} {:>6}",
             alt,

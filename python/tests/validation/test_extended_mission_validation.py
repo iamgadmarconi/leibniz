@@ -27,7 +27,7 @@ pytestmark = pytest.mark.validation
 
 
 def _ctx() -> Context:
-    return Context()
+    return Context.analytic()
 
 
 def _earth(ctx: Context):
@@ -35,7 +35,9 @@ def _earth(ctx: Context):
 
 
 def _earth_two_body(epoch: float = 0.0) -> Scenario:
-    return Scenario(epoch=epoch).add_body("earth", central=True).set_two_body(body="earth")
+    return (
+        Scenario(epoch=epoch).add_body("earth", central=True).set_two_body(body="earth")
+    )
 
 
 def _state_from_elements(ctx: Context, elements: KeplerianElements) -> list[float]:
@@ -63,7 +65,9 @@ def _propagate_final_state(
         time_span=(0.0, span_s),
         num_points=num_points,
         ctx=ctx,
-        config=IntegratorConfig(method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=max_step),
+        config=IntegratorConfig(
+            method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=max_step
+        ),
     )[sc.name]
     return np.asarray(result.trajectory.states, dtype=np.float64)[-1, :6], result
 
@@ -79,7 +83,7 @@ def _angle_delta_deg(actual: float, expected: float) -> float:
 
 
 def test_j2_zonal_gravity_raan_regression_matches_secular_sign_and_scale():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     elements = KeplerianElements(
         a=7_000.0,
@@ -106,9 +110,13 @@ def test_j2_zonal_gravity_raan_regression_matches_secular_sign_and_scale():
         num_points=240,
     )
 
-    two_body_elements = to_keplerian(CartesianElements.from_list(two_body_final.tolist()), earth.mu)
+    two_body_elements = to_keplerian(
+        CartesianElements.from_list(two_body_final.tolist()), earth.mu
+    )
     j2_elements = to_keplerian(CartesianElements.from_list(j2_final.tolist()), earth.mu)
-    two_body_raan_delta = _angle_delta_deg(two_body_elements.raan_deg, elements.raan_deg)
+    two_body_raan_delta = _angle_delta_deg(
+        two_body_elements.raan_deg, elements.raan_deg
+    )
     j2_raan_delta = _angle_delta_deg(j2_elements.raan_deg, elements.raan_deg)
 
     p = elements.a * (1.0 - elements.e * elements.e)
@@ -128,7 +136,7 @@ def test_j2_zonal_gravity_raan_regression_matches_secular_sign_and_scale():
 
 
 def test_degree_four_zonal_gravity_short_arc_differs_from_j2_only_case():
-    ctx = _ctx()
+    ctx = Context.spice()
     state = _state_from_elements(
         ctx,
         KeplerianElements(
@@ -163,10 +171,12 @@ def test_degree_four_zonal_gravity_short_arc_differs_from_j2_only_case():
 
 
 def test_srp_conical_eclipse_shadow_suppression():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     sun = ctx.bodies().get("sun")
-    sun_state = np.asarray(sun.state_at(0.0, earth, ctx.native, "J2000")[:3], dtype=np.float64)
+    sun_state = np.asarray(
+        sun.state_at(0.0, earth, ctx.native, "J2000")[:3], dtype=np.float64
+    )
     sun_direction = sun_state / np.linalg.norm(sun_state)
     transverse = np.cross([0.0, 0.0, 1.0], sun_direction)
     transverse = transverse / np.linalg.norm(transverse)
@@ -180,13 +190,28 @@ def test_srp_conical_eclipse_shadow_suppression():
     srp = _earth_two_body().add_srp("earth", eclipse="conical")
 
     sunlight_two_body, _ = _propagate_final_state(
-        two_body, sunlight_state, ctx=ctx, span_s=1_200.0, spacecraft=sailcraft, max_step=60.0
+        two_body,
+        sunlight_state,
+        ctx=ctx,
+        span_s=1_200.0,
+        spacecraft=sailcraft,
+        max_step=60.0,
     )
     sunlight_srp, _ = _propagate_final_state(
-        srp, sunlight_state, ctx=ctx, span_s=1_200.0, spacecraft=sailcraft, max_step=60.0
+        srp,
+        sunlight_state,
+        ctx=ctx,
+        span_s=1_200.0,
+        spacecraft=sailcraft,
+        max_step=60.0,
     )
     shadow_two_body, _ = _propagate_final_state(
-        two_body, shadow_state, ctx=ctx, span_s=1_200.0, spacecraft=sailcraft, max_step=60.0
+        two_body,
+        shadow_state,
+        ctx=ctx,
+        span_s=1_200.0,
+        spacecraft=sailcraft,
+        max_step=60.0,
     )
     shadow_srp, _ = _propagate_final_state(
         srp, shadow_state, ctx=ctx, span_s=1_200.0, spacecraft=sailcraft, max_step=60.0
@@ -199,7 +224,7 @@ def test_srp_conical_eclipse_shadow_suppression():
 
 
 def test_exponential_drag_low_orbit_energy_decay_exceeds_two_body_case():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     radius_km = earth.radius_km + 200.0
     state = [radius_km, 0.0, 0.0, 0.0, math.sqrt(earth.mu / radius_km), 0.0]
@@ -222,11 +247,14 @@ def test_exponential_drag_low_orbit_energy_decay_exceeds_two_body_case():
         max_step=30.0,
     )
 
-    assert _specific_energy(drag_final, earth.mu) < _specific_energy(two_body_final, earth.mu) - 1.0e-3
+    assert (
+        _specific_energy(drag_final, earth.mu)
+        < _specific_energy(two_body_final, earth.mu) - 1.0e-3
+    )
 
 
 def test_nbody_third_body_moon_sun_perturbation_departs_from_earth_only_case():
-    ctx = _ctx()
+    ctx = Context.spice()
     earth = _earth(ctx)
     radius_km = earth.radius_km + 700.0
     state = [radius_km, 0.0, 0.0, 0.0, math.sqrt(earth.mu / radius_km), 0.0]
@@ -257,12 +285,14 @@ def test_nbody_third_body_moon_sun_perturbation_departs_from_earth_only_case():
         num_points=120,
     )
 
-    np.testing.assert_allclose(earth_only_nbody_final, two_body_final, rtol=0.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        earth_only_nbody_final, two_body_final, rtol=0.0, atol=1.0e-12
+    )
     assert np.linalg.norm(moon_sun_nbody_final[:3] - two_body_final[:3]) > 1.0e-3
 
 
 def test_spice_time_utc_round_trip_preserves_epoch_string():
-    ctx = _ctx()
+    ctx = Context.spice()
 
     j2000_et = ctx.native.epoch_to_et("2000-01-01T12:00:00")
     utc_et = ctx.native.epoch_to_et("2026-05-15T00:00:00")
@@ -284,7 +314,9 @@ def test_lvlh_basis_orthonormal_public_api_tracks_radial_axis():
         num_points=3,
     )
 
-    basis = np.asarray(Frames("earth").lvlh_basis(result.trajectory).basis, dtype=np.float64)
+    basis = np.asarray(
+        Frames("earth").lvlh_basis(result.trajectory).basis, dtype=np.float64
+    )
     positions = np.asarray(result.trajectory.positions, dtype=np.float64)
 
     for idx, matrix in enumerate(basis):
@@ -299,7 +331,11 @@ def test_impulsive_maneuver_epoch_delta_v_changes_along_track_state():
     radius_km = earth.radius_km + 500.0
     state = [radius_km, 0.0, 0.0, 0.0, math.sqrt(earth.mu / radius_km), 0.0]
     scenario = _earth_two_body()
-    burn_plan = Planner().add_impulsive_burn(0.01, 0.0, 0.0, frame="vnb", epoch=0.0).maneuver_plan
+    burn_plan = (
+        Planner()
+        .add_impulsive_burn(0.01, 0.0, 0.0, frame="vnb", epoch=0.0)
+        .maneuver_plan
+    )
 
     unburned, _ = _propagate_final_state(
         scenario,
@@ -311,16 +347,25 @@ def test_impulsive_maneuver_epoch_delta_v_changes_along_track_state():
     )
     burned_result = run_simulation(
         scenario,
-        [(_spacecraft(), SpacecraftState.translational(state, frame="J2000", epoch=0.0))],
+        [
+            (
+                _spacecraft(),
+                SpacecraftState.translational(state, frame="J2000", epoch=0.0),
+            )
+        ],
         time_span=(0.0, 10.0),
         num_points=2,
         ctx=ctx,
-        config=IntegratorConfig(method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=60.0),
+        config=IntegratorConfig(
+            method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=60.0
+        ),
         maneuver_plans={"validation-sat": burn_plan},
     )["validation-sat"]
     burned = np.asarray(burned_result.trajectory.states, dtype=np.float64)[-1, :6]
 
-    assert burned_result.maneuver_report.executed_delta_v_mps == pytest.approx(10.0, abs=1.0e-12)
+    assert burned_result.maneuver_report.executed_delta_v_mps == pytest.approx(
+        10.0, abs=1.0e-12
+    )
     assert burned[4] - unburned[4] == pytest.approx(0.01, abs=1.0e-5)
     assert burned[1] - unburned[1] == pytest.approx(0.1, abs=1.0e-3)
 

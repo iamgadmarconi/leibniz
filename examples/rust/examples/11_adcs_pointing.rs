@@ -4,7 +4,7 @@
 //!   - Building the attitude hardware specs (inertia + 3 reaction wheels)
 //!   - Assembling an `AocsComponentRunRequest` (LVLH hold, PD control,
 //!     gravity-gradient torque over an analytic Kepler reference orbit)
-//!   - Running it through the unified spacecraft `SimulationKernel`
+//!   - Running it through the unified spacecraft `Simulation` service
 //!   - Assessing the pointing performance with `analysis::adcs`
 //!
 //! The scenario mirrors `examples/python/11_adcs_pointing.py` (identical
@@ -21,12 +21,13 @@
 //!
 //! Run with: `cargo run --example 11_adcs_pointing`
 
-use leibniz_examples::{AdcsExampleTruth, example_truth_integrator, run_adcs_request};
+use leibniz_examples::{
+    AdcsExampleTruth, AocsComponentRunRequest, example_truth_integrator, run_adcs_request,
+};
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
+        ModeTimelineEntry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     analysis::adcs::{PointingConfig, PointingReference, assess_pointing},
     dynamics::attitude::{

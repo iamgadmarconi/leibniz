@@ -9,7 +9,7 @@ use crate::math::numerics::math::dot;
 /// `c_eq`: equality constraint values (should be zero at feasibility)
 /// `c_ineq`: inequality constraint values (should be <= 0 at feasibility)
 /// `sigma`: penalty parameter
-pub fn l1_merit(f_val: f64, c_eq: &[f64], c_ineq: &[f64], sigma: f64) -> f64 {
+pub(crate) fn l1_merit(f_val: f64, c_eq: &[f64], c_ineq: &[f64], sigma: f64) -> f64 {
     let eq_penalty: f64 = c_eq.iter().map(|ci| ci.abs()).sum();
     let ineq_penalty: f64 = c_ineq.iter().map(|ci| ci.max(0.0)).sum();
     f_val + sigma * (eq_penalty + ineq_penalty)
@@ -25,7 +25,7 @@ pub fn l1_merit(f_val: f64, c_eq: &[f64], c_ineq: &[f64], sigma: f64) -> f64 {
 /// `jac_ineq`: inequality Jacobian (row-major, m_ineq x n)
 /// `p`: search direction
 /// `sigma`: penalty parameter
-pub fn l1_merit_directional_derivative(
+pub(crate) fn l1_merit_directional_derivative(
     grad_f: &[f64],
     c_eq: &[f64],
     c_ineq: &[f64],
@@ -83,8 +83,11 @@ pub fn l1_merit_directional_derivative(
 ///
 /// Returns `(Some(alpha), evals)` if a step satisfies Armijo, otherwise
 /// `(None, evals)` when the search exhausts all backtracking attempts.
-#[expect(clippy::too_many_arguments)]
-pub fn backtracking_line_search(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+)]
+pub(crate) fn backtracking_line_search(
     x: &[f64],
     p: &[f64],
     merit_current: f64,
@@ -93,6 +96,8 @@ pub fn backtracking_line_search(
     c1: f64,
     max_steps: usize,
     bounds: Option<&[Bounds]>,
+    expected_eq: usize,
+    expected_ineq: usize,
     f_fn: &mut (impl FnMut(&[f64]) -> f64 + ?Sized),
     c_eq_fn: &mut (impl FnMut(&[f64]) -> Vec<f64> + ?Sized),
     c_ineq_fn: &mut (impl FnMut(&[f64]) -> Vec<f64> + ?Sized),
@@ -116,6 +121,19 @@ pub fn backtracking_line_search(
         let c_eq_trial = c_eq_fn(&x_trial);
         let c_ineq_trial = c_ineq_fn(&x_trial);
         f_evals += 1;
+
+        if c_eq_trial.len() != expected_eq || c_ineq_trial.len() != expected_ineq {
+            return (None, f_evals);
+        }
+        if !f_trial.is_finite()
+            || c_eq_trial
+                .iter()
+                .chain(&c_ineq_trial)
+                .any(|value| !value.is_finite())
+        {
+            alpha *= 0.5;
+            continue;
+        }
 
         let merit_trial = l1_merit(f_trial, &c_eq_trial, &c_ineq_trial, sigma);
 
@@ -193,6 +211,8 @@ mod tests {
             1.0e-4,
             30,
             None,
+            0,
+            0,
             &mut f,
             &mut c_eq,
             &mut c_ineq,
@@ -237,6 +257,8 @@ mod tests {
             1.0e-4,
             5,
             None,
+            0,
+            0,
             &mut f,
             &mut c_eq,
             &mut c_ineq,
@@ -244,5 +266,30 @@ mod tests {
 
         assert!(alpha.is_none());
         assert_eq!(evals, 5);
+    }
+
+    #[test]
+    fn backtracking_recovers_after_non_finite_trial_leaves_objective_domain() {
+        let mut f = |x: &[f64]| if x[0] >= -0.1 { x[0] * x[0] } else { f64::NAN };
+        let mut c_eq = |_: &[f64]| Vec::<f64>::new();
+        let mut c_ineq = |_: &[f64]| Vec::<f64>::new();
+
+        let (alpha, evals) = backtracking_line_search(
+            &[1.0],
+            &[-2.0],
+            1.0,
+            -4.0,
+            1.0,
+            1.0e-4,
+            5,
+            None,
+            0,
+            0,
+            &mut f,
+            &mut c_eq,
+            &mut c_ineq,
+        );
+
+        assert_eq!((alpha, evals), (Some(0.5), 2));
     }
 }

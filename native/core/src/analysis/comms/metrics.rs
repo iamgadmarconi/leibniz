@@ -12,7 +12,7 @@
 
 use crate::{
     analysis::{
-        access::AccessWindow,
+        access::AccessPass,
         comms::telemetry::{CommsTelemetry, FlowDirection},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -279,18 +279,9 @@ fn interp_cumulative(times: &[f64], values: &[f64], t: f64) -> f64 {
 /// UNCLAMPED in the output record.
 pub fn per_pass_volume(
     view: &CommsTelemetry,
-    windows: &[AccessWindow],
+    windows: &[AccessPass],
 ) -> LeibnizResult<Vec<PassVolume>> {
     view.validate()?;
-    for (index, w) in windows.iter().enumerate() {
-        if !w.start_epoch_et.is_finite() || !w.end_epoch_et.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "per_pass_volume windows[{index}] epochs must be finite, got \
-                 start_epoch_et = {}, end_epoch_et = {}",
-                w.start_epoch_et, w.end_epoch_et,
-            )));
-        }
-    }
     let times = &view.times_s;
     let t_first = times[0];
     let t_last = times[times.len() - 1];
@@ -298,8 +289,8 @@ pub fn per_pass_volume(
     let volumes = windows
         .iter()
         .map(|w| {
-            let start = w.start_epoch_et.max(t_first);
-            let end = w.end_epoch_et.min(t_last);
+            let start = w.start_epoch_et().max(t_first);
+            let end = w.end_epoch_et().min(t_last);
             let downlinked_bits = if start >= end {
                 0.0
             } else {
@@ -307,8 +298,8 @@ pub fn per_pass_volume(
                     - interp_cumulative(times, &view.cumulative_downlinked_bits, start)
             };
             PassVolume {
-                start_epoch_et: w.start_epoch_et,
-                end_epoch_et: w.end_epoch_et,
+                start_epoch_et: w.start_epoch_et(),
+                end_epoch_et: w.end_epoch_et(),
                 downlinked_bits,
             }
         })
@@ -393,18 +384,11 @@ mod tests {
         }
     }
 
-    /// AccessWindow literal with the extra fields None/0.0.
-    fn window(start: f64, end: f64) -> AccessWindow {
-        AccessWindow {
-            start_epoch_et: start,
-            end_epoch_et: end,
-            duration_s: end - start,
-            tca_epoch_et: 0.0,
-            tca_range_km: 0.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        }
+    /// Interval-only access pass for volume accounting.
+    fn window(start: f64, end: f64) -> AccessPass {
+        AccessPass::interval_only(
+            crate::analysis::interval::EphemerisInterval::new(start, end).unwrap(),
+        )
     }
 
     #[test]
@@ -578,35 +562,24 @@ mod tests {
         }
     }
 
-    /// REGRESSION: windows with non-finite epochs are rejected loudly
-    /// instead of clamping to the full sampled span (IEEE min/max drop
-    /// the NaN operand) and silently reporting the run's total volume.
+    /// REGRESSION: non-finite access-window epochs are rejected at the
+    /// shared interval boundary, before volume accounting can observe
+    /// an invalid pass.
     #[test]
-    fn per_pass_volume_rejects_non_finite_window_epochs() {
-        let down = vec![0.0, 128.0, 256.0];
-        let v = view(
-            vec![0.0, 1.0, 2.0],
-            1024.0,
-            vec![0.0; 3],
-            down.clone(),
-            down,
-            vec![0.0; 3],
-        );
+    fn access_passes_cannot_represent_non_finite_window_epochs() {
         for (start, end) in [
             (f64::NAN, 2.0),
             (0.0, f64::NAN),
             (f64::NEG_INFINITY, 2.0),
             (0.0, f64::INFINITY),
         ] {
-            let err = per_pass_volume(&v, &[window(0.0, 1.0), window(start, end)])
-                .expect_err("non-finite window epochs must be rejected")
+            let err = crate::analysis::interval::EphemerisInterval::new(start, end)
+                .expect_err("non-finite window epochs must be rejected at construction")
                 .to_string();
-            for needle in ["windows[1]", "finite"] {
-                assert!(
-                    err.contains(needle),
-                    "error '{err}' should contain '{needle}'"
-                );
-            }
+            assert!(
+                err.contains("finite"),
+                "error '{err}' should name finiteness"
+            );
         }
     }
 

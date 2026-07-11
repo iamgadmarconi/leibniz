@@ -120,8 +120,8 @@ Zero or ambiguous truth writers is a compile error. `InternalFallback` ceased to
 ## 2. Tick semantics
 Tick k covers `[t_k, t_{k+1}]`. FSW phases at tick k read the authoritative state at `t_k`
 committed by tick k-1's integration (tick 0 reads the kernel-seeded initial state). Commands staged
-during tick k are ZOH over `[t_k, t_{k+1}]`. A new `Integrate` phase is ALWAYS LAST (before
-`Trace`); it advances truth exactly once and publishes `ObjectStateSample(t_{k+1})` plus a dense
+during tick k are ZOH over `[t_k, t_{k+1}]`. The `Integrate` phase is ALWAYS LAST; it advances
+truth exactly once and publishes `ObjectStateSample(t_{k+1})` plus a dense
 `TrajectoryInterval([t_k, t_{k+1}])`. The `Trajectory` and `AttitudeTruth` phases are deleted.
 
 ### 2a. Interval visibility per dynamics run mode (the lookahead fork)
@@ -184,7 +184,7 @@ blueprint-vs-contract consistency gate — a blueprint declaring command outputs
 (`ChannelRegistry::enforce_command_output_consistency`); every commit is additionally
 runtime-gated against the writer's declared channels AND against component-scoped key ownership —
 a component may only commit component-scoped keys (actuator/translational commands, event arming,
-component state/output) embedding its OWN id
+or a closed component output) embedding its OWN id
 (`StateUnitOfWork::commit_from_component`) — quantity-level uniqueness on the telemetry-style
 channel-level quantities (Events/Maneuver/Diagnostics) is deliberately not policed.)
 
@@ -195,6 +195,35 @@ a lane dynamics spec. `AdcsComponentSpec`/`RpoComponentSpec` carry FSW, sensors,
 (Delivered K3–K5: `LaneDynamicsSpec` in `simulation/lane_dynamics.rs`, attached via
 `SimulatedSpacecraft::with_dynamics`; the FSW component DTOs are `{environment, fsw, run}` /
 target+chaser FSW blocks only.)
+
+### 5a. Environment demand is lane-derived; resolution is run-scoped
+
+Each validated trajectory request derives one `EnvironmentDemand`. It records
+whether translational truth uses the scenario force world or a detached
+explicit/reference model and declares exact metadata, vector, and rotation
+provider requirements for maneuvers, torques, and magnetic-field actuators.
+The compiler retains these symbolic demands and unions them in
+`SimulationEnvironmentPlan`; it does not resolve providers or initialize
+stateful runtimes. Static provider-work validation consumes this same union and
+charges the one run-scoped resolution once, including torque and actuator
+facets; it never reconstructs a maneuver-only approximation per lane.
+
+After `Simulation::run` begins, the scheduler resolves one immutable run world
+before any component initialization. A run containing a scenario-force lane
+resolves the full scenario once with the unioned provider requirements. A run
+of detached lanes resolves a force-model-free `ProviderWorldSpec` only when
+some lane needs provider facts. Provider-only state is exposed through
+`ProviderWorldQuery` (body and provider facets only); full `EnvironmentQuery`
+objects upcast to that contract without another resolution or state copy. All
+lane dynamics runtimes initialize first,
+then FSW runtimes, then seed-time integration.
+
+The scheduler projects that run world per lane. Scenario lanes receive a force
+environment and provider world; detached lanes never receive the force
+environment and receive providers only when demanded. Provider access cannot
+select a model family or attach scenario perturbations to an explicit base
+model. Canonical body identities cross the resolution boundary; positional
+event-body references are eliminated during request validation.
 
 ## 6. Events are located by dynamics
 RPO's armed-safety sub-tick bisection moves into the propagation `EventDispatcher`; components
@@ -220,6 +249,82 @@ payloads are non-authoritative: `final_attitude_flat` (attitude-only, bit-identi
 terminal object state) and the derived RPO nav-telemetry series. Contract tests:
 `unified_engine_refactor.rs::trace_only_consumer_surface_carries_no_component_truth_echoes`
 (native) and `test_visualization_contract.py` (Python render-input constructibility).
+
+Delivered serialization (K09/K09T): `SIMULATION_RUN_SCHEMA_VERSION` versions
+one complete config-owned serde DTO over the transport-neutral core
+`SimulationRun`. Both CLI/config output and native/Python `SimulationRun.to_dict()`
+use that same projection, including grid, lane validity, typed object-state
+samples and layout, state-record provenance, trajectory/derivatives, events,
+maneuvers, diagnostics, and the exhaustive built-in
+component-result sum. Acceleration and rigid-body torque diagnostics use
+separate typed state ports and are committed only after the propagation
+response succeeds; neither uses the deleted generic component-state payload.
+Shared provider and gravity-coefficient cache counters are deliberately absent:
+their values depend on run-external access order and remain observability-only,
+never state-port data or canonical simulation truth.
+Each object-state sample has exactly one value-bearing
+vector (`state.state_vector`); schema-v3 exposes no legacy duplicate and no
+simulation-output version adapter remains. Trajectories carry a stable
+`UnitSystem` tag. State layouts, state-record payloads, and component
+payloads use exhaustive wire tags rather than Rust `Debug` or `type_name`
+strings. ADCS serialization includes transition quaternions and complete
+estimator-update/dropout records; RPO serialization includes every relative,
+inertial, port, passive-abort, and safety channel plus complete embedded ADCS,
+navigation, outcome, burn, transition, capture, and target-attitude provenance.
+Canonical JSON construction is pure; optional NDJSON rows are generated in a
+separate projection. Typed Python component/sample `to_dict()` methods call the
+same config-owned canonical builders rather than parallel serializers.
+Projection fails if a completed lane lacks authoritative samples or if
+sample/history indices cease to align one-to-one.
+
+Main integration census: this remediation branch is rebased onto `f12748b`,
+including `120c7f7` (raw ADCS per-sensor telemetry and commanded MTQ dipole),
+`898aca3` (the same raw sensor channels mirrored into RPO), `66543b9`
+(`.DS_Store` cleanup), and `f12748b` (exact ephemeris-source state sampling for
+transfer porkchops). The shared ADCS telemetry DTO carries
+`mtq_dipole_cmd_b_a_m2`; ADCS and RPO reuse one `SensorDto` family; and the
+canonical field census covers both channels. Transfer preparation preserves
+exact body-state evaluation for porkchop cells and the grid-span/direct-Lambert
+parity regressions instead of restoring interpolated provider sampling.
+
+Delivered kernel-spine invariants (K09S): a terminated lane finalizes at its
+already-sealed `valid_until_s`, never at a later global run boundary, and the
+unit-of-work gate rejects an entire batch before mutation if any logical write
+epoch exceeds lane validity. Located-event records preserve both clocks:
+`tick_index` identifies the committing scheduler tick while provenance
+`time_s` is the refined event epoch. Final component results have one immutable
+`Arc<ComponentOutput>` allocation shared by latest state, retained history,
+native typed views, and Python result wrappers. Event arming is latest-payload
+plus exhaustive payload-free metadata; located events use one COW sequence of
+shared event allocations, with no authoritative/mirror payload copies.
+
+Delivered storage (K10): the validated output grid is one `Arc<[f64]>`
+allocation shared by propagation options, the clock, every lane, and the
+completed run. Immutable trajectory time, state, and derivative buffers are
+likewise shared across clones. Each propagated `SpacecraftState` is allocated
+once and shared by its authoritative object-state record and transient
+trajectory projection. Object-state history and the finalized trajectory are
+durable truth; dense trajectory samples and intervals retain only their latest
+payload for scheduler visibility while preserving exhaustive payload-free
+provenance in `state_record_index()`. Python results are indexed views over one
+shared core run, and the canonical JSON projection is materialized lazily once.
+
+K14 convergence closure: tick-zero `ObjectState` is always seeded from the
+exact prepared lane-runtime state. The compiler no longer retains a caller
+state merely because its flat dimension matches; prepare-time layout promotion
+and typed value canonicalization therefore cannot create bit-distinct caller
+and runtime truth rows at the same epoch. The transient trajectory projection
+must match that authoritative row exactly.
+
+K15 resource closure: `SimulationWorkBudget` is the single aggregate preflight
+for lane count, component count, lane ticks, component ticks, and output scalar
+work. Config, PyO3, and Python construct no lane adapters or output buffers
+until this budget accepts checked products. `ParallelismLimit` is shared by
+simulation, coverage, and comms; explicit zero or excessive widths are errors,
+and the effective width cannot exceed the bounded work-item count. Trajectory
+resampling and comms Cartesian batches likewise validate their complete output
+shape before copying or allocation. These contracts keep the unified kernel as
+the only execution authority without making it an unbounded resource sink.
 
 ## 8. Re-baselining policy (K8 executes it)
 ADCS/RPO truth now steps through the propagation runtime instead of `step_event_free_segment` —

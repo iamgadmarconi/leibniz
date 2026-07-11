@@ -9,7 +9,7 @@
 use super::interval::{MarchGrid, TimeInterval, quantize_interval, validate_disjoint_sorted};
 use crate::{
     analysis::{LeibnizError, LeibnizResult},
-    mission::attitude::{validate_finite_non_negative, validate_name},
+    mission::{attitude::validate_name, power::require_non_negative_finite},
 };
 
 /// One scheduled mode occupancy: mode name plus its half-open window.
@@ -72,7 +72,7 @@ impl ModeScheduleSpec {
                 )));
             }
             seen.push(name);
-            validate_finite_non_negative(*load_w, &format!("mode '{name}' load_w"))?;
+            require_non_negative_finite(*load_w, &format!("mode '{name}' load_w"))?;
         }
         for window in &self.schedule {
             if !self.modes.iter().any(|(name, _)| name == window.mode()) {

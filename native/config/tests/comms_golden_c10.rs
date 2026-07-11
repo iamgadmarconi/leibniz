@@ -39,9 +39,14 @@
 //! (target NAIF "10", observer earth "399") with a fabricated fixed
 //! state and every other translation with zeros (earth-to-earth hops).
 
-use leibniz_config::{Backend, OperationOutput, operations::comms};
+use leibniz_config::{
+    Backend, OperationOutput, OutputOptions, OutputProjection, dispatch_with_projection,
+};
 use native_core::{
-    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    environment::{
+        bodies::BodyRegistry,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
+    },
     runtime::{context::Context, errors::LeibnizResult},
 };
 use serde_json::{Value, json};
@@ -62,6 +67,11 @@ const SUN_POS_KM: [f64; 3] = [1.496e8, 0.0, 0.0];
 struct GoldenSpice;
 
 impl SpiceBackend for GoldenSpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+            .with(SpiceCapability::EphemerisStates)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -321,12 +331,27 @@ fn dispatch(operation: &str, spec: Value) -> OperationOutput {
     let spice = GoldenSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    match operation {
-        "comms-contacts" => comms::run_comms_contacts(spec, ctx, Backend::Full),
-        // comms-schedule routes through the pub dispatcher.
-        other => comms::run(other, spec, ctx, Backend::Full),
-    }
-    .unwrap_or_else(|e| panic!("{operation} should run: {} at {:?}", e.message, e.path))
+    let mut canonical = dispatch_with_projection(
+        operation,
+        spec.clone(),
+        ctx.clone(),
+        Backend::Full,
+        &OutputOptions::default(),
+        OutputProjection::CanonicalJson,
+    )
+    .unwrap_or_else(|e| panic!("{operation} should run: {} at {:?}", e.message, e.path));
+    let rows = dispatch_with_projection(
+        operation,
+        spec,
+        ctx,
+        Backend::Full,
+        &OutputOptions::default(),
+        OutputProjection::NdjsonRows,
+    )
+    .unwrap_or_else(|e| panic!("{operation} rows should run: {} at {:?}", e.message, e.path));
+    assert!(canonical.rows.is_none());
+    canonical.rows = rows.rows;
+    canonical
 }
 
 /// Canonical string form of an output: the compact top-level json plus

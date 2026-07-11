@@ -126,14 +126,14 @@ pub use isl::{
     IslChannelRequest, IslDataFlowRequest, IslDataFlowResponse, IslDataFlowService,
     IslDataFlowSummary, IslDirectionReport,
 };
-pub use link::{LinkEnd, LinkSpec};
+pub use link::{LinkEnd, LinkHardwareEnd, LinkHardwareSpec, LinkSpec};
 pub use netflow::{
     DeliveryLatency, EdgeFlowSeries, NetworkFlowInput, NetworkFlowOutput, NetworkFlowSim,
     NetworkFlowTotals, NodeDestinationSeries,
 };
 pub use node::{BufferCapacity, BufferSpec, NodeId, NodeKind, buffer_spec_from_recorder};
 pub use power::{NetworkPowerInput, NodePowerModel, NodePowerSeries};
-pub use relay::RelayPath;
+pub use relay::{RelayPath, RelayPathDefinition};
 pub use routing::{
     BufferSnapshot, CgrRouteSummary, ContactGraphRoutingPolicy, EdgeAssignment, GreedyPolicy,
     MinCostMaxFlowPolicy, RoutingPolicy, RoutingProblem,

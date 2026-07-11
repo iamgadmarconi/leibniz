@@ -20,7 +20,7 @@
 //! inertia tensor `J` in kg*m^2 yields N*m directly; there is deliberately NO
 //! km/m conversion here.
 
-use super::{BodyAttitudeSnapshot, TorqueModel};
+use super::{BodyAttitudeSnapshot, TorqueEvaluation, TorqueModel};
 use crate::{
     dynamics::dynamics::perturbations::PerturbationStepContext,
     math::numerics::{
@@ -71,21 +71,21 @@ impl TorqueModel for GravityGradientTorque {
         _t: f64,
         snapshot: &BodyAttitudeSnapshot,
         _step: &mut PerturbationStepContext,
-    ) -> [f64; 3] {
+    ) -> LeibnizResult<TorqueEvaluation> {
         let r_i = snapshot.position_i_km;
         let r = norm3(r_i);
         // Fail-soft contract: degenerate radius -> zero torque, never panic.
         if !r.is_finite() || r <= 1.0e-6 {
-            return [0.0; 3];
+            return Ok(TorqueEvaluation::zero());
         }
         // Unnormalized form: 3 mu/r^5 * (r_B x (J r_B)) == 3 mu/r^3 * (u x Ju).
         let r_b = quat_rotate_inv(snapshot.q_bi, r_i);
         let k = 3.0 * self.mu_km3_s2 / (r * r * r * r * r);
         let tau = scale3(cross3(r_b, mul_mat3_vec3(self.inertia_b_kg_m2, r_b)), k);
         if tau.iter().all(|c| c.is_finite()) {
-            tau
+            Ok(TorqueEvaluation::new(tau))
         } else {
-            [0.0; 3]
+            Ok(TorqueEvaluation::zero())
         }
     }
 }
@@ -115,7 +115,10 @@ mod tests {
 
     fn torque(model: &GravityGradientTorque, snap: &BodyAttitudeSnapshot) -> [f64; 3] {
         let mut step = PerturbationStepContext::default();
-        model.torque_b_nm(0.0, snap, &mut step)
+        model
+            .torque_b_nm(0.0, snap, &mut step)
+            .expect("gravity-gradient torque should evaluate")
+            .torque_b_nm
     }
 
     fn assert_rel_close(actual: f64, expected: f64, rel_tol: f64, label: &str) {

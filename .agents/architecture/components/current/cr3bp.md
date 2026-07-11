@@ -25,6 +25,7 @@ The CR3BP domain provides typed request/result boundaries for computing libratio
 | `Cr3bpSystemRegistry` | `native/core/src/dynamics/cr3bp/systems.rs:280` | Lookup table for named systems |
 | `Cr3bpDynamicSystem` | `native/core/src/dynamics/cr3bp/systems.rs:113` | Owned system for named and dynamic pairs |
 | `Cr3bpLibrationPointId` | `native/core/src/dynamics/cr3bp/equilibria.rs:13` | Enum L1..L5 |
+| `Cr3bpLinearModes` | `native/core/src/dynamics/cr3bp/equilibria.rs` | Finite validated local modes; optional on an equilibrium when the position is valid but the mode solve is unavailable |
 | `Cr3bpEquilibriumPoint` | `native/core/src/dynamics/cr3bp/equilibria.rs:57` | Position, Jacobi, energy, linear modes |
 | `Cr3bpPeriodicOrbitFamily` | `native/core/src/dynamics/cr3bp/families.rs:17` | Halo / Lyapunov / Vertical |
 | `Cr3bpZenith` | `native/core/src/dynamics/cr3bp/families.rs:44` | Northern / Southern |
@@ -166,6 +167,98 @@ The CR3BP domain provides typed request/result boundaries for computing libratio
 - `propagation_steps` must be > 0 for orbit families and manifolds
 - `target_jacobi` is not supported for lissajous seeds -- `service.rs:213`
 - Libration point index must be 1..5 -- `equilibria.rs:42`
+- Every present `Cr3bpLinearModes` value is finite. A numerically unavailable
+  collinear mode solve is explicit `None`; it is never a successful NaN tuple.
+
+## Finite Equilibrium Modes and Stable State Transport (N06 / LNZ-H083, LNZ-M055)
+
+Collinear equilibrium position and local-mode construction are separate domain
+operations. This preserves a valid tiny-mass-ratio position while representing
+an unavailable mode solve as typed absence. `Cr3bpLinearModes` has private
+storage and a validated constructor, so a successful present mode cannot carry
+NaN or infinity.
+
+Config CR3BP initial-condition, heteroclinic, center-manifold, and lifted-state
+outputs reuse the canonical `TypedObjectStateDto`. Each state therefore carries
+an explicit time tag, stable frame name and semantics, stable state-layout wire
+tag, and state vector. No public CR3BP schema is derived from Rust `Debug`
+formatting.
+
+## Residual-Checked Eigensystem Authority (N04 / LNZ-H077-LNZ-H079)
+
+- `eigenvalue_decomposition` validates finite input, computes each non-zero
+  normalized eigenvector against its unsorted eigenvalue, applies one explicit
+  magnitude-order permutation to both values and vectors, and accepts a pair
+  only when its residual is within a scale-aware tolerance.
+- Floquet analysis requires exactly three complete finite reciprocal pairs.
+  Each index retains the exact `(lambda + 1/lambda) / 2` definition using the
+  deterministic member with magnitude at least one; the paired member proves
+  reciprocal completeness but does not replace `1/lambda`. Missing pairs and
+  non-finite values are typed failures, never NaN-padded diagnostics.
+- Manifold generation selects exactly the requested finite real vector from
+  the requested stable or unstable subspace. An unavailable index is an error,
+  and both the selected direction and every STM-transported direction must be
+  finite and non-degenerate before a displaced branch is propagated.
+- Equilibrium analysis, continuation diagnostics, manifold services, and
+  heteroclinic composition preserve the eigensystem error channel.
+- A continuation member exists only after its corrector succeeds and carries
+  the stable `corrector_converged` outcome; correction delta and residual norm
+  remain independent telemetry, not a second convergence test. Member
+  construction also requires exact finite CR3BP states, positive finite event
+  time and periods, nonempty finite parameters, finite norms, and finite
+  optional diagnostics. Continuation results terminate with exactly
+  `target_reached`, `member_budget_exhausted`, or `corrector_failure`. JSON,
+  NDJSON, CR3BP orbit-family config output, and the native Python orbit-family
+  result preserve these tags; Python member-convergence tags remain aligned
+  one-for-one with trajectories.
+
+## Validated Section and Projection Boundary (P14 / LNZ-H084)
+
+- `SurfaceEvent` has private geometry and only fallible plane, affine-plane,
+  and sphere constructors. Dimension, component, normal, offset, and radius
+  invariants are established before an event can be evaluated.
+- `StateProjection2` carries an exact expected state dimension and two
+  distinct in-range axes. Projection rejects wrong-length or non-finite state
+  before reading a coordinate.
+- CR3BP correction requests validate the single-hit projection, tolerances,
+  step bounds, search budget, and absolute non-negative initial skip before
+  constructing a correction operator.
+- Heteroclinic section surface, typed crossing direction, projection,
+  projection labels, and matching tolerances are validated before either
+  manifold branch executes. Config and Python adapters construct these typed
+  values at their boundary; config retains `labels` as an input alias for the
+  canonical `projection_labels` spelling.
+- Python section lowering requires exactly two projection-coordinate labels
+  before indexing the user-provided tuple.
+
+## Bounded Synodic Section Detection (P15 / LNZ-M057)
+
+- Section subdivision and Newton refinement have explicit maxima of 1,024 and
+  64 iterations. Validation rejects larger values and checked-arithmetic
+  overflow before reading trajectory history or evaluating an event.
+- Crossing candidates are refined, ordered, and deduplicated through a bounded
+  collector that stops at `max_hits_per_trajectory`; candidate storage cannot
+  grow independently of the caller's requested result bound.
+
+## Explicit Center-Manifold Seeding Intent (N10 / LNZ-M056)
+
+An explicit `SingleAxis` seed coordinate must be one of the two coordinates in
+the selected section plane. Request construction and revalidation preserve a
+compatible axis exactly and return a typed validation error for an incompatible
+axis; the service never substitutes the first plane axis.
+
+## Bounded CR3BP and Normal-Form Work (N12/N13/N15)
+
+- CR3BP family, manifold, center-map, and heteroclinic requests preflight
+  orbit, seed, branch, integration, and aggregate sample work with checked
+  arithmetic. Floating grids that cannot advance are rejected before storage.
+- A manifold request executes only its exact supported integrator and order;
+  no fixed-order or symplectic request is relabeled as a different algorithm.
+- `NormalFormDegree` bounds supported degree and combinatorial monomial work
+  before index/coefficient allocation. `SymplecticOrder` bounds recursive stage
+  expansion and validates the complete time/frequency domain before evaluation.
+- The removed Python `CR3BPSearchConfig.n_workers` field has no phantom
+  semantics; executable parallelism uses the shared bounded resource contract.
 
 ## Cross-References
 

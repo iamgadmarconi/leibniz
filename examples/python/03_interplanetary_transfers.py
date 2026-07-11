@@ -15,7 +15,7 @@ init_spice()
 
 from leibniz.api import Context, Transfer
 
-ctx = Context()
+ctx = Context.spice()
 
 # ---------------------------------------------------------------------------
 # 1. Lambert transfer: Earth -> Mars

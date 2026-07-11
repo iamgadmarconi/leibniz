@@ -44,7 +44,10 @@ fn nutation_iau1980(t: f64) -> Nutation {
     // Ten largest IAU-1980 terms. Columns: multiples of (D, M, M', F, Ω),
     // then Δψ sine coefficient and t-rate, Δε cosine coefficient and t-rate,
     // in units of 1e-4 arcsec (Meeus table 22.A).
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "The callback or tuple type is part of this named interface and keeps its data-flow contract explicit."
+    )]
     const TERMS: [(f64, f64, f64, f64, f64, f64, f64, f64, f64); 10] = [
         (0.0, 0.0, 0.0, 0.0, 1.0, -171_996.0, -174.2, 92_025.0, 8.9),
         (-2.0, 0.0, 0.0, 2.0, 2.0, -13_187.0, -1.6, 5_736.0, -3.1),

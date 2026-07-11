@@ -6,6 +6,7 @@ pub mod frames;
 pub mod gravity;
 pub mod magnetics;
 pub mod rf;
+pub(crate) mod source_snapshot;
 pub mod spice;
 
 /// Astronomical unit in km — the single named `AU_KM` home (re-homed

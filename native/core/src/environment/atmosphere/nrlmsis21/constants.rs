@@ -38,9 +38,6 @@ pub const ITB0: usize = NL - 2;
 
 pub const MAXNBF: usize = 512;
 pub const MAXN: usize = 6;
-pub const MAXL: usize = 3;
-pub const MAXM: usize = 2;
-pub const MAXS: usize = 2;
 pub const AMAXN: usize = 6;
 pub const AMAXS: usize = 2;
 pub const TMAXL: usize = 3;

@@ -3,13 +3,14 @@ use std::f64::consts::PI;
 
 use super::{
     registry::RecipeRegistry,
-    types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe, recipe_meta_methods},
+    types::{Recipe, RecipeStep, StepKind, define_recipe, recipe_meta_methods},
 };
 use crate::{
-    dynamics::transfers::kepler::ic2par_ta,
-    math::numerics::math::{orbit_normal, split_pos_vel},
+    dynamics::{maneuvers::EventCondition, transfers::kepler::ic2par_ta},
+    math::numerics::math::{cross3, dot3, norm3, normalize3, orbit_normal, split_pos_vel},
     mission::objectives::types::{
-        CircularizeLocation, ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext,
+        CircularizeLocation, ElementRepr, ElementTarget, ManeuverObjective, OrbitalElement,
+        PreparedPlanningContext,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -32,49 +33,79 @@ pub(super) fn register(registry: &mut RecipeRegistry) {
 }
 
 // ---------------------------------------------------------------------------
-// Degenerate constraint filtering
+// Element-representation and geometry validation
 // ---------------------------------------------------------------------------
 
-/// Filter out element targets that are singular for the current orbit geometry.
-///
-/// Keplerian elements have well-known singularities:
-/// - **Circular** (e ≈ 0): AoP and TA are undefined (only arg. of latitude u = ω+ν is defined)
-/// - **Equatorial** (i ≈ 0 or i ≈ π): RAAN is undefined (only longitude of periapsis ϖ = Ω+ω is defined)
-///
-/// Constraining undefined elements causes NaN in the NLP Jacobian, so we drop them.
-pub fn filter_degenerate_targets(targets: &[ElementTarget], el: &[f64; 6]) -> Vec<ElementTarget> {
-    let e = el[1];
-    let i = el[2];
-    let near_circular = e < 1.0e-4;
-    let near_equatorial = i.abs() < 1.0e-6 || (i - std::f64::consts::PI).abs() < 1.0e-6;
+/// Validate that no requested target loses meaning in the requested final
+/// geometry. A target may make a currently singular element meaningful (for
+/// example, targeting non-zero eccentricity together with argument of
+/// periapsis), but an undefined final element is rejected rather than dropped.
+pub(crate) fn validate_target_geometry(
+    targets: &[ElementTarget],
+    repr: ElementRepr,
+    current: &[f64; 6],
+) -> LeibnizResult<()> {
+    repr.validate_targets(targets)?;
+    if repr == ElementRepr::Equinoctial {
+        return Ok(());
+    }
 
-    targets
+    let final_eccentricity = targets
         .iter()
-        .filter(|t| {
-            if near_circular
-                && matches!(
-                    t.element,
-                    OrbitalElement::ArgPeriapsis | OrbitalElement::TrueAnomaly
-                )
-            {
-                return false;
-            }
-            if near_equatorial && matches!(t.element, OrbitalElement::Raan) {
-                return false;
-            }
-            true
+        .find(|target| target.element == OrbitalElement::Eccentricity)
+        .map_or(current[1], |target| target.value);
+    let final_inclination = targets
+        .iter()
+        .find(|target| target.element == OrbitalElement::Inclination)
+        .map_or(current[2], |target| target.value);
+
+    if final_eccentricity < 1.0e-4
+        && targets.iter().any(|target| {
+            matches!(
+                target.element,
+                OrbitalElement::ArgPeriapsis | OrbitalElement::TrueAnomaly
+            )
         })
-        .cloned()
-        .collect()
+    {
+        return Err(LeibnizError::validation(
+            "Keplerian argument of periapsis and true anomaly require a non-circular target orbit",
+        ));
+    }
+    if final_inclination.sin().abs() < 1.0e-6
+        && targets
+            .iter()
+            .any(|target| target.element == OrbitalElement::Raan)
+    {
+        return Err(LeibnizError::validation(
+            "Keplerian RAAN requires a non-equatorial target orbit",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn infer_target_representation(targets: &[ElementTarget]) -> LeibnizResult<ElementRepr> {
+    let has_keplerian = targets
+        .iter()
+        .any(|target| ElementRepr::Keplerian.supports(target.element));
+    let has_equinoctial = targets
+        .iter()
+        .any(|target| ElementRepr::Equinoctial.supports(target.element));
+    match (has_keplerian, has_equinoctial) {
+        (true, true) => Err(LeibnizError::validation(
+            "one target orbit cannot mix Keplerian and equinoctial elements",
+        )),
+        (false, true) => Ok(ElementRepr::Equinoctial),
+        _ => Ok(ElementRepr::Keplerian),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Helper: compute Keplerian elements from PlanningContext
+// Helper: compute Keplerian elements from PreparedPlanningContext
 // ---------------------------------------------------------------------------
 
-fn keplerian(ctx: &PlanningContext) -> [f64; 6] {
+fn keplerian(ctx: &PreparedPlanningContext) -> LeibnizResult<[f64; 6]> {
     let (r, v) = split_pos_vel(&ctx.state);
-    ic2par_ta(r, v, ctx.mu)
+    ic2par_ta(r, v, ctx.mu())
 }
 
 fn current_apoapsis(el: &[f64; 6]) -> f64 {
@@ -83,6 +114,76 @@ fn current_apoapsis(el: &[f64; 6]) -> f64 {
 
 fn current_periapsis(el: &[f64; 6]) -> f64 {
     el[0] * (1.0 - el[1])
+}
+
+fn require_bound_elliptic(el: &[f64; 6], operation: &str) -> LeibnizResult<()> {
+    if !el[0].is_finite() || !el[1].is_finite() || el[0] <= 0.0 || !(0.0..1.0).contains(&el[1]) {
+        return Err(LeibnizError::validation(format!(
+            "{operation} requires a finite bound elliptic osculating orbit"
+        )));
+    }
+    Ok(())
+}
+
+fn coast_to_apsis_if_needed(
+    ctx: &PreparedPlanningContext,
+    el: &[f64; 6],
+    event: EventCondition,
+    label: &str,
+) -> LeibnizResult<Option<RecipeStep>> {
+    require_bound_elliptic(el, label)?;
+    if el[1] < 1.0e-10 {
+        return Ok(None);
+    }
+    let radius = norm3(split_pos_vel(&ctx.state).0);
+    let target_radius = match event {
+        EventCondition::Periapsis => current_periapsis(el),
+        EventCondition::Apoapsis => current_apoapsis(el),
+        _ => {
+            return Err(LeibnizError::runtime(
+                "apsis coast helper received a non-apsis event",
+            ));
+        }
+    };
+    if (radius - target_radius).abs() <= 1.0e-9 * target_radius.max(1.0) {
+        return Ok(None);
+    }
+    Ok(Some(RecipeStep::coast(super::types::CoastUntil::Event(
+        event, 1,
+    ))))
+}
+
+/// Build a plane-match step sequence whose burn occurs at the actual
+/// intersection of the current and target planes.
+pub(crate) fn match_plane_steps(
+    ctx: &PreparedPlanningContext,
+    target_h_hat: [f64; 3],
+) -> LeibnizResult<Vec<RecipeStep>> {
+    let target_h_hat = normalize3(target_h_hat).ok_or_else(|| {
+        LeibnizError::validation("target orbit normal must be finite and non-zero")
+    })?;
+    let (r, v) = split_pos_vel(&ctx.state);
+    let r_hat = normalize3(r)
+        .ok_or_else(|| LeibnizError::validation("plane matching requires non-zero position"))?;
+    let current_h_hat = normalize3(cross3(r, v)).ok_or_else(|| {
+        LeibnizError::validation("plane matching requires non-zero angular momentum")
+    })?;
+
+    let mut steps = Vec::new();
+    if dot3(r_hat, target_h_hat).abs() > 1.0e-9
+        && dot3(current_h_hat, target_h_hat).abs() < 1.0 - 1.0e-12
+    {
+        steps.push(RecipeStep::coast(super::types::CoastUntil::Event(
+            EventCondition::PlaneCrossing {
+                normal: target_h_hat,
+            },
+            1,
+        )));
+    }
+    steps.push(RecipeStep {
+        kind: StepKind::MatchPlane { target_h_hat },
+    });
+    Ok(steps)
 }
 
 // ---------------------------------------------------------------------------
@@ -98,13 +199,13 @@ define_recipe!(
 
 impl Recipe for SetApoapsisRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetApoapsis { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetApoapsis { target } = obj else {
             return Err(LeibnizError::validation(
@@ -112,16 +213,29 @@ impl Recipe for SetApoapsisRecipe {
             ));
         };
         let target_radius = ctx.resolve_radius(target)?;
-        let el = keplerian(ctx);
+        let el = keplerian(ctx)?;
         let r_pe = current_periapsis(&el);
+        if target_radius < r_pe {
+            return Err(LeibnizError::validation(format!(
+                "requested apoapsis {target_radius:.6} km is below the fixed periapsis {r_pe:.6} km"
+            )));
+        }
         // New SMA from current periapsis and desired apoapsis
         let new_a = (r_pe + target_radius) / 2.0;
 
-        Ok(vec![RecipeStep {
+        let mut steps = Vec::new();
+        if let Some(coast) = coast_to_apsis_if_needed(
+            ctx,
+            &el,
+            EventCondition::Periapsis,
+            "Coast to periapsis before setting apoapsis",
+        )? {
+            steps.push(coast);
+        }
+        steps.push(RecipeStep {
             kind: StepKind::TangentialBurn { target_sma: new_a },
-            label: format!("Raise/lower apoapsis to {target_radius:.1} km"),
-            constraints: StepConstraints::default(),
-        }])
+        });
+        Ok(steps)
     }
 }
 
@@ -138,13 +252,13 @@ define_recipe!(
 
 impl Recipe for SetPeriapsisRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetPeriapsis { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetPeriapsis { target } = obj else {
             return Err(LeibnizError::validation(
@@ -152,15 +266,28 @@ impl Recipe for SetPeriapsisRecipe {
             ));
         };
         let target_radius = ctx.resolve_radius(target)?;
-        let el = keplerian(ctx);
+        let el = keplerian(ctx)?;
         let r_ap = current_apoapsis(&el);
+        if target_radius > r_ap {
+            return Err(LeibnizError::validation(format!(
+                "requested periapsis {target_radius:.6} km is above the fixed apoapsis {r_ap:.6} km"
+            )));
+        }
         let new_a = (target_radius + r_ap) / 2.0;
 
-        Ok(vec![RecipeStep {
+        let mut steps = Vec::new();
+        if let Some(coast) = coast_to_apsis_if_needed(
+            ctx,
+            &el,
+            EventCondition::Apoapsis,
+            "Coast to apoapsis before setting periapsis",
+        )? {
+            steps.push(coast);
+        }
+        steps.push(RecipeStep {
             kind: StepKind::TangentialBurn { target_sma: new_a },
-            label: format!("Raise/lower periapsis to {target_radius:.1} km"),
-            constraints: StepConstraints::default(),
-        }])
+        });
+        Ok(steps)
     }
 }
 
@@ -177,13 +304,13 @@ define_recipe!(
 
 impl Recipe for SetSemiMajorAxisRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetSemiMajorAxis { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        _ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetSemiMajorAxis { target_km } = obj else {
             return Err(LeibnizError::validation(
@@ -194,8 +321,6 @@ impl Recipe for SetSemiMajorAxisRecipe {
             kind: StepKind::TangentialBurn {
                 target_sma: *target_km,
             },
-            label: format!("Set SMA to {target_km:.1} km"),
-            constraints: StepConstraints::default(),
         }])
     }
 }
@@ -213,13 +338,13 @@ define_recipe!(
 
 impl Recipe for SetEccentricityRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetEccentricity { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        _ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetEccentricity { target } = obj else {
             return Err(LeibnizError::validation(
@@ -234,8 +359,6 @@ impl Recipe for SetEccentricityRecipe {
                 }],
                 max_burns: 1,
             },
-            label: format!("Set eccentricity to {target:.4}"),
-            constraints: StepConstraints::default(),
         }])
     }
 }
@@ -253,27 +376,22 @@ define_recipe!(
 
 impl Recipe for SetInclinationRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetInclination { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetInclination { target_deg } = obj else {
             return Err(LeibnizError::validation(
                 "SetInclinationRecipe received a non-inclination objective",
             ));
         };
-        let el = keplerian(ctx);
+        let el = keplerian(ctx)?;
         let target_h_hat = orbit_normal(target_deg.to_radians(), el[3]);
-
-        Ok(vec![RecipeStep {
-            kind: StepKind::MatchPlane { target_h_hat },
-            label: format!("Change inclination to {target_deg:.2}°"),
-            constraints: StepConstraints::default(),
-        }])
+        match_plane_steps(ctx, target_h_hat)
     }
 }
 
@@ -290,20 +408,20 @@ define_recipe!(
 
 impl Recipe for SetRaanRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetRaan { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetRaan { target_deg } = obj else {
             return Err(LeibnizError::validation(
                 "SetRaanRecipe received a non-RAAN objective",
             ));
         };
-        let el = keplerian(ctx);
+        let el = keplerian(ctx)?;
 
         // Lock orbit geometry (a, e, i) at current values so the optimizer
         // only rotates the plane without distorting the orbit shape.
@@ -331,8 +449,6 @@ impl Recipe for SetRaanRecipe {
                 targets,
                 max_burns: 2,
             },
-            label: format!("Set RAAN to {target_deg:.2}°"),
-            constraints: StepConstraints::default(),
         }])
     }
 }
@@ -350,20 +466,20 @@ define_recipe!(
 
 impl Recipe for SetArgPeriapsisRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetArgPeriapsis { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetArgPeriapsis { target_deg } = obj else {
             return Err(LeibnizError::validation(
                 "SetArgPeriapsisRecipe received a non-argument-of-periapsis objective",
             ));
         };
-        let el = keplerian(ctx);
+        let el = keplerian(ctx)?;
 
         // Lock orbit geometry (a, e, i, RAAN) at current values so the
         // optimizer only rotates the line of apsides.
@@ -395,8 +511,6 @@ impl Recipe for SetArgPeriapsisRecipe {
                 targets,
                 max_burns: 2,
             },
-            label: format!("Set arg. periapsis to {target_deg:.2}°"),
-            constraints: StepConstraints::default(),
         }])
     }
 }
@@ -414,13 +528,13 @@ define_recipe!(
 
 impl Recipe for SetPeriodRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetPeriod { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetPeriod { target_seconds } = obj else {
             return Err(LeibnizError::validation(
@@ -428,14 +542,12 @@ impl Recipe for SetPeriodRecipe {
             ));
         };
         // T = 2π√(a³/μ) → a = (μ (T/2π)²)^(1/3)
-        let target_a = (ctx.mu * (target_seconds / (2.0 * PI)).powi(2)).cbrt();
+        let target_a = (ctx.mu() * (target_seconds / (2.0 * PI)).powi(2)).cbrt();
 
         Ok(vec![RecipeStep {
             kind: StepKind::TangentialBurn {
                 target_sma: target_a,
             },
-            label: format!("Set period to {target_seconds:.1} s"),
-            constraints: StepConstraints::default(),
         }])
     }
 }
@@ -453,13 +565,13 @@ define_recipe!(
 
 impl Recipe for CircularizeRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Circularize { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Circularize { at } = obj else {
             return Err(LeibnizError::validation(
@@ -467,17 +579,39 @@ impl Recipe for CircularizeRecipe {
             ));
         };
 
-        let label = match at {
-            CircularizeLocation::Apoapsis => "Circularize (at apoapsis)",
-            CircularizeLocation::Periapsis => "Circularize (at periapsis)",
-            CircularizeLocation::Optimal => "Circularize",
+        let el = keplerian(ctx)?;
+        require_bound_elliptic(&el, "circularization")?;
+        let event = match at {
+            CircularizeLocation::Apoapsis => EventCondition::Apoapsis,
+            CircularizeLocation::Periapsis => EventCondition::Periapsis,
+            CircularizeLocation::Optimal => {
+                let r_pe = current_periapsis(&el);
+                let r_ap = current_apoapsis(&el);
+                let speed_at = |radius: f64| (ctx.mu() * (2.0 / radius - 1.0 / el[0])).sqrt();
+                let circular_speed = |radius: f64| (ctx.mu() / radius).sqrt();
+                let periapsis_dv = (circular_speed(r_pe) - speed_at(r_pe)).abs();
+                let apoapsis_dv = (circular_speed(r_ap) - speed_at(r_ap)).abs();
+                if apoapsis_dv <= periapsis_dv {
+                    EventCondition::Apoapsis
+                } else {
+                    EventCondition::Periapsis
+                }
+            }
+        };
+        let label = match event {
+            EventCondition::Apoapsis => "Circularize at apoapsis",
+            EventCondition::Periapsis => "Circularize at periapsis",
+            _ => unreachable!("circularization selects only an apsis"),
         };
 
-        Ok(vec![RecipeStep {
+        let mut steps = Vec::new();
+        if let Some(coast) = coast_to_apsis_if_needed(ctx, &el, event, label)? {
+            steps.push(coast);
+        }
+        steps.push(RecipeStep {
             kind: StepKind::CircularizeBurn,
-            label: label.into(),
-            constraints: StepConstraints::default(),
-        }])
+        });
+        Ok(steps)
     }
 }
 
@@ -494,33 +628,31 @@ define_recipe!(
 
 impl Recipe for TargetOrbitRecipe {
     recipe_meta_methods!();
-    fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
+    fn matches(&self, obj: &ManeuverObjective, _ctx: &PreparedPlanningContext) -> bool {
         matches!(obj, ManeuverObjective::TargetOrbit { .. })
     }
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        ctx: &PlanningContext,
+        ctx: &PreparedPlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
-        let ManeuverObjective::TargetOrbit { targets, .. } = obj else {
+        let ManeuverObjective::TargetOrbit { targets, repr } = obj else {
             return Err(LeibnizError::validation(
                 "TargetOrbitRecipe received a non-target-orbit objective",
             ));
         };
 
         let (r, v) = split_pos_vel(&ctx.state);
-        let el = ic2par_ta(r, v, ctx.mu);
-        let filtered = filter_degenerate_targets(targets, &el);
+        let el = ic2par_ta(r, v, ctx.mu())?;
+        validate_target_geometry(targets, *repr, &el)?;
 
-        let max_burns = if filtered.len() <= 2 { 1 } else { 2 };
+        let max_burns = if targets.len() <= 2 { 1 } else { 2 };
 
         Ok(vec![RecipeStep {
             kind: StepKind::ElementTarget {
-                targets: filtered.clone(),
+                targets: targets.clone(),
                 max_burns,
             },
-            label: format!("Target orbit ({} element constraints)", filtered.len()),
-            constraints: StepConstraints::default(),
         }])
     }
 }

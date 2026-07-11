@@ -26,15 +26,15 @@
 use native_core::{
     adcs::AocsEnvironmentSpec,
     dynamics::rpo::{
-        CaptureCriteria, KeepOutZoneShape, NoisyRangeBearingConfig, PassiveAbortConfig,
-        RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoDockingConfig, RpoExitRule,
-        RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConditionSpec, SafetyConfig,
-        ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
+        CaptureCriteria, GlideslopeImpulseCount, KeepOutZoneShape, NoisyRangeBearingConfig,
+        PassiveAbortConfig, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
+        RpoDockingConfig, RpoExitRule, RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConditionSpec,
+        SafetyConfig, ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
     },
     mission::spacecraft::DockingPort,
     simulation::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::{
@@ -45,6 +45,118 @@ use crate::{
     },
     error::CliError,
 };
+
+macro_rules! bounded_rpo_vec {
+    ($deserialize:ident, $schema:ident, $item:ty, $maximum:expr) => {
+        fn $deserialize<'de, D>(deserializer: D) -> Result<Vec<$item>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            crate::dto::deserialize_bounded_vec::<_, _, { $maximum }>(deserializer)
+        }
+
+        #[cfg(feature = "schema")]
+        fn $schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+            crate::dto::bounded_vec_schema::<$item, { $maximum }>(generator)
+        }
+    };
+}
+
+bounded_rpo_vec!(
+    deserialize_rpo_phases,
+    schema_rpo_phases,
+    RpoPhaseDto,
+    native_core::dynamics::rpo::MAX_RPO_PHASES
+);
+bounded_rpo_vec!(
+    deserialize_rpo_exit_rules,
+    schema_rpo_exit_rules,
+    ExitRuleDto,
+    native_core::dynamics::rpo::MAX_RPO_EXIT_RULES_PER_PHASE
+);
+bounded_rpo_vec!(
+    deserialize_rpo_profile_knots,
+    schema_rpo_profile_knots,
+    [f64; 2],
+    native_core::dynamics::rpo::MAX_RPO_CLOSING_RATE_KNOTS
+);
+bounded_rpo_vec!(
+    deserialize_rpo_safety_conditions,
+    schema_rpo_safety_conditions,
+    SafetyConditionDto,
+    native_core::dynamics::rpo::MAX_RPO_SAFETY_CONDITIONS
+);
+
+fn deserialize_simulation_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_string::<_, { native_core::simulation::MAX_SIMULATION_ID_BYTES }>(
+        deserializer,
+    )
+}
+
+fn deserialize_phase_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_string::<
+        _,
+        { native_core::dynamics::rpo::MAX_RPO_PHASE_NAME_BYTES },
+    >(deserializer)
+}
+
+fn deserialize_item_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_string::<
+        _,
+        { native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES },
+    >(deserializer)
+}
+
+fn deserialize_optional_item_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    crate::dto::deserialize_bounded_optional_string::<
+        _,
+        { native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES },
+    >(deserializer)
+}
+
+#[cfg(feature = "schema")]
+fn schema_simulation_id(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_string_schema::<{ native_core::simulation::MAX_SIMULATION_ID_BYTES }>(
+        generator,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_phase_name(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    crate::dto::bounded_string_schema::<{ native_core::dynamics::rpo::MAX_RPO_PHASE_NAME_BYTES }>(
+        generator,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_item_name(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    crate::dto::bounded_string_schema::<
+        { native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_optional_item_name(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_optional_string_schema::<
+        { native_core::mission::spacecraft::MAX_SPACECRAFT_ITEM_NAME_BYTES },
+    >(generator)
+}
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
@@ -61,6 +173,8 @@ pub struct EmbeddedRpoComponentDto {
     /// Chaser vehicle state and FSW stack, excluding spacecraft hardware.
     pub chaser: RpoChaserComponentDto,
     /// Declarative RPO phases, in order (at least one).
+    #[serde(deserialize_with = "deserialize_rpo_phases")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rpo_phases"))]
     pub phases: Vec<RpoPhaseDto>,
     /// Run-level abort policy; defaults to no budget and terminate-on-abort.
     #[serde(default)]
@@ -89,6 +203,8 @@ pub struct EmbeddedRpoComponentDto {
 #[serde(deny_unknown_fields)]
 pub struct RpoComponentTargetDto {
     /// Simulation object id for the target spacecraft.
+    #[serde(deserialize_with = "deserialize_simulation_id")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_simulation_id"))]
     pub object_id: String,
     /// Central-body gravitational parameter, km^3/s^2.
     pub mu_km3_s2: f64,
@@ -97,7 +213,11 @@ pub struct RpoComponentTargetDto {
     #[serde(default)]
     pub attitude: Option<TargetAttitudeDto>,
     /// Optional target docking-port name sourced from the target object model.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_item_name")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_optional_item_name")
+    )]
     pub docking_port_name: Option<String>,
 }
 
@@ -135,6 +255,8 @@ pub enum TargetAttitudeDto {
 #[serde(deny_unknown_fields)]
 pub struct DockingPortDto {
     /// Port name.
+    #[serde(deserialize_with = "deserialize_item_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_item_name"))]
     pub name: String,
     /// Port position in the body frame, meters (SI).
     pub position_b_m: [f64; 3],
@@ -205,6 +327,8 @@ pub struct RpoFswDto {
 #[serde(deny_unknown_fields)]
 pub struct RpoPhaseDto {
     /// Human-readable phase name (unique within the sequence).
+    #[serde(deserialize_with = "deserialize_phase_name")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_phase_name"))]
     pub name: String,
     /// Translational guidance active during the phase.
     pub translational: TranslationalGuidanceDto,
@@ -214,7 +338,8 @@ pub struct RpoPhaseDto {
     pub attitude: GuidanceModeDto,
     /// Exit rules; the phase exits when ANY rule is satisfied. Empty means
     /// the phase never exits on its own (timeout/abort ends the run).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_rpo_exit_rules")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rpo_exit_rules"))]
     pub exit: Vec<ExitRuleDto>,
     /// Optional phase timeout, seconds: exceeding it without an exit rule
     /// firing routes through the abort policy.
@@ -273,6 +398,8 @@ pub enum TranslationalGuidanceDto {
         target_lvlh_km: [f64; 3],
         /// Profile knots `[range_km, closing_rate_km_s]`, strictly
         /// decreasing in range.
+        #[serde(deserialize_with = "deserialize_rpo_profile_knots")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rpo_profile_knots"))]
         knots: Vec<[f64; 2]>,
     },
     /// Football/safety-ellipse fly-around of the target.
@@ -439,6 +566,8 @@ pub enum SafetyConditionDto {
     ClosingRateEnvelope {
         /// Envelope knots `[range_km, max_closing_rate_km_s]`, strictly
         /// increasing in range, rates positive finite.
+        #[serde(deserialize_with = "deserialize_rpo_profile_knots")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_rpo_profile_knots"))]
         knots: Vec<[f64; 2]>,
         /// What a violation does.
         policy: ViolationPolicyDto,
@@ -477,7 +606,11 @@ pub struct PassiveAbortDto {
 #[serde(deny_unknown_fields)]
 pub struct SafetyDto {
     /// Declarative safety conditions, in declaration order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_rpo_safety_conditions")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_rpo_safety_conditions")
+    )]
     pub conditions: Vec<SafetyConditionDto>,
     /// Optional passive-abort CW screening (requires at least one
     /// keep-out zone condition).
@@ -625,8 +758,10 @@ fn target_attitude_into_core(dto: &TargetAttitudeDto) -> ScriptedAttitudeMode {
 
 /// Lower a [`TranslationalGuidanceDto`] (pure data; validated at the phase
 /// path by the caller).
-fn translational_into_core(dto: &TranslationalGuidanceDto) -> TranslationalGuidanceConfig {
-    match dto {
+fn translational_into_core(
+    dto: &TranslationalGuidanceDto,
+) -> Result<TranslationalGuidanceConfig, CliError> {
+    Ok(match dto {
         TranslationalGuidanceDto::Coast => TranslationalGuidanceConfig::Coast,
         TranslationalGuidanceDto::HoldPoint {
             position_lvlh_km,
@@ -653,7 +788,7 @@ fn translational_into_core(dto: &TranslationalGuidanceDto) -> TranslationalGuida
             target_lvlh_km: *target_lvlh_km,
             rho_dot_0_km_s: *rho_dot_0_km_s,
             rho_dot_t_km_s: *rho_dot_t_km_s,
-            impulse_count: *impulse_count,
+            impulse_count: GlideslopeImpulseCount::new(*impulse_count).map_err(CliError::from)?,
         },
         TranslationalGuidanceDto::GlideslopeContinuous {
             target_lvlh_km,
@@ -683,7 +818,7 @@ fn translational_into_core(dto: &TranslationalGuidanceDto) -> TranslationalGuida
             direction_lvlh: *direction_lvlh,
             rate_km_s: *rate_km_s,
         },
-    }
+    })
 }
 
 /// Lower an [`ExitRuleDto`] (pure data; validated at the rule path by the
@@ -758,20 +893,21 @@ pub fn rpo_spacecraft_config_from_dto(
     };
 
     let fsw = &dto.chaser.fsw;
-    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
-        fsw_common_into_core(
-            &fsw.estimator,
-            &fsw.controller,
-            fsw.allocator.as_ref(),
-            fsw.slew.as_ref(),
-            fsw.cmg_steering.as_ref(),
-            fsw.momentum_manager.as_ref(),
-            "/spec/chaser/fsw",
-        )?;
+    let common = fsw_common_into_core(
+        &fsw.estimator,
+        &fsw.controller,
+        fsw.allocator.as_ref(),
+        fsw.slew.as_ref(),
+        fsw.cmg_steering.as_ref(),
+        fsw.momentum_manager.as_ref(),
+        "/spec/chaser/fsw",
+    )?;
 
     let mut phases = Vec::with_capacity(dto.phases.len());
     for (index, phase) in dto.phases.iter().enumerate() {
-        let translational = translational_into_core(&phase.translational);
+        let translational = translational_into_core(&phase.translational).map_err(|error| {
+            error.at(&format!("/spec/phases/{index}/translational/impulse_count"))
+        })?;
         translational
             .validate()
             .map_err(|e| CliError::from(e).at(&format!("/spec/phases/{index}/translational")))?;
@@ -922,13 +1058,13 @@ pub fn rpo_spacecraft_config_from_dto(
         burn_model,
         control_dt_s: fsw.control_dt_s,
         tick_count: dto.run.tick_count,
-        estimator,
+        estimator: common.estimator,
         environment,
-        controller,
-        allocator,
-        slew,
-        cmg_allocator,
-        momentum_manager,
+        controller: common.controller,
+        allocator: common.allocator,
+        slew: common.slew,
+        cmg_allocator: common.cmg_allocator,
+        momentum_manager: common.momentum_manager,
         seed: dto.run.seed,
     })
 }
@@ -1032,6 +1168,24 @@ mod tests {
         assert_eq!(config.abort, RpoAbortPolicy::default());
         assert!(config.docking.is_none());
         assert_eq!(config.burn_model, RpoBurnModelConfig::Impulsive);
+    }
+
+    #[test]
+    fn absent_target_attitude_lowers_to_live_target_truth() {
+        let mut spec = example_spec();
+        spec["target"]
+            .as_object_mut()
+            .expect("target block is an object")
+            .remove("attitude");
+        let dto: EmbeddedRpoComponentDto =
+            serde_json::from_value(spec).expect("live-target spec deserializes");
+        let config = rpo_spacecraft_config_from_dto(dto).expect("live-target spec lowers");
+        let RpoTargetSource::Object { attitude, .. } = &config.target;
+
+        assert!(
+            attitude.is_none(),
+            "an absent transport attitude must remain live target truth, not become an implicit script",
+        );
     }
 
     /// Chaser truth is a LANE property (the parent object's `dynamics`
@@ -1164,7 +1318,8 @@ mod tests {
         for (value, expected) in cases {
             let dto: TranslationalGuidanceDto = serde_json::from_value(value.clone())
                 .unwrap_or_else(|e| panic!("{expected} deserializes: {e}"));
-            let config = translational_into_core(&dto);
+            let config =
+                translational_into_core(&dto).unwrap_or_else(|e| panic!("{expected} lowers: {e}"));
             config
                 .validate()
                 .unwrap_or_else(|e| panic!("{expected} validates: {e}"));
@@ -1187,7 +1342,7 @@ mod tests {
                 (
                     TranslationalGuidanceConfig::GlideslopeImpulsive { impulse_count, .. },
                     "GlideslopeImpulsive",
-                ) => *impulse_count == 4,
+                ) => impulse_count.get() == 4,
                 (
                     TranslationalGuidanceConfig::GlideslopeContinuous { .. },
                     "GlideslopeContinuous",
@@ -1209,6 +1364,23 @@ mod tests {
                 "tag {expected} lowered into the wrong variant: {config:?}"
             );
         }
+    }
+
+    #[test]
+    fn glideslope_impulse_count_is_bounded_during_lowering() {
+        let dto: TranslationalGuidanceDto = serde_json::from_value(json!({
+            "type": "glideslope_impulsive",
+            "target_lvlh_km": [0.0, 0.0, 0.0],
+            "rho_dot_0_km_s": -0.002,
+            "rho_dot_t_km_s": -0.0001,
+            "impulse_count": native_core::dynamics::rpo::MAX_GLIDESLOPE_IMPULSES + 1
+        }))
+        .expect("transport shape should deserialize before domain validation");
+
+        let error = translational_into_core(&dto)
+            .expect_err("oversized glideslope preparation work must fail during lowering");
+
+        assert!(error.to_string().contains("impulse_count"));
     }
 
     /// The M9 RPO guidance-mode tags lower into the new core variants.

@@ -220,7 +220,8 @@ fn p4_penumbra_strictly_between() {
 fn p4_eclipse_selector_reuses_environment_home() {
     for sc_pos in FIXTURE_POINTS {
         let via_cyl = evaluate_fixture(sc_pos, EclipseModel::Cylindrical).shadow_fraction;
-        let direct_cyl = cylindrical_shadow_fraction(sc_pos, SUN_POS, BODY_POS, EARTH_RADIUS_KM);
+        let direct_cyl = cylindrical_shadow_fraction(sc_pos, SUN_POS, BODY_POS, EARTH_RADIUS_KM)
+            .expect("fixture geometry is valid for the cylindrical home");
         assert_eq!(
             via_cyl.to_bits(),
             direct_cyl.to_bits(),
@@ -229,7 +230,8 @@ fn p4_eclipse_selector_reuses_environment_home() {
 
         let via_con = evaluate_fixture(sc_pos, EclipseModel::Conical).shadow_fraction;
         let direct_con =
-            conical_shadow_fraction(sc_pos, SUN_POS, BODY_POS, SUN_RADIUS_KM, EARTH_RADIUS_KM);
+            conical_shadow_fraction(sc_pos, SUN_POS, BODY_POS, SUN_RADIUS_KM, EARTH_RADIUS_KM)
+                .expect("fixture geometry is valid for the conical home");
         assert_eq!(
             via_con.to_bits(),
             direct_con.to_bits(),
@@ -315,7 +317,8 @@ fn p4_translational_only_run_works_via_fallback() {
             * cell_efficiency
             * out.incidence[0]
             * out.shadow_fraction;
-        let legacy_w = solar_input_w(&legacy, sc_pos, sc_vel, SUN_POS, BODY_POS, EARTH_RADIUS_KM);
+        let legacy_w = solar_input_w(&legacy, sc_pos, sc_vel, SUN_POS, BODY_POS, EARTH_RADIUS_KM)
+            .expect("fixture geometry is valid for the C7 helper");
         assert_eq!(
             recomputed.to_bits(),
             legacy_w.to_bits(),

@@ -7,8 +7,9 @@ dynamics layer: the `native/core/src/dynamics/rpo/` module with the
 Clohessy–Wiltshire linearized relative-motion model behind the
 `RelativeMotionModel` trait (`cw.rs`), exact target-LVLH relative-state and
 docking-port-to-docking-port computations (`relative.rs`), and the
-`TargetEphemeris` abstraction with a trajectory-backed implementation,
-scripted target attitude modes, and recorded attitude histories
+`TargetEphemeris` abstraction with a trajectory-backed implementation that
+reads authoritative rigid-body attitude/rate by default, plus explicit
+scripted target-attitude overrides and recorded attitude histories
 (`target_ephemeris.rs`). Supporting mission-layer additions — `DockingPort`,
 the `PayloadSpec` extension (boresight/reference/FOV/pointing requirement),
 `PointingRequirement` / `PointingStabilityRequirement`, and the `FovGeometry`
@@ -190,12 +191,20 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   dynamics component, (f) the guidance-target slot set from the target
   sample then one pipeline tick on the PRE-burn pending truths, (F2)
   active finite-burn throttle overwrite, (g) recorders (adcs row, nav row
-  + events, RPO row). K4 HISTORY: the old step (h) — held-command swap +
+  + events, raw sensor rows via the SAME `SensorTelemetryRecorder` seam as
+  the ADCS component runtime, RPO row). K4 HISTORY: the old step (h) —
+  held-command swap +
   FSW-side truth segment — is GONE; truth stepping belongs to the lane
   dynamics component.
-- **Per-tick target ephemeris (K4)**: the M9 "target-first" prepare-time
-  whole-span target propagation is DELETED. The target ephemeris is now
-  ONLY the per-tick cross-object trajectory-interval read
+- **Per-tick target ephemeris and target identity (K4/K06)**: the M9
+  "target-first" prepare-time whole-span target propagation is DELETED.
+  Every RPO component has one mandatory target object id; missing targets fail
+  simulation compilation, and no targetless runtime branch exists. At each
+  tick the component reads that lane's authoritative `ObjectState` and
+  `TrajectoryInterval`. Translation, attitude, and body rate come from that
+  target truth by default. A configured `RpoTargetAttitudeConfig` is an
+  explicit scripted replacement for attitude/rate only, and the response
+  records `authoritative_object_state` or `scripted_override` provenance
   (`RpoComponent::target_ephemeris_from_context` →
   `RpoFswRuntime::set_target_ephemeris`,
   `native/core/src/dynamics/rpo/simulation/service.rs:609`); a tick or
@@ -227,7 +236,8 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 - `native/core/src/dynamics/rpo/relative.rs` — `RelativeState` (target LVLH)
   and `PortRelativeState` (port-to-port, SI meters)
 - `native/core/src/dynamics/rpo/target_ephemeris.rs` — `TargetEphemeris`
-  trait, scripted/recorded attitude sources, `TrajectoryTargetEphemeris`
+  trait, authoritative/scripted/recorded attitude sources,
+  `TrajectoryTargetEphemeris`
 - `native/core/src/math/numerics/quaternion.rs` — `quat_slerp` addition
   (documented in [attitude.md](attitude.md))
 - `native/core/src/mission/spacecraft.rs` — `DockingPort`, `PayloadSpec`
@@ -249,9 +259,9 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `PortRelativeState` | `native/core/src/dynamics/rpo/relative.rs:248` | Port-to-port relative state in SI meters: axial/lateral offset (m), closing rate (m/s, positive closing), boresight misalignment (rad, zero when docking-facing anti-parallel), signed roll error (rad), relative body rate (rad/s) |
 | `TargetEphemeris` (trait) | `native/core/src/dynamics/rpo/target_ephemeris.rs:61` | Time-parameterized target source: `state_at` (km, km/s), `attitude_at` (unit `q_bi`), `angular_rate_at` (rad/s body), `docking_port()`, `time_bounds()`; a co-propagating implementation behind this trait is the documented v2 extension point |
 | `ScriptedAttitudeMode` | `native/core/src/dynamics/rpo/target_ephemeris.rs:83` | Scripted target attitude profiles: `LvlhHold`, `InertialHold { q_bi }`, `Spin { q0_bi, axis_b, rate_rad_s, t0_s }`, `SunPoint { boresight_b, reference_b, sun_position_km }` (four variants; manual `Debug` prints variant names only) |
-| `TargetAttitudeSource` | `native/core/src/dynamics/rpo/target_ephemeris.rs:175` | Attitude source enum: `Scripted(ScriptedAttitudeMode)` or `Recorded(RecordedAttitudeSource)` |
+| `TargetAttitudeSource` | `native/core/src/dynamics/rpo/target_ephemeris.rs:175` | Attitude source enum: `AuthoritativeState` reads pose/rate from a coupled rigid-body trajectory; `Scripted(...)` is an explicit override; `Recorded(...)` supplies an external history |
 | `RecordedAttitudeSource` | `native/core/src/dynamics/rpo/target_ephemeris.rs:202` | Recorded attitude history: strictly increasing knots, unit quaternions, finite rates; shortest-arc `quat_slerp` between knots, componentwise-linear rates; the constructor pre-canonicalizes the quaternion sign chain so interpolation never crosses the antipode |
-| `TrajectoryTargetEphemeris` | `native/core/src/dynamics/rpo/target_ephemeris.rs:329` | `TargetEphemeris` backed by an `Arc<Trajectory>` plus an attitude source and optional `DockingPort`; validation mirrors `ReferenceOrbit::Sampled` (translational layout, dimensional km, J2000-equivalent inertial axes) |
+| `TrajectoryTargetEphemeris` | `native/core/src/dynamics/rpo/target_ephemeris.rs:329` | `TargetEphemeris` backed by an `Arc<Trajectory>` plus an attitude source and optional `DockingPort`; authoritative attitude requires a coupled rigid-body layout, while every source requires dimensional km and J2000-equivalent inertial axes |
 | `SunPositionFn` | `native/core/src/dynamics/rpo/target_ephemeris.rs:33` | Type alias `Arc<dyn Fn(f64) -> LeibnizResult<[f64; 3]> + Send + Sync>`: time (s) → inertial sun position (km) |
 | `DockingPort` | `native/core/src/mission/spacecraft.rs:444` | Body-fixed docking port (meters lever arm, unit orthogonal boresight/reference) — single home in the mission layer, documented in [spacecraft.md](spacecraft.md) |
 
@@ -276,8 +286,8 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `RecordedAttitudeSource::angular_rate_at` | `native/core/src/dynamics/rpo/target_ephemeris.rs:310` | Componentwise-linear rate interpolation; rejects out-of-span times |
 | `TrajectoryTargetEphemeris::new` | `native/core/src/dynamics/rpo/target_ephemeris.rs:349` | Build from `Arc<Trajectory>` + attitude source + optional port; validation mirrors `ReferenceOrbit::Sampled` and enforces the recorded-span coverage rule |
 | `TrajectoryTargetEphemeris::state_at` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:650` | Trajectory `state_at` (Hermite when derivative rows exist) → `(r, v)`; the trajectory itself rejects out-of-span times |
-| `TrajectoryTargetEphemeris::attitude_at` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:656` | Scripted-mode evaluation or recorded interpolation (unit `q_bi`) |
-| `TrajectoryTargetEphemeris::angular_rate_at` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:664` | Scripted-mode rate (exact for LVLH/InertialHold/Spin; finite-difference for SunPoint) or recorded interpolation |
+| `TrajectoryTargetEphemeris::attitude_at` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:656` | Authoritative trajectory attitude, scripted-mode evaluation, or recorded interpolation (unit `q_bi`) |
+| `TrajectoryTargetEphemeris::angular_rate_at` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:664` | Authoritative trajectory body rate, scripted-mode rate (exact for LVLH/InertialHold/Spin; finite-difference for SunPoint), or recorded interpolation |
 | `TrajectoryTargetEphemeris::docking_port` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:672` | Optional target `DockingPort` |
 | `TrajectoryTargetEphemeris::time_bounds` (`TargetEphemeris`) | `native/core/src/dynamics/rpo/target_ephemeris.rs:676` | Inclusive trajectory span `(t_min, t_max)` (s) |
 | `quat_slerp` | `native/core/src/math/numerics/quaternion.rs:309` | Shortest-arc slerp addition to the quaternion home (unit-norm output, nlerp limit near identity) — full row in [attitude.md](attitude.md) |
@@ -338,8 +348,10 @@ Every constructor rejection in the M8 RPO surface:
   `attitude_at`/`angular_rate_at` reject out-of-span or non-finite times
   (`native/core/src/dynamics/rpo/target_ephemeris.rs:270`)
 - `TrajectoryTargetEphemeris::new` (mirrors `ReferenceOrbit::Sampled`):
-  trajectory layout must be `Translational6` or `TranslationalMass7`; units
-  must be `DimensionalKm` (nondimensional/CR3BP rejected); frame axes must be
+  trajectory layout must be `Translational6`, `TranslationalMass7`, or a
+  coupled `RigidBody`; `AuthoritativeState` specifically requires the coupled
+  rigid-body layout with attitude/rate; units must be `DimensionalKm`
+  (nondimensional/CR3BP rejected); frame axes must be
   J2000-equivalent inertial (J2000 or ICRF); a `Recorded` attitude span must
   COVER the trajectory span (error names both spans); a supplied docking port
   re-validates (`native/core/src/dynamics/rpo/target_ephemeris.rs:330`)
@@ -457,8 +469,9 @@ section "M9 — RPO Seams".
 | `BurnKind` | `native/core/src/dynamics/rpo/burns.rs:43` | How a burn was computed: `Impulse` (planned delta-v) or `VelocityMatch` (setpoint-correction / arrival null) — applied identically |
 | `BurnRecord` | `native/core/src/dynamics/rpo/burns.rs:54` | One ledger entry: time, phase index/name, kind, `dv_lvlh_km_s`, `dv_inertial_km_s`, `dv_mag_km_s` |
 | `BurnExecutor` | `native/core/src/dynamics/rpo/burns.rs:82` | Applies impulses to the chaser flat truth state and keeps the cumulative delta-v ledger; `execute` is THE LVLH-to-inertial conversion point (see FROZEN conventions) |
-| `RpoTargetAttitudeConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:76` | Target attitude config (M9: `Scripted(ScriptedAttitudeMode)` only; recorded sources wire in at the transport layer in a later milestone) |
-| `RpoTargetConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:149` | Target vehicle: the single-mu `mu_km3_s2`, initial `r0_km`/`v0_km_s` (two-body Kepler truth), attitude source, optional `DockingPort` |
+| `RpoTargetAttitudeConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:76` | Explicit target attitude/rate override (`Scripted(ScriptedAttitudeMode)`); absence means authoritative target-lane truth |
+| `RpoTargetAttitudeProvenance` | `native/core/src/dynamics/rpo/simulation/request.rs:85` | Run-visible source identity: `AuthoritativeObjectState { object_id }` or `ScriptedOverride { object_id, mode }` |
+| `RpoTargetConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:149` | Mandatory target object identity, the single-mu and initial orbit used as a-priori FSW knowledge, optional explicit attitude override, and optional `DockingPort` |
 | `RpoChaserConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:195` | Chaser vehicle, FSW-ONLY: coupled `RigidBodySpec` plant knowledge (allocator/estimator geometry), the FSW's A-PRIORI relative-state anchor in target LVLH (`r0_lvlh_km`, `v0_lvlh_km_s` — consumed by the compiler's phase activation, NOT authoritative truth; truth is the kernel-seeded lane `ObjectState`), and the full ADCS FSW surface (estimator, sensors, environment, controller, allocator, slew, CMG allocator, momentum manager). K5 deleted the truth seeds `q0_bi`/`omega0_b_rad_s`/`wheel_momenta0_nms`/`mass0_kg` — the initial rigid-body truth state lives on the parent `SpacecraftState` |
 | `RpoComponentRunRequest` | `native/core/src/dynamics/rpo/simulation/request.rs:433` | Validated FSW-only executable input (K4 rename of `RpoSimulationRequest`): target + chaser + phases + abort policy + navigation config + safety + docking + burn model + tick grid + master seed. K5 deleted the truth-segment integrator (and `default_integrator`) — truth integration is a lane property (simulation-level `PropagationOptions`) |
 | `PreparedRpoComponentRun` | `native/core/src/dynamics/rpo/simulation/service.rs:217` | Prepared (compiled) RPO component run — K4 pure FSW: assembled chaser `FswPipeline` + the RPO guidance stack (sequencer, burn executor, navigation, CW model, safety/capture/finite-burn configs), tick grid, seed (fields crate-internal). Replaced the K4-deleted `PreparedRpoSimulation`, which still owned target ephemeris + concrete chaser `RigidBodyDynamics` truth |
@@ -466,7 +479,7 @@ section "M9 — RPO Seams".
 | `RpoComponentCompiler` | `native/core/src/dynamics/rpo/simulation/service.rs:335` | Compile boundary (unit struct): `prepare(Validated<RpoComponentRunRequest>)` in the frozen order — CW mean motion first, then pipeline, sequencer/executor/nav/guidance, M10 seams |
 | `RpoTelemetry` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:52` | RPO SoA telemetry (one row per executed tick plus the terminal sample): times, LVLH relative position/velocity, range, range rate, active phase index, target/chaser inertial series — ALL relative/inertial series are DERIVED NAV TELEMETRY (K6, DECIDED: kept, reconstructed from truth for analysis; never an authoritative state channel) |
 | `RpoRunOutcome` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:366` | How the run ended: `SequenceComplete`, `SpanComplete`, `Aborted { reason }` |
-| `RpoComponentRunResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:408` | Response: RPO derived nav telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + burn ledger + phase transitions + safety events + optional capture summary + outcome + `total_dv_km_s` + `t_final_s` + seed. K6 deleted `final_chaser_state_flat` — the response carries NO authoritative absolute state (frozen convention 7); terminal truth is read from the run's `object_state_samples` trace |
+| `RpoComponentRunResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:408` | Response: target-attitude provenance + RPO derived nav telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + `sensors` (`Vec<SensorTelemetry>` — the RPO mirror of the ADCS component's raw per-sensor measurement export, recorded at the same `SensorTelemetryRecorder` seam with identical due-tick/`valid`/hold semantics; empty = no chaser sensors) + burn ledger + phase transitions + safety events + optional capture summary + outcome + `total_dv_km_s` + `t_final_s` + seed. K6 deleted `final_chaser_state_flat` — the response carries NO authoritative absolute state (frozen convention 7); terminal truth is read from the run's `object_state_samples` trace |
 
 All are re-exported from `native/core/src/dynamics/rpo/mod.rs:35`-`:59`
 (the simulation types via
@@ -664,6 +677,14 @@ frozen `ApproachProfile`), and informational range crossings. The
 `SafetyMonitor` evaluates every condition margin at each tick boundary on
 the TRUTH relative state, records boundary-crossing
 events, and reports the lowest-index unlatched Terminate/Abort violation.
+Every raw, prepared, boundary, passive-screen, and in-segment margin path is
+fallible and successful evaluation always returns a finite scalar. Before a
+margin is evaluated, the public computed-output `RelativeState` is checked for
+finite fields and scale-aware coherence between position/range,
+position-velocity/range-rate, and the unit relative quaternion. A boundary
+step computes all margins, crossings, and routing decisions in scratch storage
+before committing previous margins or an Abort latch, so any error leaves the
+monitor and service routing untouched.
 Armed (Abort/Terminate) conditions are ADDITIONALLY armed INSIDE each tick's
 truth segment as a terminal `EventFn::Custom` closure over the minimum armed
 margin (`events.rs::build_safety_event_fn`; frozen arming: direction `-1`
@@ -682,6 +703,9 @@ over all unlatched KOZ conditions is recorded as margin telemetry; a
 falling crossing to at or below zero triggers the screen's own
 `ViolationPolicy`. The screen is a CW-model prediction only — truth stays
 nonlinear — so it is conservative early warning, not a guarantee.
+When every keep-out zone is latched, the screen returns explicit absence and
+telemetry records a null row; it never manufactures an infinite always-safe
+margin. Likewise, an empty armed set installs no in-segment event function.
 
 `ViolationPolicy` routes every violation: `Log` appends a
 `SafetyEventRecord` and keeps running; `Abort` forces the sequencer into
@@ -743,6 +767,15 @@ byte-identically (guarded by `m9_defaults_leave_every_m10_surface_empty`).
   (direction `-1`). This is deliberately the OPPOSITE sign of the analysis
   `AccessConstraint` `g` convention (where negative means satisfied)
   (`native/core/src/dynamics/rpo/safety.rs:14`-`:19`).
+- **Finite, fallible, atomic safety evaluation**: every successful condition,
+  prepared-condition, boundary, passive-screen, and in-segment event margin is
+  finite. Malformed conditions; non-finite or incoherent `RelativeState`;
+  non-finite boundary/event time or flat state; and numeric overflow are typed
+  errors. `SafetyMonitor::boundary_step` evaluates the complete boundary in
+  scratch storage and commits latches/previous margins only after success;
+  located-event routing validates and prepares its terminal state before
+  appending telemetry or changing Abort/Terminate state. `None` represents an
+  empty armed/passive-screen set; infinity and NaN are never sentinels.
 - **Truth vs estimate split**: safety boundary/in-segment conditions and
   capture consume the TRUTH relative state; the guidance, sequencer, and
   telemetry rel channels stay the NAV ESTIMATE (when nav is `Truth` they
@@ -856,10 +889,11 @@ byte-identically (guarded by `m9_defaults_leave_every_m10_surface_empty`).
   `safety_events` / `capture` response fields (M9 file extended)
 - `native/core/tests/rpo_safety_m10.rs`,
   `native/core/tests/rpo_docking_m10.rs`,
-  `native/core/tests/rpo_rcs_burns_m10.rs`,
+  `native/core/src/dynamics/propagation/tests_rpo_rcs_burns_m10.rs`,
   `native/core/tests/rpo_noisy_nav_m10.rs`,
   `native/core/tests/rpo_simulation_m10.rs` — public-API integration tests
-  (milestone key tests; see `validation/VALIDATION_MATRIX.md`)
+  plus in-module propagation regressions (milestone key tests; see
+  `validation/VALIDATION_MATRIX.md`)
 
 #### Public Types
 
@@ -870,9 +904,9 @@ byte-identically (guarded by `m9_defaults_leave_every_m10_surface_empty`).
 | `SafetyConditionSpec` | `native/core/src/dynamics/rpo/safety.rs:106` | One declarative condition: `KeepOutZone`, `ApproachCorridor` (unit axis, half angle, activation range), `ClosingRateEnvelope` (knots strictly increasing in range, positive rates), `RangeCrossing` (informational, Log-only) — each carrying its `ViolationPolicy` |
 | `SafetyConfig` | `native/core/src/dynamics/rpo/safety.rs:298` | Run-level safety configuration: conditions in declaration order + optional passive-abort screen; `Default` is empty (the M9 behavior) |
 | `PassiveAbortConfig` | `native/core/src/dynamics/rpo/safety.rs:265` | Passive-abort CW screen: horizon (s), sample count (2..=10 000), and the screen's own `ViolationPolicy` |
-| `PreparedSafetyCondition` | `native/core/src/dynamics/rpo/safety.rs:462` | Validated spec + prebuilt envelope `ApproachProfile` (frozen: the monitor prebuilds profiles at construction so per-tick evaluation never re-parses knots); construction crate-internal, clones obtained via `SafetyMonitor::armed_snapshot` |
-| `SafetyBoundaryStep` | `native/core/src/dynamics/rpo/safety.rs:510` | One boundary step's result: index-aligned margins, crossing event records, lowest-index unlatched Terminate violation, lowest-index unlatched Abort violation (latched on firing) |
-| `SafetyMonitor` | `native/core/src/dynamics/rpo/safety.rs:536` | Tick-boundary monitor: prepared conditions, per-condition latch flags, previous boundary margins (`None` before the first step — the first boundary never reports crossings) |
+| `PreparedSafetyCondition` | `native/core/src/dynamics/rpo/safety.rs` | Validated spec plus prebuilt envelope `ApproachProfile`; `margin` is fallible and can return only a finite value on success. Construction is crate-internal; clones come from `SafetyMonitor::armed_snapshot`. |
+| `SafetyBoundaryStep` | `native/core/src/dynamics/rpo/safety.rs` | One successfully completed atomic boundary evaluation: finite index-aligned margins, crossing records, and lowest-index unlatched Terminate/Abort decisions. No step exists on evaluation failure. |
+| `SafetyMonitor` | `native/core/src/dynamics/rpo/safety.rs` | Tick-boundary monitor owning prepared conditions, per-condition latches, and previous finite margins. Boundary evaluation computes before commit; an error cannot mutate either state vector. |
 | `SafetyEventKind` | `native/core/src/dynamics/rpo/events.rs:48` | How an event was produced: `BoundaryCrossing`, `ArmedEventHit` (in-segment refinement), `PassiveAbortPredicted`, `RangeCrossing` |
 | `SafetyEventRecord` | `native/core/src/dynamics/rpo/events.rs:66` | One recorded event: time (refined or boundary), condition index, frozen condition id, margin at the event, policy, kind |
 | `CaptureCriteria` | `native/core/src/dynamics/rpo/docking.rs:41` | Capture box (all limits INCLUSIVE — frozen): max axial/lateral offset (m), closing-rate window (m/s), max misalignment/roll error (rad), max relative rate (rad/s), required hold time (s) |
@@ -894,7 +928,7 @@ byte-identically (guarded by `m9_defaults_leave_every_m10_surface_empty`).
 | `RpoRunOutcome::Captured` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:380` | New outcome: the capture criteria held for the required hold time (`t_capture_s`); beats a same-tick sequencer exit (frozen) |
 | `RpoRunOutcome::KozViolation` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:387` | New outcome: a Terminate-policy safety stop (`condition_id`, `t_violation_s`) — emitted for ANY Terminate-policy condition kind (frozen); budget exhaustion KEEPS the M9 `Aborted` outcome |
 | `RpoComponentRunRequest.safety` / `.docking` / `.burn_model` | `native/core/src/dynamics/rpo/simulation/request.rs:446` / `:449` / `:452` | New request fields (K4 renamed the request); each defaults to the M9 behavior (empty / `None` / `Impulsive`) |
-| `RpoTelemetry` M10 channels | `native/core/src/dynamics/rpo/simulation/telemetry.rs:52`-`:90` | Optional channels (empty-Vec-equals-absent, the `analysis/adcs` idiom): five port channels `port_axial_offset_m` / `port_lateral_offset_m` / `port_closing_rate_m_s` / `port_misalignment_rad` / `port_roll_error_rad` (present iff docking configured, recorded together), `passive_abort_margin` (iff the screen is configured), `safety_condition_ids` + sample-major `safety_margins_flat` (iff conditions are declared; `+inf` allowed — fail-soft always-safe — NaN rejected) |
+| `RpoTelemetry` M10 channels | `native/core/src/dynamics/rpo/simulation/telemetry.rs` | Optional channels (empty-Vec-equals-absent): five port channels; `passive_abort_margin` (present iff configured, with `None` for a row that has no unlatched KOZ); and `safety_condition_ids` plus sample-major `safety_margins_flat`. Every present/evaluated margin is finite. |
 | `RpoComponentRunResponse.safety_events` / `.capture` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:408` / `:423` | New response fields: chronological `SafetyEventRecord` list (empty when nothing fired) and the `CaptureSummary` (present iff docking was configured) |
 
 New public types re-export from `native/core/src/dynamics/rpo/mod.rs:42`
@@ -910,18 +944,18 @@ their module paths only.
 | `SafetyConditionSpec::validate` | `native/core/src/dynamics/rpo/safety.rs:182` | Per-variant structural validation (see Validation Rules added by M10) |
 | `SafetyConditionSpec::condition_id` / `policy` | `native/core/src/dynamics/rpo/safety.rs:242` / `:252` | The frozen `koz[i]` / `corridor[i]` / `closing_rate[i]` / `range_crossing[i]` id for a config-list index; the condition's policy |
 | `PassiveAbortConfig::validate` / `SafetyConfig::validate` | `native/core/src/dynamics/rpo/safety.rs:277` / `:311` | Screen limits; every condition validates, and a configured screen requires at least one `KeepOutZone` condition |
-| `koz_margin` | `native/core/src/dynamics/rpo/safety.rs:345` | Positive-safe KOZ margin: sphere = exact signed distance `norm3(p) - radius_km` (km); ellipsoid = the dimensionless surrogate `sqrt(sum (p_i/a_i)^2) - 1` (sign/zero-set only) |
-| `corridor_margin` | `native/core/src/dynamics/rpo/safety.rs:371` | Positive-safe cone margin `max(half_angle - theta, norm(p) - applies_within_range_km)` — MIXED-UNIT terms, sign-only semantics; a degenerate position (below `1e-12` km) counts as inside the corridor |
-| `closing_rate_margin` | `native/core/src/dynamics/rpo/safety.rs:404` | Positive-safe envelope margin `range_rate_km_s - profile.closing_rate_at(range_km)` over the internal glideslope-convention profile (km/s) |
-| `range_crossing_g` | `native/core/src/dynamics/rpo/safety.rs:412` | Informational crossing function `g = range_km - threshold_km` (NOT a safety margin), consumed by `event_crossed(g_prev, g_new, direction)` |
-| `condition_margin` | `native/core/src/dynamics/rpo/safety.rs:426` | Margin dispatch over a VALIDATED spec; a `ClosingRateEnvelope` rebuilds its profile per call (hot paths use the monitor's prepared conditions); an unbuildable envelope fails soft to `+inf` (torque-model idiom) |
-| `PreparedSafetyCondition::margin` / `is_armed` | `native/core/src/dynamics/rpo/safety.rs:485` / `:498` | Prebuilt-profile margin path; armed = policy `Abort`/`Terminate` AND not a `RangeCrossing` |
+| `koz_margin` | `native/core/src/dynamics/rpo/safety.rs` | Fallible finite positive-safe KOZ margin: sphere exact signed distance; ellipsoid dimensionless sign/zero-set surrogate. Invalid geometry, state, or overflow is an error. |
+| `corridor_margin` | `native/core/src/dynamics/rpo/safety.rs` | Fallible finite cone margin `max(half_angle - theta, norm(p) - applies_within_range_km)` with sign-only mixed-unit semantics. |
+| `closing_rate_margin` | `native/core/src/dynamics/rpo/safety.rs` | Fallible finite envelope margin `range_rate_km_s - profile.closing_rate_at(range_km)` over the prepared glideslope-convention profile. |
+| `range_crossing_g` | `native/core/src/dynamics/rpo/safety.rs` | Fallible finite informational crossing function `g = range_km - threshold_km` (not a safety margin). |
+| `condition_margin` | `native/core/src/dynamics/rpo/safety.rs` | Raw dispatch that validates the condition and coherent finite `RelativeState`, builds an envelope fallibly, and returns only a finite margin. |
+| `PreparedSafetyCondition::margin` / `is_armed` | `native/core/src/dynamics/rpo/safety.rs` | Prebuilt-profile fallible finite margin path; armed = policy `Abort`/`Terminate` and not `RangeCrossing`. |
 | `SafetyMonitor::new` | `native/core/src/dynamics/rpo/safety.rs:571` | Re-validates the config and prepares every condition (latch flags `false`, previous margins `None`) |
-| `SafetyMonitor::boundary_step` | `native/core/src/dynamics/rpo/safety.rs:574` | One TRUTH boundary evaluation: index-aligned margins, crossing events vs the previous boundary (positive-to-nonpositive falls; range crossings in their configured direction), lowest-index unlatched Terminate then Abort violation — the Abort is LATCHED here |
+| `SafetyMonitor::boundary_step` | `native/core/src/dynamics/rpo/safety.rs` | Atomic fallible TRUTH-boundary evaluation: validates finite time/coherent state and computes every finite margin/crossing/routing decision before committing previous margins or an Abort latch. |
 | `SafetyMonitor::latch` / `armed_indices` / `min_armed_margin` / `armed_snapshot` | `native/core/src/dynamics/rpo/safety.rs:639` / `:670` / `:660` / `:670` | Manual latch (retreat may exit back through the boundary); armed condition indices; minimum armed margin (`None` when nothing is armed); self-contained `(index, prepared)` clones for the event closure |
 | `SafetyMonitor::condition_id` / `policy` | `native/core/src/dynamics/rpo/safety.rs:680` / `:692` | Frozen id lookup (`unknown[i]` fallback); policy lookup (panics out of range) |
-| `passive_abort_min_margin` | `native/core/src/dynamics/rpo/safety.rs:710` | Minimum `koz_margin` over the monitor's UNLATCHED keep-out zones along a CW coast of `rel.lvlh_state6()` at `sample_count` evenly spaced horizon samples; `+inf` when every zone is latched; CW-model prediction only |
-| `build_safety_event_fn` | `native/core/src/dynamics/rpo/events.rs:103` | Fallible in-segment closure: minimum armed margin over the snapshot, TRUTH relative state reconstructed from the chaser flat state (`r = y[0..3]`, `v = y[3..6]` — the frozen coupled canonical layout) and the target ephemeris; ephemeris errors PROPAGATE; an empty snapshot yields `+inf` |
+| `passive_abort_min_margin` | `native/core/src/dynamics/rpo/safety.rs` | Fallible finite minimum KOZ margin along the configured CW coast. Returns `None` when no unlatched keep-out zone remains. |
+| `build_safety_event_fn` | `native/core/src/dynamics/rpo/events.rs` | Builds a fallible in-segment finite minimum-margin closure for a nonempty armed snapshot. Empty snapshots are explicit absence at the caller; non-finite time/state, wrong state dimension, ephemeris errors, and margin failures propagate. |
 | `bisect_margin_crossing` | `native/core/src/dynamics/rpo/events.rs:141` | Frozen plain bisection of a positive-safe margin between a safe `t_lo` and a violated `t_hi`; stops at `xtol_s` or `max_iter`, returns the midpoint; service defaults `SAFETY_EVENT_XTOL_S` (1e-9 s) / `SAFETY_BISECTION_MAX_ITER` (80) |
 | `CaptureCriteria::validate` | `native/core/src/dynamics/rpo/docking.rs:68` | Positive finite offsets/rate/hold; finite closing window with `min` strictly below `max`; misalignment and roll limits in the open interval (0, pi) |
 | `first_violated` | `native/core/src/dynamics/rpo/docking.rs:125` | Id of the FIRST violated criterion in the FROZEN order `axial`, `lateral`, `closing_rate`, `misalignment`, `roll`, `relative_rate` (`None` when all inclusively satisfied); non-finite fields fail safe VIOLATED; never panics |
@@ -951,7 +985,7 @@ their module paths only.
 | `SAFETY_EVENT_XTOL_S` / `SAFETY_EVENT_GTOL` / `SAFETY_BISECTION_MAX_ITER` | `native/core/src/dynamics/rpo/events.rs:38` / `:41` / `:44` | Frozen arming/bisection constants (pub consts): 1e-9 s, 1e-12, 80 |
 | `MIN_BURN_DV_KM_S` / `MIN_UNIT_FORCE_GRAMIAN_DET` / `MAX_BURN_TICKS_CAP` / `FINAL_TICK_FRAC_EPS` | `native/core/src/dynamics/rpo/rcs_burns.rs:41` / `:48` / `:52` / `:57` | Null-burn floor mirroring `burns.rs` (`1e-15` km/s); normalized-gramian span guard (`1e-9`); `max_burn_ticks` cap (100 000); float-noise guard absorbing an exact whole-tick duration (`1e-12`) |
 | `MAX_SIGMA_BEARING_RAD` / `MIN_LOS_NORM_KM` / `MIN_NOISY_RANGE_KM` | `native/core/src/dynamics/rpo/navigation.rs:121` / `:210` / `:215` | Small-angle bearing bound (0.5 rad, exclusive); degenerate-LOS convention floor (`1e-12` km, conventional los `[1, 0, 0]`); physical noisy-range floor (`1e-9` km) |
-| `RpoSampleExtras` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:261` | Crate-private per-sample M10 extras handed to the recorder (port state, passive margin, safety margins); consistency (`Some` every sample or `None` every sample) enforced by `finish` |
+| `PassiveAbortMarginSample` / `RpoSampleExtras` | `native/core/src/dynamics/rpo/simulation/telemetry.rs` | Crate-private recorder input distinguishes an evaluated finite passive margin from `NoActiveKeepOutZone`; outer absence means the screen is not configured. |
 
 ### Validation Rules added by M10
 
@@ -976,12 +1010,18 @@ Safety:
 - `SafetyMonitor::new` (`safety.rs:571`) re-runs the config validation and
   the per-condition prepares; `passive_abort_min_margin` (`safety.rs:731`)
   re-validates its config and propagates CW propagation errors
+- raw/prepared/boundary/passive margin evaluation rejects non-finite fields,
+  range/position or range-rate/velocity incoherence, non-unit `q_rel`, and
+  non-finite computed outputs; successful values are always finite
+- `SafetyMonitor::boundary_step` rejects non-finite time before evaluation and
+  commits no latch or previous-margin mutation unless the entire step succeeds
 - `bisect_margin_crossing` (`events.rs:141`): finite `t_lo < t_hi`; a safe
   lower bracket (`g_lo` above 0, non-NaN); a violated upper bracket
   (`g_hi` at or below 0, non-NaN); `xtol_s` positive finite
-- `build_safety_event_fn` (`events.rs:103`): ephemeris sampling errors
-  (e.g. a query past the span) PROPAGATE out of the closure — the run must
-  not silently continue past the ephemeris span
+- `build_safety_event_fn` (`events.rs`): construction rejects an empty armed
+  snapshot; evaluation rejects non-finite time/state and wrong flat-state
+  dimension; ephemeris and margin errors propagate. The trajectory handler
+  uses `None` after its last armed condition is disarmed
 
 Docking:
 
@@ -1130,7 +1170,12 @@ relative-state scenario as a pending-external-comparison artifact:
   block (`EmbeddedRpoComponentDto`, `native/config/src/dto/rpo.rs:58`)
   under the unified `simulate` operation, the crate-internal fixture
   module (`native/config/src/operations/rpo.rs`), response shaping
-  (`native/config/src/output/rpo.rs`), the `PyRpoResult` binding — the
+  (`native/config/src/output/rpo.rs` — its `sensors` block reuses the
+  ADCS `SensorDto` shape byte-for-byte, JSON body only, keys pinned in
+  its `#[cfg(test)]`; `PyRpoResult.sensors` /
+  `leibniz.api.RpoResult.sensors` reuse the shared
+  `sensor_channels_to_pylist` builder so the Python dict/NumPy shape
+  equals `AdcsResult.sensors`), the `PyRpoResult` binding — the
   ONLY rpo module export (`native/bindings/src/modules/rpo/mod.rs:17`,
   `native/bindings/src/types/rpo/`; its LVLH getters are KEPT as derived
   nav telemetry, DECIDED), the `leibniz.api.mission.rpo` facade

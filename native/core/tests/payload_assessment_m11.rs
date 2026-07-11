@@ -22,9 +22,9 @@ use std::f64::consts::PI;
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
+        WheelAllocatorConfig,
     },
     analysis::{
         access::AccessConfig,
@@ -37,7 +37,7 @@ use native_core::{
     dynamics::attitude::{
         ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig,
     },
-    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
     math::numerics::quaternion::{QUAT_IDENTITY, Quat, quat_from_axis_angle, quat_from_dcm},
     mission::{
         attitude::{MassProperties, ReactionWheelSpec},
@@ -49,7 +49,8 @@ use native_core::{
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
+    run_adcs_component_attitude_only,
 };
 
 // ---------------------------------------------------------------------------
@@ -454,9 +455,10 @@ fn access_tier_plumbing_over_exact_nadir_telemetry() {
         .with_pointing(PointingRequirement::new(ACCURACY_REQ_RAD).expect("requirement builds"))
         .expect("pointing sets");
 
-    let observer = ReferenceOrbitProvider::new(reference_orbit(), 0.0)
+    let frame = Frame::body_j2000("earth");
+    let observer = ReferenceOrbitProvider::new(reference_orbit(), 0.0, frame.clone())
         .expect("reference orbit provider builds");
-    let target = FixedTargetProvider::new([6378.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let target = FixedTargetProvider::new([6378.0, 0.0, 0.0, 0.0, 0.0, 0.0], frame)
         .expect("fixed target provider builds");
 
     let request = PayloadAssessmentRequest {

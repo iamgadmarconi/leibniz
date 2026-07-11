@@ -1,28 +1,67 @@
 //! Mirror DTOs for the analysis domain: access, coverage grid, and ground track.
 //!
-//! Each operation is scenario-backed: it needs a propagated trajectory (and the
-//! validated scenario that produced it). The shared [`AnalysisPropagationDto`]
-//! mirrors the same spacecraft + initial-state + scenario + options surface as
-//! `propagate`, so the trajectory is produced by running the real
-//! [`PropagationService`](native_core::dynamics::propagation::PropagationService)
-//! before the analysis service is invoked.
+//! Each operation is scenario-backed: it needs a simulated trajectory and the
+//! validated scenario that produced it. The shared [`AnalysisPropagationDto`]
+//! carries one spacecraft lane plus its scenario and run options; the canonical
+//! lowering turns it into a one-object
+//! [`SimulationSpec`](native_core::simulation::SimulationSpec).
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::dto::{
-    options::PropagationOptionsDto, scenario::ScenarioSpecDto, spacecraft::SpacecraftDto,
-    state::SpacecraftStateDto,
+    deserialize_bounded_vec, options::PropagationOptionsDto, scenario::ScenarioSpecDto,
+    spacecraft::SpacecraftDto, state::SpacecraftStateDto,
 };
+
+fn deserialize_access_constraints<'de, D>(
+    deserializer: D,
+) -> Result<Vec<AccessConstraintDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<
+        _,
+        _,
+        { native_core::analysis::budget::MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE },
+    >(deserializer)
+}
+
+fn deserialize_occlusion_bodies<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<_, _, { native_core::analysis::budget::MAX_OCCLUSION_BODIES }>(
+        deserializer,
+    )
+}
+
+#[cfg(feature = "schema")]
+fn schema_access_constraints(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<
+        AccessConstraintDto,
+        { native_core::analysis::budget::MAX_ACCESS_CONSTRAINT_LEAVES_PER_SAMPLE },
+    >(generator)
+}
+
+#[cfg(feature = "schema")]
+fn schema_occlusion_bodies(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::dto::bounded_vec_schema::<String, { native_core::analysis::budget::MAX_OCCLUSION_BODIES }>(
+        generator,
+    )
+}
 
 /// The propagation inputs shared by every analysis operation.
 ///
-/// Structurally identical to the `propagate` spec (minus maneuvers): it lowers
-/// to a [`PropagationRequest`](native_core::dynamics::propagation::PropagationRequest)
-/// whose trajectory feeds the analysis service, while the validated scenario is
-/// reused directly by the access / coverage request.
+/// It lowers to a one-object unified simulation whose [`SimulationRun`](native_core::simulation::SimulationRun)
+/// trajectory feeds the analysis service, while the validated scenario is
+/// reused directly by the access or coverage request.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -35,6 +74,24 @@ pub struct AnalysisPropagationDto {
     pub scenario: ScenarioSpecDto,
     /// Propagation options (t_eval / integrator / …).
     pub options: PropagationOptionsDto,
+}
+
+/// Optional overrides for the shared checked access/coverage resource budget.
+///
+/// Omitted fields retain the core defaults, so adding this block is fully
+/// backwards compatible with existing operation envelopes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisBudgetDto {
+    #[serde(default)]
+    pub max_samples: Option<usize>,
+    #[serde(default)]
+    pub max_cells: Option<usize>,
+    #[serde(default)]
+    pub max_total_work: Option<usize>,
+    #[serde(default)]
+    pub max_refinement_iterations: Option<usize>,
 }
 
 // ── Access ──────────────────────────────────────────────────────────────────
@@ -52,6 +109,11 @@ pub struct AccessDto {
     pub target: AccessEndpointDto,
     /// Access constraints (combined with AND semantics by the core). At least
     /// one is required.
+    #[serde(deserialize_with = "deserialize_access_constraints")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_access_constraints")
+    )]
     pub constraints: Vec<AccessConstraintDto>,
     /// Optional `[start_et_s, end_et_s]` search window. Defaults to the absolute
     /// span of the propagated trajectory (scenario epoch + trajectory times).
@@ -62,6 +124,9 @@ pub struct AccessDto {
     /// Optional root-finder / TCA tuning.
     #[serde(default)]
     pub config: Option<AccessConfigDto>,
+    /// Optional checked resource-budget overrides.
+    #[serde(default)]
+    pub budget: Option<AnalysisBudgetDto>,
 }
 
 /// Mirror of [`native_core::analysis::access::AccessEndpointSpec`].
@@ -148,6 +213,8 @@ pub enum AccessConstraintDto {
     /// is core/bindings-only and is rejected here with a validation error).
     Occlusion {
         /// Occluding body keys.
+        #[serde(deserialize_with = "deserialize_occlusion_bodies")]
+        #[cfg_attr(feature = "schema", schemars(schema_with = "schema_occlusion_bodies"))]
         bodies: Vec<String>,
         /// Grazing altitude added to each body radius (km; defaults to 0).
         #[serde(default)]
@@ -268,6 +335,9 @@ pub struct CoverageGridDto {
     pub time_span_et_s: Option<[f64; 2]>,
     /// Coverage sampling step (seconds).
     pub sample_step_s: f64,
+    /// Optional checked resource-budget overrides.
+    #[serde(default)]
+    pub budget: Option<AnalysisBudgetDto>,
 }
 
 /// Mirror of [`native_core::analysis::coverage::CoverageGridSpec`].
@@ -302,4 +372,7 @@ pub struct GroundTrackDto {
     /// Optional reference body (defaults to the scenario central body).
     #[serde(default)]
     pub reference_body: Option<String>,
+    /// Optional checked resource-budget overrides.
+    #[serde(default)]
+    pub budget: Option<AnalysisBudgetDto>,
 }

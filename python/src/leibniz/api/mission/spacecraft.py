@@ -19,11 +19,23 @@ class ThrusterSpec:
     max_thrust_n: float
     isp_s: float
 
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "position_b": list(self.position_b),
+            "direction_b": list(self.direction_b),
+            "max_thrust_n": self.max_thrust_n,
+            "isp_s": self.isp_s,
+        }
+
 
 @dataclass(frozen=True)
 class FuelTank:
     name: str
     fuel_mass_kg: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {"name": self.name, "fuel_mass_kg": self.fuel_mass_kg}
 
 
 @dataclass(frozen=True)
@@ -31,6 +43,14 @@ class PropulsionSpec:
     thrusters: list[ThrusterSpec]
     tanks: list[FuelTank]
     thruster_tank_map: list[int]
+
+    def to_dict(self) -> dict[str, object]:
+        """Canonical v1 config/Python propulsion transport."""
+        return {
+            "thrusters": [thruster.to_dict() for thruster in self.thrusters],
+            "tanks": [tank.to_dict() for tank in self.tanks],
+            "thruster_tank_map": list(self.thruster_tank_map),
+        }
 
     def to_native(self):
         return _native.PropulsionSpec(
@@ -297,6 +317,10 @@ class Spacecraft:
         self._cr = cr
         self._color = color
         self._instruments: dict[str, Instrument] = {}
+        if propulsion is not None and self._attitude_contains_rcs(attitude):
+            raise ValueError(
+                "spacecraft cannot define both propulsion= and attitude.rcs"
+            )
         self._propulsion = propulsion
         self._attitude = attitude
 
@@ -341,9 +365,7 @@ class Spacecraft:
                 cd=self.cd,
                 cr=self.cr,
                 propulsion=(
-                    None
-                    if self._propulsion is None
-                    else self._propulsion.to_native()
+                    None if self._propulsion is None else self._propulsion.to_native()
                 ),
                 attitude_json=self._attitude_json(),
             )
@@ -354,6 +376,21 @@ class Spacecraft:
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
 
+    def to_spec_dict(self) -> dict[str, object]:
+        """Canonical v1 spacecraft block shared with JSON/config execution."""
+        attitude_json = self._attitude_json()
+        return {
+            "mass_kg": self.mass_kg,
+            "area_m2": self.area_m2,
+            "cd": self.cd,
+            "cr": self.cr,
+            "attitude": None if attitude_json is None else json.loads(attitude_json),
+            "propulsion": (
+                None if self._propulsion is None else self._propulsion.to_dict()
+            ),
+            "payloads": list(self._instruments.keys()),
+        }
+
     def _attitude_json(self) -> str | None:
         if self._attitude is None:
             return None
@@ -363,10 +400,33 @@ class Spacecraft:
         elif isinstance(self._attitude, Mapping):
             payload = dict(self._attitude)
         else:
-            raise TypeError("spacecraft attitude must be a mapping or object with to_dict()")
+            raise TypeError(
+                "spacecraft attitude must be a mapping or object with to_dict()"
+            )
+        if self._propulsion is not None and payload.get("rcs") is not None:
+            raise ValueError(
+                "spacecraft cannot define both propulsion= and attitude.rcs"
+            )
         return json.dumps(payload)
 
+    @staticmethod
+    def _attitude_contains_rcs(attitude: object | None) -> bool:
+        if attitude is None:
+            return False
+        to_dict = getattr(attitude, "to_dict", None)
+        if callable(to_dict):
+            payload = to_dict()
+        elif isinstance(attitude, Mapping):
+            payload = attitude
+        else:
+            return False
+        return payload.get("rcs") is not None
+
     def with_attitude(self, attitude: object) -> Spacecraft:
+        if self._propulsion is not None and self._attitude_contains_rcs(attitude):
+            raise ValueError(
+                "spacecraft cannot define both propulsion= and attitude.rcs"
+            )
         self._attitude = attitude
         return self
 
@@ -391,5 +451,7 @@ class Spacecraft:
 
     def __repr__(self) -> str:
         n_inst = len(self._instruments)
-        inst_str = f", {n_inst} instrument{'s' if n_inst != 1 else ''}" if n_inst else ""
+        inst_str = (
+            f", {n_inst} instrument{'s' if n_inst != 1 else ''}" if n_inst else ""
+        )
         return f"Spacecraft({self.name!r}{inst_str})"

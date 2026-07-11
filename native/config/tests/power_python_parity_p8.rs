@@ -63,7 +63,7 @@
 
 use std::path::{Path, PathBuf};
 
-use leibniz_config::{Backend, operations::power};
+use leibniz_config::{Backend, OutputOptions, OutputProjection, operations::power, registry};
 use native_core::{
     environment::{bodies::BodyRegistry, spice::NativeSpiceBackend},
     runtime::context::Context,
@@ -268,10 +268,18 @@ fn config_op_matches_committed_python_baseline() {
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     let spec = spec_from_case(&baseline["case"]);
-    let out = power::run("simulate-power", spec, ctx, Backend::Full).unwrap_or_else(|e| {
-        panic!("simulate-power should run: {} at {:?}", e.message, e.path)
-    });
-    let rows = out.rows.as_deref().expect("simulate-power rows");
+    let out = power::run("simulate-power", spec.clone(), ctx.clone(), Backend::Full)
+        .unwrap_or_else(|e| panic!("simulate-power should run: {} at {:?}", e.message, e.path));
+    let row_out = registry::dispatch_with_projection(
+        "simulate-power",
+        spec,
+        ctx,
+        Backend::Full,
+        &OutputOptions::default(),
+        OutputProjection::NdjsonRows,
+    )
+    .unwrap_or_else(|e| panic!("simulate-power rows should run: {} at {:?}", e.message, e.path));
+    let rows = row_out.rows.as_deref().expect("simulate-power rows");
 
     // The fixture is electrical-tier; the sample grid is EXACT.
     assert_eq!(

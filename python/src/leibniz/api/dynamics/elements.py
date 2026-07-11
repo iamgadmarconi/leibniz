@@ -12,12 +12,13 @@ import leibniz._native as _native
 @dataclass(frozen=True)
 class CartesianElements:
     """Cartesian state vector."""
-    x: float    # position x [km]
-    y: float    # position y [km]
-    z: float    # position z [km]
-    vx: float   # velocity x [km/s]
-    vy: float   # velocity y [km/s]
-    vz: float   # velocity z [km/s]
+
+    x: float  # position x [km]
+    y: float  # position y [km]
+    z: float  # position z [km]
+    vx: float  # velocity x [km/s]
+    vy: float  # velocity y [km/s]
+    vz: float  # velocity z [km/s]
 
     def to_list(self) -> list[float]:
         return [self.x, self.y, self.z, self.vx, self.vy, self.vz]
@@ -38,12 +39,13 @@ class CartesianElements:
 @dataclass(frozen=True)
 class KeplerianElements:
     """Classical orbital elements."""
-    a: float        # semi-major axis [km]
-    e: float        # eccentricity
-    i_deg: float    # inclination [deg]
-    raan_deg: float # right ascension of ascending node [deg]
+
+    a: float  # semi-major axis [km]
+    e: float  # eccentricity
+    i_deg: float  # inclination [deg]
+    raan_deg: float  # right ascension of ascending node [deg]
     aop_deg: float  # argument of periapsis [deg]
-    ta_deg: float   # true anomaly [deg]
+    ta_deg: float  # true anomaly [deg]
 
     def to_list(self) -> list[float]:
         return [self.a, self.e, self.i_deg, self.raan_deg, self.aop_deg, self.ta_deg]
@@ -63,11 +65,11 @@ class KeplerianElements:
     @property
     def right_ascension_of_ascending_node(self) -> float:
         return self.raan_deg
-    
+
     @property
     def argument_of_periapsis(self) -> float:
         return self.aop_deg
-    
+
     @property
     def true_anomaly(self) -> float:
         return self.ta_deg
@@ -75,7 +77,8 @@ class KeplerianElements:
     @classmethod
     def from_list(cls, state: list[float]) -> KeplerianElements:
         return cls(*state[:6])
-    
+
+
 def to_keplerian(
     elements: CartesianElements,
     mu: float,
@@ -116,9 +119,13 @@ def to_cartesian(
         CartesianElements with position and velocity [km, km/s].
     """
     raw = _native.coe_to_cartesian_ta_deg(
-        elements.a, elements.e, elements.i_deg,
-        elements.raan_deg, elements.aop_deg, elements.ta_deg,
-        mu
+        elements.a,
+        elements.e,
+        elements.i_deg,
+        elements.raan_deg,
+        elements.aop_deg,
+        elements.ta_deg,
+        mu,
     )
     return CartesianElements(
         x=raw[0],
@@ -141,7 +148,8 @@ def to_keplerian_series(
     raw = _native.batch_cartesian_to_coe(states, mu)  # (N, 6), angles in radians
     return [
         KeplerianElements(
-            a=float(row[0]), e=float(row[1]),
+            a=float(row[0]),
+            e=float(row[1]),
             i_deg=float(np.degrees(row[2])),
             raan_deg=float(np.degrees(row[3])),
             aop_deg=float(np.degrees(row[4])),

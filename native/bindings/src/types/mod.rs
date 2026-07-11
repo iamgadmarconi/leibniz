@@ -7,6 +7,14 @@
 //! across the Python/Rust boundary; the compute entry points live in
 //! [`crate::modules`].
 
+use native_core::{
+    analysis::adcs::MAX_ATTITUDE_SOURCE_SAMPLES,
+    comms::{
+        MAX_GAIN_PATTERN_POINTS, MAX_MODEM_MODCODS, MAX_RF_CHAIN_GAIN_POINTS,
+        MAX_RF_COMPONENTS_PER_KIND, MAX_RF_COMPONENTS_TOTAL,
+    },
+};
+
 pub(crate) mod adcs;
 pub mod analysis;
 pub mod comms;
@@ -21,9 +29,16 @@ pub mod simulation;
 use pyo3::{prelude::*, types::PyModule};
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Canonical transport-shape limits used by the pure-Python facade to
+    // reject before lowering nested children. Values remain owned by core.
+    m.add("MAX_MODEM_MODCODS", MAX_MODEM_MODCODS)?;
+    m.add("MAX_RF_COMPONENTS_PER_KIND", MAX_RF_COMPONENTS_PER_KIND)?;
+    m.add("MAX_RF_COMPONENTS_TOTAL", MAX_RF_COMPONENTS_TOTAL)?;
+    m.add("MAX_GAIN_PATTERN_POINTS", MAX_GAIN_PATTERN_POINTS)?;
+    m.add("MAX_RF_CHAIN_GAIN_POINTS", MAX_RF_CHAIN_GAIN_POINTS)?;
+    m.add("MAX_ATTITUDE_SOURCE_SAMPLES", MAX_ATTITUDE_SOURCE_SAMPLES)?;
     m.add_class::<runtime::context::PyContext>()?;
     m.add_class::<dynamics::integrator::Integrator>()?;
-    m.add_class::<dynamics::integrator::IntegrationMethod>()?;
     m.add_class::<dynamics::burn::PyImpulsiveBurn>()?;
     m.add_class::<dynamics::burn::BurnFrame>()?;
     m.add_class::<dynamics::burn::PyEventTrigger>()?;
@@ -82,19 +97,15 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mission::objectives::PlanningReport>()?;
     m.add_class::<mission::objectives::PlanningStepResult>()?;
     m.add_class::<mission::objectives::PlanningTransferMetadata>()?;
+    m.add_class::<mission::objectives::PlanningCaptureTargetProvenance>()?;
     m.add_class::<mission::objectives::PlanningBPlaneInfo>()?;
     m.add_class::<mission::objectives::PlanningDiagnostics>()?;
     m.add_class::<mission::objectives::PlanningElementTarget>()?;
     m.add_class::<runtime::result::ManeuverOutcome>()?;
     m.add_class::<runtime::result::ManeuverExecutionReport>()?;
     m.add_class::<runtime::result::PyEventOutcome>()?;
-    m.add_class::<runtime::result::PyCacheStats>()?;
-    m.add_class::<runtime::result::PyProviderCacheStats>()?;
-    m.add_class::<runtime::result::PropagationResponse>()?;
     m.add_class::<runtime::result::AccelerationDiagnostics>()?;
-    m.add_class::<runtime::result::LeibnizErrorInfo>()?;
-    m.add_class::<runtime::result::BatchItemResult>()?;
-    m.add_class::<runtime::result::BatchPropagationResponse>()?;
+    m.add_class::<runtime::result::RigidBodyTorqueDiagnostics>()?;
     m.add_class::<runtime::result::TrajectoryQuantities>()?;
     m.add_class::<runtime::result::ModelInfo>()?;
     m.add_class::<runtime::result::ObjectiveRecipeInfo>()?;
@@ -107,7 +118,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<simulation::SimulationRun>()?;
     m.add_class::<dynamics::propagation_options::DiagnosticsConfig>()?;
     m.add_class::<dynamics::propagation_options::PyPropagationOptions>()?;
-    m.add_class::<dynamics::propagation_request::PyPropagationRequest>()?;
     m.add_class::<mission::scenario_spec::PyDynamicsSpec>()?;
     m.add_class::<mission::scenario_spec::PyScenarioSpec>()?;
     m.add_class::<mission::scenario_spec::PyScenarioZonalHarmonics>()?;
@@ -133,6 +143,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<analysis::access::PyAccessConstraint>()?;
     m.add_class::<analysis::access::PyAccessWindow>()?;
     m.add_class::<analysis::access::PyAccessConfig>()?;
+    m.add_class::<analysis::budget::PyAnalysisBudget>()?;
     m.add_class::<mission::constellation_result::WalkerCandidate>()?;
     m.add_class::<mission::constellation_result::WalkerSizingResult>()?;
     m.add_class::<mission::constellation_result::J2SecularRates>()?;
@@ -233,6 +244,32 @@ mod tests {
                 module.getattr("PyImpulsiveBurn").is_ok(),
                 "types::register should export the canonical impulsive-burn DTO"
             );
+        });
+    }
+
+    #[test]
+    fn register_omits_scalar_execution_dtos() {
+        const REMOVED_NAMES: &[&[&str]] = &[
+            &["Propagation", "Request"],
+            &["Propagation", "Response"],
+            &["Batch", "Propagation", "Response"],
+            &["Batch", "Item", "Result"],
+            &["Leibniz", "Error", "Info"],
+        ];
+
+        Python::initialize();
+        Python::attach(|py| {
+            let module =
+                PyModule::new(py, "_test_removed_scalar_types").expect("module should build");
+            register(&module).expect("type registration should succeed");
+
+            for parts in REMOVED_NAMES {
+                let name = parts.concat();
+                assert!(
+                    module.getattr(&name).is_err(),
+                    "types::register unexpectedly exported removed scalar DTO '{name}'"
+                );
+            }
         });
     }
 

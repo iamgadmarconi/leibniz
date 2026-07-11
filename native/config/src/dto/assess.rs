@@ -24,7 +24,7 @@ use native_core::{
         },
     },
     runtime::rigid_body_layout::RigidBodyLayout,
-    simulation::{AdcsSpacecraftConfig, LaneDynamicsModel, LaneDynamicsSpec},
+    simulation::{AdcsSpacecraftConfig, LaneDynamicsSpec},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -305,7 +305,7 @@ pub enum AccessTargetDto {
 /// Deserialize a raw JSON `assess-payload` spec through the frozen schema
 /// (serde only; structural validation happens during lowering).
 pub fn assess_dto_from_value(spec: Value) -> Result<AssessPayloadDto, CliError> {
-    serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))
+    crate::error::deserialize_spec(spec)
 }
 
 /// Lowered `assess-payload` inputs: the pieces that build the embedded ADCS
@@ -428,8 +428,8 @@ fn initial_state_into_core(
 /// requires BOTH `payload.boresight_b` and `payload.fov`, plus the
 /// statically checkable access preconditions (positive sample step and
 /// Brent tolerance, a time span inside the simulation span, a reference
-/// axis for rectangular FOVs, a pointing accuracy strictly below the FOV
-/// half-angles, and no coupled-truth RCS desaturation).
+/// axis for rectangular FOVs, and a pointing accuracy strictly below the FOV
+/// half-angles).
 pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, CliError> {
     let AssessSimulateDto {
         spacecraft: spacecraft_dto,
@@ -553,31 +553,6 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
     }
     if let Some(access) = &dto.metrics.access {
         let access_path = "/spec/metrics/access";
-        // Coupled-truth observers are reconstructed as the initial-condition
-        // Kepler arc; an RCS desaturation stage perturbs the flown orbit
-        // away from that arc, silently corrupting every access tier. Reject
-        // the combination (the caveat cannot be detected downstream: the
-        // telemetry view carries no truth translational channel). "Coupled
-        // truth" is the two-body lane dynamics model (the flown orbit is a
-        // two-body integration seeded at r0/v0); a reference-orbit model is
-        // analytic and never desaturates translationally.
-        let coupled_truth = matches!(lane_dynamics.model, LaneDynamicsModel::TwoBody { .. });
-        let rcs_desat_configured = adcs
-            .momentum_manager
-            .as_ref()
-            .is_some_and(|manager| manager.rcs.is_some())
-            && spacecraft.propulsion().is_some();
-        if coupled_truth && rcs_desat_configured {
-            return Err(CliError::validation(
-                "the access metric cannot be combined with a coupled truth \
-                 AND an RCS desaturation stage: the access observer samples \
-                 the initial-condition Kepler reconstruction of the coupled \
-                 orbit, and RCS desaturation forces perturb the flown orbit \
-                 away from that arc (remove momentum_manager.rcs, or use an \
-                 attitude-only reference orbit)",
-            )
-            .at(access_path));
-        }
         // Statically checkable access preconditions (JSON-pointer twins of
         // the core PayloadAssessmentRequest gate) — surfaced here so
         // `validate` rejects them without running the embedded simulation.

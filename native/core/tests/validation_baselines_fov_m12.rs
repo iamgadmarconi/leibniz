@@ -42,7 +42,7 @@ use native_core::{
         },
     },
     dynamics::attitude::ReferenceOrbit,
-    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
     math::numerics::quaternion::{Quat, quat_from_axis_angle, quat_from_dcm, quat_mul},
     mission::{fov::FovGeometry, spacecraft::PayloadSpec},
     runtime::{context::Context, errors::LeibnizResult},
@@ -193,12 +193,14 @@ fn observer() -> ReferenceOrbitProvider {
             v0_km_s: v0,
         },
         0.0,
+        Frame::body_j2000("earth"),
     )
     .expect("reference orbit provider builds")
 }
 
 fn target() -> FixedTargetProvider {
-    FixedTargetProvider::new([P_KM, 0.0, 0.0, 0.0, 0.0, 0.0]).expect("target provider builds")
+    FixedTargetProvider::new([P_KM, 0.0, 0.0, 0.0, 0.0, 0.0], Frame::body_j2000("earth"))
+        .expect("target provider builds")
 }
 
 fn access_config() -> AccessConfig {
@@ -251,9 +253,9 @@ fn run_baseline() -> Vec<BaselineRow> {
             rows.push(BaselineRow {
                 tier,
                 window_index: index as f64,
-                start_s: window.start_epoch_et,
-                end_s: window.end_epoch_et,
-                duration_s: window.end_epoch_et - window.start_epoch_et,
+                start_s: window.start_epoch_et(),
+                end_s: window.end_epoch_et(),
+                duration_s: window.end_epoch_et() - window.start_epoch_et(),
             });
         }
     }

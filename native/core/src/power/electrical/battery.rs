@@ -72,13 +72,10 @@
 
 use crate::{
     analysis::{LeibnizError, LeibnizResult},
-    mission::{
-        attitude::{validate_finite_non_negative, validate_finite_positive},
-        power::{
-            BatteryCellSpec, BatteryPackSpec,
-            battery::{validate_battery_pack_counts, validate_voc_soc_points},
-            validate_fraction_in_unit_interval,
-        },
+    mission::power::{
+        BatteryCellSpec, BatteryPackSpec,
+        battery::{validate_battery_pack_counts, validate_voc_soc_points},
+        require_non_negative_finite, require_positive_finite, validate_fraction_in_unit_interval,
     },
     power::energy::SECONDS_PER_HOUR,
 };
@@ -184,7 +181,7 @@ impl VocSocTable {
     // The frozen min/max ASSIGNMENT clamp is intentional: unlike
     // `f64::clamp`, a NaN query lands on a bound instead of
     // propagating NaN (fail-soft).
-    #[allow(clippy::manual_clamp)]
+    #[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
     pub fn voc_v_at(&self, soc: f64) -> f64 {
         // Clamp into the covered [0, 1] domain (assignment clamp).
         let s = soc.max(0.0).min(1.0);
@@ -230,8 +227,8 @@ impl BatteryCellModel {
         capacity_ah: f64,
         coulombic_efficiency: Option<f64>,
     ) -> LeibnizResult<Self> {
-        validate_finite_non_negative(r_int_ohm, "battery cell r_int_ohm")?;
-        validate_finite_positive(capacity_ah, "battery cell capacity_ah")?;
+        require_non_negative_finite(r_int_ohm, "battery cell r_int_ohm")?;
+        require_positive_finite(capacity_ah, "battery cell capacity_ah")?;
         let coulombic_efficiency = coulombic_efficiency.unwrap_or(1.0);
         validate_fraction_in_unit_interval(
             coulombic_efficiency,
@@ -323,7 +320,7 @@ impl BatteryCellModel {
     /// without it a NaN sample would slip through `NaN.max(0.0)` as a
     /// silent instant full discharge to exactly `0.0`.
     // Frozen assignment-clamp idiom (see the module doc), not f64::clamp.
-    #[allow(clippy::manual_clamp)]
+    #[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
     pub fn step_soc(&self, soc: f64, i_a: f64, dt_s: f64) -> f64 {
         if !i_a.is_finite() || !dt_s.is_finite() {
             return soc;
@@ -508,7 +505,7 @@ impl BatteryPackModel {
     /// Fail-soft guard (same as the cell): a non-finite `i_a` or `dt_s`
     /// returns `soc` unchanged — never a silent NaN-to-0.0 discharge.
     // Frozen assignment-clamp idiom (see the module doc), not f64::clamp.
-    #[allow(clippy::manual_clamp)]
+    #[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
     pub fn step_soc(&self, soc: f64, i_a: f64, dt_s: f64) -> f64 {
         if !i_a.is_finite() || !dt_s.is_finite() {
             return soc;

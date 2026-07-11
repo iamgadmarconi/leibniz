@@ -1,28 +1,11 @@
 use std::collections::HashMap;
 
-use super::{Frame, FrameContext, FrameParamValue, FrameResult, request::FrameRequest};
+use super::{Frame, FrameParamValue, request::FrameRequest};
 use crate::runtime::{context::Context, errors::LeibnizResult, observability::run_observed};
 
 pub struct FrameService;
 
 impl FrameService {
-    /// Execute a frame transformation using the composable Frame type.
-    pub(crate) fn execute(
-        ctx: &Context<'_>,
-        frame: &Frame,
-        frame_ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameResult> {
-        run_observed("frames.execute", || {
-            let (body_ephemeris, trajectory_states) =
-                super::engines::transform_frame_data(ctx, frame, frame_ctx)?;
-
-            Ok(FrameResult {
-                body_ephemeris,
-                trajectory_states,
-            })
-        })
-    }
-
     pub fn reframe_accel_diagnostics(
         ctx: &Context<'_>,
         frame_type: &str,
@@ -35,6 +18,17 @@ impl FrameService {
     ) -> LeibnizResult<Vec<Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>>>
     {
         run_observed("frames.reframe_accel_diagnostics", || {
+            super::validate_len_limit(
+                "sample_times",
+                sample_times.len(),
+                super::MAX_FRAME_TIME_SAMPLES,
+            )?;
+            super::validate_frame_epochs("sample_times", sample_times, sample_times.len())?;
+            super::request::validate_optional_state_series(
+                "reference",
+                reference_states,
+                reference_times,
+            )?;
             let frame = Frame::parse(frame_type, reference_body, frame_params)?;
             let request = FrameRequest::from_frame(
                 &frame,
@@ -46,10 +40,15 @@ impl FrameService {
                 ctx,
             )?;
             let frame_ctx = request.context();
+            let ephemeris_times = frame_ctx.trajectory.sample_times.ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "validated frame request lost its explicit sample_times",
+                )
+            })?;
             let batch_request = super::accel_reframe::BatchAccelReframeRequest {
                 frame: &frame,
                 body_ephemeris: frame_ctx.body_ephemeris,
-                ephemeris_times: frame_ctx.trajectory.sample_times.unwrap_or(sample_times),
+                ephemeris_times,
                 diagnostics_list,
                 reference_states: frame_ctx.reference.reference_states,
                 reference_times: frame_ctx.reference.reference_times,
@@ -87,17 +86,19 @@ mod tests {
     use super::FrameService;
     use crate::{
         dynamics::dynamics::perturbations::AccelDiagnostics,
-        environment::{
-            bodies::BodyRegistry,
-            frames::{Frame, FrameBody, FrameBundle, FrameContext},
-            spice::SpiceBackend,
-        },
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
         runtime::{context::Context, errors::LeibnizResult},
     };
 
     struct MockSpice;
 
     impl SpiceBackend for MockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -150,189 +151,16 @@ mod tests {
         Context::new(spice, bodies)
     }
 
-    fn sample_ephemeris() -> FrameBundle {
-        FrameBundle::new(vec![
-            FrameBody {
-                velocities: None,
-                name: "earth".to_string(),
-                positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            },
-            FrameBody {
-                velocities: None,
-                name: "sun".to_string(),
-                positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-            },
-            FrameBody {
-                velocities: None,
-                name: "moon".to_string(),
-                positions: vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
-            },
-        ])
-        .expect("sample ephemeris should be valid")
-    }
-
-    #[test]
-    fn execute_body_inertial_offsets_ephemeris_and_states() {
-        let domain_ctx = domain_context();
-        let body_ephemeris = sample_ephemeris();
-        let trajectory_states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
-        let frame = Frame::parse("body_inertial", "earth", &HashMap::new()).unwrap();
-        let ctx = FrameContext {
-            body_ephemeris: &body_ephemeris,
-            trajectory: crate::environment::frames::TrajectoryData {
-                trajectory_states: Some(&trajectory_states),
-                sample_times: None,
-                trajectory_times: None,
-            },
-            reference: crate::environment::frames::ReferenceData {
-                reference_states: None,
-                reference_times: None,
-            },
-        };
-
-        let result =
-            FrameService::execute(&domain_ctx, &frame, &ctx).expect("frame transform should work");
-        assert_eq!(
-            result
-                .body_ephemeris
-                .body_positions("moon")
-                .expect("moon ephemeris should exist")[0],
-            [1.0, 0.0, 0.0]
-        );
-        assert_eq!(
-            result.trajectory_states.as_ref().unwrap()[0][0..3],
-            [1.0, 0.0, 0.0]
-        );
-    }
-
-    #[test]
-    fn execute_body_orbital_rotating_rotates_into_reference_frame() {
-        let domain_ctx = domain_context();
-        let body_ephemeris = sample_ephemeris();
-        let frame = Frame::parse("body_orbital_rotating", "earth", &HashMap::new()).unwrap();
-        let ctx = FrameContext {
-            body_ephemeris: &body_ephemeris,
-            trajectory: crate::environment::frames::TrajectoryData {
-                trajectory_states: None,
-                sample_times: None,
-                trajectory_times: None,
-            },
-            reference: crate::environment::frames::ReferenceData {
-                reference_states: None,
-                reference_times: None,
-            },
-        };
-
-        let result =
-            FrameService::execute(&domain_ctx, &frame, &ctx).expect("frame transform should work");
-        let moon_positions = result
-            .body_ephemeris
-            .body_positions("moon")
-            .expect("moon ephemeris should exist");
-        assert!((moon_positions[1][0] - 1.0).abs() < 1e-12);
-        assert!(moon_positions[1][1].abs() < 1e-12);
-    }
-
-    #[test]
-    fn body_fixed_requires_time_context() {
-        let body_ephemeris = sample_ephemeris();
-        let frame = Frame::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
-        let ctx = FrameContext {
-            body_ephemeris: &body_ephemeris,
-            trajectory: crate::environment::frames::TrajectoryData {
-                trajectory_states: None,
-                sample_times: None,
-                trajectory_times: None,
-            },
-            reference: crate::environment::frames::ReferenceData {
-                reference_states: None,
-                reference_times: None,
-            },
-        };
-
-        let bodies = BodyRegistry::new();
-        let domain_ctx = Context::new(&MockSpice, &bodies);
-        let err = FrameService::execute(&domain_ctx, &frame, &ctx)
-            .expect_err("missing time context should fail");
-        assert!(err.to_string().contains("sample_times"));
-    }
-
-    #[test]
-    fn cr3bp_rotating_uses_explicit_primary_and_secondary_bodies() {
-        use crate::environment::frames::FrameParamValue;
-        let domain_ctx = domain_context();
-        let body_ephemeris = FrameBundle::new(vec![
-            FrameBody {
-                velocities: None,
-                name: "alpha".to_string(),
-                positions: vec![[10.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
-            },
-            FrameBody {
-                velocities: None,
-                name: "earth".to_string(),
-                positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            },
-            FrameBody {
-                velocities: None,
-                name: "moon".to_string(),
-                positions: vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
-            },
-        ])
-        .expect("bundle should be valid");
-        let frame = Frame::parse(
-            "cr3bp_rotating",
-            "",
-            &HashMap::from([
-                (
-                    "primary_body".to_string(),
-                    FrameParamValue::String("earth".to_string()),
-                ),
-                (
-                    "secondary_body".to_string(),
-                    FrameParamValue::String("moon".to_string()),
-                ),
-            ]),
-        )
-        .expect("cr3bp frame should parse");
-        let ctx = FrameContext {
-            body_ephemeris: &body_ephemeris,
-            trajectory: crate::environment::frames::TrajectoryData {
-                trajectory_states: None,
-                sample_times: None,
-                trajectory_times: None,
-            },
-            reference: crate::environment::frames::ReferenceData {
-                reference_states: None,
-                reference_times: None,
-            },
-        };
-
-        let result =
-            FrameService::execute(&domain_ctx, &frame, &ctx).expect("frame transform should work");
-        let moon_positions = result
-            .body_ephemeris
-            .body_positions("moon")
-            .expect("moon ephemeris should exist");
-        // In the synodic frame the moon lies on the +x axis; verify it was
-        // rotated so that the y and z components are near zero.
-        assert!(moon_positions[1][1].abs() < 1e-6);
-        assert!(moon_positions[1][2].abs() < 1e-12);
-        // Distance from the origin should match the original bary-relative distance.
-        let d = (moon_positions[1][0].powi(2)
-            + moon_positions[1][1].powi(2)
-            + moon_positions[1][2].powi(2))
-        .sqrt();
-        assert!(d > 0.1, "moon should be away from origin in synodic frame");
-    }
-
     #[test]
     fn reframe_accel_diagnostics_builds_frame_context_inside_service() {
         let domain_ctx = domain_context();
-        let diagnostics = AccelDiagnostics {
-            sample_times: vec![0.0],
-            term_ids: vec!["total".to_string()],
-            values_flat: vec![1.0, 2.0, 3.0],
-        };
+        let diagnostics = AccelDiagnostics::try_new(
+            vec![0.0],
+            vec!["total".to_string()],
+            vec![1.0, 2.0, 3.0],
+            Vec::new(),
+        )
+        .expect("diagnostics fixture should validate");
 
         let results = FrameService::reframe_accel_diagnostics(
             &domain_ctx,
@@ -347,19 +175,21 @@ mod tests {
         .expect("service boundary should reframe diagnostics");
 
         let reframed = results[0].as_ref().expect("diagnostics should be present");
-        assert_eq!(reframed.sample_times, diagnostics.sample_times);
-        assert_eq!(reframed.term_ids, diagnostics.term_ids);
-        assert_eq!(reframed.values_flat, diagnostics.values_flat);
+        assert_eq!(reframed.sample_times(), diagnostics.sample_times());
+        assert_eq!(reframed.term_ids(), diagnostics.term_ids());
+        assert_eq!(reframed.values_flat(), diagnostics.values_flat());
     }
 
     #[test]
     fn reframe_constant_accel_diagnostics_parses_spice_axes_inside_service() {
         let domain_ctx = domain_context();
-        let diagnostics = AccelDiagnostics {
-            sample_times: vec![0.0],
-            term_ids: vec!["total".to_string()],
-            values_flat: vec![1.0, 0.0, 0.0],
-        };
+        let diagnostics = AccelDiagnostics::try_new(
+            vec![0.0],
+            vec!["total".to_string()],
+            vec![1.0, 0.0, 0.0],
+            Vec::new(),
+        )
+        .expect("diagnostics fixture should validate");
 
         let reframed = FrameService::reframe_constant_accel_diagnostics(
             &domain_ctx,
@@ -370,8 +200,8 @@ mod tests {
         )
         .expect("constant service boundary should reframe diagnostics");
 
-        assert_eq!(reframed.sample_times, diagnostics.sample_times);
-        assert_eq!(reframed.term_ids, diagnostics.term_ids);
-        assert_eq!(reframed.values_flat, diagnostics.values_flat);
+        assert_eq!(reframed.sample_times(), diagnostics.sample_times());
+        assert_eq!(reframed.term_ids(), diagnostics.term_ids());
+        assert_eq!(reframed.values_flat(), diagnostics.values_flat());
     }
 }

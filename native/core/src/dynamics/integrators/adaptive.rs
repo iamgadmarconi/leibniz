@@ -18,7 +18,7 @@
 use core::ops::ControlFlow;
 
 use super::{
-    EventFn, IntegrationResult, RhsCallback,
+    EventFn, IntegrationResult, RefinedEventHit, RhsCallback,
     utils::{
         adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
         ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
@@ -26,7 +26,7 @@ use super::{
     },
 };
 use crate::{
-    dynamics::events::{EventEdge, event_crossed, event_satisfied},
+    dynamics::events::{CrossingDirection, EventEdge, event_crossed, event_satisfied},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -40,7 +40,7 @@ pub(crate) struct AdaptiveOptions {
     pub(crate) min_step: f64,
     pub(crate) max_steps: usize,
     pub(crate) retain_internal_history: bool,
-    pub(crate) direction: i32,
+    pub(crate) direction: CrossingDirection,
     pub(crate) terminal: bool,
     pub(crate) xtol: f64,
     pub(crate) gtol: f64,
@@ -100,9 +100,8 @@ pub(crate) trait AdaptiveKernel {
         h: f64,
     ) -> LeibnizResult<()>;
 
-    /// Debug-build finiteness checks on the trial state and error estimates.
-    /// Must be a no-op in release builds.
-    fn check_trial_debug(&self) -> LeibnizResult<()>;
+    /// Validate every trial value that may enter an accepted output row.
+    fn validate_trial(&self) -> LeibnizResult<()>;
 
     /// Scaled error norm of the most recent trial step.
     fn error_norm(&self, y: &[f64], h: f64, rtol: f64, atol: f64) -> f64;
@@ -188,14 +187,23 @@ struct EventSink<'cb, 'ev> {
     derivatives_flat: Vec<f64>,
     y_hit_buf: Vec<f64>,
     f_hit_buf: Vec<f64>,
-    event_hit: bool,
-    event_time: Option<f64>,
-    event_state: Option<Vec<f64>>,
-    event_edge: Option<EventEdge>,
-    event_value: Option<f64>,
+    event: Option<RefinedEventHit>,
 }
 
 impl EventSink<'_, '_> {
+    fn validate_next_row(&self) -> LeibnizResult<()> {
+        let retained = self
+            .states_flat
+            .len()
+            .checked_add(self.derivatives_flat.len())
+            .ok_or_else(|| {
+                LeibnizError::validation("integration event-history scalar count overflowed")
+            })?;
+        super::budget::IntegrationWorkBudget
+            .validate_retained_scalar_growth(retained, self.dim * 2)
+            .map(drop)
+    }
+
     fn take_result(&mut self, accepted: usize, rejected: usize) -> IntegrationResult {
         IntegrationResult {
             dim: self.dim,
@@ -206,11 +214,7 @@ impl EventSink<'_, '_> {
             derivatives_flat: core::mem::take(&mut self.derivatives_flat),
             accepted_steps: accepted,
             rejected_steps: rejected,
-            event_hit: self.event_hit,
-            event_time: self.event_time,
-            event_state: self.event_state.take(),
-            event_edge: self.event_edge,
-            event_value: self.event_value,
+            event: self.event.take(),
         }
     }
 }
@@ -232,14 +236,10 @@ impl<K: AdaptiveKernel> StepSink<K> for EventSink<'_, '_> {
             };
             let t_hit =
                 kernel.refine_event(rhs, self.event_fn, &seg, &self.opts, &mut self.y_hit_buf)?;
-            if cfg!(debug_assertions) {
-                ensure_finite_vec(&self.y_hit_buf, K::MSG_REFINE_STATE)?;
-            }
+            ensure_finite_vec(&self.y_hit_buf, K::MSG_REFINE_STATE)?;
 
             rhs(t_hit, &self.y_hit_buf, &mut self.f_hit_buf)?;
-            if cfg!(debug_assertions) {
-                ensure_finite_vec(&self.f_hit_buf, K::MSG_REFINE_DERIV)?;
-            }
+            ensure_finite_vec(&self.f_hit_buf, K::MSG_REFINE_DERIV)?;
 
             let g_hit = self.event_fn.eval(t_hit, &self.y_hit_buf)?;
             let edge = if self.g_prev < 0.0 {
@@ -248,14 +248,12 @@ impl<K: AdaptiveKernel> StepSink<K> for EventSink<'_, '_> {
                 EventEdge::Falling
             };
 
-            if !self.event_hit {
-                self.event_hit = true;
-                self.event_time = Some(t_hit);
-                self.event_state = Some(self.y_hit_buf.clone());
-                self.event_edge = Some(edge);
-                self.event_value = Some(g_hit);
+            let hit = RefinedEventHit::new(self.dim, t_hit, self.y_hit_buf.clone(), edge, g_hit)?;
+            if self.event.is_none() {
+                self.event = Some(hit);
             }
             if self.opts.terminal {
+                self.validate_next_row()?;
                 self.ts.push(t_hit);
                 self.states_flat.extend_from_slice(&self.y_hit_buf);
                 self.derivatives_flat.extend_from_slice(&self.f_hit_buf);
@@ -265,6 +263,7 @@ impl<K: AdaptiveKernel> StepSink<K> for EventSink<'_, '_> {
             }
         }
 
+        self.validate_next_row()?;
         self.ts.push(step.t_new);
         self.states_flat.extend_from_slice(kernel.y_trial());
         self.derivatives_flat.extend_from_slice(kernel.f_trial());
@@ -292,11 +291,21 @@ impl<K: AdaptiveKernel> StepSink<K> for StreamSink<'_> {
         rhs: &mut RhsCallback<'_>,
         step: &AcceptedStep<'_>,
     ) -> LeibnizResult<ControlFlow<IntegrationResult>> {
+        if let Some(ys_internal) = self.ys_internal.as_mut() {
+            let retained = self
+                .states_flat
+                .len()
+                .checked_add(self.derivatives_flat.len())
+                .and_then(|value| value.checked_add(ys_internal.len()))
+                .ok_or_else(|| {
+                    LeibnizError::validation("integration internal-history scalar count overflowed")
+                })?;
+            super::budget::IntegrationWorkBudget
+                .validate_retained_scalar_growth(retained, self.dim)?;
+            ys_internal.extend_from_slice(kernel.y_trial());
+        }
         if let Some(ts_internal) = self.ts_internal.as_mut() {
             ts_internal.push(step.t_new);
-        }
-        if let Some(ys_internal) = self.ys_internal.as_mut() {
-            ys_internal.extend_from_slice(kernel.y_trial());
         }
 
         if self.eval_idx < self.t_eval.len() && self.t_eval[self.eval_idx] <= step.t_new {
@@ -374,7 +383,7 @@ fn drive_loop<K: AdaptiveKernel, S: StepSink<K>>(
         ensure_positive_finite_step(h, K::MSG_NONPOSITIVE_STEP)?;
 
         kernel.try_step(rhs, t, y, h)?;
-        kernel.check_trial_debug()?;
+        kernel.validate_trial()?;
 
         let err_norm = kernel.error_norm(y, h, opts.rtol, opts.atol);
         ensure_finite_scalar(err_norm, K::MSG_NONFINITE_NORM)?;
@@ -446,13 +455,10 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
     };
 
     let mut y = y0.to_vec();
+    kernel.eval_initial(rhs, t0, &y)?;
+    ensure_finite_vec(kernel.f_curr(), K::MSG_NONFINITE_DERIV)?;
 
     if let Some(event_cb) = event_fn {
-        kernel.eval_initial(rhs, t0, &y)?;
-        if cfg!(debug_assertions) {
-            ensure_finite_vec(kernel.f_curr(), K::MSG_NONFINITE_DERIV)?;
-        }
-
         let ts = vec![t0];
         let mut states_flat = Vec::with_capacity(dim * 64);
         let mut derivatives_flat = Vec::with_capacity(dim * 64);
@@ -463,6 +469,7 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
         let h0 = compute_initial_step(
             rhs,
             t0,
+            tf,
             &y,
             kernel.f_curr(),
             K::INITIAL_STEP_ORDER,
@@ -482,19 +489,17 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
             derivatives_flat,
             y_hit_buf: vec![0.0; dim],
             f_hit_buf: vec![0.0; dim],
-            event_hit: false,
-            event_time: None,
-            event_state: None,
-            event_edge: None,
-            event_value: None,
+            event: None,
         };
 
         if event_satisfied(sink.g_prev, opts.gtol) {
-            sink.event_hit = true;
-            sink.event_time = Some(t0);
-            sink.event_state = Some(y.clone());
-            sink.event_edge = Some(EventEdge::AtSurface);
-            sink.event_value = Some(sink.g_prev);
+            sink.event = Some(RefinedEventHit::new(
+                dim,
+                t0,
+                y.clone(),
+                EventEdge::AtSurface,
+                sink.g_prev,
+            )?);
             if opts.terminal {
                 return Ok(sink.take_result(0, 0));
             }
@@ -507,8 +512,6 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
     }
 
     // ---- non-event path (streaming dense output) ----
-    kernel.eval_initial(rhs, t0, &y)?;
-
     let ts_internal = opts.retain_internal_history.then(|| vec![t0]);
     let ys_internal = opts.retain_internal_history.then(|| {
         let mut ys = Vec::with_capacity(dim * 64);
@@ -524,6 +527,7 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
     let h0 = compute_initial_step(
         rhs,
         t0,
+        tf,
         &y,
         kernel.f_curr(),
         K::INITIAL_STEP_ORDER,
@@ -554,11 +558,7 @@ pub(crate) fn integrate_adaptive<K: AdaptiveKernel>(
             internal_states_flat: sink.ys_internal,
             accepted_steps: accepted,
             rejected_steps: rejected,
-            event_hit: false,
-            event_time: None,
-            event_state: None,
-            event_edge: None,
-            event_value: None,
+            event: None,
         }),
     }
 }

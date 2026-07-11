@@ -1,14 +1,13 @@
-//! SINGLE HOME for the trajectory default-time-span rule at the python
-//! boundary (FROZEN time convention: absolute TDB `et` seconds past
-//! J2000).
+//! Python boundary adapter for the core trajectory default-time-span rule
+//! (absolute TDB `et` seconds past J2000 when epoch-anchored).
 //!
 //! Trajectory sample times are RELATIVE to `metadata().epoch_et` when
 //! that anchor is set; the default `time_span` of every analysis entry
 //! point (access, comms) is the trajectory's absolute span
 //! `(epoch_et + t_first, epoch_et + t_last)` — or the raw sample span
-//! when no anchor is recorded. Keeping the rule here (instead of one
-//! copy per module) means a change to the epoch anchoring cannot update
-//! one call path and leave access and comms defaults disagreeing.
+//! when no anchor is recorded. The arithmetic lives in
+//! [`Trajectory::absolute_time_span`]; this module only translates its error
+//! into a Python exception shared by access and comms entry points.
 
 use native_core::dynamics::trajectory::Trajectory;
 use pyo3::{PyResult, exceptions::PyValueError};
@@ -17,16 +16,9 @@ use pyo3::{PyResult, exceptions::PyValueError};
 /// offset by `metadata().epoch_et` when set. Errors on an empty
 /// trajectory (no samples means no derivable default span).
 pub(crate) fn absolute_time_span(trajectory: &Trajectory) -> PyResult<(f64, f64)> {
-    let times = trajectory.times();
-    if times.is_empty() {
-        return Err(PyValueError::new_err(
-            "trajectory has no samples: cannot derive a default time_span",
-        ));
-    }
-    Ok(match trajectory.metadata().epoch_et {
-        Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
-        None => (times[0], times[times.len() - 1]),
-    })
+    trajectory
+        .absolute_time_span()
+        .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 #[cfg(test)]
@@ -72,8 +64,8 @@ mod tests {
 
     /// FROZEN epoch-anchoring rule: with `epoch_et` set the span is
     /// offset by it; without an anchor the raw sample span is returned.
-    /// This single home is shared by the access AND comms default-span
-    /// call paths (modules/analysis/access.rs, modules/comms/compute.rs).
+    /// This adapter is shared by the access AND comms default-span call paths
+    /// (modules/analysis/access.rs, modules/comms/compute.rs).
     #[test]
     fn span_is_epoch_anchored_when_metadata_carries_an_epoch() {
         let anchored = absolute_time_span(&trajectory(Some(500.0))).expect("span derives");

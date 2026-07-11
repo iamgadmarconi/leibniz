@@ -1,12 +1,15 @@
 use native_core::{
     dynamics::transfers::{
-        LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
-        TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
-        TransferStrategySpec,
+        LambertPorkchopRequest, LambertPorkchopSolution, LambertRequest, LambertService,
+        LambertSpec, MultiRevBranch, ORBITAL_STATE_ROW_WIDTH, OrbitalStateBatchShape,
+        OrbitalStateConversionService, TransferOutcome, TransferPath, TransferRequest,
+        TransferService, TransferSpec, TransferStrategySpec, TransferWorkBudget,
+        TrueAnomalyOrbitalElements,
         flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
-        kepler::{OrbitalElements, ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
+        mga::MgaAlgorithmOptions,
         tisserand::{TisserandBodySpec, compute_multi_body_grids},
     },
+    environment::bodies::BodyRegistryKey,
     math::numerics::math::norm3,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
@@ -20,8 +23,8 @@ use super::transfer_mga::build_mga_solution;
 use crate::{
     support::{
         py_arrays::{
-            flat_to_pyarray2, parse_matrix_2d_flat_with_cols, parse_state_samples_6, parse_vec3,
-            validate_finite_array,
+            flat_to_pyarray2, matrix_2d_shape, parse_matrix_2d_flat_with_cols,
+            parse_state_samples_6, parse_vec3, validate_finite_array,
         },
         py_errors::to_py_err,
     },
@@ -41,13 +44,125 @@ use crate::{
     },
 };
 
-pub(super) fn normalize_body_id(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
+fn body_key(value: &str, label: &str) -> PyResult<BodyRegistryKey> {
+    BodyRegistryKey::new(value).map_err(|error| PyValueError::new_err(format!("{label}: {error}")))
+}
+
+fn optional_body_key(value: Option<&str>, label: &str) -> PyResult<Option<BodyRegistryKey>> {
+    value.map(|value| body_key(value, label)).transpose()
+}
+
+fn body_keys(values: Vec<String>, label: &str) -> PyResult<Vec<BodyRegistryKey>> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| body_key(&value, &format!("{label}[{index}]")))
+        .collect()
+}
+
+fn project_porkchop_result(
+    solution: &LambertPorkchopSolution,
+    central_body: Option<String>,
+) -> PorkchopResult {
+    let best = solution.best_cell();
+    PorkchopResult {
+        central_body,
+        c3_departure_flat: solution.c3_departure_grid().to_vec(),
+        v_inf_arrival_flat: solution.v_inf_arrival_grid().to_vec(),
+        tof_days_flat: solution.tof_days_grid().to_vec(),
+        n_departures: solution.n_departures(),
+        n_arrivals: solution.n_arrivals(),
+        feasible_count: solution.feasible_count(),
+        best_departure_index: best.map(|cell| cell.dep_idx),
+        best_arrival_index: best.map(|cell| cell.arr_idx),
+        best_c3_departure: best.map(|cell| cell.c3_departure),
+        best_v_inf_arrival: best.map(|cell| cell.v_inf_arrival),
+        best_tof_days: best.map(|cell| cell.tof_days),
+        departures: solution.departures().to_vec(),
+        arrivals: solution.arrivals().to_vec(),
+        best_departure_epoch: solution.best_departure_epoch(),
+        best_arrival_epoch: solution.best_arrival_epoch(),
+    }
+}
+
+#[pyfunction(name = "_validate_transfer_porkchop_grid")]
+fn validate_transfer_porkchop_grid(departure_count: usize, arrival_count: usize) -> PyResult<()> {
+    let budget = TransferWorkBudget::default();
+    let cells = budget
+        .checked_grid_cells(
+            "Lambert porkchop grid",
+            &[
+                ("departure sample count", departure_count, 1),
+                ("arrival sample count", arrival_count, 1),
+            ],
+        )
+        .map_err(to_py_err)?;
+    budget
+        .checked_solver_work("Lambert porkchop solve", &[("Lambert solves", cells)])
+        .map_err(to_py_err)?;
+    Ok(())
+}
+
+#[pyfunction(name = "_validate_transfer_tisserand_grid")]
+fn validate_transfer_tisserand_grid(
+    body_count: usize,
+    contour_count: usize,
+    points_per_contour: usize,
+) -> PyResult<()> {
+    TransferWorkBudget::default()
+        .checked_grid_cells(
+            "Tisserand contour grid",
+            &[
+                ("Tisserand body count", body_count, 1),
+                ("Tisserand contour count", contour_count, 1),
+                ("Tisserand points per contour", points_per_contour, 1),
+            ],
+        )
+        .map_err(to_py_err)?;
+    Ok(())
+}
+
+#[pyfunction(name = "_validate_mga_sequence_enumeration")]
+#[pyo3(signature = (departure_body, arrival_body, flyby_candidates, max_flybys, allow_resonant=false))]
+fn validate_mga_sequence_enumeration(
+    departure_body: String,
+    arrival_body: String,
+    flyby_candidates: Vec<String>,
+    max_flybys: usize,
+    allow_resonant: bool,
+) -> PyResult<()> {
+    let departure_body = body_key(&departure_body, "departure_body")?;
+    let arrival_body = body_key(&arrival_body, "arrival_body")?;
+    let flyby_candidates = body_keys(flyby_candidates, "flyby_candidates")?;
+    TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
+        departure_body,
+        arrival_body,
+        flyby_candidates,
+        max_flybys,
+        allow_resonant,
+    ))
+    .map_err(to_py_err)?;
+    Ok(())
+}
+
+#[pyfunction(name = "_validate_mga_sequence_length")]
+fn validate_mga_sequence_length(sequence_len: usize) -> PyResult<()> {
+    let budget = TransferWorkBudget::default();
+    budget
+        .validate_axis_count("MGA sequence body count", sequence_len, 2)
+        .map_err(to_py_err)?;
+    budget
+        .validate_recursion_depth("MGA sequence leg count", sequence_len - 1)
+        .map_err(to_py_err)?;
+    Ok(())
 }
 
 #[pyfunction]
 #[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, prograde = true, path = "short", branch = "right"))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn solve_lambert<'py>(
     py: Python<'py>,
     r1: PyReadonlyArray1<'py, f64>,
@@ -79,10 +194,10 @@ fn solve_lambert<'py>(
         .map_err(to_py_err)?;
 
     Ok(LambertSolution {
-        v1: solution.v1,
-        v2: solution.v2,
-        extremal_distances: solution.extremal_distances,
-        solver: solution.solver.as_str().to_owned(),
+        v1: solution.v1(),
+        v2: solution.v2(),
+        extremal_distances: solution.extremal_distances(),
+        solver: solution.solver().as_str().to_owned(),
         prograde,
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
@@ -104,7 +219,10 @@ fn solve_lambert<'py>(
     branch = "right",
     ctx,
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn solve_lambert_transfer(
     py: Python<'_>,
     departure_body: &str,
@@ -122,13 +240,16 @@ fn solve_lambert_transfer(
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+    let departure_body = body_key(departure_body, "departure_body")?;
+    let arrival_body = body_key(arrival_body, "arrival_body")?;
+    let central_body = optional_body_key(central_body, "central_body")?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::lambert_body_lookup(
-            departure_body.into(),
-            arrival_body.into(),
+            departure_body.clone(),
+            arrival_body.clone(),
             departure_et,
             arrival_et,
-            central_body.map(|body| body.to_string()),
+            central_body,
             revolutions,
             prograde,
             path,
@@ -153,22 +274,22 @@ fn solve_lambert_transfer(
     };
 
     Ok(LambertTransferSolution {
-        v1: payload.solution.v1,
-        v2: payload.solution.v2,
-        extremal_distances: payload.solution.extremal_distances,
-        solver: payload.solution.solver.as_str().to_owned(),
+        v1: payload.solution.v1(),
+        v2: payload.solution.v2(),
+        extremal_distances: payload.solution.extremal_distances(),
+        solver: payload.solution.solver().as_str().to_owned(),
         prograde,
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
         revolutions,
-        departure_body: normalize_body_id(departure_body),
-        arrival_body: normalize_body_id(arrival_body),
+        departure_body: departure_body.to_string(),
+        arrival_body: arrival_body.to_string(),
         departure_epoch: departure_et,
         arrival_epoch: arrival_et,
         departure_state: PySpacecraftState::from_core(payload.departure_state.clone()),
         arrival_state: PySpacecraftState::from_core(payload.arrival_state.clone()),
         mu: payload.mu,
-        central_body: payload.central_body.clone(),
+        central_body: payload.central_body.to_string(),
     })
 }
 
@@ -187,7 +308,10 @@ fn solve_lambert_transfer(
     samples_per_arc = 400,
     ctx,
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn solve_lambert_propagation_transfer(
     py: Python<'_>,
     departure_body: &str,
@@ -206,13 +330,16 @@ fn solve_lambert_propagation_transfer(
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+    let departure_body = body_key(departure_body, "departure_body")?;
+    let arrival_body = body_key(arrival_body, "arrival_body")?;
+    let central_body = optional_body_key(central_body, "central_body")?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::lambert_propagation_body_lookup(
-            departure_body.into(),
-            arrival_body.into(),
+            departure_body,
+            arrival_body,
             departure_et,
             arrival_et,
-            central_body.map(|body| body.to_string()),
+            central_body,
             revolutions,
             prograde,
             path,
@@ -242,24 +369,24 @@ fn solve_lambert_propagation_transfer(
         .iter()
         .map(|entry| {
             Ok((
-                entry.body_id.clone(),
+                entry.body_id.to_string(),
                 PyTrajectory::from_core(entry.trajectory.clone())?,
             ))
         })
         .collect::<PyResult<Vec<_>>>()?;
 
     Ok(LambertTransferPropagationResult {
-        v1: payload.solution.v1,
-        v2: payload.solution.v2,
-        extremal_distances: payload.solution.extremal_distances,
-        solver: payload.solution.solver.as_str().to_owned(),
+        v1: payload.solution.v1(),
+        v2: payload.solution.v2(),
+        extremal_distances: payload.solution.extremal_distances(),
+        solver: payload.solution.solver().as_str().to_owned(),
         prograde,
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
         revolutions,
-        departure_body: normalize_body_id(departure_body),
-        arrival_body: normalize_body_id(arrival_body),
-        central_body: payload.central_body.clone(),
+        departure_body: payload.departure_body.to_string(),
+        arrival_body: payload.arrival_body.to_string(),
+        central_body: payload.central_body.to_string(),
         mu: payload.mu,
         departure_epoch: payload.departure_epoch,
         arrival_epoch: payload.arrival_epoch,
@@ -284,7 +411,10 @@ fn solve_lambert_propagation_transfer(
     path = "short",
     branch = "right",
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn solve_lambert_trajectory_transfer(
     py: Python<'_>,
     departure_trajectory: &PyTrajectory,
@@ -330,10 +460,10 @@ fn solve_lambert_trajectory_transfer(
     };
 
     Ok(LambertTrajectoryTransferSolution {
-        v1: payload.solution.v1,
-        v2: payload.solution.v2,
-        extremal_distances: payload.solution.extremal_distances,
-        solver: payload.solution.solver.as_str().to_owned(),
+        v1: payload.solution.v1(),
+        v2: payload.solution.v2(),
+        extremal_distances: payload.solution.extremal_distances(),
+        solver: payload.solution.solver().as_str().to_owned(),
         prograde,
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
@@ -360,7 +490,10 @@ fn solve_lambert_trajectory_transfer(
     branch = "right",
     ctx,
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn solve_porkchop_transfer<'py>(
     py: Python<'py>,
     departure_body: &str,
@@ -374,19 +507,23 @@ fn solve_porkchop_transfer<'py>(
     branch: &str,
     ctx: &PyContext,
 ) -> PyResult<PorkchopResult> {
+    validate_transfer_porkchop_grid(departure_epochs.len()?, arrival_epochs.len()?)?;
     let deps_slice = departure_epochs.as_slice()?;
     let arrs_slice = arrival_epochs.as_slice()?;
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+    let departure_body = body_key(departure_body, "departure_body")?;
+    let arrival_body = body_key(arrival_body, "arrival_body")?;
+    let central_body = optional_body_key(central_body, "central_body")?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::lambert_porkchop_body_lookup(
-            departure_body.into(),
-            arrival_body.into(),
+            departure_body,
+            arrival_body,
             deps_slice.to_vec(),
             arrs_slice.to_vec(),
-            central_body.map(|body| body.to_string()),
+            central_body,
             revolutions,
             prograde,
             path,
@@ -410,24 +547,10 @@ fn solve_porkchop_transfer<'py>(
         }
     };
 
-    Ok(PorkchopResult {
-        central_body: Some(payload.central_body.clone()),
-        c3_departure_flat: payload.solution.c3_departure_grid.clone(),
-        v_inf_arrival_flat: payload.solution.v_inf_arrival_grid.clone(),
-        tof_days_flat: payload.solution.tof_days_grid.clone(),
-        n_departures: payload.solution.n_departures,
-        n_arrivals: payload.solution.n_arrivals,
-        feasible_count: payload.solution.feasible_count,
-        best_departure_index: payload.solution.best_departure_index,
-        best_arrival_index: payload.solution.best_arrival_index,
-        best_c3_departure: payload.solution.best_c3_departure,
-        best_v_inf_arrival: payload.solution.best_v_inf_arrival,
-        best_tof_days: payload.solution.best_tof_days,
-        departures: payload.solution.departures.clone(),
-        arrivals: payload.solution.arrivals.clone(),
-        best_departure_epoch: payload.solution.best_departure_epoch,
-        best_arrival_epoch: payload.solution.best_arrival_epoch,
-    })
+    Ok(project_porkchop_result(
+        &payload.solution,
+        Some(payload.central_body.to_string()),
+    ))
 }
 
 #[pyfunction]
@@ -441,8 +564,9 @@ fn compute_flyby_transfer<'py>(
     ctx: &PyContext,
 ) -> PyResult<FlybyResult> {
     let v_inf = parse_vec3("v_inf_in", v_inf_in)?;
+    let body = body_key(body, "body")?;
     let request = TransferRequest::from_spec_with_context(
-        TransferSpec::flyby_body_lookup(body.into(), v_inf, periapsis_radius_km, beta),
+        TransferSpec::flyby_body_lookup(body.clone(), v_inf, periapsis_radius_km, beta),
         ctx.get(),
     )
     .map_err(to_py_err)?;
@@ -462,7 +586,7 @@ fn compute_flyby_transfer<'py>(
     };
 
     Ok(FlybyResult {
-        body: normalize_body_id(body),
+        body: body.to_string(),
         v_inf_in: v_inf,
         v_inf_mag: norm3(v_inf),
         v_inf_out: payload.result.v_inf_out,
@@ -488,6 +612,8 @@ fn compute_tisserand_grids_transfer<'py>(
     colors: Option<Vec<String>>,
     ctx: &PyContext,
 ) -> PyResult<Vec<TisserandBodyGrid>> {
+    validate_transfer_tisserand_grid(body_names.len(), n_vinf, n_points)?;
+    let body_names = body_keys(body_names, "body_names")?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::tisserand_body_lookup(body_names, v_inf_range, n_vinf, n_points),
         ctx.get(),
@@ -526,7 +652,7 @@ fn compute_tisserand_grids_transfer<'py>(
             })
             .collect();
         out.push(TisserandBodyGrid {
-            body_id: grid.body_id.clone(),
+            body_id: grid.body_id.to_string(),
             color,
             contours,
         });
@@ -546,7 +672,10 @@ fn compute_tisserand_grids_transfer<'py>(
     path = "short",
     branch = "right"
 ))]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Python-visible signature is a stable transport contract and keeps each validated field explicit."
+)]
 fn solve_lambert_porkchop<'py>(
     py: Python<'py>,
     departure_states: PyReadonlyArray2<'py, f64>,
@@ -559,6 +688,14 @@ fn solve_lambert_porkchop<'py>(
     path: &str,
     branch: &str,
 ) -> PyResult<PorkchopResult> {
+    let departure_state_count = departure_states.as_array().nrows();
+    let arrival_state_count = arrival_states.as_array().nrows();
+    validate_transfer_porkchop_grid(departure_state_count, arrival_state_count)?;
+    if departures.len()? != departure_state_count || arrivals.len()? != arrival_state_count {
+        return Err(PyValueError::new_err(
+            "Lambert porkchop state and epoch axes must have matching lengths",
+        ));
+    }
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
@@ -580,24 +717,7 @@ fn solve_lambert_porkchop<'py>(
         })
         .map_err(to_py_err)?;
 
-    Ok(PorkchopResult {
-        central_body: None,
-        c3_departure_flat: solution.c3_departure_grid,
-        v_inf_arrival_flat: solution.v_inf_arrival_grid,
-        tof_days_flat: solution.tof_days_grid,
-        n_departures: solution.n_departures,
-        n_arrivals: solution.n_arrivals,
-        feasible_count: solution.feasible_count,
-        best_departure_index: solution.best_departure_index,
-        best_arrival_index: solution.best_arrival_index,
-        best_c3_departure: solution.best_c3_departure,
-        best_v_inf_arrival: solution.best_v_inf_arrival,
-        best_tof_days: solution.best_tof_days,
-        departures: solution.departures,
-        arrivals: solution.arrivals,
-        best_departure_epoch: solution.best_departure_epoch,
-        best_arrival_epoch: solution.best_arrival_epoch,
-    })
+    Ok(project_porkchop_result(&solution, None))
 }
 
 #[pyfunction]
@@ -619,6 +739,9 @@ fn enumerate_mga_sequences_native(
     allow_resonant: bool,
     ctx: &PyContext,
 ) -> PyResult<MgaSequenceEnumResult> {
+    let departure_body = body_key(&departure_body, "departure_body")?;
+    let arrival_body = body_key(&arrival_body, "arrival_body")?;
+    let flyby_candidates = body_keys(flyby_candidates, "flyby_candidates")?;
     let request = TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
         departure_body,
         arrival_body,
@@ -643,12 +766,20 @@ fn enumerate_mga_sequences_native(
     };
 
     Ok(MgaSequenceEnumResult {
-        departure_body: payload.departure_body.clone(),
-        arrival_body: payload.arrival_body.clone(),
-        flyby_candidates: payload.flyby_candidates.clone(),
+        departure_body: payload.departure_body.to_string(),
+        arrival_body: payload.arrival_body.to_string(),
+        flyby_candidates: payload
+            .flyby_candidates
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         max_flybys: payload.max_flybys,
         allow_resonant: payload.allow_resonant,
-        sequences: payload.sequences.clone(),
+        sequences: payload
+            .sequences
+            .iter()
+            .map(|sequence| sequence.iter().map(ToString::to_string).collect())
+            .collect(),
         count: payload.count,
     })
 }
@@ -673,20 +804,96 @@ fn solve_mga_transfer<'py>(
     let bounds = bounds.unwrap_or_default();
     let mission = mission.unwrap_or_default();
     let optimizer = optimizer.unwrap_or_default();
+    let algorithm_options = optimizer.to_algorithm_options()?;
+    solve_mga_transfer_with_algorithm(py, sequence, bounds, mission, algorithm_options, ctx)
+}
+
+fn solve_mga_transfer_with_algorithm(
+    py: Python<'_>,
+    sequence: MgaSequenceConfig,
+    bounds: MgaBoundsConfig,
+    mission: MgaMissionConfig,
+    algorithm_options: MgaAlgorithmOptions,
+    ctx: &PyContext,
+) -> PyResult<MgaOptimizeResult> {
+    let budget = TransferWorkBudget::default();
+    let sequence_len = sequence.sequence.len();
+    budget
+        .validate_axis_count("MGA sequence body count", sequence_len, 2)
+        .map_err(to_py_err)?;
+    let n_legs = sequence_len - 1;
+    budget
+        .validate_recursion_depth("MGA sequence leg count", n_legs)
+        .map_err(to_py_err)?;
+    budget
+        .checked_grid_cells(
+            "MGA ephemeris grid",
+            &[
+                ("MGA sequence body count", sequence_len, 2),
+                ("MGA ephemeris sample count", mission.ephemeris_n_samples, 2),
+            ],
+        )
+        .map_err(to_py_err)?;
+    let family_search = &algorithm_options.family_search;
+    let enabled_path_count =
+        usize::from(family_search.allow_short_way) + usize::from(family_search.allow_long_way);
+    let enabled_branch_count = usize::from(family_search.allow_right_branch)
+        + usize::from(family_search.allow_left_branch);
+    let family_count = budget
+        .checked_lambert_family_count(
+            family_search.max_revolutions,
+            enabled_path_count,
+            enabled_branch_count,
+        )
+        .map_err(to_py_err)?;
+    if family_count == 0 {
+        return Err(PyValueError::new_err(
+            "MGA family search must enable at least one Lambert family",
+        ));
+    }
+    if family_search.max_family_combinations == 0 {
+        return Err(PyValueError::new_err(
+            "max_family_combinations must be positive",
+        ));
+    }
+    budget
+        .checked_family_assignment_work(n_legs, family_count, family_search.max_family_combinations)
+        .map_err(to_py_err)?;
+    for (label, bounds_len) in [
+        (
+            "tof_bounds_per_leg_days",
+            bounds.tof_bounds_per_leg_days.as_ref().map(Vec::len),
+        ),
+        (
+            "alpha_bounds_per_leg",
+            bounds.alpha_bounds_per_leg.as_ref().map(Vec::len),
+        ),
+        (
+            "rp_bounds_per_flyby",
+            bounds.rp_bounds_per_flyby.as_ref().map(Vec::len),
+        ),
+        (
+            "gamma_bounds_per_flyby",
+            bounds.gamma_bounds_per_flyby.as_ref().map(Vec::len),
+        ),
+    ] {
+        if let Some(bounds_len) = bounds_len {
+            budget
+                .validate_axis_count(label, bounds_len, 0)
+                .map_err(to_py_err)?;
+        }
+    }
     let trajectory_model = mission.parse_trajectory_model()?;
     let mission_mode = mission.parse_mission_mode()?;
-    let algorithm_options = optimizer.to_algorithm_options()?;
+    let sequence_body_ids = body_keys(sequence.sequence, "sequence")?;
+    let central_body = optional_body_key(sequence.central_body.as_deref(), "central_body")?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec {
             strategy: TransferStrategySpec::MgaNamedSequence {
-                sequence: sequence
-                    .sequence
-                    .iter()
-                    .map(|body| normalize_body_id(body))
-                    .collect(),
+                sequence: sequence_body_ids,
                 t0_bounds: sequence.t0_bounds,
                 total_tof_upper_seconds: sequence.total_tof_upper_seconds,
-                central_body: sequence.central_body.as_deref().map(normalize_body_id),
+                central_body,
                 launch_vinf_bounds: bounds.launch_vinf_bounds,
                 tof_bounds_days: bounds.tof_bounds_days,
                 launch_dir_u_bounds: bounds.launch_dir_u_bounds,
@@ -733,8 +940,12 @@ fn solve_mga_transfer<'py>(
         .collect::<Vec<_>>();
 
     Ok(MgaOptimizeResult {
-        sequence: payload.sequence_body_ids.clone(),
-        central_body: Some(payload.central_body.clone()),
+        sequence: payload
+            .sequence_body_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        central_body: Some(payload.central_body.to_string()),
         mu_central: Some(payload.mu),
         trajectory_model: payload.trajectory_model.as_str().to_owned(),
         mission_mode: payload.mission_mode.as_str().to_owned(),
@@ -743,6 +954,14 @@ fn solve_mga_transfer<'py>(
         best_dv: payload.best_dv,
         f_evals: payload.f_evals,
         family_assignments_considered: payload.family_assignments_considered,
+        has_feasible_solution: payload.has_feasible_solution,
+        termination: payload.termination.as_str().to_owned(),
+        mbh_outer_termination: payload
+            .mbh_outer_termination
+            .map(|termination| termination.as_str().to_owned()),
+        mbh_incumbent_termination: payload
+            .mbh_incumbent_termination
+            .map(|termination| termination.as_str().to_owned()),
         converged: payload.converged,
     })
 }
@@ -755,8 +974,7 @@ fn propagate_mga_transfer_solution<'py>(
     ctx: &PyContext,
     samples_per_leg: usize,
 ) -> PyResult<MgaTransferPropagationResult> {
-    let spec =
-        TransferSpec::mga_solution_propagation(solution.runtime.clone(), samples_per_leg.max(20));
+    let spec = TransferSpec::mga_solution_propagation(solution.runtime.clone(), samples_per_leg);
     let request = TransferRequest::from_spec(spec).map_err(to_py_err)?;
     let ctx_handle = ctx.get();
     let transfer_result = py
@@ -774,12 +992,16 @@ fn propagate_mga_transfer_solution<'py>(
                 .iter()
                 .map(|entry| {
                     Ok((
-                        entry.body_id.clone(),
+                        entry.body_id.to_string(),
                         PyTrajectory::from_core(entry.trajectory.clone())?,
                     ))
                 })
                 .collect::<PyResult<Vec<_>>>()?,
-            sequence: payload.sequence_body_ids.clone(),
+            sequence: payload
+                .sequence_body_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             launch_epoch: payload.launch_epoch,
             total_tof_days: payload.total_tof_days,
         }),
@@ -861,13 +1083,18 @@ fn coe_to_cartesian_ta_deg(
     mu: f64,
 ) -> PyResult<Vec<f64>> {
     const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
-    let i = i_deg * DEG2RAD;
-    let raan = raan_deg * DEG2RAD;
-    let aop = aop_deg * DEG2RAD;
-    let ta = ta_deg * DEG2RAD;
-    let ea = true_anomaly_to_eccentric_anomaly(ta, e);
-
-    let (r, v) = par2ic(OrbitalElements::from_array([a, e, i, raan, aop, ea]), mu);
+    let converter = OrbitalStateConversionService::new(mu).map_err(to_py_err)?;
+    let elements = TrueAnomalyOrbitalElements::new(
+        a,
+        e,
+        i_deg * DEG2RAD,
+        raan_deg * DEG2RAD,
+        aop_deg * DEG2RAD,
+        ta_deg * DEG2RAD,
+    );
+    let (r, v) = converter
+        .true_anomaly_to_cartesian(elements)
+        .map_err(to_py_err)?;
     Ok([r[0], r[1], r[2], v[0], v[1], v[2]].to_vec())
 }
 
@@ -877,10 +1104,23 @@ fn cartesian_to_coe<'py>(
     v: PyReadonlyArray1<'py, f64>,
     mu: f64,
 ) -> PyResult<Vec<f64>> {
+    let converter = OrbitalStateConversionService::new(mu).map_err(to_py_err)?;
     let r_vec = parse_vec3("r", r)?;
     let v_vec = parse_vec3("v", v)?;
-    let el = ic2par_ta(r_vec, v_vec, mu);
-    Ok(el.to_vec())
+    let elements = converter
+        .cartesian_to_true_anomaly(r_vec, v_vec)
+        .map_err(to_py_err)?;
+    Ok(elements.to_array().to_vec())
+}
+
+fn preflight_orbital_state_batch(
+    values: &PyReadonlyArray2<'_, f64>,
+    mu: f64,
+) -> PyResult<(OrbitalStateBatchShape, OrbitalStateConversionService)> {
+    let (row_count, column_count) = matrix_2d_shape(values);
+    let shape = OrbitalStateBatchShape::new(row_count, column_count).map_err(to_py_err)?;
+    let converter = OrbitalStateConversionService::new(mu).map_err(to_py_err)?;
+    Ok((shape, converter))
 }
 
 /// Batch-convert Cartesian state vectors to classical orbital elements.
@@ -893,17 +1133,19 @@ fn batch_cartesian_to_coe<'py>(
     states: PyReadonlyArray2<'py, f64>,
     mu: f64,
 ) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
-    let (slice, n) = parse_matrix_2d_flat_with_cols("states", &states, 6)?;
+    let (shape, converter) = preflight_orbital_state_batch(&states, mu)?;
+    let (flat, row_count) =
+        parse_matrix_2d_flat_with_cols("states", &states, ORBITAL_STATE_ROW_WIDTH)?;
+    debug_assert_eq!(row_count, shape.row_count());
 
-    let mut out = Vec::with_capacity(n * 6);
-    for i in 0..n {
-        let b = i * 6;
-        let r = [slice[b], slice[b + 1], slice[b + 2]];
-        let v = [slice[b + 3], slice[b + 4], slice[b + 5]];
-        let el = ic2par_ta(r, v, mu);
-        out.extend_from_slice(&el);
+    let mut out = Vec::with_capacity(shape.scalar_count());
+    for row in flat.chunks_exact(ORBITAL_STATE_ROW_WIDTH) {
+        let elements = converter
+            .cartesian_to_true_anomaly([row[0], row[1], row[2]], [row[3], row[4], row[5]])
+            .map_err(to_py_err)?;
+        out.extend_from_slice(&elements.to_array());
     }
-    flat_to_pyarray2(py, out, n, 6)
+    flat_to_pyarray2(py, out, shape.row_count(), ORBITAL_STATE_ROW_WIDTH)
 }
 
 /// Batch-convert classical orbital elements to Cartesian state vectors.
@@ -917,28 +1159,28 @@ fn batch_coe_to_cartesian<'py>(
     elements: PyReadonlyArray2<'py, f64>,
     mu: f64,
 ) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
-    use std::f64::consts::PI;
-    const DEG2RAD: f64 = PI / 180.0;
+    const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
+    let (shape, converter) = preflight_orbital_state_batch(&elements, mu)?;
+    let (flat, row_count) =
+        parse_matrix_2d_flat_with_cols("elements", &elements, ORBITAL_STATE_ROW_WIDTH)?;
+    debug_assert_eq!(row_count, shape.row_count());
 
-    let (slice, n) = parse_matrix_2d_flat_with_cols("elements", &elements, 6)?;
-
-    let mut out = Vec::with_capacity(n * 6);
-    for i in 0..n {
-        let b = i * 6;
-        let a = slice[b];
-        let e = slice[b + 1];
-        let i_rad = slice[b + 2] * DEG2RAD;
-        let raan = slice[b + 3] * DEG2RAD;
-        let aop = slice[b + 4] * DEG2RAD;
-        let ta = slice[b + 5] * DEG2RAD;
-        let ea = true_anomaly_to_eccentric_anomaly(ta, e);
-        let (r, v) = par2ic(
-            OrbitalElements::from_array([a, e, i_rad, raan, aop, ea]),
-            mu,
+    let mut out = Vec::with_capacity(shape.scalar_count());
+    for row in flat.chunks_exact(ORBITAL_STATE_ROW_WIDTH) {
+        let elements = TrueAnomalyOrbitalElements::new(
+            row[0],
+            row[1],
+            row[2] * DEG2RAD,
+            row[3] * DEG2RAD,
+            row[4] * DEG2RAD,
+            row[5] * DEG2RAD,
         );
+        let (r, v) = converter
+            .true_anomaly_to_cartesian(elements)
+            .map_err(to_py_err)?;
         out.extend_from_slice(&[r[0], r[1], r[2], v[0], v[1], v[2]]);
     }
-    flat_to_pyarray2(py, out, n, 6)
+    flat_to_pyarray2(py, out, shape.row_count(), ORBITAL_STATE_ROW_WIDTH)
 }
 
 fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, String)> {
@@ -964,6 +1206,7 @@ fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, S
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or_else(|| "#888888".to_string());
+    let body_id = BodyRegistryKey::new(body_id).map_err(to_py_err)?;
     let spec = TisserandBodySpec {
         body_id,
         semi_major_axis_km,
@@ -983,6 +1226,7 @@ fn compute_tisserand_grids<'py>(
     n_vinf: usize,
     n_points: usize,
 ) -> PyResult<Vec<TisserandBodyGrid>> {
+    validate_transfer_tisserand_grid(bodies.len(), n_vinf, n_points)?;
     let mut body_specs = Vec::with_capacity(bodies.len());
     let mut colors = Vec::with_capacity(bodies.len());
     for item in bodies.iter() {
@@ -992,8 +1236,9 @@ fn compute_tisserand_grids<'py>(
         colors.push(color);
     }
 
-    let grids =
-        py.detach(move || compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points));
+    let grids = py
+        .detach(move || compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points))
+        .map_err(to_py_err)?;
 
     let mut out = Vec::new();
     for (grid, color) in grids.iter().zip(colors.iter()) {
@@ -1008,7 +1253,7 @@ fn compute_tisserand_grids<'py>(
             })
             .collect();
         out.push(TisserandBodyGrid {
-            body_id: grid.body_id.clone(),
+            body_id: grid.body_id.to_string(),
             color: color.clone(),
             contours,
         });
@@ -1017,6 +1262,10 @@ fn compute_tisserand_grids<'py>(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(validate_transfer_porkchop_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_transfer_tisserand_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_mga_sequence_enumeration, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_mga_sequence_length, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_propagation_transfer, m)?)?;
@@ -1045,9 +1294,10 @@ mod tests {
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
             trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+            transfers::MAX_TRANSFER_GRID_CELLS,
         },
         environment::{
-            bodies::BodyRegistry,
+            bodies::{BodyRegistry, BodyRegistryKey},
             frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
             spice::SpiceBackend,
         },
@@ -1056,13 +1306,14 @@ mod tests {
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         Py, PyResult, Python,
-        types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule},
+        types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyStringMethods},
     };
 
     use super::{
-        batch_cartesian_to_coe, compute_tisserand_grids, propagate_mga_transfer_solution, register,
-        solve_lambert, solve_lambert_trajectory_transfer, solve_lambert_transfer,
-        solve_mga_transfer,
+        batch_cartesian_to_coe, batch_coe_to_cartesian, cartesian_to_coe, coe_to_cartesian_ta_deg,
+        compute_tisserand_grids, enumerate_mga_sequences_native, propagate_mga_transfer_solution,
+        register, solve_lambert, solve_lambert_trajectory_transfer, solve_lambert_transfer,
+        solve_mga_transfer, solve_mga_transfer_with_algorithm,
     };
     use crate::types::{
         dynamics::{
@@ -1078,6 +1329,12 @@ mod tests {
     struct MockSpice;
 
     impl SpiceBackend for MockSpice {
+        fn capabilities(&self) -> native_core::environment::spice::SpiceCapabilities {
+            native_core::environment::spice::SpiceCapabilities::only(
+                native_core::environment::spice::SpiceCapability::EphemerisStates,
+            )
+        }
+
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -1150,25 +1407,34 @@ mod tests {
         PyContext::from_context(Context::new(spice, bodies))
     }
 
-    /// Solve a minimal earth->mars MGA problem through the typed config DTOs.
-    fn solve_quick_mga(py: Python<'_>, ctx: &PyContext) -> PyResult<MgaOptimizeResult> {
-        solve_mga_transfer(
-            py,
+    fn quick_mga_inputs() -> (MgaSequenceConfig, MgaBoundsConfig, MgaMissionConfig) {
+        (
             MgaSequenceConfig {
-                sequence: vec!["earth".into(), "mars".into()],
+                sequence: vec!["  Earth  ".into(), "MARS".into()],
                 t0_bounds: [0.0, 0.0],
                 total_tof_upper_seconds: 120.0 * 86_400.0,
-                central_body: None,
+                central_body: Some(" SUN ".into()),
             },
-            Some(MgaBoundsConfig {
+            MgaBoundsConfig {
                 tof_bounds_days: [30.0, 120.0],
                 ..Default::default()
-            }),
-            Some(MgaMissionConfig {
+            },
+            MgaMissionConfig {
                 trajectory_model: "mga".into(),
                 ephemeris_n_samples: 8,
                 ..Default::default()
-            }),
+            },
+        )
+    }
+
+    /// Solve a minimal earth->mars MGA problem through the typed config DTOs.
+    fn solve_quick_mga(py: Python<'_>, ctx: &PyContext) -> PyResult<MgaOptimizeResult> {
+        let (sequence, bounds, mission) = quick_mga_inputs();
+        solve_mga_transfer(
+            py,
+            sequence,
+            Some(bounds),
+            Some(mission),
             Some(MgaOptimizerOptions {
                 algorithm: "sqp".into(),
                 allow_left_branch: false,
@@ -1184,13 +1450,67 @@ mod tests {
         )
     }
 
+    fn solve_quick_feasible_mga(py: Python<'_>, ctx: &PyContext) -> PyResult<MgaOptimizeResult> {
+        let (sequence, bounds, mission) = quick_mga_inputs();
+        let mut algorithm = MgaOptimizerOptions {
+            algorithm: "sqp".into(),
+            allow_left_branch: false,
+            max_family_combinations: 1,
+            sqp_max_iterations: 5,
+            ..Default::default()
+        }
+        .to_algorithm_options()?;
+        algorithm.sqp_options.kkt_tolerance = f64::MAX;
+        solve_mga_transfer_with_algorithm(py, sequence, bounds, mission, algorithm, ctx)
+    }
+
+    fn solve_quick_nonconverged_mga(
+        py: Python<'_>,
+        ctx: &PyContext,
+    ) -> PyResult<MgaOptimizeResult> {
+        let (sequence, bounds, mission) = quick_mga_inputs();
+        let mut algorithm = MgaOptimizerOptions {
+            algorithm: "jde_sqp".into(),
+            allow_left_branch: false,
+            max_family_combinations: 1,
+            population_size: 6,
+            generations: 1,
+            enable_sqp_refinement: false,
+            seed: 17,
+            ..Default::default()
+        }
+        .to_algorithm_options()?;
+        algorithm.de_options.xtol = 0.0;
+        algorithm.de_options.ftol = 0.0;
+        solve_mga_transfer_with_algorithm(py, sequence, bounds, mission, algorithm, ctx)
+    }
+
+    fn solve_quick_nested_mbh_termination(
+        py: Python<'_>,
+        ctx: &PyContext,
+    ) -> PyResult<MgaOptimizeResult> {
+        let (sequence, bounds, mission) = quick_mga_inputs();
+        let mut algorithm = MgaOptimizerOptions {
+            algorithm: "mbh_sqp".into(),
+            allow_left_branch: false,
+            max_family_combinations: 1,
+            sqp_max_iterations: 1,
+            mbh_stop: 1,
+            mbh_max_hops: 1,
+            ..Default::default()
+        }
+        .to_algorithm_options()?;
+        algorithm.sqp_options.step_tolerance = f64::MAX;
+        solve_mga_transfer_with_algorithm(py, sequence, bounds, mission, algorithm, ctx)
+    }
+
     fn inertial_py_trajectory(
         epoch_et: f64,
         times: [f64; 2],
         states: [[f64; 6]; 2],
     ) -> PyTrajectory {
         let frame = Frame::new(
-            FrameOrigin::CentralBody("sun".to_string()),
+            FrameOrigin::CentralBody(BodyRegistryKey::from_static("sun")),
             FrameAxes::Inertial(InertialAxes::J2000),
         );
         let flat_states = states
@@ -1287,6 +1607,45 @@ mod tests {
     }
 
     #[test]
+    fn orbital_conversion_bindings_share_fallible_mu_and_geometry_validation() {
+        Python::initialize();
+        Python::attach(|py| {
+            let r = PyArray1::from_vec(py, vec![7_000.0, 0.0, 0.0]);
+            let v = PyArray1::from_vec(py, vec![0.0, 7.5, 1.0]);
+            let mu_error = cartesian_to_coe(r.readonly(), v.readonly(), 0.0)
+                .expect_err("Cartesian conversion must reject nonpositive mu");
+            assert!(mu_error.to_string().contains("positive mu"));
+
+            let state_error =
+                coe_to_cartesian_ta_deg(7_000.0, 1.0, 10.0, 20.0, 30.0, 40.0, 398_600.441_8)
+                    .expect_err("COE conversion must reject the parabolic singularity");
+            assert!(state_error.to_string().contains("parabolic"));
+        });
+    }
+
+    #[test]
+    fn orbital_conversion_batches_reject_borrowed_shape_before_copy() {
+        Python::initialize();
+        Python::attach(|py| {
+            let rows = MAX_TRANSFER_GRID_CELLS / 6 + 1;
+            let fortran_order = PyArray2::<f64>::zeros(py, [rows, 6], true);
+
+            let cartesian_error =
+                batch_cartesian_to_coe(py, fortran_order.readonly(), 398_600.441_8).expect_err(
+                    "oversized Cartesian batches must fail at borrowed-shape preflight",
+                );
+            assert!(cartesian_error.to_string().contains("cell count"));
+            assert!(!cartesian_error.to_string().contains("C-contiguous"));
+
+            let elements_error =
+                batch_coe_to_cartesian(py, fortran_order.readonly(), 398_600.441_8)
+                    .expect_err("oversized COE batches must fail at borrowed-shape preflight");
+            assert!(elements_error.to_string().contains("cell count"));
+            assert!(!elements_error.to_string().contains("C-contiguous"));
+        });
+    }
+
+    #[test]
     fn compute_tisserand_grids_rejects_invalid_body_specs() {
         Python::initialize();
         Python::attach(|py| {
@@ -1310,15 +1669,73 @@ mod tests {
     }
 
     #[test]
+    fn compute_tisserand_grids_round_trips_canonical_body_identity() {
+        Python::initialize();
+        Python::attach(|py| {
+            let bodies = PyList::empty(py);
+            let body = PyDict::new(py);
+            body.set_item("body_id", "  Earth  ")
+                .expect("body_id should serialize");
+            body.set_item("semi_major_axis_km", 149_597_870.7)
+                .expect("semi-major axis should serialize");
+            body.set_item("mu_body", 398_600.441_8)
+                .expect("mu should serialize");
+            body.set_item("radius_km", 6_378.0)
+                .expect("radius should serialize");
+            bodies.append(body).expect("body should append");
+
+            let grids = compute_tisserand_grids(py, &bodies, [1.0, 5.0], 3, 16)
+                .expect("valid Tisserand body should compute");
+
+            assert_eq!(grids[0].body_id, "earth");
+        });
+    }
+
+    #[test]
+    fn compute_tisserand_grids_rejects_empty_body_identity() {
+        Python::initialize();
+        Python::attach(|py| {
+            let bodies = PyList::empty(py);
+            let body = PyDict::new(py);
+            body.set_item("body_id", "   ")
+                .expect("body_id should serialize");
+            body.set_item("semi_major_axis_km", 149_597_870.7)
+                .expect("semi-major axis should serialize");
+            body.set_item("mu_body", 398_600.441_8)
+                .expect("mu should serialize");
+            body.set_item("radius_km", 6_378.0)
+                .expect("radius should serialize");
+            bodies.append(body).expect("body should append");
+
+            let error = compute_tisserand_grids(py, &bodies, [1.0, 5.0], 3, 16)
+                .expect_err("empty body identity must fail at the binding boundary");
+
+            assert!(error.to_string().contains("non-empty"));
+        });
+    }
+
+    #[test]
     fn solve_lambert_transfer_uses_named_body_service_boundary() {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
             let result = solve_lambert_transfer(
-                py, "earth", "mars", 0.0, 86_400.0, None, 0, true, "short", "right", &ctx,
+                py,
+                "  Earth  ",
+                "MARS",
+                0.0,
+                86_400.0,
+                Some(" SUN "),
+                0,
+                true,
+                "short",
+                "right",
+                &ctx,
             )
             .expect("named-body Lambert should execute through the transfer service");
 
+            assert_eq!(result.departure_body, "earth");
+            assert_eq!(result.arrival_body, "mars");
             assert_eq!(result.central_body, "sun");
             assert!(result.mu.is_finite());
             assert_eq!(result.departure_state.state_layout_id(), "translational6");
@@ -1396,6 +1813,23 @@ mod tests {
                 vec!["earth".to_string(), "mars".to_string()]
             );
             assert_eq!(result.central_body.as_deref(), Some("sun"));
+            if let Some(first) = result.solutions.first() {
+                let first_leg = first
+                    .legs
+                    .first()
+                    .expect("MGA solution should expose its first typed leg");
+                assert_eq!(first_leg.departure_body, "earth");
+                assert_eq!(first_leg.arrival_body, "mars");
+                assert_eq!(result.best_dv, Some(first.total_dv));
+                assert!(result.best_dv.is_some_and(f64::is_finite));
+                assert!(result.has_feasible_solution);
+            } else {
+                assert_eq!(result.best_dv, None);
+                assert!(!result.has_feasible_solution);
+            }
+            assert_eq!(result.converged, result.termination == "converged");
+            assert_eq!(result.mbh_outer_termination, None);
+            assert_eq!(result.mbh_incumbent_termination, None);
             assert!(
                 result
                     .mu_central
@@ -1405,11 +1839,160 @@ mod tests {
     }
 
     #[test]
+    fn iteration_exhausted_named_mga_preserves_feasible_public_incumbents() {
+        Python::initialize();
+        Python::attach(|py| {
+            let result = solve_quick_nonconverged_mga(py, &test_context())
+                .expect("iteration-exhausted named MGA should remain a public result");
+            let first = result
+                .solutions
+                .first()
+                .expect("iteration exhaustion must preserve a feasible DE incumbent");
+            let first_total_dv = first.total_dv;
+            assert_eq!(result.best_dv, Some(first_total_dv));
+            assert!(result.has_feasible_solution);
+            assert_eq!(result.termination, "max_iterations");
+            assert_eq!(result.mbh_outer_termination, None);
+            assert_eq!(result.mbh_incumbent_termination, None);
+            assert!(!result.converged);
+            assert!(result.mu_central.is_some_and(f64::is_finite));
+
+            let result = Py::new(py, result).expect("nonconverged named MGA result should bind");
+            let bound = result.bind(py);
+
+            assert_eq!(
+                bound.getattr("best_dv").unwrap().extract::<f64>().unwrap(),
+                first_total_dv
+            );
+            let public = bound
+                .call_method0("to_dict")
+                .expect("named MGA result should expose a public dict");
+            assert_eq!(
+                public
+                    .get_item("best_dv")
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                first_total_dv
+            );
+            assert!(public.get_item("solutions").unwrap().len().unwrap() > 0);
+            assert!(
+                public
+                    .get_item("has_feasible_solution")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert_eq!(
+                public
+                    .get_item("termination")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "max_iterations"
+            );
+            assert!(
+                !public
+                    .get_item("converged")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("allow_nan", false)
+                .expect("strict JSON option should bind");
+            let encoded = PyModule::import(py, "json")
+                .unwrap()
+                .call_method("dumps", (&public,), Some(&kwargs))
+                .expect("public named MGA dict must be strict-JSON serializable")
+                .extract::<String>()
+                .unwrap();
+            assert!(encoded.contains("\"termination\": \"max_iterations\""));
+            assert!(!encoded.contains("Infinity"));
+            assert!(!encoded.contains("NaN"));
+
+            let representation = bound.repr().unwrap().to_str().unwrap().to_owned();
+            assert!(!representation.contains("best_dv=None"));
+            assert!(representation.contains("termination=max_iterations"));
+            assert!(!representation.contains("inf"));
+            assert!(!representation.contains("nan"));
+        });
+    }
+
+    #[test]
+    fn nested_mbh_termination_round_trips_through_python_result() {
+        Python::initialize();
+        Python::attach(|py| {
+            let result = solve_quick_nested_mbh_termination(py, &test_context())
+                .expect("bounded MBH result should bind");
+            assert_eq!(result.termination, "mixed");
+            assert_eq!(
+                result.mbh_outer_termination.as_deref(),
+                Some("max_iterations")
+            );
+            assert_eq!(
+                result.mbh_incumbent_termination.as_deref(),
+                Some("step_too_small")
+            );
+            assert!(!result.converged);
+
+            let result = Py::new(py, result).expect("MBH result should allocate");
+            let public = result
+                .bind(py)
+                .call_method0("to_dict")
+                .expect("MBH result should expose a dictionary");
+            assert_eq!(
+                public
+                    .get_item("mbh_outer_termination")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "max_iterations"
+            );
+            assert_eq!(
+                public
+                    .get_item("mbh_incumbent_termination")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "step_too_small"
+            );
+        });
+    }
+
+    #[test]
+    fn enumerate_mga_sequences_round_trips_canonical_body_identity() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let result = enumerate_mga_sequences_native(
+                py,
+                "  Earth  ".into(),
+                "MARS".into(),
+                vec![" Venus ".into(), "EARTH".into()],
+                1,
+                false,
+                &ctx,
+            )
+            .expect("MGA enumeration should normalize through TransferRequest");
+
+            assert_eq!(result.departure_body, "earth");
+            assert_eq!(result.arrival_body, "mars");
+            assert_eq!(result.flyby_candidates, vec!["venus", "earth"]);
+            assert!(result.sequences.iter().flatten().all(|body| {
+                BodyRegistryKey::new(body).is_ok_and(|key| key.as_str() == body.as_str())
+            }));
+        });
+    }
+
+    #[test]
     fn propagate_mga_transfer_solution_materializes_body_ephemeris_in_native_code() {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let optimize_result = solve_quick_mga(py, &ctx)
+            let optimize_result = solve_quick_feasible_mga(py, &ctx)
                 .expect("named-body MGA should build a solution for propagation");
 
             let solution = optimize_result
@@ -1443,7 +2026,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let optimize_result = solve_quick_mga(py, &ctx)
+            let optimize_result = solve_quick_feasible_mga(py, &ctx)
                 .expect("named-body MGA should build a solution for propagation");
 
             let solution = optimize_result

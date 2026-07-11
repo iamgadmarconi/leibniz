@@ -151,15 +151,6 @@ pub fn norm3(v: [f64; 3]) -> f64 {
     dot3(v, v).sqrt()
 }
 
-/// Deprecated-in-spirit alias for [`norm3`]; the name is misleading (it is the
-/// Euclidean L2 norm of a 3-vector, identical to `norm3`, not a 2-norm variant
-/// or a squared norm). Kept as a thin, behavior-identical alias to avoid a
-/// large call-site churn; new code should prefer [`norm3`].
-#[inline]
-pub fn norm2(v: [f64; 3]) -> f64 {
-    norm3(v)
-}
-
 #[inline]
 pub fn scale3(v: [f64; 3], scale: f64) -> [f64; 3] {
     #[cfg(target_arch = "x86_64")]
@@ -387,28 +378,31 @@ pub fn add_mat3(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// Validated orbital period for an elliptic orbit: T = 2π√(a³/μ).
 #[inline]
-pub fn orthonormalize_rows(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let r0 = normalize3(m[0]).unwrap_or([1.0, 0.0, 0.0]);
-    let d = dot3(m[1], r0);
-    let mut r1 = [
-        m[1][0] - d * r0[0],
-        m[1][1] - d * r0[1],
-        m[1][2] - d * r0[2],
-    ];
-    r1 = normalize3(r1).unwrap_or([0.0, 1.0, 0.0]);
-    let r2 = normalize3(cross3(r0, r1)).unwrap_or([0.0, 0.0, 1.0]);
-    [r0, r1, r2]
-}
-
-/// Orbital period for an elliptical orbit: T = 2π√(a³/μ).
-/// Returns `f64::INFINITY` for non-positive or non-finite `a`.
-#[inline]
-pub fn orbital_period(a: f64, mu: f64) -> f64 {
-    if !a.is_finite() || a <= 0.0 || mu <= 0.0 {
-        return f64::INFINITY;
+pub fn elliptic_orbital_period(
+    semi_major_axis: f64,
+    eccentricity: f64,
+    mu: f64,
+) -> crate::runtime::errors::LeibnizResult<f64> {
+    if !semi_major_axis.is_finite()
+        || semi_major_axis <= 0.0
+        || !eccentricity.is_finite()
+        || !(0.0..1.0).contains(&eccentricity)
+        || !mu.is_finite()
+        || mu <= 0.0
+    {
+        return Err(crate::runtime::errors::LeibnizError::validation(
+            "elliptic orbital period requires finite positive semi-major axis and mu with eccentricity in [0, 1)",
+        ));
     }
-    std::f64::consts::TAU * (a.powi(3) / mu).sqrt()
+    let period = std::f64::consts::TAU * (semi_major_axis.powi(3) / mu).sqrt();
+    if !period.is_finite() || period <= 0.0 {
+        return Err(crate::runtime::errors::LeibnizError::validation(
+            "elliptic orbital period must be finite and positive",
+        ));
+    }
+    Ok(period)
 }
 
 // ---------------------------------------------------------------------------

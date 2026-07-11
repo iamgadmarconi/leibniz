@@ -136,7 +136,7 @@ These decisions are frozen by M11 and violating them is a defect:
 ### Public Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `AdcsTelemetryView` | `native/core/src/analysis/adcs/telemetry.rs:103` | SoA view of one ADCS run (frozen M0 contract) |
+| `AdcsTelemetryView` | `native/core/src/analysis/adcs/telemetry.rs:103` | SoA view of one ADCS run (frozen M0 contract; optional `mtq_dipole_cmd_b_a_m2` channel — commanded total body dipole, A*m^2, empty = no magnetorquers) |
 | `ModeTransitionRecord` | `native/core/src/analysis/adcs/telemetry.rs:72` | Mode transition: `time_s`, from/to mode names, `q_from_bi`/`q_to_bi` |
 | `DesatEventRecord` | `native/core/src/analysis/adcs/telemetry.rs:87` | Desaturation event: start/end times, momentum removed (N·m·s) |
 | `AttitudeSource` (trait) | `native/core/src/analysis/adcs/attitude_source.rs:55` | The SINGLE unified post-hoc attitude sampling seam (`Send + Sync + core::fmt::Debug`, object safe), used by BOTH comms C9 and ADCS M11: `attitude_at(epoch_et_s) -> LeibnizResult<Quat>` — the body-to-inertial quaternion (scalar-first Hamilton) at an ABSOLUTE TDB `et` epoch — and inclusive `time_bounds() -> (f64, f64)`. Contract: fail EXPLICITLY (`LeibnizError::validation`) for genuinely out-of-range epochs, never silently clamp; `attitude_at` must be continuous inside the bounds (the comms access engine Brent-refines switching functions built on this source) |

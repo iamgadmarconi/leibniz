@@ -76,7 +76,7 @@
 //!
 //! `p(v) = v * current_a(v, g, t)` is unimodal on `[0, voc_cond]` for this
 //! model (the current is strictly decreasing in `v`), so the single-home
-//! `crate::math::numerics::rootfinding::golden_section_max` locates the
+//! `crate::math::numerics::rootfinding::golden_section_max_checked` locates the
 //! maximum deterministically with a fixed bracket tolerance and iteration
 //! cap ([`MPP_BRACKET_TOL_V`], [`MPP_GOLDEN_SECTION_MAX_ITER`]).
 //!
@@ -90,7 +90,7 @@
 
 use crate::{
     analysis::{LeibnizError, LeibnizResult},
-    math::numerics::rootfinding::{amsterdam, golden_section_max},
+    math::numerics::rootfinding::{amsterdam, golden_section_max_checked},
     mission::power::{
         ArrayCircuitSpec, SolarCellSpec,
         solar::{validate_array_circuit_counts, validate_solar_cell_values},
@@ -184,7 +184,7 @@ impl SolarCellModel {
     /// stay inline here — they need the fit machinery.
     // Negated comparison is deliberate: `!(a <= b)` also rejects NaN
     // operands, unlike the positive `a > b` rewrite clippy suggests.
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "the negated comparison also rejects NaN operands, unlike the positive rewrite clippy suggests")]
     pub fn new(datasheet: SolarCellDatasheet) -> LeibnizResult<Self> {
         validate_solar_cell_values(
             datasheet.voc_v,
@@ -303,7 +303,7 @@ impl SolarCellModel {
     /// voltages above Voc.
     // Negated comparison is the frozen fail-soft guard: `!(x > 0.0)`
     // also catches NaN, unlike the `x <= 0.0` rewrite clippy suggests.
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "the negated comparison also rejects NaN operands, unlike the positive rewrite clippy suggests")]
     pub fn current_a(&self, v_v: f64, g_w_m2: f64, t_k: f64) -> f64 {
         if !v_v.is_finite() || !g_w_m2.is_finite() || !t_k.is_finite() || g_w_m2 <= 0.0 {
             return 0.0;
@@ -334,7 +334,7 @@ impl SolarCellModel {
     /// strictly decreasing in `v`.
     // Negated comparison is the frozen fail-soft guard: `!(x > 0.0)`
     // also catches NaN, unlike the `x <= 0.0` rewrite clippy suggests.
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "the negated comparison also rejects NaN operands, unlike the positive rewrite clippy suggests")]
     pub fn mpp(&self, g_w_m2: f64, t_k: f64) -> MppPoint {
         if !g_w_m2.is_finite() || !t_k.is_finite() || g_w_m2 <= 0.0 {
             return MPP_ZERO;
@@ -346,13 +346,23 @@ impl SolarCellModel {
         if self.isc_a_at(g_w_m2, t_k) == 0.0 {
             return MPP_ZERO;
         }
-        let v_v = golden_section_max(
-            &mut |v| v * self.current_a(v, g_w_m2, t_k),
+        // The checked search reports nonconvergence instead of accepting
+        // an unconverged midpoint (the audit convention). The 200-iteration
+        // budget shrinks the bracket by ~1e-42, far past MPP_BRACKET_TOL_V
+        // for every physical Voc, so the None arm is unreachable in
+        // practice; fail-soft to the all-zero point per this file's
+        // contract rather than fabricate an extremum.
+        let searched = golden_section_max_checked(
+            &mut |v| Ok::<f64, std::convert::Infallible>(v * self.current_a(v, g_w_m2, t_k)),
             0.0,
             voc_cond_v,
             MPP_BRACKET_TOL_V,
             MPP_GOLDEN_SECTION_MAX_ITER,
-        );
+        )
+        .expect("BUG: infallible closure returned Err");
+        let Some(v_v) = searched else {
+            return MPP_ZERO;
+        };
         let i_a = self.current_a(v_v, g_w_m2, t_k);
         MppPoint {
             v_v,

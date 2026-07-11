@@ -15,13 +15,10 @@ use super::{
 use crate::{
     dynamics::{
         dynamics::context::StateFrame,
-        integrators::IntegrationResult,
+        integrators::{IntegrationResult, RefinedEventHit},
         trajectory::{Trajectory, TrajectoryMetadata},
     },
-    environment::{
-        frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-        gravity::gravity_coeff_cache_snapshot,
-    },
+    environment::frames::{Frame, FrameAxes, FrameOrigin},
     runtime::errors::LeibnizResult,
 };
 
@@ -34,16 +31,13 @@ pub(crate) fn build_frame_from_context(
 ) -> Frame {
     let origin = origin.into_frame_origin();
     let axes = match ctx.frame {
-        StateFrame::InertialCartesian => FrameAxes::Inertial(InertialAxes::J2000),
+        StateFrame::InertialCartesian(axes) => FrameAxes::Inertial(axes),
         StateFrame::Cr3bpRotating => match &origin {
             FrameOrigin::SystemBarycenter { primary, secondary } => FrameAxes::Synodic {
                 primary: primary.clone(),
                 secondary: secondary.clone(),
             },
-            _ => FrameAxes::Synodic {
-                primary: "unknown".into(),
-                secondary: "unknown".into(),
-            },
+            _ => FrameAxes::Unknown,
         },
         StateFrame::Unknown => FrameAxes::Unknown,
     };
@@ -117,37 +111,31 @@ pub(crate) fn build_maneuver_report(
                 None,
                 delta_v_scalar_mps(burn.magnitude()),
             ),
-            PreparedCommandOutcome::FiniteExecuted(segment) => {
-                let dim = segment.result.dim;
-                let n_states = segment.result.times.len();
-                let start_state = if segment.result.states_flat.len() >= dim {
-                    &segment.result.states_flat[..dim]
+            PreparedCommandOutcome::FiniteBurn(segment) => {
+                let (status, completed_epoch_et, message) = if segment.completed {
+                    (
+                        ManeuverOutcomeStatus::Executed,
+                        Some(segment.end_epoch),
+                        None,
+                    )
                 } else {
-                    &segment.result.states_flat
-                };
-                let end_state =
-                    if n_states >= 1 && segment.result.states_flat.len() >= n_states * dim {
-                        &segment.result.states_flat[(n_states - 1) * dim..n_states * dim]
-                    } else {
-                        start_state
-                    };
-                let achieved_delta_v = if start_state.len() >= 6 && end_state.len() >= 6 {
-                    delta_v_scalar_mps(crate::math::numerics::math::norm3([
-                        end_state[3] - start_state[3],
-                        end_state[4] - start_state[4],
-                        end_state[5] - start_state[5],
-                    ]))
-                } else {
-                    0.0
+                    (
+                        ManeuverOutcomeStatus::Incomplete,
+                        None,
+                        Some(format!(
+                            "finite burn reached request deadline {} before satisfying its completion condition",
+                            segment.end_epoch
+                        )),
+                    )
                 };
                 (
-                    ManeuverOutcomeStatus::Executed,
-                    segment.result.times.first().copied(),
-                    Some(segment.end_epoch),
+                    status,
+                    Some(segment.start_epoch),
+                    completed_epoch_et,
                     None,
                     Some(-segment.fuel_consumed_kg),
-                    None,
-                    achieved_delta_v,
+                    message,
+                    segment.executed_delta_v_mps,
                 )
             }
             PreparedCommandOutcome::Unresolved { message } => {
@@ -193,6 +181,24 @@ pub(crate) fn build_maneuver_report(
     }
 }
 
+/// Convert scheduler-relative maneuver times into the absolute ET values
+/// promised by [`ManeuverOutcome`].
+fn anchor_maneuver_report_epochs(
+    mut report: ManeuverExecutionReport,
+    epoch_et: Option<f64>,
+) -> ManeuverExecutionReport {
+    let Some(epoch_et) = epoch_et else {
+        return report;
+    };
+
+    for outcome in &mut report.outcomes {
+        outcome.scheduled_epoch_et = outcome.scheduled_epoch_et.map(|time| epoch_et + time);
+        outcome.executed_epoch_et = outcome.executed_epoch_et.map(|time| epoch_et + time);
+        outcome.completed_epoch_et = outcome.completed_epoch_et.map(|time| epoch_et + time);
+    }
+    report
+}
+
 // ── Accumulator types ──────────────────────────────────────────────────────
 
 /// An accumulated integration segment for response assembly.
@@ -225,28 +231,19 @@ impl PartialEq for IntegrationSegment {
 pub(crate) struct EventRecord {
     /// Index into the EventDispatcher's locator list.
     pub(crate) event_index: usize,
-    /// Epoch (ET seconds) at the refined event crossing.
-    pub(crate) epoch_et: f64,
-    /// Full state vector at the event epoch (owned, not sliced).
-    pub(crate) state: Vec<f64>,
-    /// Zero-crossing direction: +1 rising, -1 falling, 0 unknown.
-    pub(crate) direction: i32,
+    /// Complete validated result of event refinement.
+    pub(crate) hit: RefinedEventHit,
     /// What the propagator did after detecting this event.
     pub(crate) action_taken: EventAction,
 }
 
 impl EventRecord {
     fn to_outcome(&self) -> EventOutcome {
-        let edge = match self.direction {
-            1 => crate::dynamics::events::EventEdge::Rising,
-            -1 => crate::dynamics::events::EventEdge::Falling,
-            _ => crate::dynamics::events::EventEdge::AtSurface,
-        };
         EventOutcome {
-            time: self.epoch_et,
-            state: self.state.clone(),
-            edge,
-            value: 0.0,
+            time: self.hit.epoch(),
+            state: self.hit.state().to_vec(),
+            edge: self.hit.edge(),
+            value: self.hit.value(),
         }
     }
 }
@@ -280,11 +277,7 @@ pub(crate) fn stitch_integration_segments(
     let mut derivatives_flat: Vec<f64> = Vec::new();
     let mut accepted_steps = 0usize;
     let mut rejected_steps = 0usize;
-    let mut event_hit = false;
-    let mut event_time = None;
-    let mut event_state = None;
-    let mut event_edge = None;
-    let mut event_value = None;
+    let mut event = None;
 
     for segment in segments {
         let r = &segment.result;
@@ -325,12 +318,8 @@ pub(crate) fn stitch_integration_segments(
 
         accepted_steps += r.accepted_steps;
         rejected_steps += r.rejected_steps;
-        if r.event_hit {
-            event_hit = true;
-            event_time = r.event_time;
-            event_state = r.event_state.clone();
-            event_edge = r.event_edge;
-            event_value = r.event_value;
+        if r.event.is_some() {
+            event = r.event.clone();
         }
     }
 
@@ -343,11 +332,7 @@ pub(crate) fn stitch_integration_segments(
         internal_states_flat: None,
         accepted_steps,
         rejected_steps,
-        event_hit,
-        event_time,
-        event_state,
-        event_edge,
-        event_value,
+        event,
     })
 }
 
@@ -363,11 +348,13 @@ pub(crate) fn stitch_integration_segments(
 /// - `segments`: integration segments with metadata
 /// - `maneuver_report`: the assembled maneuver execution report
 /// - `accel_diagnostics`: optional acceleration diagnostics
+/// - `torque_diagnostics`: optional rigid-body torque diagnostics
 /// - `event_log`: internal event records
 pub(crate) struct ResponseBuilder {
     segments: Vec<IntegrationSegment>,
     maneuver_report: Option<ManeuverExecutionReport>,
     accel_diagnostics: Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>,
+    torque_diagnostics: Option<crate::dynamics::attitude::torques::TorqueDiagnostics>,
     event_log: Vec<EventRecord>,
 }
 
@@ -377,6 +364,7 @@ impl ResponseBuilder {
             segments: Vec::new(),
             maneuver_report: None,
             accel_diagnostics: None,
+            torque_diagnostics: None,
             event_log: Vec::new(),
         }
     }
@@ -400,6 +388,13 @@ impl ResponseBuilder {
         self.accel_diagnostics = Some(diag);
     }
 
+    pub(crate) fn set_torque_diagnostics(
+        &mut self,
+        diagnostics: crate::dynamics::attitude::torques::TorqueDiagnostics,
+    ) {
+        self.torque_diagnostics = Some(diagnostics);
+    }
+
     /// Push a detected event record.
     pub(crate) fn push_event(&mut self, event: EventRecord) {
         self.event_log.push(event);
@@ -413,8 +408,8 @@ impl ResponseBuilder {
     /// Access the accumulated event records.
     ///
     /// Test-only: lets sibling propagation tests assert on the recorded
-    /// per-event follow-up action (e.g. the refined-event `ResetState`
-    /// produced by the `coast_to` enrichment wiring).
+    /// per-event follow-up action produced by the `coast_to` enrichment
+    /// wiring.
     #[cfg(test)]
     pub(crate) fn events(&self) -> &[EventRecord] {
         &self.event_log
@@ -428,7 +423,7 @@ impl ResponseBuilder {
     /// fields (all private).
     pub(crate) fn build(
         self,
-        metadata: TrajectoryMetadata,
+        mut metadata: TrajectoryMetadata,
         frame: Frame,
         units: crate::dynamics::dynamics::context::UnitSystem,
     ) -> LeibnizResult<PropagationResponse> {
@@ -436,6 +431,7 @@ impl ResponseBuilder {
             segments,
             maneuver_report,
             accel_diagnostics,
+            torque_diagnostics,
             event_log,
         } = self;
         if segments.is_empty() {
@@ -459,7 +455,11 @@ impl ResponseBuilder {
 
         // Stitch all segment results into a single combined result
         let stitched = stitch_integration_segments(&segments)?;
+        metadata.accepted_steps = stitched.accepted_steps;
+        metadata.rejected_steps = stitched.rejected_steps;
 
+        let maneuver_report =
+            maneuver_report.map(|report| anchor_maneuver_report_epochs(report, metadata.epoch_et));
         let trajectory = Trajectory::new(
             stitched.times,
             stitched.states_flat,
@@ -470,16 +470,12 @@ impl ResponseBuilder {
             Some(stitched.derivatives_flat),
         )?;
 
-        let provider_cache_stats = Default::default();
-        let egm_cache_stats = gravity_coeff_cache_snapshot().stats;
-
         Ok(PropagationResponse {
             trajectory,
             event: logged_event,
             maneuver_report,
             accel_diagnostics,
-            provider_cache_stats,
-            egm_cache_stats,
+            torque_diagnostics,
         })
     }
 
@@ -513,11 +509,7 @@ mod tests {
             internal_states_flat: None,
             accepted_steps: 8,
             rejected_steps: 0,
-            event_hit: false,
-            event_time: None,
-            event_state: None,
-            event_edge: None,
-            event_value: None,
+            event: None,
         }
     }
 
@@ -576,6 +568,80 @@ mod tests {
     }
 
     #[test]
+    fn build_reports_stitched_solver_step_totals() {
+        let mut first = sample_result();
+        first.accepted_steps = 5;
+        first.rejected_steps = 1;
+        let mut second = sample_result();
+        second.times = vec![10.0, 20.0];
+        second.accepted_steps = 7;
+        second.rejected_steps = 2;
+
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            result: first,
+            segment_index: 0,
+            is_burn_segment: false,
+        });
+        builder.push_segment(IntegrationSegment {
+            result: second,
+            segment_index: 1,
+            is_burn_segment: false,
+        });
+
+        let response = builder
+            .build(test_metadata(), test_frame(), test_units())
+            .expect("builder should assemble a multi-segment response");
+
+        assert_eq!(response.trajectory.metadata().accepted_steps, 12);
+        assert_eq!(response.trajectory.metadata().rejected_steps, 3);
+    }
+
+    #[test]
+    fn build_anchors_all_maneuver_outcome_epochs_to_metadata_epoch() {
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            result: sample_result(),
+            segment_index: 0,
+            is_burn_segment: false,
+        });
+        builder.set_maneuver_report(ManeuverExecutionReport {
+            outcomes: vec![ManeuverOutcome {
+                command_index: 0,
+                kind: ManeuverOutcomeKind::Finite,
+                status: ManeuverOutcomeStatus::Executed,
+                scheduled_epoch_et: Some(2.0),
+                executed_epoch_et: Some(3.0),
+                completed_epoch_et: Some(4.0),
+                delta_v_mps: None,
+                mass_delta_kg: Some(-1.0),
+                message: None,
+            }],
+            executed_delta_v_mps: 0.0,
+            unresolved_command_count: 0,
+        });
+        let mut metadata = test_metadata();
+        metadata.epoch_et = Some(1_000.0);
+
+        let response = builder
+            .build(metadata, test_frame(), test_units())
+            .expect("builder should assemble an anchored response");
+        let outcome = &response
+            .maneuver_report
+            .expect("maneuver report should be retained")
+            .outcomes[0];
+
+        assert_eq!(
+            (
+                outcome.scheduled_epoch_et,
+                outcome.executed_epoch_et,
+                outcome.completed_epoch_et,
+            ),
+            (Some(1_002.0), Some(1_003.0), Some(1_004.0))
+        );
+    }
+
+    #[test]
     fn build_prefers_last_terminal_logged_event() {
         let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
@@ -585,16 +651,26 @@ mod tests {
         });
         builder.push_event(EventRecord {
             event_index: 0,
-            epoch_et: 4.0,
-            state: vec![1.0; 6],
-            direction: 1,
+            hit: RefinedEventHit::new(
+                6,
+                4.0,
+                vec![1.0; 6],
+                crate::dynamics::events::EventEdge::Rising,
+                1.0e-14,
+            )
+            .unwrap(),
             action_taken: EventAction::Continue,
         });
         builder.push_event(EventRecord {
             event_index: 0,
-            epoch_et: 6.0,
-            state: vec![2.0; 6],
-            direction: -1,
+            hit: RefinedEventHit::new(
+                6,
+                6.0,
+                vec![2.0; 6],
+                crate::dynamics::events::EventEdge::Falling,
+                -1.0e-14,
+            )
+            .unwrap(),
             action_taken: EventAction::Stop,
         });
 
@@ -608,6 +684,7 @@ mod tests {
         assert_eq!(event.time, 6.0);
         assert_eq!(event.edge, crate::dynamics::events::EventEdge::Falling);
         assert_eq!(event.state, vec![2.0; 6]);
+        assert_eq!(event.value, -1.0e-14);
     }
 
     #[test]
@@ -651,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn event_record_has_spec_fields() {
+    fn event_record_owns_one_atomic_refined_hit_instead_of_split_metadata() {
         let source = include_str!("response.rs");
         let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
 
@@ -660,8 +737,12 @@ mod tests {
             "EventRecord should have event_index field per spec"
         );
         assert!(
-            production_source.contains("pub(crate) direction: i32"),
-            "EventRecord should have direction field per spec"
+            production_source.contains("pub(crate) hit: RefinedEventHit"),
+            "EventRecord should own the complete validated refinement result"
+        );
+        assert!(
+            !production_source.contains("pub(crate) direction: i32"),
+            "event direction must not drift outside the atomic RefinedEventHit edge"
         );
     }
 

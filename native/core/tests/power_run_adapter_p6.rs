@@ -22,7 +22,6 @@ use native_core::{
     dynamics::{
         dynamics::context::{StateLayout, UnitSystem},
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         trajectory::{Trajectory, TrajectoryMetadata},
     },
@@ -30,10 +29,10 @@ use native_core::{
         bodies::BodyRegistry,
         eclipse::EclipseModel,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-        spice::SpiceBackend,
+        spice::{SpiceBackend, SpiceCapabilities, SpiceCapability},
     },
     mission::{
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     power::simulation::PowerSimulationRequest,
@@ -43,8 +42,8 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun, SimulationSpec,
-        SpacecraftComponentSpec,
+        LaneDynamicsSpec, SimulatedObjectId, SimulatedSpacecraft, Simulation, SimulationRun,
+        SimulationSpec,
         power::{attitude_samples_to_source, require_trajectory_output, trajectory_central_body},
     },
 };
@@ -61,6 +60,10 @@ const SPACECRAFT_ID: &str = "sat-power";
 struct IdentitySpice;
 
 impl SpiceBackend for IdentitySpice {
+    fn capabilities(&self) -> SpiceCapabilities {
+        SpiceCapabilities::only(SpiceCapability::FrameTransforms)
+    }
+
     fn load_kernels(&self) -> LeibnizResult<()> {
         Ok(())
     }
@@ -107,8 +110,8 @@ fn scenario() -> Validated<ScenarioSpec> {
         DynamicsSpec::TwoBody,
         "J2000",
         Some(0.0),
-        Some(BodyId::new("earth").expect("earth id should be valid")),
-        vec![BodyId::new("earth").expect("earth id should be valid")],
+        Some(BodyRegistryKey::new("earth").expect("earth id should be valid")),
+        vec![BodyRegistryKey::new("earth").expect("earth id should be valid")],
         Vec::new(),
     )
     .expect("scenario should validate")
@@ -153,10 +156,8 @@ fn simulated_spacecraft(id: &str) -> SimulatedSpacecraft {
         SimulatedObjectId::new(id).expect("id should validate"),
         spacecraft_model(),
         initial_state(),
-        vec![
-            SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
-                .expect("trajectory component should validate"),
-        ],
+        Vec::new(),
+        LaneDynamicsSpec::scenario(),
     )
     .expect("simulated spacecraft should validate")
 }
@@ -168,7 +169,7 @@ fn run_unified_simulation(ctx: Context<'_>) -> SimulationRun {
         propagation_options(),
     )
     .expect("simulation spec should validate");
-    SimulationKernel::run(spec, ctx, None).expect("simulation should run")
+    Simulation::run(spec, ctx, None).expect("simulation should run")
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +216,10 @@ impl StateProvider for PlaceholderProvider {
         Err(LeibnizError::runtime(
             "placeholder provider must be replaced by with_run_state",
         ))
+    }
+
+    fn frame(&self) -> Frame {
+        Frame::body_j2000("earth")
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -340,7 +345,9 @@ fn adapter_missing_trajectory_is_loud() {
     );
 
     // The Some arm passes the borrow through untouched.
-    let trajectory = straight_line_trajectory(FrameOrigin::CentralBody("earth".to_string()));
+    let trajectory = straight_line_trajectory(FrameOrigin::CentralBody(
+        BodyRegistryKey::new("earth").expect("earth id should be valid"),
+    ));
     let resolved = require_trajectory_output(SPACECRAFT_ID, Some(&trajectory))
         .expect("present trajectory should resolve");
     assert!(std::ptr::eq(resolved, &trajectory));
@@ -372,7 +379,9 @@ fn adapter_non_central_body_origin_is_loud() {
     }
 
     // Central-body origins resolve to the body name.
-    let trajectory = straight_line_trajectory(FrameOrigin::CentralBody("earth".to_string()));
+    let trajectory = straight_line_trajectory(FrameOrigin::CentralBody(
+        BodyRegistryKey::new("earth").expect("earth id should be valid"),
+    ));
     assert_eq!(
         trajectory_central_body(&trajectory).expect("central-body origin should resolve"),
         "earth"

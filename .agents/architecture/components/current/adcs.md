@@ -447,12 +447,12 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 |------|----------|-------------|
 | `AocsComponentRunRequest` | `native/core/src/adcs/simulation/request.rs:54` | Validated FSW-ONLY executable input (K3 rename of `AocsSimulationRequest`): `RigidBodySpec` plant knowledge, tick grid (`t_start_s`, `control_dt_s`, `tick_count`), estimator/sensor/environment/guidance/controller/allocator configs, `slew`, `cmg_allocator`, `momentum_manager`, master seed. K5 deleted the truth seeds (`q0_bi`, `omega0_b_rad_s`, `wheel_momenta0_nms`), the M6 `CoupledTruthConfig`, and the truth-segment integrator — truth initial state lives on `SpacecraftState` and truth integration on the lane (`LaneDynamicsSpec` + simulation-level `PropagationOptions`; assess-payload exposes it at `/spec/simulate/integrator`) |
 | `EstimatorConfig` | `native/core/src/adcs/simulation/request.rs:101` | Estimator selection enum (`PerfectNav`, `Mekf(MekfConfig)`) — deliberately NOT a `Default` (explicit-never-default) |
-| `AocsComponentRunResponse` | `native/core/src/adcs/simulation/service.rs:97` | Recorded `AdcsTelemetryView` + `final_attitude_flat` (K6: attitude-only terminal convenience block — the trailing `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` slice of the terminal authoritative object state; the former `final_state_flat` full-truth field is deleted) + final time + seed + `NavTelemetry` (`nav` field). Carries NO authoritative absolute state (frozen convention 7) |
+| `AocsComponentRunResponse` | `native/core/src/adcs/simulation/service.rs:97` | Recorded `AdcsTelemetryView` + `final_attitude_flat` (K6: attitude-only terminal convenience block — the trailing `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` slice of the terminal authoritative object state; the former `final_state_flat` full-truth field is deleted) + final time + seed + `NavTelemetry` (`nav` field) + `sensors` (`Vec<SensorTelemetry>`, raw per-sensor measurement telemetry, empty = no sensors). Carries NO authoritative absolute state (frozen convention 7) |
 | `PreparedAocsComponentRun` | `native/core/src/adcs/simulation/service.rs:128` | Prepared (compiled) component run — K3 pure FSW: assembled `FswPipeline`, rigid-body layout, the attitude-only decode context (`reference_orbit`, `None` for coupled layouts), tick grid, interior gyro multiplicity, seed (fields crate-internal). Replaced the K3-deleted `PreparedAocsSimulation`, which still owned concrete `RigidBodyDynamics` truth |
 | `AocsFswRuntime` | `native/core/src/adcs/simulation/service.rs:157` | Kernel-owned execution state for one prepared AOCS component (K3 pure-FSW strategy): reads kernel truth (`ObjectState` + latest dense `TrajectoryInterval`) per tick, runs the pipeline, stages actuator commands + telemetry. Replaced the K3-deleted `AocsSimulationService` orchestration boundary (there is no standalone ADCS run anymore — the unified kernel drives the runtime through `AdcsComponent`) |
 | `AocsComponentCompiler` | `native/core/src/adcs/simulation/service.rs:384` | Compile boundary (unit struct): `prepare(Validated<AocsComponentRunRequest>)` assembles the pipeline + allocator chain into a `PreparedAocsComponentRun` |
 | `FswPipeline` | `native/core/src/adcs/pipeline.rs:187` | The one FSW pipeline: sensor channels (each with its named noise substream + derived cadence), estimator, mode manager, controller, optional momentum manager (`:202`), allocator, environment, tick index |
-| `FswTickOutput` | `native/core/src/adcs/pipeline.rs:48` | Everything one tick produced: nav state, reference, active mode id, commanded torque (post-momentum), allocation, optional transition record, dropouts, update records; M6 adds `desat_events` (`:69`) and `desat_active` (`:72`) |
+| `FswTickOutput` | `native/core/src/adcs/pipeline.rs:48` | Everything one tick produced: nav state, reference, active mode id, commanded torque (post-momentum), commanded total body dipole `mtq_dipole_cmd_b_a_m2` (A*m^2, the dipole component of the same post-momentum output; zeros for a pure BodyTorque tick), allocation, optional transition record, dropouts, `sensor_samples` (raw per-sensor outcomes, one `SensorTickSample` per DUE channel), update records; M6 adds `desat_events` and `desat_active` |
 | `AttitudeTruth` | `native/core/src/adcs/estimation/mod.rs:28` | Per-tick (or sub-sample) truth snapshot handed across the truth/FSW seam (q_bi, ω, wheel momenta, M6 gimbal angles, r/v km) — FSW never reads raw state offsets; only the CMG allocator consumes the gimbal channel (via `AllocationFeedback`), estimators never read it |
 | `NavigationState` | `native/core/src/adcs/estimation/mod.rs:51` | Estimated t, q_bi, ω, optional gyro bias (`:60`) and optional row-major 6×6 error-state covariance (`:64`, attitude xyz then bias xyz); `None` for `PerfectNav` |
 | `EstimatorUpdateRecord` | `native/core/src/adcs/estimation/mod.rs:71` | One measurement-update diagnostic: time, sensor, innovation, innovation-covariance diagonal, NIS, gate outcome |
@@ -464,7 +464,10 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `MeasurementKind` | `native/core/src/adcs/sensors/mod.rs:46` | Kind-tagged payload (`GyroRate`, `StarTrackerQuaternion`, `MagnetometerField`, `SunVector`, `OrbitState`); consumers match exhaustively — `drives_propagation` (`:85`) routes the gyro |
 | `Measurement` | `native/core/src/adcs/sensors/mod.rs:98` | Time-tagged, sensor-named measurement |
 | `SensorDropoutRecord` | `native/core/src/adcs/sensors/mod.rs:111` | One scheduled sample a sensor did not produce (time + sensor name), logged by the pipeline |
-| `AttitudeSensor` (trait) | `native/core/src/adcs/sensors/mod.rs:126` | Sensor seam: `name`, `sample_rate_hz`, `sample(truth, env, rng)` returns `Option` (`None` = dropout); `true_gyro_bias_rad_s` diagnostic (`:146`, gyro only) |
+| `SensorKind` | `native/core/src/adcs/sensors/mod.rs` | Frozen sensor-kind id (`gyro`/`star_tracker`/`magnetometer`/`sun_sensor`/`orbit` via `as_str`) for telemetry attribution |
+| `SensorTickSample` | `native/core/src/adcs/sensors/mod.rs` | One sensor's raw-measurement outcome for one control tick: name, kind, `Option<MeasurementKind>` at the sensor's LAST due truth sample (`None` = dropout) |
+| `SensorTelemetry` / `SensorTelemetryData` | `native/core/src/adcs/simulation/sensor_telemetry.rs` | Per-sensor raw measurement telemetry: due-tick `times_s`, per-row `valid` (false = dropout; the row repeats the last valid value — star-tracker hold seed is the identity quaternion, zeros elsewhere), kind-specific measurement arrays (gyro rad/s, star tracker quat, magnetometer tesla, sun unit body vector, orbit km + km/s); recorder mirrors `NavTelemetryRecorder`, no terminal row |
+| `AttitudeSensor` (trait) | `native/core/src/adcs/sensors/mod.rs:126` | Sensor seam: `name`, `kind` (no default — every sensor declares its `SensorKind` at compile time), `sample_rate_hz`, `sample(truth, env, rng)` returns `Option` (`None` = dropout); `true_gyro_bias_rad_s` diagnostic (gyro only) |
 | `AocsEnvironment` (trait) | `native/core/src/adcs/sensors/environment.rs:31` | FSW environment facade: `sun_direction_i`, `shadow_factor` (1 = sunlit, 0 = umbra), `b_field_i_t`, all on J2000 inertial axes |
 | `NullAocsEnvironment` | `native/core/src/adcs/sensors/environment.rs:51` | Inert environment (no sun, always fully sunlit, no field) — the M4-equivalent default |
 | `AnalyticAocsEnvironment` | `native/core/src/adcs/sensors/environment.rs:184` | Analytic M5 environment: fixed inertial sun, shared eclipse shadow geometry (`environment/eclipse`), M2 dipole field (`environment/magnetics`), occulting body at the inertial origin |
@@ -580,7 +583,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | Item | Location | Description |
 |------|----------|-------------|
 | `AocsTelemetryRecorder` | `native/core/src/adcs/simulation/telemetry.rs:23` | Accumulates per-tick truth + FSW outputs into the frozen SoA contract; wheel channels sample-major flat; recorded wheel torque is the CLAMPED allocated command; M6: folds each tick's completed `desat_events` in tick order (`:107`) |
-| `AocsTelemetryRecorder::record_tick` / `record_terminal` / `finish` | `native/core/src/adcs/simulation/telemetry.rs:71` / `:120` / `:197` | Per-tick record; terminal sample repeats the held command channels (fresh truth momenta) with a re-evaluated reference; `finish` validates |
+| `AocsTelemetryRecorder::record_tick` / `record_terminal` / `finish` | `native/core/src/adcs/simulation/telemetry.rs:71` / `:120` / `:197` | Per-tick record; authoritative terminal `Ceased` sample publishes zero command/achieved/wheel/optional-MTQ channels with fresh truth momenta and a re-evaluated reference; `finish` validates |
 | `NavTelemetryRecorder` | `native/core/src/adcs/simulation/nav_telemetry.rs:142` | Per-tick navigation recorder (no terminal row); covariance-family channels are all-or-nothing; `finish` validates |
 | `NavTelemetryRecorder::new` / `record_tick` / `record_events` / `finish` | `native/core/src/adcs/simulation/nav_telemetry.rs:156` / `:174` / `:217` / `:227` | Size for tick capacity; record one row; append chronological update/dropout records; produce the validated view |
 | `NavCovarianceRow` | `native/core/src/adcs/simulation/nav_telemetry.rs:124` | One tick's covariance-family payload (bias estimate, covariance diagonal, true attitude error, NEES) |
@@ -825,8 +828,8 @@ examples. Layer map:
 - `native/core/src/adcs/control/scripted.rs` — `ScriptedController`
   (controller tier 1): three jit-VM expressions over a FROZEN 22-slot
   input vector, registered as `ControllerConfig::Scripted`
-- `native/core/src/adcs/simulation/batch.rs` (DELETED with the
-  unified-simulation cutover) — `BatchAocsSimulationService`: the rayon
+- HISTORY — the standalone ADCS batch module was deleted with the
+  unified-simulation cutover; it formerly housed `BatchAocsSimulationService`, the rayon
   sweep runner mirroring the `BatchPropagationService` /
   `CoverageBatchService` precedents
 - `PreparedAocsSimulation::with_controller_override` (DELETED with the
@@ -883,8 +886,7 @@ examples. Layer map:
   The controller is fully deterministic: no RNG, the only state is the
   integral slots and the `t_in_mode` clock, both zeroed by `reset()`
   (`:387`).
-- **Batch determinism contract** (test invariant, tolerance 0;
-  `native/core/src/adcs/simulation/batch.rs:10`-`:18`):
+- **Batch determinism contract (HISTORY — retired)** (test invariant, tolerance 0):
   `AocsSimulationService::simulate` takes no `Context` and shares no
   mutable state between items; each request carries its own master `seed`
   and every RNG substream derives from it via `math/rng.rs`. Batch results
@@ -912,22 +914,22 @@ examples. Layer map:
   (`native/bindings/src/modules/adcs/mod.rs:1`-`:4`). The Python facade
   emits exactly this schema
   (`python/src/leibniz/api/adcs/__init__.py:1`-`:10`).
-- **Bindings GIL invariant** (code-review guard, enforced by a source-scan
-  test; `native/bindings/src/modules/adcs/simulate.rs:9`-`:14`): the
+- **Bindings GIL invariant (HISTORY — retired)** (formerly enforced by a
+  source-scan test): the
   controller-free `simulate_adcs` path and the batch path are pure Rust
   and MUST run inside `py.detach` (GIL released); the Python-controller
   path MUST NOT detach — the callback re-enters Python every control tick
   and needs the GIL held. Python-callback controllers are BANNED in rayon
   sweeps (`simulate_adcs_batch` has no `controller` parameter; a Python
   law would serialize the sweep on the GIL, `simulate.rs:96`-`:99`).
-- **v1 deferrals (DELIBERATE)**: the transport exposes only the
+- **v1 deferrals (HISTORY — retired direct binding)**: the transport exposed only the
   `gravity_gradient` and `magnetic` torque configs — the core `Aero` and
   `Srp` variants are deferred (SRP torque needs a resolved environment;
   aero needs the atmosphere-provider plumbing;
   `native/config/src/dto/adcs.rs:12`-`:17`). Python control laws return
   body torque ONLY — there is deliberately no way to return
   `Dipole`/`Both` from Python yet
-  (`native/bindings/src/types/adcs/controller.rs:11`-`:15`).
+  (the callback-controller binding type was deleted with the direct runner).
 
 ### Native Core
 
@@ -940,14 +942,14 @@ examples. Layer map:
 - `native/core/src/adcs/control/registry.rs` — `ControllerConfig::Scripted`
   variant (`:28`), validate arm (`:34`), build arm (`:55`; the
   compile-checked match keeps NO wildcard arm)
-- `native/core/src/adcs/simulation/batch.rs` — DELETED (batch tier:
+- HISTORY — deleted standalone ADCS batch module (batch tier:
   `BatchAocsSimulationService` + `BatchAocsSimulationResponse` +
   `AdcsBatchItemResult` + `MAX_ADCS_BATCH_SIZE`)
 - `PreparedAocsSimulation` + `with_controller_override` and
   `FswPipeline::replace_controller` — DELETED (the override seam and its
   crate-private half)
 - `native/core/tests/adcs_scripted_controller_m7.rs`,
-  `native/core/tests/adcs_batch_m7.rs` — public-API integration tests
+  the retired `adcs_batch_m7` public-API integration tests
   (milestone key tests)
 
 #### Public Types
@@ -1067,14 +1069,35 @@ The scripted-controller types are re-exported from
   `seed`, `t_final_s`, `final_attitude_flat` (K6: the attitude-only
   `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` terminal block — the
   former `final_state_flat` full-truth key is deleted), `tick_count`, the
-  full telemetry SoA, `mode_transitions`, `desat_events`, and `nav`. The ndjson rows carry one
+  full telemetry SoA (now including `mtq_dipole_cmd_b_a_m2`, the commanded
+  total body dipole in A*m^2, empty = no magnetorquers), `mode_transitions`,
+  `desat_events`, `nav`, and `sensors` — the raw per-sensor measurement
+  telemetry (`SensorDto`, one entry per configured sensor: `id`, `kind`
+  in `gyro`/`star_tracker`/`magnetometer`/`sun_sensor`/`orbit`, `times_s`
+  on the sensor's DUE control ticks, per-row `valid` where false = the due
+  sample dropped out and the measurement row repeats the last valid value,
+  plus exactly one kind-specific measurement family: gyro
+  `omega_meas_b_rad_s` rad/s, star tracker `q_meas_bi` scalar-first
+  Hamilton, magnetometer `b_meas_b_t` tesla, sun sensor `sun_meas_b` unit
+  body direction, orbit `r_meas_i_km`/`v_meas_i_km_s` km, km/s; `sensors`
+  lives in the JSON body ONLY, since sensor rows sit on per-sensor due-tick
+  grids, not the telemetry sample grid). The ndjson rows carry one
   object per telemetry sample: `i`, `t`, `q_true`, `omega_true`, `q_ref`
   ALWAYS, plus `omega_ref` / `torque_cmd` / `torque_achieved` /
-  `wheel_momentum` / `wheel_torque` ONLY when the channel is present — the
+  `mtq_dipole_cmd` / `wheel_momentum` / `wheel_torque` ONLY when the
+  channel is present — the
   frozen empty-equals-absent convention crosses the transport intact (an
   empty channel serializes as an empty array in the JSON body and is
   OMITTED from the rows). Per-wheel row values slice `wheel_count` entries
-  from the sample-major flat channels.
+  from the sample-major flat channels. The JSON keys (body, telemetry,
+  sensors block, and rows) are PINNED in `output/adcs.rs` `#[cfg(test)]` —
+  additive fields update those pins deliberately. RPO MIRROR: the RPO
+  component exports the chaser's raw sensor telemetry through this same
+  machinery end to end — `RpoComponentRunResponse.sensors` records at the
+  same `SensorTelemetryRecorder` seam, `output/rpo.rs` serializes through
+  the SHARED `SensorDto` (`pub(super)`), and `PyRpoResult.sensors` reuses
+  the shared `sensor_channels_to_pylist` builder
+  (`native/bindings/src/types/adcs/result.rs`) — see [rpo.md](rpo.md).
 - **CLI (HISTORY)**: the dedicated `leibniz adcs` subcommand went with
   the `simulate-adcs` operation; ADCS runs flow through `leibniz run`
   with a unified `simulate` spec whose spacecraft carries an embedded
@@ -1104,8 +1127,11 @@ The scripted-controller types are re-exported from
   `native/bindings/src/modules/adcs/assess.rs:90`) and `PyAdcsResult`.
 - `PyAdcsResult` (`native/bindings/src/types/adcs/result.rs:85`): NumPy
   getters `times_s`, `q_true`, `q_ref`, `omega_true`, `omega_ref`,
-  `torque_cmd`, `torque_achieved`, `wheel_momentum`, `wheel_torque`,
-  `wheel_count`, `final_state` (K6: attitude-only —
+  `torque_cmd`, `torque_achieved`, `mtq_dipole_cmd` (`n x 3` A*m^2,
+  `None` when no magnetorquers), `wheel_momentum`, `wheel_torque`,
+  `wheel_count`, `sensors` (dict-list: raw per-sensor measurement
+  telemetry — `id`, `kind`, `times_s`, `valid`, kind-specific measurement
+  arrays; empty list = no sensors), `final_state` (K6: attitude-only —
   `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` from
   `final_attitude_flat`; the translational r/v prefix is deleted, read
   positions from the run's `object_state_samples` trace), `t_final_s`,
@@ -1153,8 +1179,10 @@ The scripted-controller types are re-exported from
     `run_sweep` entry points are GONE; execution flows through
     `Simulation.add_spacecraft(..., components=[...], dynamics=...)` and
     `Simulation.run()`
-  - `results.py` — `AdcsResult` (`:15`) wrapping `PyAdcsResult` and adding
-    derived series such as `pointing_error_rad` (`:160`)
+  - `results.py` — `AdcsResult` (`:15`) wrapping `PyAdcsResult` (including
+    the `mtq_dipole_cmd` optional channel and the `sensors` dict-list of
+    raw per-sensor measurement telemetry) and adding derived series such
+    as `pointing_error_rad`
 - Examples (paired, identical numbers): `examples/python/11_adcs_pointing.py`
   (subsystem build, LVLH-hold PD run, pointing/momentum inspection,
   scripted-PD bit parity, seeded `run_sweep`) and

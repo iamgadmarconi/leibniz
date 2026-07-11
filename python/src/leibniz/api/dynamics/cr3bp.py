@@ -55,6 +55,7 @@ def _make_orbit_seed(
 @dataclass
 class CR3BPManifoldConfig:
     """Manifold integration parameters."""
+
     stable: bool = True
     direction: str = "positive"
     step: float = 0.02
@@ -64,12 +65,13 @@ class CR3BPManifoldConfig:
     dt: float = 1e-3
     method: str = "adaptive"
     order: int = 8
-    propagation_steps: int = 1000
+    propagation_steps: int = 10_000
 
 
 @dataclass
 class CR3BPConnectionSeed:
     """Seed orbit configuration for heteroclinic connection searches."""
+
     family: str = "halo"
     libration_point: int = 1
     amplitude_x: Optional[float] = None
@@ -81,6 +83,7 @@ class CR3BPConnectionSeed:
 @dataclass
 class CR3BPSectionConfig:
     """Poincare section parameters."""
+
     section_axis: str = "x"
     section_offset: Optional[float] = None
     plane_coords: tuple[str, str] = ("y", "z")
@@ -90,10 +93,10 @@ class CR3BPSectionConfig:
 @dataclass
 class CR3BPSearchConfig:
     """Connection search parameters."""
+
     delta_v_tol: float = 1.0
     ballistic_tol: float = 1e-8
     eps2d: float = 0.1
-    n_workers: Optional[int] = 1
 
 
 def _make_manifold_config(cfg: CR3BPManifoldConfig) -> ManifoldConfig:
@@ -117,6 +120,8 @@ def _make_section_config(
     srch: CR3BPSearchConfig,
 ) -> HeteroclinicSectionConfig:
     """Build a native HeteroclinicSectionConfig from Python-side configs."""
+    if len(sec.plane_coords) != 2:
+        raise ValueError("plane_coords must contain exactly two coordinates")
     return HeteroclinicSectionConfig(
         section_axis=sec.section_axis,
         plane_coord0=sec.plane_coords[0],
@@ -127,6 +132,12 @@ def _make_section_config(
         section_offset=sec.section_offset,
         section_direction=sec.direction,
     )
+
+
+def _require_config(value, expected_type, label: str):
+    if not isinstance(value, expected_type):
+        raise TypeError(f"{label} must be a {expected_type.__name__} or None")
+    return value
 
 
 class CR3BP:
@@ -194,10 +205,13 @@ class CR3BP:
             self._system,
             family,
             libration_point,
-            amplitude_x, amplitude_y, amplitude_z,
+            amplitude_x,
+            amplitude_y,
+            amplitude_z,
             zenith,
             target_jacobi,
-            phi, psi,
+            phi,
+            psi,
         )
 
     # -- Orbit family --------------------------------------------------------
@@ -219,19 +233,30 @@ class CR3BP:
         propagation_steps: int = 1000,
         ctx: Context,
     ):
-        """Compute a family of periodic orbits via numerical continuation."""
+        """Compute a periodic-orbit family with an explicit termination tag.
+
+        The returned native result reports ``target_reached``,
+        ``member_budget_exhausted``, or ``corrector_failure``.
+        """
 
         seed = _make_orbit_seed(
-            family, libration_point,
-            amplitude_x, amplitude_y, amplitude_z,
-            zenith, target_jacobi,
+            family,
+            libration_point,
+            amplitude_x,
+            amplitude_y,
+            amplitude_z,
+            zenith,
+            target_jacobi,
         )
         return _native.generate_cr3bp_orbit_family(
             self._system,
             seed,
             ctx.native,
-            target_axis, target_parameter,
-            step_size, max_members, propagation_steps,
+            target_axis,
+            target_parameter,
+            step_size,
+            max_members,
+            propagation_steps,
         )
 
     # -- Manifold ------------------------------------------------------------
@@ -250,11 +275,19 @@ class CR3BP:
     ):
         """Compute stable or unstable invariant manifold of a periodic orbit."""
 
-        cfg = config or CR3BPManifoldConfig()
+        cfg = (
+            CR3BPManifoldConfig()
+            if config is None
+            else _require_config(config, CR3BPManifoldConfig, "config")
+        )
         seed = _make_orbit_seed(
-            family, libration_point,
-            amplitude_x, amplitude_y, amplitude_z,
-            zenith, target_jacobi,
+            family,
+            libration_point,
+            amplitude_x,
+            amplitude_y,
+            amplitude_z,
+            zenith,
+            target_jacobi,
         )
         manifold_cfg = _make_manifold_config(cfg)
         return _native.generate_cr3bp_manifold(
@@ -278,7 +311,9 @@ class CR3BP:
         return _native.generate_cr3bp_center_manifold(
             self._system,
             libration_point,
-            degree, energy, section_coord,
+            degree,
+            energy,
+            section_coord,
         )
 
     # -- Center manifold map -------------------------------------------------
@@ -317,12 +352,14 @@ class CR3BP:
         energy: float = 0.7,
         section_coord: str = "q3",
     ):
-        """Lift a point from a center manifold map to full state space."""
+        """Lift an exact two-coordinate map point to full state space."""
 
         return _native.lift_cr3bp_center_manifold_map_point(
             self._system,
             libration_point,
-            degree, energy, section_coord,
+            degree,
+            energy,
+            section_coord,
             np.asarray(point, dtype=np.float64).reshape(-1),
         )
 
@@ -340,26 +377,70 @@ class CR3BP:
         search: Optional[CR3BPSearchConfig] = None,
     ):
         """Search for heteroclinic connections between invariant manifolds."""
-        src_seed = source_seed or CR3BPConnectionSeed()
-        tgt_seed = target_seed or CR3BPConnectionSeed()
-        src_mfld = source_manifold or CR3BPManifoldConfig(
-            stable=False, direction="negative",
+        src_seed = (
+            CR3BPConnectionSeed()
+            if source_seed is None
+            else _require_config(
+                source_seed,
+                CR3BPConnectionSeed,
+                "source_seed",
+            )
         )
-        tgt_mfld = target_manifold or CR3BPManifoldConfig(
-            stable=True, direction="positive",
+        tgt_seed = (
+            CR3BPConnectionSeed()
+            if target_seed is None
+            else _require_config(
+                target_seed,
+                CR3BPConnectionSeed,
+                "target_seed",
+            )
         )
-        sec = section or CR3BPSectionConfig()
-        srch = search or CR3BPSearchConfig()
+        src_mfld = (
+            CR3BPManifoldConfig(stable=False, direction="negative")
+            if source_manifold is None
+            else _require_config(
+                source_manifold,
+                CR3BPManifoldConfig,
+                "source_manifold",
+            )
+        )
+        tgt_mfld = (
+            CR3BPManifoldConfig(stable=True, direction="positive")
+            if target_manifold is None
+            else _require_config(
+                target_manifold,
+                CR3BPManifoldConfig,
+                "target_manifold",
+            )
+        )
+        sec = (
+            CR3BPSectionConfig()
+            if section is None
+            else _require_config(section, CR3BPSectionConfig, "section")
+        )
+        srch = (
+            CR3BPSearchConfig()
+            if search is None
+            else _require_config(search, CR3BPSearchConfig, "search")
+        )
 
         native_source_seed = _make_orbit_seed(
-            src_seed.family, src_seed.libration_point,
-            src_seed.amplitude_x, None, src_seed.amplitude_z,
-            src_seed.zenith, src_seed.target_jacobi,
+            src_seed.family,
+            src_seed.libration_point,
+            src_seed.amplitude_x,
+            None,
+            src_seed.amplitude_z,
+            src_seed.zenith,
+            src_seed.target_jacobi,
         )
         native_target_seed = _make_orbit_seed(
-            tgt_seed.family, tgt_seed.libration_point,
-            tgt_seed.amplitude_x, None, tgt_seed.amplitude_z,
-            tgt_seed.zenith, tgt_seed.target_jacobi,
+            tgt_seed.family,
+            tgt_seed.libration_point,
+            tgt_seed.amplitude_x,
+            None,
+            tgt_seed.amplitude_z,
+            tgt_seed.zenith,
+            tgt_seed.target_jacobi,
         )
         native_source_config = _make_manifold_config(src_mfld)
         native_target_config = _make_manifold_config(tgt_mfld)
@@ -378,7 +459,11 @@ class CR3BP:
     # -- State geometry ------------------------------------------------------
 
     def state_geometry(self, state: list[float], *, ctx: Context):
-        """Compute geometric properties of a state in the rotating frame."""
+        """Compute rotating-frame geometry from exactly 3 or 6 components.
+
+        A three-component input is interpreted as position with zero velocity;
+        a six-component input is a complete translational state.
+        """
         return _native.cr3bp_state_geometry(
             self._system,
             np.asarray(state, dtype=np.float64).reshape(-1),

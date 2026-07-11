@@ -13,7 +13,12 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; rotational SI units (rad, rad/s, N*m, N*m*s).
 
-use native_core::adcs::AocsComponentRunResponse;
+use std::{ops::Deref, sync::Arc};
+
+use native_core::{
+    adcs::{AocsComponentRunResponse, SensorTelemetry, SensorTelemetryData},
+    simulation::ComponentOutput,
+};
 use numpy::{PyArray1, PyArray2};
 use pyo3::{
     exceptions::PyValueError,
@@ -21,7 +26,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use crate::support::py_arrays::flat_to_pyarray2;
+use crate::support::{json_ops::json_value_to_py_dict, py_arrays::flat_to_pyarray2};
 
 /// Reshape a sample-major flat per-wheel channel into one row per sample
 /// (`cols = wheel_count` entries each). Returns `None` when `cols` is zero
@@ -78,18 +83,81 @@ fn wheel_channel<'py>(
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
+/// Shape raw per-sensor measurement channels into the frozen Python list
+/// of dicts (one per configured sensor: `id`, `kind`, `times_s`, `valid`
+/// NumPy arrays, plus exactly the kind-specific measurement arrays).
+///
+/// SHARED between `PyAdcsResult::sensors` and `PyRpoResult::sensors` so
+/// the RPO chaser's raw sensor telemetry surfaces with the IDENTICAL
+/// dict/NumPy shape by construction.
+pub(crate) fn sensor_channels_to_pylist<'py>(
+    py: Python<'py>,
+    sensors: &[SensorTelemetry],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for sensor in sensors {
+        let entry = PyDict::new(py);
+        entry.set_item("id", &sensor.id)?;
+        entry.set_item("kind", sensor.kind.as_str())?;
+        entry.set_item("times_s", PyArray1::from_vec(py, sensor.times_s.clone()))?;
+        entry.set_item("valid", PyArray1::from_vec(py, sensor.valid.clone()))?;
+        match &sensor.data {
+            SensorTelemetryData::Gyro { omega_meas_b_rad_s } => {
+                entry.set_item(
+                    "omega_meas_b_rad_s",
+                    rows_to_pyarray2(py, omega_meas_b_rad_s)?,
+                )?;
+            }
+            SensorTelemetryData::StarTracker { q_meas_bi } => {
+                entry.set_item("q_meas_bi", rows_to_pyarray2(py, q_meas_bi)?)?;
+            }
+            SensorTelemetryData::Magnetometer { b_meas_b_t } => {
+                entry.set_item("b_meas_b_t", rows_to_pyarray2(py, b_meas_b_t)?)?;
+            }
+            SensorTelemetryData::SunSensor { sun_meas_b } => {
+                entry.set_item("sun_meas_b", rows_to_pyarray2(py, sun_meas_b)?)?;
+            }
+            SensorTelemetryData::Orbit {
+                r_meas_i_km,
+                v_meas_i_km_s,
+            } => {
+                entry.set_item("r_meas_i_km", rows_to_pyarray2(py, r_meas_i_km)?)?;
+                entry.set_item("v_meas_i_km_s", rows_to_pyarray2(py, v_meas_i_km_s)?)?;
+            }
+        }
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
 /// Closed-loop AOCS component result carried by unified simulation
 /// per-spacecraft outputs.
 #[pyclass(skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyAdcsResult {
-    pub(crate) inner: AocsComponentRunResponse,
+    inner: SharedAdcsResponse,
+}
+
+#[derive(Debug, Clone)]
+struct SharedAdcsResponse(Arc<ComponentOutput>);
+
+impl Deref for SharedAdcsResponse {
+    type Target = AocsComponentRunResponse;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_adcs()
+            .expect("SharedAdcsResponse must hold an ADCS component output")
+    }
 }
 
 impl PyAdcsResult {
-    /// Wrap a core component-run response.
-    pub(crate) fn from_response(inner: AocsComponentRunResponse) -> Self {
-        Self { inner }
+    /// Share a core component output without cloning its telemetry buffers.
+    pub(crate) fn from_component_output(output: Arc<ComponentOutput>) -> Self {
+        debug_assert!(output.as_adcs().is_some());
+        Self {
+            inner: SharedAdcsResponse(output),
+        }
     }
 }
 
@@ -141,6 +209,33 @@ impl PyAdcsResult {
     #[getter]
     fn torque_achieved<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         optional_rows_to_pyarray2(py, &self.inner.telemetry.torque_achieved_b_nm)
+    }
+
+    /// Commanded TOTAL body-frame magnetorquer dipole per sample, `n x 3`
+    /// A*m^2; `None` when absent (no magnetorquers configured).
+    #[getter]
+    fn mtq_dipole_cmd<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        optional_rows_to_pyarray2(py, &self.inner.telemetry.mtq_dipole_cmd_b_a_m2)
+    }
+
+    /// Raw per-sensor measurement telemetry as a list of dicts, one per
+    /// configured sensor: `id`, `kind` (`gyro` / `star_tracker` /
+    /// `magnetometer` / `sun_sensor` / `orbit`), `times_s` (due control
+    /// ticks, seconds), `valid` (per-row bool; false = the due sample
+    /// dropped out and the measurement row repeats the last valid value —
+    /// gate on `valid`; for sensors sampling faster than the control tick
+    /// each row reflects ONLY the tick-boundary sub-sample, while the
+    /// `dropouts` ledger records every sub-sample dropout, so the two can
+    /// disagree — reconcile dropout statistics against `dropouts`), plus
+    /// the kind-specific measurement arrays:
+    /// gyro `omega_meas_b_rad_s` (`n x 3` rad/s), star tracker `q_meas_bi`
+    /// (`n x 4` scalar-first Hamilton), magnetometer `b_meas_b_t`
+    /// (`n x 3` tesla), sun sensor `sun_meas_b` (`n x 3` unit body
+    /// direction), orbit `r_meas_i_km` / `v_meas_i_km_s` (`n x 3` km,
+    /// km/s). Empty list = no sensors configured.
+    #[getter]
+    fn sensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        sensor_channels_to_pylist(py, &self.inner.sensors)
     }
 
     /// Per-wheel momentum, `n x wheel_count` N*m*s (reshaped from the
@@ -253,8 +348,8 @@ impl PyAdcsResult {
         }
     }
 
-    /// Attitude-mode transitions as a list of dicts with keys `time_s`,
-    /// `from_mode`, `to_mode`.
+    /// Attitude-mode transitions including the commanded quaternions on both
+    /// sides of the transition.
     #[getter]
     fn mode_transitions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
@@ -263,6 +358,8 @@ impl PyAdcsResult {
             entry.set_item("time_s", record.time_s)?;
             entry.set_item("from_mode", &record.from_mode)?;
             entry.set_item("to_mode", &record.to_mode)?;
+            entry.set_item("q_from_bi", record.q_from_bi)?;
+            entry.set_item("q_to_bi", record.q_to_bi)?;
             list.append(entry)?;
         }
         Ok(list)
@@ -297,34 +394,30 @@ impl PyAdcsResult {
         Ok(list)
     }
 
-    /// The full result payload as one dict. Array channels keep the same
-    /// NumPy representation as the individual getters.
+    /// Estimator measurement-update diagnostics, including innovations,
+    /// innovation covariance diagonals, NIS, and gate outcomes.
+    #[getter]
+    fn estimator_updates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for record in &self.inner.nav.update_records {
+            let entry = PyDict::new(py);
+            entry.set_item("t_s", record.t_s)?;
+            entry.set_item("sensor", &record.sensor)?;
+            entry.set_item("innovation", &record.innovation)?;
+            entry.set_item("s_diag", &record.s_diag)?;
+            entry.set_item("nis", record.nis)?;
+            entry.set_item("accepted", record.accepted)?;
+            list.append(entry)?;
+        }
+        Ok(list)
+    }
+
+    /// Canonical component payload. This is the same serialized view used by
+    /// CLI JSON and `SimulationRun.to_dict`.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let out = PyDict::new(py);
-        out.set_item("times_s", self.times_s(py))?;
-        out.set_item("q_true", self.q_true(py)?)?;
-        out.set_item("q_ref", self.q_ref(py)?)?;
-        out.set_item("omega_true", self.omega_true(py)?)?;
-        out.set_item("omega_ref", self.omega_ref(py)?)?;
-        out.set_item("torque_cmd", self.torque_cmd(py)?)?;
-        out.set_item("torque_achieved", self.torque_achieved(py)?)?;
-        out.set_item("wheel_momentum", self.wheel_momentum(py)?)?;
-        out.set_item("wheel_torque", self.wheel_torque(py)?)?;
-        out.set_item("wheel_count", self.wheel_count())?;
-        out.set_item("final_attitude", self.final_attitude())?;
-        out.set_item("t_final_s", self.t_final_s())?;
-        out.set_item("seed", self.seed())?;
-        out.set_item("nav_times_s", self.nav_times_s(py))?;
-        out.set_item("q_est", self.q_est(py)?)?;
-        out.set_item("omega_est", self.omega_est(py)?)?;
-        out.set_item("bias_est", self.bias_est(py)?)?;
-        out.set_item("cov_diag", self.cov_diag(py)?)?;
-        out.set_item("attitude_err", self.attitude_err(py)?)?;
-        out.set_item("nees", self.nees(py))?;
-        out.set_item("mode_transitions", self.mode_transitions(py)?)?;
-        out.set_item("desat_events", self.desat_events(py)?)?;
-        out.set_item("dropouts", self.dropouts(py)?)?;
-        Ok(out)
+        let value = leibniz_config::output::adcs::adcs_response_value(&self.inner)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py_dict(py, &value)
     }
 }
 

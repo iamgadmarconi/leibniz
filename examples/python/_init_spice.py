@@ -33,7 +33,7 @@ def init_spice():
     _native.init_spice_backend(str(candidates[0]))
 
     # Load standard kernels (leap seconds, planetary constants, ephemeris)
-    ctx = _native.Context()
+    ctx = _native.Context.spice()
     kernel_dir = root / "data" / "kernels"
     if kernel_dir.is_dir():
         for pattern in ["*.tls", "*.tpc", "de440s.bsp", "*.bpc"]:

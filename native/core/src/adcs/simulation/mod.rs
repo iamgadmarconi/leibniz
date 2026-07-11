@@ -21,7 +21,8 @@
 //! `FswPipeline` (empty sensor lists derive no streams).
 
 pub mod nav_telemetry;
-pub mod request;
+mod request;
+mod sensor_telemetry;
 mod service;
 pub(crate) mod telemetry;
 
@@ -30,10 +31,14 @@ pub use nav_telemetry::NavTelemetry;
 // K4): the RPO run loop reuses the adcs FSW-assembly / truth-decode /
 // segment-grid / telemetry internals instead of re-implementing them.
 pub(crate) use nav_telemetry::NavTelemetryRecorder;
-pub use request::{AocsComponentRunRequest, EstimatorConfig};
+pub(crate) use request::AocsComponentRunRequest;
+pub use request::EstimatorConfig;
+pub(crate) use sensor_telemetry::SensorTelemetryRecorder;
+pub use sensor_telemetry::{SensorTelemetry, SensorTelemetryData};
 pub use service::AocsComponentRunResponse;
 pub(crate) use service::{
-    AocsComponentCompiler, AocsFswRuntime, build_allocator_chain, build_fsw_pipeline,
-    build_segment_t_eval, decode_truth, record_nav_tick, renormalize_quat_block,
+    AocsComponentCompiler, AocsFswRuntime, FswTrajectoryInterval, PreparedAocsComponentRun,
+    build_allocator_chain, build_fsw_pipeline, build_segment_t_eval, decode_truth, record_nav_tick,
+    renormalize_quat_block,
 };
 pub(crate) use telemetry::AocsTelemetryRecorder;

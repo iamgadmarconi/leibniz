@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline,
-        ModeTimelineEntry, PdGains, SensorSuiteSpec, SunModelSpec, WheelAllocatorConfig,
+        AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        SensorSuiteSpec, SunModelSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -38,7 +38,8 @@ use native_core::{
 
 mod simulation_component_harness;
 use simulation_component_harness::{
-    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+    AdcsHarnessTruth, AocsComponentRunRequest, default_truth_integrator,
+    run_adcs_component_attitude_only,
 };
 
 // ---------------------------------------------------------------------------

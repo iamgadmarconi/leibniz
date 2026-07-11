@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    SharedPropagationContext,
-    event_dispatch::{EventAction, EventDispatcher, segment_output_grid},
-    events::{EventLocator, EventOptions},
+    ForceWorldDemand, SharedPropagationContext,
+    event_dispatch::{EventAction, EventDispatcher, SegmentOutputSizing, segment_output_grid},
+    events::{EventLocator, EventOptions, PreparedEventOptions},
     finite_burn::{
         FiniteBurnExecutor, FiniteBurnSegment, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
         PreparedFiniteRuntime,
@@ -19,25 +19,35 @@ use crate::{
         },
         dynamics::{
             DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
-            cache::CacheStats,
             context::StateLayout,
             perturbations::{AccelDiagnostics, PerturbationConfig},
             prepare_dynamics,
-            providers::{BodyQuery, EnvironmentQuery, ProviderCacheStats, ProviderQuery},
+            providers::{
+                EnvironmentQuery, EnvironmentResolutionRequirements, ProviderWorldQuery,
+                ProviderWorldSpec, resolve_provider_world,
+            },
         },
-        integrators::{EventFn, IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
+        events::SurfaceEvent,
+        integrators::{
+            EventFn, IntegrationResult, IntegratorConfig, IntegratorMethod,
+            utils::hermite_eval_dense, validate_steps, validate_tol,
+        },
         maneuvers::{
             event_conditions::{
                 PreparedEventCondition, PreparedFrameResolver, prepare_frame_resolver,
             },
-            event_search::find_nth_event,
+            event_search::{EventSearchProgress, find_nth_event_progress},
             guidance::SharedGuidanceLaw,
-            segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
-            types::{ManeuverCommand, ManeuverPlan},
+            segment::{
+                apply_dv, propagate_segment, requested_grid_within_span, resolve_burn_origin,
+                resolve_dv,
+            },
+            types::{MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT, ManeuverCommand, ManeuverPlan},
         },
         trajectory::{Trajectory, TrajectoryMetadata},
     },
-    environment::frames::FrameOrigin,
+    environment::frames::{FrameOrigin, InertialAxes},
+    math::numerics::interpolation::hermite_derivative_scalar,
     mission::spacecraft::SpacecraftState,
     runtime::{
         context::Context,
@@ -78,12 +88,26 @@ pub enum ManeuverOutcomeKind {
 /// Whether a scheduled maneuver command actually executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManeuverOutcomeStatus {
-    /// The maneuver executed as planned.
+    /// The maneuver ran through its declared completion condition.
     Executed,
+    /// The maneuver began but reached the request deadline before completion.
+    Incomplete,
     /// The maneuver's trigger could not be resolved within the span/window.
     Unresolved,
     /// The maneuver was skipped (e.g. it fell outside the propagation span).
     Skipped,
+}
+
+impl ManeuverOutcomeStatus {
+    /// Canonical stable transport tag for this execution status.
+    pub const fn wire_tag(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Incomplete => "incomplete",
+            Self::Unresolved => "unresolved",
+            Self::Skipped => "skipped",
+        }
+    }
 }
 
 /// Per-command result of a maneuver within a propagation.
@@ -99,21 +123,29 @@ pub struct ManeuverOutcome {
     pub scheduled_epoch_et: Option<f64>,
     /// Epoch (ET seconds) execution began, if executed.
     pub executed_epoch_et: Option<f64>,
-    /// Epoch (ET seconds) execution completed, if executed.
+    /// Epoch (ET seconds) execution completed, if its condition was satisfied.
     pub completed_epoch_et: Option<f64>,
     /// Applied delta-v vector in m/s, for impulsive burns.
     pub delta_v_mps: Option<[f64; 3]>,
     /// Change in spacecraft mass in kg (negative for fuel consumed).
     pub mass_delta_kg: Option<f64>,
-    /// Human-readable explanation for unresolved/skipped outcomes.
+    /// Human-readable explanation for incomplete/unresolved/skipped outcomes.
     pub message: Option<String>,
 }
 
 // Architecture decision: enrich ManeuverOutcome with computed properties
 // per cleanup.md section 1 (anemic model enrichment).
 impl ManeuverOutcome {
-    /// Whether this maneuver was actually executed.
+    /// Whether this maneuver began execution.
     pub fn is_executed(&self) -> bool {
+        matches!(
+            self.status,
+            ManeuverOutcomeStatus::Executed | ManeuverOutcomeStatus::Incomplete
+        )
+    }
+
+    /// Whether this maneuver satisfied its declared completion condition.
+    pub fn is_completed(&self) -> bool {
         self.status == ManeuverOutcomeStatus::Executed
     }
 
@@ -137,7 +169,7 @@ pub struct ManeuverExecutionReport {
 }
 
 /// Result of a single propagation.
-pub struct PropagationResponse {
+pub(crate) struct PropagationResponse {
     /// The propagated trajectory (times, states, frame, units, metadata).
     pub trajectory: Trajectory,
     /// The terminal/last logged event, if any was detected.
@@ -146,10 +178,8 @@ pub struct PropagationResponse {
     pub maneuver_report: Option<ManeuverExecutionReport>,
     /// Optional acceleration diagnostics, when requested.
     pub accel_diagnostics: Option<AccelDiagnostics>,
-    /// Cache statistics for the environment/ephemeris providers.
-    pub provider_cache_stats: ProviderCacheStats,
-    /// Cache statistics for the EGM gravity-coefficient cache.
-    pub egm_cache_stats: CacheStats,
+    /// Optional body-frame rigid-body torque diagnostics, when requested.
+    pub torque_diagnostics: Option<crate::dynamics::attitude::torques::TorqueDiagnostics>,
 }
 
 /// One propagation state sample emitted by an incremental simulation lane.
@@ -161,6 +191,8 @@ pub struct PropagationTickSample {
     pub time_s: f64,
     /// Typed spacecraft state materialized at `time_s`.
     pub state: SpacecraftState,
+    /// Whether this is the exact terminal-event sample for the lane.
+    pub terminal: bool,
     /// Integrated trajectory interval that ended at this sample, when this
     /// sample advanced from a previous propagation time.
     pub interval: Option<PropagationTickInterval>,
@@ -188,7 +220,7 @@ pub(crate) enum PreparedCommandOutcome {
         burn: crate::dynamics::maneuvers::types::ImpulsiveBurnSpec,
         epoch: f64,
     },
-    FiniteExecuted(FiniteBurnSegment),
+    FiniteBurn(FiniteBurnSegment),
     Unresolved {
         message: Option<String>,
     },
@@ -289,7 +321,7 @@ impl PreparedFrameOrigin {
 
 // ── PropagationService ──────────────────────────────────────────────────────
 
-pub struct PropagationService;
+pub(crate) struct PropagationService;
 
 impl PropagationService {
     /// Validate, prepare, and run a propagation request end to end.
@@ -317,6 +349,19 @@ impl PropagationService {
         ctx: Context<'_>,
     ) -> LeibnizResult<PreparedPropagation<'static>> {
         let validated = Validatable::validate(request)?;
+        Self::prepare_validated_with_context(validated, ctx)
+    }
+
+    /// Resolve providers and compile runtime dynamics for an already
+    /// structurally validated request.
+    ///
+    /// The unified simulation compiler retains this validated plan during
+    /// `Simulation::prepare` and calls this method only after execution has
+    /// explicitly begun, keeping provider calls out of the preparation path.
+    pub(crate) fn prepare_validated_with_context(
+        validated: Validated<PropagationRequest>,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<PreparedPropagation<'static>> {
         PreparedPropagation::from_request_with_context(validated, ctx)
     }
 
@@ -325,7 +370,30 @@ impl PropagationService {
         shared_context: SharedPropagationContext,
     ) -> LeibnizResult<PreparedPropagation<'static>> {
         let validated = Validatable::validate(request)?;
-        PreparedPropagation::from_validated_request_with_shared_context(validated, shared_context)
+        Self::prepare_validated_with_shared_context(validated, shared_context)
+    }
+
+    pub(crate) fn prepare_validated_with_shared_context(
+        validated: Validated<PropagationRequest>,
+        shared_context: SharedPropagationContext,
+    ) -> LeibnizResult<PreparedPropagation<'static>> {
+        let providers = shared_context.provider_world_arc();
+        Self::prepare_validated_with_execution_environment(
+            validated,
+            Some(shared_context),
+            Some(providers),
+        )
+    }
+
+    /// Compile an already validated request against the exact run-scoped
+    /// force/provider facets selected by its [`EnvironmentDemand`].
+    pub(crate) fn prepare_validated_with_execution_environment(
+        validated: Validated<PropagationRequest>,
+        force: Option<SharedPropagationContext>,
+        providers: Option<Arc<dyn ProviderWorldQuery>>,
+    ) -> LeibnizResult<PreparedPropagation<'static>> {
+        PropagationContext::from_validated_request_with_environment(validated, force, providers)?
+            .prepare()
     }
 
     /// Execute an already-prepared propagation.
@@ -356,94 +424,13 @@ impl PropagationService {
         Self::run(prepared)
     }
 
-    /// Coordination-only entry point. Orchestrates the integration loop,
-    /// delegating to EventDispatcher, FiniteBurnExecutor, ResponseBuilder.
+    /// Execute through the same resumable lane state machine used by the
+    /// unified simulation kernel. A direct propagation has one authority
+    /// advance to its request deadline; simulation callers provide smaller
+    /// scheduler-owned advances through [`PropagationLaneRuntime`].
     fn run_prepared(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
         run_observed("propagation.run", || {
-            let steps_per_segment = prepared.t_eval.len().max(2);
-            let PreparedPropagation {
-                y0,
-                t_eval,
-                integrator,
-                event,
-                event_options,
-                dynamics,
-                diagnostics,
-                execution_plan,
-                epoch_et,
-                origin,
-                output_sampling,
-                attitude_commands,
-                rigid_body_layout,
-            } = prepared;
-            let t_start = t_eval[0];
-            let t_end = t_eval[t_eval.len() - 1];
-            let steps = steps_per_segment.max(2);
-            let coast_dynamics = dynamics.model.as_ref();
-            let locators: Vec<EventLocator> = event.into_iter().collect();
-            // Enable post-detection event enrichment: the integrator's built-in
-            // `brent_try`-based detection stays the per-step hot path, and the
-            // EventDispatcher's check_crossings/refine/characterize API runs
-            // only once per detected event to characterize the follow-up action
-            // from already-computed segment state (see `coast_to`).
-            let dispatcher =
-                EventDispatcher::new(locators, event_options).with_refined_events(true);
-            let mut builder = ResponseBuilder::new();
-
-            // Execute the command queue (coast/burn orchestration). M3: a
-            // rigid-body propagation with a ZOH command schedule replaces the
-            // queue with segmented coasts split at command discontinuities
-            // (validation guarantees an empty maneuver plan on that path); a
-            // rigid body WITHOUT a schedule coasts through the normal path.
-            let command_outcomes = match (rigid_body_layout, attitude_commands.as_deref()) {
-                (Some(layout), Some(schedule)) => {
-                    if !execution_plan.is_empty() {
-                        return Err(crate::runtime::errors::LeibnizError::validation(
-                            "rigid-body ZOH propagation cannot carry maneuver commands",
-                        ));
-                    }
-                    coast_rigid_body_segments(
-                        coast_dynamics,
-                        y0,
-                        &t_eval,
-                        [t_start, t_end],
-                        integrator,
-                        steps,
-                        &dispatcher,
-                        &mut builder,
-                        layout,
-                        schedule,
-                    )?;
-                    Vec::new()
-                }
-                _ => execute_command_queue(
-                    &execution_plan,
-                    coast_dynamics,
-                    y0,
-                    &t_eval,
-                    [t_start, t_end],
-                    integrator,
-                    steps,
-                    &dispatcher,
-                    &mut builder,
-                )?,
-            };
-
-            // Build maneuver report
-            if !execution_plan.is_empty() {
-                builder
-                    .set_maneuver_report(build_maneuver_report(&execution_plan, &command_outcomes));
-            }
-
-            finalize_response_from_builder(
-                builder,
-                diagnostics,
-                output_sampling,
-                &t_eval,
-                &dynamics,
-                epoch_et,
-                origin,
-            )
+            IncrementalPropagationLane::new(prepared).finish()
         })
     }
 }
@@ -457,15 +444,21 @@ fn finalize_response_from_builder(
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
 ) -> LeibnizResult<PropagationResponse> {
-    if diagnostics.return_accel_diagnostics {
-        if let Some(stitched) = stitch_for_diagnostics(builder.segments()) {
-            if let Some(diag) = super::diagnostics::collect_requested_accel_diagnostics(
-                diagnostics,
-                &stitched,
-                dynamics.model.as_ref(),
-            ) {
-                builder.set_diagnostics(diag);
-            }
+    if diagnostics.return_accel_diagnostics || diagnostics.return_torque_diagnostics {
+        let stitched = stitch_for_diagnostics(builder.segments())?;
+        if let Some(diag) = super::diagnostics::collect_requested_accel_diagnostics(
+            diagnostics,
+            &stitched,
+            dynamics.model.as_ref(),
+        )? {
+            builder.set_diagnostics(diag);
+        }
+        if let Some(torque_diagnostics) = super::diagnostics::collect_requested_torque_diagnostics(
+            diagnostics,
+            &stitched,
+            dynamics.model.as_ref(),
+        )? {
+            builder.set_torque_diagnostics(torque_diagnostics);
         }
     }
 
@@ -482,24 +475,52 @@ fn finalize_response_from_builder(
     if matches!(
         output_sampling,
         crate::dynamics::propagation::options::OutputSampling::RequestedGrid
-    ) && super::response::should_resample_maneuver_output_to_grid(&response.trajectory, t_eval)
-    {
-        // Derivative-carrying resample: the run-surface trajectory contract is
-        // that translational outputs keep their derivative columns (state rows
-        // at grid times are bit-identical to a plain `sample_at`), so
-        // downstream re-sampling — the comms link-budget evaluation, coverage
-        // and access analyses — stays at cubic Hermite accuracy. Dropping the
-        // derivatives here silently degraded those consumers to linear
-        // interpolation of the output grid (~0.7 km at a 30 s LEO grid), which
-        // invalidated the committed C10 comms golden.
-        response.trajectory = response.trajectory.sample_at_carrying_derivatives(t_eval)?;
+    ) {
+        let output_grid = requested_grid_within_trajectory(t_eval, &response.trajectory)?;
+        if super::response::should_resample_maneuver_output_to_grid(
+            &response.trajectory,
+            &output_grid,
+        ) {
+            // Derivative-carrying resample: the run-surface trajectory contract is
+            // that translational outputs keep their derivative columns (state rows
+            // at grid times are bit-identical to a plain `sample_at`), so
+            // downstream re-sampling — the comms link-budget evaluation, coverage
+            // and access analyses — stays at cubic Hermite accuracy. Dropping the
+            // derivatives here silently degraded those consumers to linear
+            // interpolation of the output grid (~0.7 km at a 30 s LEO grid), which
+            // invalidated the committed C10 comms golden.
+            response.trajectory = response
+                .trajectory
+                .sample_at_carrying_derivatives(&output_grid)?;
+        }
     }
-    response.provider_cache_stats = dynamics
-        .environment
-        .as_ref()
-        .map(|env| env.cache_stats())
-        .unwrap_or_default();
     Ok(response)
+}
+
+/// Clip the caller's requested grid to the trajectory's physical validity
+/// span and include the exact final knot. A terminal event can end strictly
+/// inside a requested interval; retaining later grid points would invoke the
+/// trajectory interpolator's explicit clamp policy and publish frozen
+/// post-event states as if the lane were still live.
+fn requested_grid_within_trajectory(
+    requested: &[f64],
+    trajectory: &Trajectory,
+) -> LeibnizResult<Vec<f64>> {
+    let start_time_s = trajectory.times().first().copied().ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::runtime(
+            "propagation response trajectory must contain a start sample",
+        )
+    })?;
+    let end_time_s = trajectory.times().last().copied().ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::runtime(
+            "propagation response trajectory must contain an end sample",
+        )
+    })?;
+    Ok(requested_grid_within_span(
+        requested,
+        start_time_s,
+        end_time_s,
+    ))
 }
 
 /// Tolerance for matching lane-runtime sample/interval times against the
@@ -537,51 +558,39 @@ pub trait ArmedTickEventSource {
 /// Runtime adapter used by the simulation kernel to advance propagation as a
 /// lane component instead of forcing every trajectory to run as one batch.
 pub struct PropagationLaneRuntime {
-    mode: PropagationLaneRuntimeMode,
+    runtime: IncrementalPropagationLane<'static>,
     next_sample_index: usize,
     last_sample_time_s: Option<f64>,
     pending_sample: Option<PropagationTickSample>,
-}
-
-enum PropagationLaneRuntimeMode {
-    Incremental(IncrementalPropagationLane),
-    Batch(BatchPropagationLane),
+    /// Exact terminal-event time after a terminal sample has been located.
+    valid_until_s: Option<f64>,
 }
 
 impl PropagationLaneRuntime {
     /// Build a lane runtime from an already prepared propagation.
     ///
-    /// Nominal coasts use the incremental path. Propagations that still rely
-    /// on command-queue or rigid-body handoff semantics are kept behind the
-    /// compatibility batch path until those lower-level semantics are exposed
-    /// as resumable runtime state.
+    /// The lane owns resumable coast, maneuver, and rigid-body execution
+    /// state. Construction never propagates or materializes a full response;
+    /// scheduler advances are the sole execution-time authority.
     pub fn new(prepared: PreparedPropagation<'static>) -> Self {
-        let mode = if IncrementalPropagationLane::supports(&prepared) {
-            PropagationLaneRuntimeMode::Incremental(IncrementalPropagationLane::new(prepared))
-        } else {
-            PropagationLaneRuntimeMode::Batch(BatchPropagationLane::new(prepared))
-        };
         Self {
-            mode,
+            runtime: IncrementalPropagationLane::new(prepared),
             next_sample_index: 0,
             last_sample_time_s: None,
             pending_sample: None,
+            valid_until_s: None,
         }
     }
 
     /// Set a held actuator command source for the next incremental propagation interval.
     pub fn set_held_attitude_commands(&mut self, commands: ActuatorCommands) -> LeibnizResult<()> {
-        match &mut self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => {
-                runtime.set_held_attitude_commands(commands)
-            }
-            PropagationLaneRuntimeMode::Batch(_) => {
-                Err(crate::runtime::errors::LeibnizError::runtime(
-                    "batch propagation lanes cannot accept live actuator commands; \
-                 command-coupled simulation requires an incremental rigid-body lane",
-                ))
-            }
-        }
+        self.runtime.set_held_attitude_commands(commands)
+    }
+
+    /// Remove the held actuator command source before the next incremental
+    /// propagation interval.
+    pub fn clear_held_attitude_commands(&mut self) -> LeibnizResult<()> {
+        self.runtime.clear_held_attitude_commands()
     }
 
     /// Apply an instantaneous inertial delta-v to the current propagation
@@ -597,25 +606,12 @@ impl PropagationLaneRuntime {
                 pending.time_s
             )));
         }
-        match &mut self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => {
-                runtime.apply_inertial_delta_v(time_s, delta_v_km_s)
-            }
-            PropagationLaneRuntimeMode::Batch(_) => {
-                Err(crate::runtime::errors::LeibnizError::runtime(
-                    "batch propagation lanes cannot accept live translational impulses; \
-                 command-coupled simulation requires an incremental trajectory lane",
-                ))
-            }
-        }
+        self.runtime.apply_inertial_delta_v(time_s, delta_v_km_s)
     }
 
     /// Runtime end time, seconds.
     pub fn t_end_s(&self) -> f64 {
-        match &self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.t_end_s(),
-            PropagationLaneRuntimeMode::Batch(runtime) => runtime.t_end_s(),
-        }
+        self.runtime.t_end_s()
     }
 
     /// Typed truth state at `t_start` in the runtime's TRUTH layout, before
@@ -634,21 +630,18 @@ impl PropagationLaneRuntime {
                 "initial truth state requested after the propagation lane advanced",
             ));
         }
-        match &self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.initial_truth_state(),
-            PropagationLaneRuntimeMode::Batch(runtime) => runtime.initial_truth_state(),
-        }
+        self.runtime.initial_truth_state()
     }
 
     /// Advance propagation state to `time_s` and return a newly emitted sample.
     ///
     /// Repeated calls for the same time are idempotent and return `Ok(None)`.
     pub fn advance_to(&mut self, time_s: f64) -> LeibnizResult<Option<PropagationTickSample>> {
-        if self
-            .pending_sample
-            .as_ref()
-            .is_some_and(|pending| (time_s - pending.time_s).abs() <= LANE_GRID_MATCH_TOL_S)
-        {
+        let pending_matches = self.pending_sample.as_ref().is_some_and(|pending| {
+            (time_s - pending.time_s).abs() <= LANE_GRID_MATCH_TOL_S
+                || (pending.terminal && time_s >= pending.time_s - LANE_GRID_MATCH_TOL_S)
+        });
+        if pending_matches {
             let sample = self.pending_sample.take().ok_or_else(|| {
                 crate::runtime::errors::LeibnizError::runtime(
                     "pending propagation sample disappeared before emission",
@@ -672,35 +665,49 @@ impl PropagationLaneRuntime {
         {
             return Ok(None);
         }
+        if self
+            .valid_until_s
+            .is_some_and(|valid_until| time_s >= valid_until - LANE_GRID_MATCH_TOL_S)
+        {
+            return Ok(None);
+        }
         if let Some(pending) = &self.pending_sample {
             return Err(crate::runtime::errors::LeibnizError::runtime(format!(
                 "propagation lane cannot sample {time_s} s while pending sample at {} s is un-emitted",
                 pending.time_s
             )));
         }
+        if let Some(previous) = self.last_sample_time_s
+            && time_s < previous - LANE_GRID_MATCH_TOL_S
+        {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "propagation lane sample time {time_s} s precedes its last emitted sample at {previous} s"
+            )));
+        }
 
-        let state = match &mut self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => {
-                runtime.advance_to(time_s, self.next_sample_index.saturating_sub(1))?
-            }
-            PropagationLaneRuntimeMode::Batch(runtime) => {
-                runtime.advance_to(time_s, self.last_sample_time_s, self.next_sample_index)?
-            }
-        };
+        let state = self
+            .runtime
+            .advance_to(time_s, self.next_sample_index.saturating_sub(1))?;
         let sample = PropagationTickSample {
             sample_index: self.next_sample_index,
-            time_s,
+            time_s: state.time_s,
             state: state.state,
+            terminal: state.terminal,
             interval: state.interval,
         };
+        if sample.terminal {
+            self.valid_until_s = Some(sample.time_s);
+        }
         self.next_sample_index += 1;
-        self.last_sample_time_s = Some(time_s);
+        self.last_sample_time_s = Some(sample.time_s);
         Ok(Some(sample))
     }
 
     /// Advance propagation to a future interval boundary without emitting the
     /// boundary sample yet. The future sample is buffered for the next
-    /// `advance_to` call at the same time.
+    /// `advance_to` call at the same time; when a terminal event ends the
+    /// interval early, the buffered sample instead carries the exact event
+    /// epoch and is emitted by the caller's next request at or after it.
     pub fn advance_interval_to(
         &mut self,
         end_time_s: f64,
@@ -714,8 +721,9 @@ impl PropagationLaneRuntime {
     ///
     /// The published interval still densely covers the whole coast span
     /// (event sub-segments are merged seamlessly), and the buffered boundary
-    /// sample keeps the caller's exact `end_time_s`. Batch lanes reject armed
-    /// tick events like they reject live commands.
+    /// sample keeps the caller's exact `end_time_s`. Maneuver-bearing lanes
+    /// reject caller-armed events because command/event composition requires a
+    /// single ordered state machine rather than two competing event owners.
     pub fn advance_interval_to_armed(
         &mut self,
         end_time_s: f64,
@@ -738,6 +746,9 @@ impl PropagationLaneRuntime {
                 pending.time_s
             )));
         }
+        if self.valid_until_s.is_some() {
+            return Ok(None);
+        }
         let Some(previous_time_s) = self.last_sample_time_s else {
             return Ok(None);
         };
@@ -745,27 +756,25 @@ impl PropagationLaneRuntime {
             return Ok(None);
         }
 
-        let state = match (&mut self.mode, armed) {
-            (PropagationLaneRuntimeMode::Incremental(runtime), Some(armed)) => runtime
-                .advance_to_armed(end_time_s, self.next_sample_index.saturating_sub(1), armed)?,
-            (PropagationLaneRuntimeMode::Incremental(runtime), None) => {
-                runtime.advance_to(end_time_s, self.next_sample_index.saturating_sub(1))?
-            }
-            (PropagationLaneRuntimeMode::Batch(_), Some(_)) => {
-                return Err(crate::runtime::errors::LeibnizError::runtime(
-                    "batch propagation lanes cannot arm in-segment tick events; \
-                     event-armed simulation requires an incremental trajectory lane",
-                ));
-            }
-            (PropagationLaneRuntimeMode::Batch(runtime), None) => {
-                runtime.advance_to(end_time_s, Some(previous_time_s), self.next_sample_index)?
-            }
+        let state = match armed {
+            Some(armed) => self.runtime.advance_to_armed(
+                end_time_s,
+                self.next_sample_index.saturating_sub(1),
+                armed,
+            )?,
+            None => self
+                .runtime
+                .advance_to(end_time_s, self.next_sample_index.saturating_sub(1))?,
         };
         let interval = state.interval;
+        if state.terminal {
+            self.valid_until_s = Some(state.time_s);
+        }
         self.pending_sample = Some(PropagationTickSample {
             sample_index: self.next_sample_index,
-            time_s: end_time_s,
+            time_s: state.time_s,
             state: state.state,
+            terminal: state.terminal,
             interval: None,
         });
         Ok(interval)
@@ -779,26 +788,26 @@ impl PropagationLaneRuntime {
 
     /// Finish propagation and assemble the public response.
     pub fn finish(self) -> LeibnizResult<PropagationResponse> {
-        match self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.finish(),
-            PropagationLaneRuntimeMode::Batch(runtime) => runtime.finish(),
-        }
+        self.runtime.finish()
     }
 }
 
 struct PropagationStep {
+    time_s: f64,
     state: SpacecraftState,
     interval: Option<PropagationTickInterval>,
+    terminal: bool,
 }
 
-struct IncrementalPropagationLane {
+struct IncrementalPropagationLane<'a> {
     current_state: Vec<f64>,
     current_time_s: f64,
     t_start_s: f64,
     t_end_s: f64,
-    requested_t_eval: Vec<f64>,
+    requested_t_eval: Arc<[f64]>,
     integrator: IntegratorConfig,
-    dynamics: PreparedDynamics<'static>,
+    remaining_integration_steps: usize,
+    dynamics: PreparedDynamics<'a>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     output_sampling: crate::dynamics::propagation::options::OutputSampling,
     epoch_et: Option<f64>,
@@ -807,17 +816,14 @@ struct IncrementalPropagationLane {
     builder: ResponseBuilder,
     attitude_commands: Option<Arc<ZohCommandSchedule>>,
     rigid_body_layout: Option<RigidBodyLayout>,
+    maneuver_execution: Option<IncrementalManeuverExecution>,
     next_segment_index: usize,
-    steps_per_segment: usize,
+    output_sizing: SegmentOutputSizing,
     stopped: bool,
 }
 
-impl IncrementalPropagationLane {
-    fn supports(prepared: &PreparedPropagation<'_>) -> bool {
-        prepared.execution_plan.is_empty()
-    }
-
-    fn new(prepared: PreparedPropagation<'static>) -> Self {
+impl<'a> IncrementalPropagationLane<'a> {
+    fn new(prepared: PreparedPropagation<'a>) -> Self {
         let PreparedPropagation {
             y0,
             t_eval,
@@ -827,7 +833,7 @@ impl IncrementalPropagationLane {
             dynamics,
             diagnostics,
             output_sampling,
-            execution_plan: _,
+            execution_plan,
             epoch_et,
             origin,
             attitude_commands,
@@ -835,9 +841,11 @@ impl IncrementalPropagationLane {
         } = prepared;
         let t_start_s = t_eval[0];
         let t_end_s = t_eval[t_eval.len() - 1];
-        let steps_per_segment = t_eval.len().max(2);
-        let locators: Vec<EventLocator> = event.into_iter().collect();
-        let dispatcher = EventDispatcher::new(locators, event_options).with_refined_events(true);
+        let output_sizing = SegmentOutputSizing::from_requested_grid(&t_eval);
+        let surfaces: Vec<SurfaceEvent> = event.into_iter().collect();
+        let dispatcher = EventDispatcher::new(surfaces, event_options).with_refined_events(true);
+        let maneuver_execution =
+            IncrementalManeuverExecution::new(execution_plan, t_start_s, t_end_s);
         Self {
             current_state: y0,
             current_time_s: t_start_s,
@@ -845,6 +853,7 @@ impl IncrementalPropagationLane {
             t_end_s,
             requested_t_eval: t_eval,
             integrator,
+            remaining_integration_steps: integrator.max_steps,
             dynamics,
             diagnostics,
             output_sampling,
@@ -854,14 +863,57 @@ impl IncrementalPropagationLane {
             builder: ResponseBuilder::new(),
             attitude_commands,
             rigid_body_layout,
+            maneuver_execution: Some(maneuver_execution),
             next_segment_index: 0,
-            steps_per_segment,
+            output_sizing,
             stopped: false,
         }
     }
 
     fn t_end_s(&self) -> f64 {
         self.t_end_s
+    }
+
+    fn next_integrator(&self) -> LeibnizResult<IntegratorConfig> {
+        if self.integrator.method.is_fixed_step() {
+            return Ok(self.integrator);
+        }
+        if self.remaining_integration_steps == 0 {
+            return Err(crate::runtime::errors::LeibnizError::integration(
+                "run-wide integration step budget exhausted",
+            ));
+        }
+        Ok(IntegratorConfig {
+            max_steps: self.remaining_integration_steps,
+            ..self.integrator
+        })
+    }
+
+    fn charge_integration_steps(&mut self, accepted: usize, rejected: usize) -> LeibnizResult<()> {
+        if self.integrator.method.is_fixed_step() {
+            return Ok(());
+        }
+        let consumed = accepted.checked_add(rejected).ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "run-wide integration step accounting overflowed",
+            )
+        })?;
+        self.remaining_integration_steps = self
+            .remaining_integration_steps
+            .checked_sub(consumed)
+            .ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "run-wide integration step budget exhausted",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn charge_integration_result(
+        &mut self,
+        result: &crate::dynamics::integrators::IntegrationResult,
+    ) -> LeibnizResult<()> {
+        self.charge_integration_steps(result.accepted_steps, result.rejected_steps)
     }
 
     fn advance_to(&mut self, time_s: f64, interval_index: usize) -> LeibnizResult<PropagationStep> {
@@ -873,19 +925,25 @@ impl IncrementalPropagationLane {
         }
 
         let mut interval = None;
+        let mut terminal = false;
         if !self.stopped && time_s > self.current_time_s + 1.0e-12 {
-            let outcome = self.coast_incremental_to(time_s)?;
-            if let Some(result) = outcome.result.clone() {
+            let segment_start = self.builder.segments().len();
+            let outcome = self.advance_execution_to(time_s)?;
+            if let Some(result) = self.interval_result_since(segment_start)? {
                 interval = Some(self.interval_from_result(interval_index, result)?);
             }
             self.current_state = outcome.final_state;
             self.current_time_s = outcome.arrived_time;
             self.stopped = outcome.terminal_hit;
+            terminal = outcome.terminal_hit;
         }
+        let sample_time_s = self.current_time_s;
 
         Ok(PropagationStep {
-            state: self.materialize_state_at(time_s)?,
+            time_s: sample_time_s,
+            state: self.materialize_state_at(sample_time_s)?,
             interval,
+            terminal,
         })
     }
 
@@ -897,6 +955,12 @@ impl IncrementalPropagationLane {
         interval_index: usize,
         armed: &mut dyn ArmedTickEventSource,
     ) -> LeibnizResult<PropagationStep> {
+        if self.has_maneuver_commands() {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "caller-armed tick events cannot be combined with a maneuver plan; \
+                 maneuver triggers and burns are already owned by the incremental command state machine",
+            ));
+        }
         if time_s < self.t_start_s - 1.0e-12 || time_s > self.t_end_s + 1.0e-12 {
             return Err(crate::runtime::errors::LeibnizError::validation(format!(
                 "propagation lane sample time {time_s} s is outside [{}, {}] s",
@@ -905,6 +969,7 @@ impl IncrementalPropagationLane {
         }
 
         let mut interval = None;
+        let mut terminal = false;
         if !self.stopped && time_s > self.current_time_s + 1.0e-12 {
             let outcome = self.coast_incremental_armed_to(time_s, armed)?;
             if let Some(result) = outcome.result.clone() {
@@ -913,11 +978,15 @@ impl IncrementalPropagationLane {
             self.current_state = outcome.final_state;
             self.current_time_s = outcome.arrived_time;
             self.stopped = outcome.terminal_hit;
+            terminal = outcome.terminal_hit;
         }
+        let sample_time_s = self.current_time_s;
 
         Ok(PropagationStep {
-            state: self.materialize_state_at(time_s)?,
+            time_s: sample_time_s,
+            state: self.materialize_state_at(sample_time_s)?,
             interval,
+            terminal,
         })
     }
 
@@ -931,8 +1000,9 @@ impl IncrementalPropagationLane {
     ///   observes it, and integration continues from that state to the same
     ///   tick end — event re-armed while the caller's armed set is nonempty
     ///   (frozen stitching rule), event-free afterwards;
-    /// - sub-segment results are merged into ONE dense interval covering the
-    ///   full coast span with no duplicated seam rows;
+    /// - sub-segment results are merged into ONE interval covering the full
+    ///   coast span with no duplicated seam rows; RequestedGrid retains only
+    ///   local requested rows plus exact refined seams;
     /// - the per-tick rigid-body handoff renormalization is applied ONCE to
     ///   the final handoff state (recorded dense rows stay raw), exactly like
     ///   the unarmed live-input coast.
@@ -967,18 +1037,24 @@ impl IncrementalPropagationLane {
                 // Armed set exhausted: finish the tick through the shared
                 // event-free coast (dense output on the segment grid; the
                 // dispatcher has no locators here).
+                let integrator = self.next_integrator()?;
                 let outcome = coast_to(
                     self.dynamics.model.as_ref(),
                     &seg_start_state,
                     seg_start_time,
                     target_time_s,
                     &self.requested_t_eval,
-                    self.integrator,
-                    self.steps_per_segment,
+                    integrator,
+                    self.output_sizing
+                        .minimum_rows_for_span(seg_start_time, target_time_s),
+                    self.output_sampling,
                     &self.dispatcher,
                     &mut self.builder,
                     &mut self.next_segment_index,
                 )?;
+                if let Some(result) = outcome.result.as_ref() {
+                    self.charge_integration_result(result)?;
+                }
                 if let Some(result) = outcome.result.clone() {
                     segments.push(IntegrationSegment {
                         result,
@@ -993,30 +1069,33 @@ impl IncrementalPropagationLane {
             }
 
             // Armed sub-segment: the integrator's built-in event detection
-            // refines the first falling crossing to the caller's xtol. With
-            // an event armed the integrator records per-step dense history;
-            // on a terminal hit the last row is exactly (t_e, y_e).
+            // refines the first falling crossing to the caller's xtol. Its
+            // transient per-step history is governed by IntegrationWorkBudget;
+            // RequestedGrid compacts it before retention, while
+            // RuntimeAcceptedSteps preserves it. A terminal hit always keeps
+            // the exact final row (t_e, y_e).
             let segment_t_eval = segment_output_grid(
                 &self.requested_t_eval,
                 seg_start_time,
                 target_time_s,
-                self.steps_per_segment,
+                self.output_sizing
+                    .minimum_rows_for_span(seg_start_time, target_time_s),
             );
             let leg = {
+                let integrator = self.next_integrator()?;
                 let mut margin_fn = |t: f64, y: &[f64]| armed.margin(t, y);
                 let mut event = EventFn::Custom(&mut margin_fn);
                 propagate_segment(
                     self.dynamics.model.as_ref(),
                     &seg_start_state,
                     &segment_t_eval,
-                    self.integrator,
+                    integrator,
                     Some(&mut event),
                     &options,
+                    self.output_sampling,
                 )?
             };
-            let event_hit = leg.event_hit;
-            let event_time = leg.event_time;
-            let event_state = leg.event_state;
+            let event = leg.event.clone();
             // Safety hits are lane-dynamics located events, NOT propagation
             // events: record the rows but scrub the event bookkeeping so the
             // stitched response never reports a phantom terminal event.
@@ -1029,12 +1108,9 @@ impl IncrementalPropagationLane {
                 internal_states_flat: None,
                 accepted_steps: leg.accepted_steps,
                 rejected_steps: leg.rejected_steps,
-                event_hit: false,
-                event_time: None,
-                event_state: None,
-                event_edge: None,
-                event_value: None,
+                event: None,
             };
+            self.charge_integration_result(&result)?;
             self.builder.push_segment(IntegrationSegment {
                 result: result.clone(),
                 segment_index: self.next_segment_index,
@@ -1047,17 +1123,9 @@ impl IncrementalPropagationLane {
                 is_burn_segment: false,
             });
 
-            if event_hit {
-                let t_e = event_time.ok_or_else(|| {
-                    crate::runtime::errors::LeibnizError::validation(
-                        "armed tick event hit without a refined event time",
-                    )
-                })?;
-                let y_e = event_state.ok_or_else(|| {
-                    crate::runtime::errors::LeibnizError::validation(
-                        "armed tick event hit without a refined event state",
-                    )
-                })?;
+            if let Some(event) = event {
+                let t_e = event.epoch();
+                let y_e = event.into_state();
                 armed_active = armed.on_event(t_e, &y_e)?;
                 seg_start_state = y_e;
                 seg_start_time = t_e;
@@ -1092,10 +1160,24 @@ impl IncrementalPropagationLane {
 
     fn finish(mut self) -> LeibnizResult<PropagationResponse> {
         if !self.stopped && self.current_time_s < self.t_end_s - 1.0e-12 {
-            let outcome = self.coast_incremental_to(self.t_end_s)?;
+            let outcome = self.advance_execution_to(self.t_end_s)?;
             self.current_state = outcome.final_state;
             self.current_time_s = outcome.arrived_time;
             self.stopped = outcome.terminal_hit;
+        }
+
+        let execution = self.maneuver_execution.take().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "incremental maneuver execution state disappeared before response assembly",
+            )
+        })?;
+        if !execution.plan.is_empty() {
+            self.builder.set_maneuver_report(execution.finish_report(
+                self.current_time_s,
+                self.t_end_s,
+                self.stopped,
+                &self.current_state,
+            )?);
         }
 
         finalize_response_from_builder(
@@ -1142,14 +1224,13 @@ impl IncrementalPropagationLane {
         trajectory.typed_state_at_index(0)
     }
 
-    fn set_held_attitude_commands(&mut self, commands: ActuatorCommands) -> LeibnizResult<()> {
+    fn rigid_body_mut(&mut self) -> LeibnizResult<&mut RigidBodyDynamics> {
         if self.rigid_body_layout.is_none() {
             return Err(crate::runtime::errors::LeibnizError::runtime(
                 "live actuator commands require a rigid-body propagation lane",
             ));
         }
-        let rigid_body = self
-            .dynamics
+        self.dynamics
             .model
             .as_mut()
             .as_any_mut()
@@ -1158,8 +1239,16 @@ impl IncrementalPropagationLane {
                 crate::runtime::errors::LeibnizError::runtime(
                     "rigid-body propagation lane did not expose a mutable rigid-body model",
                 )
-            })?;
-        rigid_body.set_command_source(Some(Arc::new(PropagationHeldCommands(commands))))
+            })
+    }
+
+    fn set_held_attitude_commands(&mut self, commands: ActuatorCommands) -> LeibnizResult<()> {
+        self.rigid_body_mut()?
+            .set_command_source(Some(Arc::new(PropagationHeldCommands(commands))))
+    }
+
+    fn clear_held_attitude_commands(&mut self) -> LeibnizResult<()> {
+        self.rigid_body_mut()?.set_command_source(None)
     }
 
     fn apply_inertial_delta_v(&mut self, time_s: f64, delta_v_km_s: [f64; 3]) -> LeibnizResult<()> {
@@ -1173,6 +1262,16 @@ impl IncrementalPropagationLane {
         if self.stopped {
             return Err(crate::runtime::errors::LeibnizError::runtime(
                 "propagation lane cannot apply live impulse after a terminal propagation event",
+            ));
+        }
+        if self.maneuver_execution.as_ref().is_some_and(|execution| {
+            matches!(
+                execution.active.as_ref(),
+                Some(IncrementalCommandState::FiniteBurn { .. })
+            )
+        }) {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "propagation lane cannot apply a live impulse while a finite-burn solution is active",
             ));
         }
         if self.current_state.len() < 6 {
@@ -1191,19 +1290,27 @@ impl IncrementalPropagationLane {
         {
             self.coast_rigid_body_incremental_to(target_time_s, layout, &schedule)
         } else {
+            let integrator = self.next_integrator()?;
             let mut outcome = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
                 target_time_s,
                 &self.requested_t_eval,
-                self.integrator,
-                self.steps_per_segment,
+                integrator,
+                self.output_sizing
+                    .minimum_rows_for_span(self.current_time_s, target_time_s),
+                self.output_sampling,
                 &self.dispatcher,
                 &mut self.builder,
                 &mut self.next_segment_index,
             )?;
-            if let Some(layout) = self.rigid_body_layout {
+            if let Some(result) = outcome.result.as_ref() {
+                self.charge_integration_result(result)?;
+            }
+            if let Some(layout) = self.rigid_body_layout
+                && !outcome.terminal_hit
+            {
                 // Live-held-command rigid-body lanes (no batch ZOH schedule)
                 // advance one control tick per coast: every coast boundary is a
                 // command-hold handoff, so apply the frozen
@@ -1215,6 +1322,47 @@ impl IncrementalPropagationLane {
                 renormalize_rigid_body_handoff(&mut outcome.final_state, layout)?;
             }
             Ok(outcome)
+        }
+    }
+
+    fn has_maneuver_commands(&self) -> bool {
+        self.maneuver_execution
+            .as_ref()
+            .is_some_and(|execution| !execution.plan.is_empty())
+    }
+
+    fn advance_execution_to(&mut self, target_time_s: f64) -> LeibnizResult<CoastToResult> {
+        let mut execution = self.maneuver_execution.take().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "incremental maneuver execution state was already consumed",
+            )
+        })?;
+        let result = if execution.plan.is_empty() {
+            self.coast_incremental_to(target_time_s)
+        } else {
+            execution.advance_to(self, target_time_s)
+        };
+        self.maneuver_execution = Some(execution);
+        result
+    }
+
+    fn interval_result_since(
+        &self,
+        segment_start: usize,
+    ) -> LeibnizResult<Option<crate::dynamics::integrators::IntegrationResult>> {
+        let segments = self
+            .builder
+            .segments()
+            .get(segment_start..)
+            .ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "incremental propagation segment cursor exceeded retained segments",
+                )
+            })?;
+        if segments.is_empty() {
+            Ok(None)
+        } else {
+            stitch_for_interval(segments).map(Some)
         }
     }
 
@@ -1235,29 +1383,29 @@ impl IncrementalPropagationLane {
         let mut final_outcome = None;
         let segment_count = targets.len();
         for (segment, target) in targets.into_iter().enumerate() {
-            let segment_steps = segment_steps_for_span(
-                self.current_time_s,
-                target,
-                self.t_start_s,
-                self.t_end_s,
-                self.requested_t_eval.len(),
-                self.steps_per_segment,
-            );
+            let minimum_output_rows = self
+                .output_sizing
+                .minimum_rows_for_span(self.current_time_s, target);
             schedule.begin_segment_hold(self.current_time_s);
+            let integrator = self.next_integrator()?;
             let coast_result = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
                 target,
                 &self.requested_t_eval,
-                self.integrator,
-                segment_steps,
+                integrator,
+                minimum_output_rows,
+                self.output_sampling,
                 &self.dispatcher,
                 &mut self.builder,
                 &mut self.next_segment_index,
             );
             schedule.end_segment_hold();
             let outcome = coast_result?;
+            if let Some(result) = outcome.result.as_ref() {
+                self.charge_integration_result(result)?;
+            }
             self.current_state = outcome.final_state.clone();
             self.current_time_s = outcome.arrived_time;
             if outcome.terminal_hit {
@@ -1316,442 +1464,764 @@ impl IncrementalPropagationLane {
     }
 }
 
-struct BatchPropagationLane {
-    t_end_s: f64,
-    prepared: Option<PreparedPropagation<'static>>,
-    response: Option<PropagationResponse>,
+struct IncrementalManeuverExecution {
+    plan: PreparedExecutionPlan,
+    outcomes: Vec<Option<PreparedCommandOutcome>>,
+    next_command_position: usize,
+    active: Option<IncrementalCommandState>,
 }
 
-impl BatchPropagationLane {
-    fn new(prepared: PreparedPropagation<'static>) -> Self {
-        let t_end_s = prepared.t_eval[prepared.t_eval.len() - 1];
-        Self {
-            t_end_s,
-            prepared: Some(prepared),
-            response: None,
-        }
-    }
-
-    fn t_end_s(&self) -> f64 {
-        self.t_end_s
-    }
-
-    fn ensure_response(&mut self) -> LeibnizResult<()> {
-        if self.response.is_none() {
-            let prepared = self.prepared.take().ok_or_else(|| {
-                crate::runtime::errors::LeibnizError::runtime(
-                    "batch propagation lane was executed more than once",
-                )
-            })?;
-            self.response = Some(PropagationService::run(prepared)?);
-        }
-        Ok(())
-    }
-
-    /// Typed truth state at `t_start` in the lane's truth layout (K6 tick-0
-    /// seed source; see [`PropagationLaneRuntime::initial_truth_state`]).
-    /// Valid only before the batch propagation ran. `prepared.y0` already
-    /// carries any prepare-time layout promotion, so this state is
-    /// bit-identical to the first sample the lane will emit at `t_start`.
-    fn initial_truth_state(&self) -> LeibnizResult<SpacecraftState> {
-        let prepared = self.prepared.as_ref().ok_or_else(|| {
-            crate::runtime::errors::LeibnizError::runtime(
-                "initial truth state requested after the batch propagation lane ran",
-            )
-        })?;
-        let ctx = prepared.dynamics.model.context();
-        let metadata = TrajectoryMetadata {
-            epoch_et: prepared.epoch_et,
-            state_layout: ctx.state_layout,
-            accepted_steps: 0,
-            rejected_steps: 0,
-        };
-        let frame = super::response::build_frame_from_context(&ctx, prepared.origin.clone());
-        let trajectory = Trajectory::new_internal(
-            vec![prepared.t_eval[0]],
-            prepared.y0.clone(),
-            prepared.y0.len(),
-            frame,
-            ctx.units,
-            metadata,
-            None,
-        )?;
-        trajectory.typed_state_at_index(0)
-    }
-
-    fn advance_to(
-        &mut self,
-        time_s: f64,
-        previous_time_s: Option<f64>,
-        next_sample_index: usize,
-    ) -> LeibnizResult<PropagationStep> {
-        self.ensure_response()?;
-        let response = self.response.as_ref().ok_or_else(|| {
-            crate::runtime::errors::LeibnizError::runtime(
-                "batch propagation response was not materialized",
-            )
-        })?;
-        let state = response.trajectory.state_at(time_s)?;
-        let interval = previous_time_s
-            .filter(|previous| time_s > *previous + 1.0e-12)
-            .map(|previous| {
-                self.interval_from_trajectory(next_sample_index.saturating_sub(1), previous, time_s)
-            })
-            .transpose()?;
-        Ok(PropagationStep { state, interval })
-    }
-
-    fn interval_from_trajectory(
-        &self,
-        interval_index: usize,
-        start_time_s: f64,
-        end_time_s: f64,
-    ) -> LeibnizResult<PropagationTickInterval> {
-        let response = self.response.as_ref().ok_or_else(|| {
-            crate::runtime::errors::LeibnizError::runtime(
-                "batch propagation response was not materialized",
-            )
-        })?;
-        let trajectory = match response.trajectory.window(start_time_s, end_time_s) {
-            Ok(trajectory) if trajectory.n_points() >= 2 => trajectory,
-            Ok(_) | Err(_) => response.trajectory.sample_at(&[start_time_s, end_time_s])?,
-        };
-        Ok(PropagationTickInterval {
-            interval_index,
-            start_time_s,
-            end_time_s,
-            trajectory: Arc::new(trajectory),
-        })
-    }
-
-    fn finish(mut self) -> LeibnizResult<PropagationResponse> {
-        self.ensure_response()?;
-        self.response.take().ok_or_else(|| {
-            crate::runtime::errors::LeibnizError::runtime(
-                "batch propagation lane did not materialize a response",
-            )
-        })
-    }
+enum IncrementalCommandState {
+    AwaitingEpoch(f64),
+    SearchingEvent {
+        trigger: PreparedEventTrigger,
+        remaining_occurrences: u32,
+    },
+    FiniteBurn {
+        start_epoch_s: f64,
+        start_state: Vec<f64>,
+        solution: Option<FiniteBurnSegment>,
+        steps_reported: bool,
+    },
 }
 
-// ── Command queue execution ─────────────────────────────────────────────────
+fn sample_integration_result(
+    result: &IntegrationResult,
+    epoch_s: f64,
+) -> LeibnizResult<(Vec<f64>, Vec<f64>)> {
+    const TIME_TOLERANCE_S: f64 = 1.0e-12;
 
-/// Execute the maneuver command queue, orchestrating coast segments,
-/// impulsive burns, and finite burns. Returns per-command outcomes.
-fn execute_command_queue(
-    execution_plan: &PreparedExecutionPlan,
-    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-    y0: Vec<f64>,
-    t_eval: &[f64],
-    t_span: [f64; 2],
-    integrator: IntegratorConfig,
-    steps: usize,
-    dispatcher: &EventDispatcher,
-    builder: &mut ResponseBuilder,
-) -> LeibnizResult<Vec<PreparedCommandOutcome>> {
-    let [t_start, t_end] = t_span;
-    let mut current_state = y0;
-    let mut current_time = t_start;
-    let mut next_segment_index = 0usize;
-    let mut terminal_hit = false;
-    let mut command_outcomes: Vec<Option<PreparedCommandOutcome>> =
-        vec![None; execution_plan.commands().len()];
+    let first = result.times.first().copied().ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback requires at least one solution sample",
+        )
+    })?;
+    let last = result.times.last().copied().ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback requires at least one solution sample",
+        )
+    })?;
+    if !epoch_s.is_finite()
+        || epoch_s < first - TIME_TOLERANCE_S
+        || epoch_s > last + TIME_TOLERANCE_S
+    {
+        return Err(crate::runtime::errors::LeibnizError::integration(format!(
+            "finite-burn playback epoch {epoch_s} lies outside solution interval [{first}, {last}]"
+        )));
+    }
+    let epoch_s = epoch_s.clamp(first, last);
+    let insertion = result
+        .times
+        .partition_point(|time| *time < epoch_s - TIME_TOLERANCE_S);
+    let exact_index = [insertion.checked_sub(1), Some(insertion)]
+        .into_iter()
+        .flatten()
+        .find(|index| {
+            result
+                .times
+                .get(*index)
+                .is_some_and(|time| (*time - epoch_s).abs() <= TIME_TOLERANCE_S)
+        });
+    if let Some(index) = exact_index {
+        let offset = index * result.dim;
+        return Ok((
+            result.states_flat[offset..offset + result.dim].to_vec(),
+            result.derivatives_flat[offset..offset + result.dim].to_vec(),
+        ));
+    }
 
-    // Build command queue
-    let mut queue = Vec::with_capacity(execution_plan.commands().len());
-    for command in execution_plan.commands() {
-        let ci = command.command_index();
-        match command.trigger() {
-            PreparedBurnTrigger::Epoch(epoch)
-                if *epoch >= t_start - 1e-12 && *epoch <= t_end + 1e-12 =>
+    let upper = result.times.partition_point(|time| *time < epoch_s);
+    if upper == 0 || upper >= result.times.len() {
+        return Err(crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback could not bracket an interior epoch",
+        ));
+    }
+    let lower = upper - 1;
+    let t0 = result.times[lower];
+    let t1 = result.times[upper];
+    let dt = t1 - t0;
+    let fraction = (epoch_s - t0) / dt;
+    let lower_offset = lower * result.dim;
+    let upper_offset = upper * result.dim;
+    let y0 = &result.states_flat[lower_offset..lower_offset + result.dim];
+    let y1 = &result.states_flat[upper_offset..upper_offset + result.dim];
+    let dy0 = &result.derivatives_flat[lower_offset..lower_offset + result.dim];
+    let dy1 = &result.derivatives_flat[upper_offset..upper_offset + result.dim];
+    let mut state = vec![0.0; result.dim];
+    hermite_eval_dense(y0, dy0, y1, dy1, fraction, dt, &mut state);
+    let derivative = (0..result.dim)
+        .map(|index| {
+            hermite_derivative_scalar(fraction, y0[index], y1[index], dy0[index], dy1[index], dt)
+                / dt
+        })
+        .collect();
+    Ok((state, derivative))
+}
+
+fn slice_finite_burn_solution(
+    solution: &IntegrationResult,
+    start_epoch_s: f64,
+    end_epoch_s: f64,
+    report_steps: bool,
+) -> LeibnizResult<IntegrationResult> {
+    if !start_epoch_s.is_finite() || !end_epoch_s.is_finite() || end_epoch_s < start_epoch_s {
+        return Err(crate::runtime::errors::LeibnizError::integration(format!(
+            "finite-burn playback interval must be finite and nondecreasing, got [{start_epoch_s}, {end_epoch_s}]"
+        )));
+    }
+
+    let zero_span = (end_epoch_s - start_epoch_s).abs() <= 1.0e-12;
+    let interior_start = solution
+        .times
+        .partition_point(|time| *time <= start_epoch_s + 1.0e-12);
+    let interior_end = solution
+        .times
+        .partition_point(|time| *time < end_epoch_s - 1.0e-12);
+    let interior_count = interior_end.saturating_sub(interior_start);
+    let sample_count = if zero_span {
+        1
+    } else {
+        interior_count.checked_add(2).ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "finite-burn playback sample count overflowed",
+            )
+        })?
+    };
+    let value_count = sample_count.checked_mul(solution.dim).ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::integration(
+            "finite-burn playback history size overflowed",
+        )
+    })?;
+    let mut times = Vec::with_capacity(sample_count);
+    let mut states_flat = Vec::with_capacity(value_count);
+    let mut derivatives_flat = Vec::with_capacity(value_count);
+
+    let mut push_sample = |time: f64, state: &[f64], derivative: &[f64]| {
+        times.push(time);
+        states_flat.extend_from_slice(state);
+        derivatives_flat.extend_from_slice(derivative);
+    };
+    let (start_state, start_derivative) = sample_integration_result(solution, start_epoch_s)?;
+    push_sample(start_epoch_s, &start_state, &start_derivative);
+    if !zero_span {
+        for index in interior_start..interior_end {
+            let offset = index * solution.dim;
+            push_sample(
+                solution.times[index],
+                &solution.states_flat[offset..offset + solution.dim],
+                &solution.derivatives_flat[offset..offset + solution.dim],
+            );
+        }
+        let (end_state, end_derivative) = sample_integration_result(solution, end_epoch_s)?;
+        push_sample(end_epoch_s, &end_state, &end_derivative);
+    }
+
+    let reaches_solution_end = solution
+        .times
+        .last()
+        .is_some_and(|last| (*last - end_epoch_s).abs() <= 1.0e-12);
+    Ok(IntegrationResult {
+        dim: solution.dim,
+        times,
+        states_flat,
+        derivatives_flat,
+        internal_times: None,
+        internal_states_flat: None,
+        accepted_steps: report_steps.then_some(solution.accepted_steps).unwrap_or(0),
+        rejected_steps: report_steps.then_some(solution.rejected_steps).unwrap_or(0),
+        event: reaches_solution_end
+            .then(|| solution.event.clone())
+            .flatten(),
+    })
+}
+
+impl IncrementalManeuverExecution {
+    fn new(plan: PreparedExecutionPlan, t_start_s: f64, t_end_s: f64) -> Self {
+        let mut outcomes = vec![None; plan.commands().len()];
+        for command in plan.commands() {
+            if let PreparedBurnTrigger::Epoch(epoch) = command.trigger()
+                && (*epoch < t_start_s - 1.0e-12 || *epoch > t_end_s + 1.0e-12)
             {
-                queue.push(QueueEntry::Epoch {
-                    command_index: ci,
-                    epoch: *epoch,
-                    command,
-                });
-            }
-            PreparedBurnTrigger::Epoch(_) => {
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                outcomes[command.command_index()] = Some(PreparedCommandOutcome::Skipped {
                     message: Some(
                         "epoch-triggered maneuver lies outside the requested propagation span"
                             .into(),
                     ),
                 });
             }
-            PreparedBurnTrigger::Event(_) => {
-                queue.push(QueueEntry::Event {
-                    command_index: ci,
-                    command,
-                });
-            }
+        }
+        Self {
+            plan,
+            outcomes,
+            next_command_position: 0,
+            active: None,
         }
     }
 
-    for entry in queue {
-        let ci = entry.command_index();
-        if current_time >= t_end - 1e-12 || terminal_hit {
-            let msg = if terminal_hit {
-                "propagation stopped at a terminal event before the maneuver command could execute"
-            } else {
-                "propagation ended before the maneuver command could execute"
-            };
-            command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
-                message: Some(msg.into()),
-            });
-            continue;
+    fn advance_to(
+        &mut self,
+        lane: &mut IncrementalPropagationLane<'_>,
+        target_time_s: f64,
+    ) -> LeibnizResult<CoastToResult> {
+        while !lane.stopped {
+            self.skip_recorded_commands();
+            if self.next_command_position >= self.plan.commands().len() {
+                if target_time_s > lane.current_time_s + 1.0e-12 {
+                    Self::coast_lane_to(lane, target_time_s)?;
+                }
+                break;
+            }
+            self.ensure_active_command();
+
+            let active = self.active.take().ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "incremental maneuver command did not initialize an execution state",
+                )
+            })?;
+            match active {
+                IncrementalCommandState::AwaitingEpoch(epoch_s) => {
+                    if epoch_s < lane.current_time_s - 1.0e-12 {
+                        self.record_current(PreparedCommandOutcome::Skipped {
+                            message: Some(format!(
+                                "maneuver command {} fixed epoch {epoch_s} fell before the current execution time {}",
+                                self.current_command_index(),
+                                lane.current_time_s
+                            )),
+                        });
+                        continue;
+                    }
+                    if epoch_s > target_time_s + 1.0e-12 {
+                        self.active = Some(IncrementalCommandState::AwaitingEpoch(epoch_s));
+                        Self::coast_lane_to(lane, target_time_s)?;
+                        break;
+                    }
+                    if epoch_s > lane.current_time_s + 1.0e-12 {
+                        Self::coast_lane_to(lane, epoch_s)?;
+                        if lane.stopped {
+                            self.active = Some(IncrementalCommandState::AwaitingEpoch(epoch_s));
+                            break;
+                        }
+                    }
+                    self.begin_current_command(lane, epoch_s)?;
+                }
+                IncrementalCommandState::SearchingEvent {
+                    trigger,
+                    remaining_occurrences,
+                } => {
+                    if !self.advance_event_search(
+                        lane,
+                        target_time_s,
+                        trigger,
+                        remaining_occurrences,
+                    )? {
+                        break;
+                    }
+                }
+                IncrementalCommandState::FiniteBurn {
+                    start_epoch_s,
+                    start_state,
+                    solution,
+                    steps_reported,
+                } => {
+                    if target_time_s <= lane.current_time_s + 1.0e-12 {
+                        self.active = Some(IncrementalCommandState::FiniteBurn {
+                            start_epoch_s,
+                            start_state,
+                            solution,
+                            steps_reported,
+                        });
+                        break;
+                    }
+                    self.advance_finite_burn(
+                        lane,
+                        target_time_s,
+                        start_epoch_s,
+                        start_state,
+                        solution,
+                        steps_reported,
+                    )?;
+                    if self.active.is_some() {
+                        break;
+                    }
+                }
+            }
         }
 
-        let command = entry.command();
-        let start_time = match resolve_command_start(
-            &entry,
-            command,
-            coast_dynamics,
-            &mut current_state,
-            &mut current_time,
-            t_end,
-            t_eval,
-            integrator,
-            steps,
-            dispatcher,
-            builder,
-            &mut next_segment_index,
-            &mut terminal_hit,
-            &mut command_outcomes,
-        )? {
-            Some(t) => t,
-            None => continue, // command was skipped/unresolved
-        };
-
-        // Execute the maneuver
-        match command {
-            PreparedRuntimeCommand::Impulsive(imp) => {
-                let origin = resolve_burn_origin(
-                    &imp.frame_resolver,
-                    &current_state,
-                    start_time,
-                    &imp.burn.frame,
-                )?;
-                let dv = resolve_dv(&current_state, &imp.burn.delta_v, &imp.burn.frame, &origin);
-                apply_dv(&mut current_state, &dv);
-                command_outcomes[ci] = Some(PreparedCommandOutcome::ImpulsiveExecuted {
-                    burn: imp.burn.clone(),
-                    epoch: start_time,
-                });
-            }
-            PreparedRuntimeCommand::Finite(fin) => {
-                let executor = FiniteBurnExecutor::new(fin, &fin.guidance, &integrator);
-                let executed =
-                    executor.execute(&current_state, current_time, fin.dynamics.model.as_ref())?;
-                let n = executed.result.times.len();
-                let dim = executed.result.dim;
-                let final_state = if n > 0 && executed.result.states_flat.len() >= n * dim {
-                    executed.result.states_flat[(n - 1) * dim..n * dim].to_vec()
-                } else {
-                    current_state.clone()
-                };
-                builder.push_segment(IntegrationSegment {
-                    result: executed.result.clone(),
-                    segment_index: next_segment_index,
-                    is_burn_segment: true,
-                });
-                next_segment_index += 1;
-                current_state = final_state;
-                current_time = executed.end_epoch;
-                command_outcomes[ci] = Some(PreparedCommandOutcome::FiniteExecuted(executed));
-            }
+        if lane.stopped {
+            self.mark_remaining_skipped(
+                "propagation stopped at a terminal event before the maneuver command could execute",
+            );
         }
-    }
-
-    // Final coast segment
-    if current_time < t_end - 1e-12 && !terminal_hit {
-        coast_to(
-            coast_dynamics,
-            &current_state,
-            current_time,
-            t_end,
-            t_eval,
-            integrator,
-            steps,
-            dispatcher,
-            builder,
-            &mut next_segment_index,
-        )?;
-    }
-
-    Ok(command_outcomes
-        .into_iter()
-        .enumerate()
-        .map(|(ci, o)| {
-            o.unwrap_or(PreparedCommandOutcome::Skipped {
-                message: Some(format!(
-                    "maneuver command {ci} did not record an execution outcome"
-                )),
-            })
+        Ok(CoastToResult {
+            final_state: lane.current_state.clone(),
+            arrived_time: lane.current_time_s,
+            terminal_hit: lane.stopped,
+            result: None,
         })
-        .collect())
-}
+    }
 
-/// Resolve the start time for a command: coast to the appropriate epoch
-/// or search for an event trigger. Returns `Some(start_time)` on success,
-/// `None` if the command was skipped/unresolved (outcome already recorded).
-#[allow(clippy::too_many_arguments)]
-fn resolve_command_start<'a>(
-    entry: &QueueEntry<'a>,
-    command: &PreparedRuntimeCommand,
-    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-    current_state: &mut Vec<f64>,
-    current_time: &mut f64,
-    t_end: f64,
-    t_eval: &[f64],
-    integrator: IntegratorConfig,
-    steps: usize,
-    dispatcher: &EventDispatcher,
-    builder: &mut ResponseBuilder,
-    next_segment_index: &mut usize,
-    terminal_hit: &mut bool,
-    command_outcomes: &mut [Option<PreparedCommandOutcome>],
-) -> LeibnizResult<Option<f64>> {
-    let ci = entry.command_index();
-    match entry {
-        QueueEntry::Epoch { epoch, .. } => {
-            if *epoch < *current_time - 1e-12 {
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
-                    message: Some(format!(
-                        "maneuver command {ci} fixed epoch {epoch} fell before the current execution time {}",
-                        *current_time
-                    )),
-                });
-                return Ok(None);
-            }
-            let outcome = coast_to(
-                coast_dynamics,
-                current_state,
-                *current_time,
-                *epoch,
-                t_eval,
-                integrator,
-                steps,
-                dispatcher,
-                builder,
-                next_segment_index,
-            )?;
-            *current_state = outcome.final_state;
-            *current_time = outcome.arrived_time;
-            if outcome.terminal_hit {
-                *terminal_hit = true;
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
-                    message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
-                });
-                return Ok(None);
-            }
-            Ok(Some(*epoch))
+    fn ensure_active_command(&mut self) {
+        if self.active.is_some() || self.next_command_position >= self.plan.commands().len() {
+            return;
         }
-        QueueEntry::Event { .. } => {
-            let PreparedBurnTrigger::Event(trigger) = command.trigger() else {
-                unreachable!("event queue entries must carry event triggers")
-            };
-            let search_start = trigger
-                .window
-                .map(|w| w[0].max(*current_time))
-                .unwrap_or(*current_time);
-            let search_end = trigger.window.map(|w| w[1].min(t_end)).unwrap_or(t_end);
-            if search_start >= search_end {
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Unresolved {
-                    message: Some("event-triggered maneuver search window does not overlap the remaining propagation span".into()),
+        self.active = Some(
+            match self.plan.commands()[self.next_command_position]
+                .trigger()
+                .clone()
+            {
+                PreparedBurnTrigger::Epoch(epoch_s) => {
+                    IncrementalCommandState::AwaitingEpoch(epoch_s)
+                }
+                PreparedBurnTrigger::Event(trigger) => IncrementalCommandState::SearchingEvent {
+                    remaining_occurrences: trigger.occurrence,
+                    trigger,
+                },
+            },
+        );
+    }
+
+    fn advance_event_search(
+        &mut self,
+        lane: &mut IncrementalPropagationLane<'_>,
+        target_time_s: f64,
+        trigger: PreparedEventTrigger,
+        remaining_occurrences: u32,
+    ) -> LeibnizResult<bool> {
+        let search_start_s = trigger
+            .window
+            .map(|window| window[0].max(lane.current_time_s))
+            .unwrap_or(lane.current_time_s);
+        let search_end_s = trigger
+            .window
+            .map(|window| window[1].min(lane.t_end_s))
+            .unwrap_or(lane.t_end_s);
+        if search_start_s >= search_end_s - 1.0e-12 {
+            self.record_current(PreparedCommandOutcome::Unresolved {
+                message: Some(
+                    "event-triggered maneuver search window does not overlap the remaining propagation span"
+                        .into(),
+                ),
+            });
+            return Ok(true);
+        }
+        if lane.current_time_s < search_start_s - 1.0e-12 {
+            let coast_end_s = search_start_s.min(target_time_s);
+            Self::coast_lane_to(lane, coast_end_s)?;
+            if lane.stopped || coast_end_s >= target_time_s - 1.0e-12 {
+                self.active = Some(IncrementalCommandState::SearchingEvent {
+                    trigger,
+                    remaining_occurrences,
                 });
-                return Ok(None);
+                return Ok(false);
             }
-            // Coast to search window start
-            let outcome = coast_to(
-                coast_dynamics,
-                current_state,
-                *current_time,
-                search_start,
-                t_eval,
-                integrator,
-                steps,
-                dispatcher,
-                builder,
-                next_segment_index,
-            )?;
-            *current_state = outcome.final_state;
-            *current_time = outcome.arrived_time;
-            if outcome.terminal_hit {
-                *terminal_hit = true;
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
-                    message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
-                });
-                return Ok(None);
-            }
-            // Search for the event
-            let Some((event_time, _)) = find_nth_event(
-                coast_dynamics,
-                current_state,
-                *current_time,
-                search_end,
-                &trigger.condition,
-                trigger.occurrence,
-                integrator,
-                steps,
-            )?
-            else {
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Unresolved {
-                    message: Some("event-triggered maneuver condition was not resolved within the search window".into()),
-                });
-                return Ok(None);
-            };
-            let offset_time = event_time + trigger.offset;
-            if offset_time > search_end + 1e-12 || offset_time < *current_time - 1e-12 {
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Unresolved {
+        }
+
+        let scan_end_s = target_time_s.min(search_end_s);
+        if scan_end_s <= lane.current_time_s + 1.0e-12 {
+            self.active = Some(IncrementalCommandState::SearchingEvent {
+                trigger,
+                remaining_occurrences,
+            });
+            return Ok(false);
+        }
+        if lane.dispatcher.has_locators() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "maneuver event searches cannot be combined with propagation event locators; \
+                 the integrator exposes one event authority per span",
+            ));
+        }
+        let search_grid = segment_output_grid(
+            &lane.requested_t_eval,
+            lane.current_time_s,
+            scan_end_s,
+            lane.output_sizing
+                .minimum_rows_for_span(lane.current_time_s, scan_end_s)
+                .max(MIN_MANEUVER_EVENT_SEARCH_ROWS_PER_SEGMENT),
+        );
+        let integrator = lane.next_integrator()?;
+        let progress = find_nth_event_progress(
+            lane.dynamics.model.as_ref(),
+            &lane.current_state,
+            lane.current_time_s,
+            scan_end_s,
+            &trigger.condition,
+            remaining_occurrences,
+            integrator,
+            &search_grid,
+        )?;
+        let EventSearchProgress {
+            hit,
+            observed_occurrences,
+            integrated_span,
+            step_work,
+        } = progress;
+        lane.charge_integration_steps(step_work, 0)?;
+        Self::commit_integrated_span(lane, integrated_span, false)?;
+        if let Some(hit) = hit {
+            let execution_epoch_s = hit.epoch() + trigger.offset;
+            if execution_epoch_s < hit.epoch() - 1.0e-12
+                || execution_epoch_s > search_end_s + 1.0e-12
+            {
+                self.record_current(PreparedCommandOutcome::Unresolved {
                     message: Some(
-                        "event-triggered maneuver offset fell outside the valid execution window"
+                        "event-triggered maneuver post-event offset fell outside the valid execution window"
                             .into(),
                     ),
                 });
-                return Ok(None);
+            } else {
+                self.active = Some(IncrementalCommandState::AwaitingEpoch(execution_epoch_s));
             }
-            // Coast to the offset time
-            let outcome = coast_to(
-                coast_dynamics,
-                current_state,
-                *current_time,
-                offset_time,
-                t_eval,
-                integrator,
-                steps,
-                dispatcher,
-                builder,
-                next_segment_index,
-            )?;
-            *current_state = outcome.final_state;
-            *current_time = outcome.arrived_time;
-            if outcome.terminal_hit {
-                *terminal_hit = true;
-                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
-                    message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
-                });
-                return Ok(None);
-            }
-            Ok(Some(*current_time))
+            return Ok(true);
         }
+
+        let remaining_occurrences = remaining_occurrences
+            .checked_sub(observed_occurrences)
+            .ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "event-search occurrence accounting underflowed",
+                )
+            })?;
+        if scan_end_s >= search_end_s - 1.0e-12 {
+            self.record_current(PreparedCommandOutcome::Unresolved {
+                message: Some(
+                    "event-triggered maneuver condition was not resolved within the search window"
+                        .into(),
+                ),
+            });
+            Ok(true)
+        } else {
+            self.active = Some(IncrementalCommandState::SearchingEvent {
+                trigger,
+                remaining_occurrences,
+            });
+            Ok(false)
+        }
+    }
+
+    fn begin_current_command(
+        &mut self,
+        lane: &mut IncrementalPropagationLane<'_>,
+        start_epoch_s: f64,
+    ) -> LeibnizResult<()> {
+        match &self.plan.commands()[self.next_command_position] {
+            PreparedRuntimeCommand::Impulsive(impulsive) => {
+                let origin = resolve_burn_origin(
+                    &impulsive.frame_resolver,
+                    &lane.current_state,
+                    start_epoch_s,
+                    &impulsive.burn.frame,
+                )?;
+                let delta_v = resolve_dv(
+                    &lane.current_state,
+                    &impulsive.burn.delta_v,
+                    &impulsive.burn.frame,
+                    &origin,
+                )?;
+                apply_dv(&mut lane.current_state, &delta_v);
+                let mut derivative = vec![0.0; lane.dynamics.model.dim()];
+                lane.dynamics
+                    .model
+                    .rhs(start_epoch_s, &lane.current_state, &mut derivative)?;
+                lane.builder.push_segment(IntegrationSegment {
+                    result: crate::dynamics::integrators::IntegrationResult {
+                        dim: lane.dynamics.model.dim(),
+                        times: vec![start_epoch_s],
+                        states_flat: lane.current_state.clone(),
+                        derivatives_flat: derivative,
+                        internal_times: None,
+                        internal_states_flat: None,
+                        accepted_steps: 0,
+                        rejected_steps: 0,
+                        event: None,
+                    },
+                    segment_index: lane.next_segment_index,
+                    is_burn_segment: true,
+                });
+                lane.next_segment_index += 1;
+                let outcome = PreparedCommandOutcome::ImpulsiveExecuted {
+                    burn: impulsive.burn.clone(),
+                    epoch: start_epoch_s,
+                };
+                self.record_current(outcome);
+            }
+            PreparedRuntimeCommand::Finite(_) => {
+                self.active = Some(IncrementalCommandState::FiniteBurn {
+                    start_epoch_s,
+                    start_state: lane.current_state.clone(),
+                    solution: None,
+                    steps_reported: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_finite_burn(
+        &mut self,
+        lane: &mut IncrementalPropagationLane<'_>,
+        target_time_s: f64,
+        start_epoch_s: f64,
+        start_state: Vec<f64>,
+        solution: Option<FiniteBurnSegment>,
+        steps_reported: bool,
+    ) -> LeibnizResult<()> {
+        let PreparedRuntimeCommand::Finite(command) =
+            &self.plan.commands()[self.next_command_position]
+        else {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "incremental finite-burn state referenced an impulsive command",
+            ));
+        };
+        if lane.dispatcher.has_locators() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "finite burns cannot be combined with propagation event locators; \
+                 burn completion and propagation termination require competing event authorities",
+            ));
+        }
+        let effective_exhaust_velocity_mps = command.effective_exhaust_velocity_mps;
+        // Integrate the physical burn once on a run-wide lattice. Scheduler
+        // boundaries are sampled from that immutable solution and therefore
+        // cannot add RK steps or feed interpolated output back into dynamics.
+        let solution = match solution {
+            Some(solution) => solution,
+            None => {
+                let integrator = lane.next_integrator()?;
+                FiniteBurnExecutor::new(command, &integrator, lane.output_sampling).execute(
+                    &start_state,
+                    start_epoch_s,
+                    lane.t_end_s,
+                    command.dynamics.model.as_ref(),
+                )?
+            }
+        };
+        let chunk_end_s = target_time_s.min(solution.end_epoch);
+        let chunk = slice_finite_burn_solution(
+            &solution.result,
+            lane.current_time_s,
+            chunk_end_s,
+            !steps_reported,
+        )?;
+        lane.charge_integration_result(&chunk)?;
+        Self::commit_integrated_span(lane, chunk, true)?;
+        if (lane.current_time_s - chunk_end_s).abs() > 1.0e-12 {
+            return Err(crate::runtime::errors::LeibnizError::integration(format!(
+                "finite burn result ended at {} but reported end epoch {}",
+                lane.current_time_s, chunk_end_s
+            )));
+        }
+
+        let completed =
+            solution.completed && (lane.current_time_s - solution.end_epoch).abs() <= 1.0e-12;
+        if completed || lane.current_time_s >= lane.t_end_s - 1.0e-12 {
+            let outcome = Self::finite_outcome(
+                start_epoch_s,
+                &start_state,
+                lane.current_time_s,
+                &lane.current_state,
+                completed,
+                effective_exhaust_velocity_mps,
+            )?;
+            self.record_current(PreparedCommandOutcome::FiniteBurn(outcome));
+        } else {
+            self.active = Some(IncrementalCommandState::FiniteBurn {
+                start_epoch_s,
+                start_state,
+                solution: Some(solution),
+                steps_reported: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn finite_outcome(
+        start_epoch_s: f64,
+        start_state: &[f64],
+        end_epoch_s: f64,
+        end_state: &[f64],
+        completed: bool,
+        effective_exhaust_velocity_mps: f64,
+    ) -> LeibnizResult<FiniteBurnSegment> {
+        if start_state.len() != end_state.len() {
+            return Err(crate::runtime::errors::LeibnizError::dimension_mismatch(
+                "incremental finite burn start/final state",
+                start_state.len(),
+                end_state.len(),
+            ));
+        }
+        let dim = start_state.len();
+        let (fuel_consumed_kg, executed_delta_v_mps) =
+            PreparedFiniteRuntime::propulsion_accounting(
+                effective_exhaust_velocity_mps,
+                start_state,
+                end_state,
+            )?;
+        let mut states_flat = Vec::with_capacity(dim * 2);
+        states_flat.extend_from_slice(start_state);
+        states_flat.extend_from_slice(end_state);
+        Ok(FiniteBurnSegment {
+            result: crate::dynamics::integrators::IntegrationResult {
+                dim,
+                times: vec![start_epoch_s, end_epoch_s],
+                states_flat,
+                derivatives_flat: vec![0.0; dim * 2],
+                internal_times: None,
+                internal_states_flat: None,
+                accepted_steps: 0,
+                rejected_steps: 0,
+                event: None,
+            },
+            fuel_consumed_kg,
+            executed_delta_v_mps,
+            completed,
+            start_epoch: start_epoch_s,
+            end_epoch: end_epoch_s,
+        })
+    }
+
+    fn coast_lane_to(
+        lane: &mut IncrementalPropagationLane<'_>,
+        target_time_s: f64,
+    ) -> LeibnizResult<()> {
+        let outcome = lane.coast_incremental_to(target_time_s)?;
+        lane.current_state = outcome.final_state;
+        lane.current_time_s = outcome.arrived_time;
+        lane.stopped = outcome.terminal_hit;
+        Ok(())
+    }
+
+    fn commit_integrated_span(
+        lane: &mut IncrementalPropagationLane<'_>,
+        result: crate::dynamics::integrators::IntegrationResult,
+        is_burn_segment: bool,
+    ) -> LeibnizResult<()> {
+        let end_time_s = result.times.last().copied().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::integration(
+                "integrated maneuver span produced no time samples",
+            )
+        })?;
+        let final_state = result
+            .states_flat
+            .chunks_exact(result.dim)
+            .next_back()
+            .ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::integration(
+                    "integrated maneuver span produced no terminal state",
+                )
+            })?
+            .to_vec();
+        lane.builder.push_segment(IntegrationSegment {
+            result,
+            segment_index: lane.next_segment_index,
+            is_burn_segment,
+        });
+        lane.next_segment_index += 1;
+        lane.current_state = final_state;
+        lane.current_time_s = end_time_s;
+        if let Some(layout) = lane.rigid_body_layout {
+            renormalize_rigid_body_handoff(&mut lane.current_state, layout)?;
+        }
+        Ok(())
+    }
+
+    fn current_command_index(&self) -> usize {
+        self.plan.commands()[self.next_command_position].command_index()
+    }
+
+    fn record_current(&mut self, outcome: PreparedCommandOutcome) {
+        let command_index = self.current_command_index();
+        self.outcomes[command_index] = Some(outcome);
+        self.next_command_position += 1;
+        self.active = None;
+    }
+
+    fn skip_recorded_commands(&mut self) {
+        while self.next_command_position < self.plan.commands().len()
+            && self.outcomes[self.current_command_index()].is_some()
+        {
+            self.next_command_position += 1;
+            self.active = None;
+        }
+    }
+
+    fn mark_remaining_skipped(&mut self, message: &str) {
+        while self.next_command_position < self.plan.commands().len() {
+            let command_index = self.current_command_index();
+            if self.outcomes[command_index].is_none() {
+                self.outcomes[command_index] = Some(PreparedCommandOutcome::Skipped {
+                    message: Some(message.into()),
+                });
+            }
+            self.next_command_position += 1;
+        }
+        self.active = None;
+    }
+
+    fn finish_report(
+        mut self,
+        current_time_s: f64,
+        t_end_s: f64,
+        terminal_hit: bool,
+        final_state: &[f64],
+    ) -> LeibnizResult<ManeuverExecutionReport> {
+        if let Some(IncrementalCommandState::FiniteBurn {
+            start_epoch_s,
+            start_state,
+            ..
+        }) = self.active.take()
+        {
+            let outcome = Self::finite_outcome(
+                start_epoch_s,
+                &start_state,
+                current_time_s,
+                final_state,
+                false,
+                match &self.plan.commands()[self.next_command_position] {
+                    PreparedRuntimeCommand::Finite(command) => {
+                        command.effective_exhaust_velocity_mps
+                    }
+                    PreparedRuntimeCommand::Impulsive(_) => {
+                        return Err(crate::runtime::errors::LeibnizError::runtime(
+                            "active finite-burn state referenced an impulsive command",
+                        ));
+                    }
+                },
+            )?;
+            self.record_current(PreparedCommandOutcome::FiniteBurn(outcome));
+        }
+        let message = if terminal_hit {
+            "propagation stopped at a terminal event before the maneuver command could execute"
+        } else if current_time_s >= t_end_s - 1.0e-12 {
+            "propagation ended before the maneuver command could execute"
+        } else {
+            "maneuver command did not reach an execution outcome"
+        };
+        self.mark_remaining_skipped(message);
+        let outcomes = self
+            .outcomes
+            .into_iter()
+            .enumerate()
+            .map(|(command_index, outcome)| {
+                outcome.unwrap_or(PreparedCommandOutcome::Skipped {
+                    message: Some(format!(
+                        "maneuver command {command_index} did not record an execution outcome"
+                    )),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(build_maneuver_report(&self.plan, &outcomes))
     }
 }
 
 // ── Diagnostics helper ──────────────────────────────────────────────────────
 
 /// Stitch segment results into a single IntegrationResult for diagnostics
-/// sampling. Returns None when there is nothing to stitch (no segments) or
-/// when the segments cannot be stitched cleanly (dimension mismatch or
-/// non-monotonic bounds); in the latter case the subsequent
-/// `ResponseBuilder::build` fails on the same segments, so skipping diagnostics
-/// here does not change the observable outcome. Shares its stitching semantics
-/// with `ResponseBuilder::build` via `stitch_integration_segments` so the two
-/// consumers cannot drift apart.
+/// sampling. Requested diagnostics share the exact fallible stitching
+/// authority used by `ResponseBuilder::build`; a malformed segment set cannot
+/// silently skip diagnostics and later return a response without them.
 fn stitch_for_diagnostics(
     segments: &[super::response::IntegrationSegment],
-) -> Option<crate::dynamics::integrators::IntegrationResult> {
-    super::response::stitch_integration_segments(segments).ok()
+) -> LeibnizResult<crate::dynamics::integrators::IntegrationResult> {
+    super::response::stitch_integration_segments(segments)
 }
 
 /// Merge armed-coast sub-segments into ONE dense interval result covering the
@@ -1785,7 +2255,8 @@ fn coast_to(
     target_time: f64,
     requested_t_eval: &[f64],
     integrator: IntegratorConfig,
-    steps: usize,
+    minimum_output_rows: usize,
+    output_sampling: crate::dynamics::propagation::options::OutputSampling,
     dispatcher: &EventDispatcher,
     builder: &mut ResponseBuilder,
     next_segment_index: &mut usize,
@@ -1798,7 +2269,12 @@ fn coast_to(
             result: None,
         });
     }
-    let segment_t_eval = segment_output_grid(requested_t_eval, current_time, target_time, steps);
+    let segment_t_eval = segment_output_grid(
+        requested_t_eval,
+        current_time,
+        target_time,
+        minimum_output_rows,
+    );
     let mut event_fn = dispatcher.build_event_fn(coast_dynamics.dim())?;
     let options = dispatcher.options();
     let leg = propagate_segment(
@@ -1808,22 +2284,17 @@ fn coast_to(
         integrator,
         event_fn.as_mut(),
         options,
+        output_sampling,
     )?;
     let final_state = leg.final_state.clone();
-    let terminal_hit = leg.event_hit && options.terminal;
-    let arrived_time = if terminal_hit {
-        leg.event_time.unwrap_or(target_time)
-    } else {
-        target_time
+    let (terminal_hit, arrived_time) = match (leg.event.as_ref(), options.terminal) {
+        (Some(event), true) => (true, event.epoch()),
+        // With no terminal hit, this coast completed its requested interval.
+        _ => (false, target_time),
     };
 
     // Record event if detected
-    if leg.event_hit {
-        let direction = match leg.event_edge {
-            Some(crate::dynamics::events::EventEdge::Rising) => 1,
-            Some(crate::dynamics::events::EventEdge::Falling) => -1,
-            _ => 0,
-        };
+    if let Some(event) = leg.event.as_ref() {
         // Built-in follow-up action (fast path, unchanged numerics).
         let mut action = if options.terminal {
             EventAction::Stop
@@ -1842,54 +2313,41 @@ fn coast_to(
         let mut event_index = 0;
         if dispatcher.refined_events_enabled() && !options.terminal {
             // For a non-terminal event the integrator continues past the
-            // crossing, so `final_state` (== the integrator's refined event
-            // state) sits exactly on the switching surface and would make the
-            // enrichment bracket degenerate (no sign change). Bracket instead
-            // against the segment's true end-of-coast state at `arrived_time`
-            // (the last row of the dense output), which lies on the far side
-            // of the surface so `check_crossings` can re-locate the crossing.
+            // crossing. Bracket enrichment against the segment's actual
+            // end-of-coast dense-output row, which lies on the far side of the
+            // surface so `check_crossings` can re-locate the crossing.
             let dim = coast_dynamics.dim();
             let segment_end_state = leg
                 .states_flat
                 .chunks_exact(dim)
                 .next_back()
-                .map_or(final_state.as_slice(), |row| row);
+                .ok_or_else(|| {
+                    crate::runtime::errors::LeibnizError::integration(format!(
+                        "event enrichment has no dense-output state in coast interval [{current_time}, {arrived_time}]"
+                    ))
+                })?;
             let mut crossings = Vec::new();
-            // Enrichment is best-effort: `refine` evaluates the dynamics RHS
-            // on interpolated bracket states the integrator itself never
-            // sampled, and a model that rejects such states (e.g. inside a
-            // central body) must not turn a successful propagation into an
-            // error. On failure, keep the integrator's own action.
-            match dispatcher.enrich_event(
+            let (refined, enriched_action) = dispatcher.enrich_event(
                 coast_dynamics,
                 current_time,
                 current_state,
                 arrived_time,
                 segment_end_state,
                 &mut crossings,
-            ) {
-                Ok(Some((refined, enriched_action))) => {
-                    tracing::debug!(
-                        "event enrichment: locator {} refined crossing at t={} (direction {})",
-                        refined.event_index,
-                        refined.t_event,
-                        refined.direction
-                    );
-                    event_index = refined.event_index;
-                    action = enriched_action;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::debug!("event enrichment failed; keeping integrator action: {e}");
-                }
-            }
+            )?;
+            tracing::debug!(
+                "event enrichment: locator {} refined crossing at t={} (direction {})",
+                refined.event_index,
+                refined.epoch(),
+                refined.direction()
+            );
+            event_index = refined.event_index;
+            action = enriched_action;
         }
 
         builder.push_event(EventRecord {
             event_index,
-            epoch_et: leg.event_time.unwrap_or(f64::NAN),
-            state: leg.event_state.clone().unwrap_or_default(),
-            direction,
+            hit: event.clone(),
             action_taken: action,
         });
     }
@@ -1903,11 +2361,7 @@ fn coast_to(
         internal_states_flat: None,
         accepted_steps: leg.accepted_steps,
         rejected_steps: leg.rejected_steps,
-        event_hit: leg.event_hit,
-        event_time: leg.event_time,
-        event_state: leg.event_state,
-        event_edge: leg.event_edge,
-        event_value: leg.event_value,
+        event: leg.event,
     };
 
     builder.push_segment(IntegrationSegment {
@@ -1925,8 +2379,6 @@ fn coast_to(
     })
 }
 
-// ── Rigid-body ZOH coast segmentation ───────────────────────────────────────
-
 struct PropagationHeldCommands(ActuatorCommands);
 
 impl ActuatorCommandSource for PropagationHeldCommands {
@@ -1937,119 +2389,6 @@ impl ActuatorCommandSource for PropagationHeldCommands {
     fn discontinuity_times(&self) -> &[f64] {
         &[]
     }
-}
-
-fn segment_steps_for_span(
-    start_time_s: f64,
-    end_time_s: f64,
-    span_start_s: f64,
-    span_end_s: f64,
-    requested_grid_len: usize,
-    steps_cap: usize,
-) -> usize {
-    let span = span_end_s - span_start_s;
-    let steps_cap = steps_cap.max(2);
-    if span > 0.0 {
-        (((end_time_s - start_time_s) / span) * requested_grid_len as f64).ceil() as usize
-    } else {
-        steps_cap
-    }
-    .clamp(2, steps_cap)
-}
-
-/// Coast a rigid-body propagation across the full span, splitting the
-/// integration at every ZOH command discontinuity strictly inside the open
-/// interval `(t_start, t_end)` so adaptive integrators never step across a
-/// command discontinuity, and renormalizing the flat handoff state's
-/// quaternion block between segments (the plan-frozen
-/// renormalize-between-segments hook).
-///
-/// Exact ZOH semantics: the schedule's per-segment hold is set to each
-/// segment's start time before the coast and cleared after it, so every
-/// integrator stage evaluation inside a segment — including the final
-/// stages evaluated exactly at the segment's closed right endpoint — sees
-/// the segment's own command (a raw right-continuous lookup would hand
-/// those endpoint stages the NEXT command; see `ZohCommandSchedule`).
-///
-/// Dense-output scaling: each segment's densification floor is
-/// proportional to its share of the requested grid (`steps` caps it). A
-/// flat per-segment floor of `t_eval.len()` would multiply total
-/// dense-output rows by the segment count — `O(tick_count * t_eval.len())`
-/// for a ZOH schedule — whereas the proportional floor keeps total rows at
-/// `O(t_eval.len() + 2 * segment_count)`.
-///
-/// Recorded trajectory rows are deliberately NOT renormalized here:
-/// `stitch_integration_segments` replaces each overlapping boundary row with
-/// the NEXT segment's first row (which starts from the renormalized handoff),
-/// and output-grid rows are renormalized by `Trajectory::sample_at` when the
-/// response is resampled onto the requested grid.
-///
-/// Stops early when a terminal event fires inside a segment.
-#[allow(clippy::too_many_arguments)]
-fn coast_rigid_body_segments(
-    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-    y0: Vec<f64>,
-    requested_t_eval: &[f64],
-    t_span: [f64; 2],
-    integrator: IntegratorConfig,
-    steps: usize,
-    dispatcher: &EventDispatcher,
-    builder: &mut ResponseBuilder,
-    layout: RigidBodyLayout,
-    schedule: &ZohCommandSchedule,
-) -> LeibnizResult<()> {
-    let [t_start, t_end] = t_span;
-    // Consecutive sub-interval targets: every command discontinuity strictly
-    // inside (t_start, t_end), then t_end, covering [t_start, t_end].
-    let mut targets: Vec<f64> = schedule
-        .discontinuity_times()
-        .iter()
-        .copied()
-        .filter(|&tick| tick > t_start && tick < t_end)
-        .collect();
-    targets.push(t_end);
-
-    let grid_len = requested_t_eval.len();
-
-    let mut current_state = y0;
-    let mut current_time = t_start;
-    let mut next_segment_index = 0usize;
-    let segment_count = targets.len();
-    for (segment, target) in targets.into_iter().enumerate() {
-        // Densification floor proportional to this segment's share of the
-        // requested grid (at least the 2 segment endpoints, capped at the
-        // full-grid floor the maneuver path uses).
-        let segment_steps =
-            segment_steps_for_span(current_time, target, t_start, t_end, grid_len, steps);
-        // Per-segment ZOH hold: resolve the command ONCE at the segment
-        // start and hold it for every stage evaluation over the CLOSED
-        // segment (exact ZOH; cleared before the error propagates or the
-        // next segment begins).
-        schedule.begin_segment_hold(current_time);
-        let coast_result = coast_to(
-            coast_dynamics,
-            &current_state,
-            current_time,
-            target,
-            requested_t_eval,
-            integrator,
-            segment_steps,
-            dispatcher,
-            builder,
-            &mut next_segment_index,
-        );
-        schedule.end_segment_hold();
-        let outcome = coast_result?;
-        current_state = outcome.final_state;
-        current_time = outcome.arrived_time;
-        if outcome.terminal_hit {
-            break;
-        }
-        if segment + 1 < segment_count {
-            renormalize_rigid_body_handoff(&mut current_state, layout)?;
-        }
-    }
-    Ok(())
 }
 
 /// Renormalize the quaternion block of a rigid-body handoff state in place
@@ -2080,40 +2419,13 @@ fn renormalize_rigid_body_handoff(state: &mut [f64], layout: RigidBodyLayout) ->
     Ok(())
 }
 
-// ── Queue entry for command processing ──────────────────────────────────────
-
-enum QueueEntry<'a> {
-    Epoch {
-        command_index: usize,
-        epoch: f64,
-        command: &'a PreparedRuntimeCommand,
-    },
-    Event {
-        command_index: usize,
-        command: &'a PreparedRuntimeCommand,
-    },
-}
-
-impl QueueEntry<'_> {
-    fn command_index(&self) -> usize {
-        match self {
-            Self::Epoch { command_index, .. } | Self::Event { command_index, .. } => *command_index,
-        }
-    }
-
-    fn command(&self) -> &PreparedRuntimeCommand {
-        match self {
-            Self::Epoch { command, .. } | Self::Event { command, .. } => command,
-        }
-    }
-}
-
 // ── PreparedPropagation ─────────────────────────────────────────────────────
 
 struct PreparedRequestParts {
     y0: Vec<f64>,
     state_layout: StateLayout,
-    t_eval: Vec<f64>,
+    inertial_axes: Option<InertialAxes>,
+    t_eval: Arc<[f64]>,
     integrator: crate::dynamics::integrators::IntegratorConfig,
     event: Option<EventLocator>,
     event_options: super::events::EventOptions,
@@ -2132,15 +2444,17 @@ struct PreparedRequestParts {
 
 struct PropagationContext {
     parts: PreparedRequestParts,
-    model_spec: ModelSpec,
-    environment: Option<Arc<dyn EnvironmentQuery>>,
+    /// Translational base model. `None` is valid only for an attitude-only
+    /// rigid-body request whose reference orbit is the complete translational
+    /// truth source.
+    model_spec: Option<ModelSpec>,
+    /// Environment participating in scenario force-model construction and
+    /// model-family validation.
+    force_environment: Option<Arc<dyn EnvironmentQuery>>,
+    /// Narrow provider/body world used by maneuver frames, finite guidance,
+    /// rigid-body torques, and actuators. It never selects a force model.
+    provider_world: Option<Arc<dyn ProviderWorldQuery>>,
     perturbations: Vec<PerturbationConfig>,
-    /// Whether `model_spec` came from a base-model override (a PURE base such
-    /// as `two_body(mu)` lane truth): the scenario-resolved environment then
-    /// stays out of the compiled dynamics (no perturbation layering and no
-    /// model/environment family coupling), matching the fallback truth this
-    /// path replaced, while remaining available for command compilation.
-    pure_base_model: bool,
 }
 
 impl PropagationContext {
@@ -2188,11 +2502,20 @@ impl PropagationContext {
             ));
         }
 
+        let force_environment = shared_context.environment_arc();
+        let provider_world = shared_context.provider_world_arc();
         Ok(Self {
             parts: PreparedRequestParts {
                 y0: y0.to_vec(),
                 state_layout: model.context().state_layout,
-                t_eval,
+                inertial_axes: match model.context().frame {
+                    crate::dynamics::dynamics::context::StateFrame::InertialCartesian(axes) => {
+                        Some(axes)
+                    }
+                    crate::dynamics::dynamics::context::StateFrame::Cr3bpRotating
+                    | crate::dynamics::dynamics::context::StateFrame::Unknown => None,
+                },
+                t_eval: Arc::from(t_eval),
                 integrator,
                 event: None,
                 event_options: super::events::EventOptions::default(),
@@ -2207,10 +2530,10 @@ impl PropagationContext {
                 rigid_body: None,
                 attitude_commands: None,
             },
-            model_spec,
-            environment: shared_context.environment_arc(),
+            model_spec: Some(model_spec),
+            force_environment: Some(force_environment),
+            provider_world: Some(provider_world),
             perturbations: Vec::new(),
-            pure_base_model: false,
         })
     }
 
@@ -2219,52 +2542,108 @@ impl PropagationContext {
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let request = validated.as_ref();
-        let requirements = request.environment_resolution_requirements()?;
-        let shared_context = SharedPropagationContext::from_scenario_with_requirements(
-            request.scenario_spec().as_ref(),
-            request.t_eval(),
-            ctx,
-            &requirements,
-        )?;
-        Self::from_validated_request_with_shared_context(validated, shared_context)
+        let demand = request.environment_demand()?;
+        match demand.force_world() {
+            ForceWorldDemand::Scenario => {
+                let requirements = EnvironmentResolutionRequirements::from_provider_requirements(
+                    demand.providers().clone(),
+                );
+                let force = SharedPropagationContext::from_scenario_with_requirements(
+                    request.scenario_spec().as_ref(),
+                    request.t_eval(),
+                    ctx,
+                    &requirements,
+                )?;
+                let providers = force.provider_world_arc();
+                Self::from_validated_request_with_environment(
+                    validated,
+                    Some(force),
+                    Some(providers),
+                )
+            }
+            ForceWorldDemand::Detached => {
+                let providers = if demand.needs_provider_world() {
+                    let spec = ProviderWorldSpec::from_scenario(
+                        request.scenario_spec().as_ref(),
+                        Arc::from(request.t_eval()),
+                        demand.providers().clone(),
+                    )?;
+                    Some(Arc::new(resolve_provider_world(&spec, &ctx)?)
+                        as Arc<dyn ProviderWorldQuery>)
+                } else {
+                    None
+                };
+                Self::from_validated_request_with_environment(validated, None, providers)
+            }
+        }
     }
 
-    fn from_validated_request_with_shared_context(
+    fn from_validated_request_with_environment(
         validated: Validated<PropagationRequest>,
-        shared_context: SharedPropagationContext,
+        force: Option<SharedPropagationContext>,
+        provider_world: Option<Arc<dyn ProviderWorldQuery>>,
     ) -> LeibnizResult<Self> {
+        let demand = validated.as_ref().environment_demand()?;
+        match (demand.force_world(), force.is_some()) {
+            (ForceWorldDemand::Scenario, false) => {
+                return Err(crate::runtime::errors::LeibnizError::runtime(
+                    "scenario propagation execution is missing its force world",
+                ));
+            }
+            (ForceWorldDemand::Detached, true) => {
+                return Err(crate::runtime::errors::LeibnizError::runtime(
+                    "detached propagation execution received a scenario force world",
+                ));
+            }
+            _ => {}
+        }
+        if demand.needs_provider_world() && provider_world.is_none() {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "propagation execution is missing its required provider world",
+            ));
+        }
         let request = validated.into_inner();
         let origin = PreparedFrameOrigin::resolve(&request)?;
         let base_model_override = request.base_model_override().cloned();
-        // A base-model override (e.g. `two_body(mu)` coupled truth) replaces the
-        // scenario force model wholesale, so it defines a PURE base: the
-        // scenario-derived orbital perturbations (drag/SRP/J2/third-body) must
-        // NOT be layered on top. This matches the coupled ADCS/RPO fallback truth
-        // it replaces, which builds a pure two-body base with `environment=None`
-        // (see adcs/simulation/service.rs coupled prepare). Scenario dynamics
-        // (no override) keep the full perturbation set as before.
-        let has_base_model_override = base_model_override.is_some();
         let parts = PreparedPropagation::split_request(request, origin)?;
-        let model_spec = base_model_override.unwrap_or_else(|| shared_context.model_spec().clone());
-        let environment = shared_context.environment_arc();
-        let perturbations = if has_base_model_override {
-            Vec::new()
-        } else if let Some(environment) = environment.as_ref() {
-            environment.perturbation_configs(
-                parts
-                    .spacecraft
+        let model_spec = match demand.force_world() {
+            ForceWorldDemand::Scenario => Some(
+                force
                     .as_ref()
-                    .expect("scenario-backed propagation always carries a spacecraft"),
-            )
-        } else {
-            Vec::new()
+                    .expect("scenario force world checked above")
+                    .model_spec()
+                    .clone(),
+            ),
+            ForceWorldDemand::Detached => base_model_override,
         };
+        if model_spec.is_none()
+            && parts
+                .rigid_body
+                .as_ref()
+                .is_none_or(|spec| spec.layout.coupled())
+        {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "detached translational propagation lost its explicit base model",
+            ));
+        }
+        let force_environment = force.map(|context| context.environment_arc());
+        let perturbations = force_environment
+            .as_ref()
+            .map(|environment| {
+                environment.perturbation_configs(
+                    parts
+                        .spacecraft
+                        .as_ref()
+                        .expect("scenario force propagation always carries a spacecraft"),
+                )
+            })
+            .unwrap_or_default();
         Ok(Self {
             parts,
             model_spec,
-            environment,
+            force_environment,
+            provider_world,
             perturbations,
-            pure_base_model: has_base_model_override,
         })
     }
 
@@ -2272,27 +2651,24 @@ impl PropagationContext {
         let PropagationContext {
             parts,
             model_spec,
-            environment,
+            force_environment,
+            provider_world,
             perturbations,
-            pure_base_model,
         } = self;
         let parts = PreparedPropagation::promote_runtime_mass_state(parts, &perturbations)?;
-        // A pure base-model override compiles without the scenario-resolved
-        // environment: an overridden `two_body(mu)` lane inside e.g. an n-body
-        // scenario is deliberate (the override replaces the scenario force
-        // model wholesale), so the model/environment family validation must
-        // not reject it.
-        let dynamics_environment = if pure_base_model {
-            None
-        } else {
-            environment.clone()
-        };
+        let rigid_body_provider_world = parts
+            .rigid_body
+            .is_some()
+            .then(|| provider_world.clone())
+            .flatten();
         let prepared = PreparedPropagation::prepare_compiled_dynamics(
             model_spec.clone(),
-            dynamics_environment,
+            force_environment.clone(),
+            rigid_body_provider_world,
             perturbations.clone(),
             Vec::new(),
             parts.state_layout,
+            parts.inertial_axes,
             parts.rigid_body.clone(),
             parts
                 .attitude_commands
@@ -2303,25 +2679,23 @@ impl PropagationContext {
             &parts.maneuver_plan,
             parts.spacecraft.as_ref(),
             parts.reference_mass_kg,
-            environment.as_ref(),
-            &model_spec,
+            provider_world.as_ref(),
+            force_environment.as_ref(),
+            model_spec.as_ref(),
             &perturbations,
             parts.state_layout,
+            parts.inertial_axes,
         )?;
-        Ok(PreparedPropagation::assemble(
-            parts,
-            prepared,
-            execution_plan,
-        ))
+        PreparedPropagation::assemble(parts, prepared, execution_plan)
     }
 }
 
 pub struct PreparedPropagation<'a> {
     y0: Vec<f64>,
-    t_eval: Vec<f64>,
+    t_eval: Arc<[f64]>,
     integrator: crate::dynamics::integrators::IntegratorConfig,
-    event: Option<EventLocator>,
-    event_options: super::events::EventOptions,
+    event: Option<SurfaceEvent>,
+    event_options: PreparedEventOptions,
     dynamics: PreparedDynamics<'a>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     output_sampling: crate::dynamics::propagation::options::OutputSampling,
@@ -2362,14 +2736,6 @@ impl<'a> PreparedPropagation<'a> {
         PropagationContext::from_request(validated, ctx)?.prepare()
     }
 
-    fn from_validated_request_with_shared_context(
-        validated: Validated<PropagationRequest>,
-        shared_context: SharedPropagationContext,
-    ) -> LeibnizResult<Self> {
-        PropagationContext::from_validated_request_with_shared_context(validated, shared_context)?
-            .prepare()
-    }
-
     fn split_request(
         request: PropagationRequest,
         origin: PreparedFrameOrigin,
@@ -2377,6 +2743,7 @@ impl<'a> PreparedPropagation<'a> {
         let inputs = request.execution_inputs()?;
         let event = inputs.event.clone();
         let epoch_et = request.scenario_epoch_et();
+        let inertial_axes = request.inertial_axes()?;
         let (
             spacecraft,
             initial_state,
@@ -2393,6 +2760,7 @@ impl<'a> PreparedPropagation<'a> {
         Ok(PreparedRequestParts {
             y0: inputs.y0,
             state_layout: initial_state_layout,
+            inertial_axes,
             t_eval: inputs.t_eval,
             integrator: inputs.integrator,
             event,
@@ -2495,23 +2863,63 @@ impl<'a> PreparedPropagation<'a> {
     }
 
     fn prepare_compiled_dynamics(
-        model_spec: ModelSpec,
+        model_spec: Option<ModelSpec>,
         environment: Option<Arc<dyn EnvironmentQuery>>,
+        provider_world: Option<Arc<dyn ProviderWorldQuery>>,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
+        inertial_axes: Option<InertialAxes>,
         rigid_body: Option<RigidBodySpec>,
         attitude_commands: Option<Arc<dyn ActuatorCommandSource>>,
     ) -> LeibnizResult<PreparedDynamics<'static>> {
+        let provider_world = if rigid_body.is_some() {
+            provider_world.or_else(|| {
+                environment
+                    .as_ref()
+                    .map(|world| Arc::clone(world) as Arc<dyn ProviderWorldQuery>)
+            })
+        } else {
+            None
+        };
+        if let Some(spec) = rigid_body.as_ref()
+            && !spec.layout.coupled()
+        {
+            if state_layout != StateLayout::RigidBody(spec.layout) {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "attitude-only propagation state layout must match its rigid-body spec",
+                ));
+            }
+            if !perturbations.is_empty() || !maneuver_forces.is_empty() {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "attitude-only propagation cannot carry translational perturbations or maneuver forces",
+                ));
+            }
+            return crate::dynamics::dynamics::prepare_attitude_only_dynamics(
+                spec,
+                provider_world,
+                inertial_axes,
+                attitude_commands,
+            );
+        }
+        let model_spec = model_spec.ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "translational propagation lost its compiled base model",
+            )
+        })?;
         let mut request = DynamicsRequest::new(
             model_spec,
             environment,
             perturbations,
             maneuver_forces,
             state_layout,
+            inertial_axes,
         );
         if let Some(spec) = rigid_body {
             request = request.with_rigid_body(spec);
+        }
+        if let Some(environment) = provider_world {
+            request = request.with_provider_world(environment);
         }
         if let Some(source) = attitude_commands {
             request = request.with_attitude_commands(source);
@@ -2546,13 +2954,10 @@ impl<'a> PreparedPropagation<'a> {
         Ok(throttles)
     }
 
-    fn prepare_trigger<E>(
+    fn prepare_trigger(
         trigger: &crate::dynamics::maneuvers::types::BurnTrigger,
-        environment: Option<&E>,
-    ) -> LeibnizResult<PreparedBurnTrigger>
-    where
-        E: BodyQuery + ProviderQuery + ?Sized,
-    {
+        environment: Option<&dyn ProviderWorldQuery>,
+    ) -> LeibnizResult<PreparedBurnTrigger> {
         match trigger {
             crate::dynamics::maneuvers::types::BurnTrigger::Epoch(epoch) => {
                 Ok(PreparedBurnTrigger::Epoch(*epoch))
@@ -2573,13 +2978,10 @@ impl<'a> PreparedPropagation<'a> {
         }
     }
 
-    fn prepare_finite_burn_duration<E>(
+    fn prepare_finite_burn_duration(
         duration: &crate::dynamics::maneuvers::types::FiniteBurnDuration,
-        environment: Option<&E>,
-    ) -> LeibnizResult<PreparedFiniteBurnDuration>
-    where
-        E: BodyQuery + ProviderQuery + ?Sized,
-    {
+        environment: Option<&dyn ProviderWorldQuery>,
+    ) -> LeibnizResult<PreparedFiniteBurnDuration> {
         match duration {
             crate::dynamics::maneuvers::types::FiniteBurnDuration::FixedSeconds(seconds) => {
                 Ok(PreparedFiniteBurnDuration::FixedSeconds(*seconds))
@@ -2604,10 +3006,15 @@ impl<'a> PreparedPropagation<'a> {
         maneuver_plan: &ManeuverPlan,
         spacecraft: Option<&crate::mission::spacecraft::Spacecraft>,
         reference_mass_kg: Option<f64>,
-        environment: Option<&Arc<dyn EnvironmentQuery>>,
-        model_spec: &ModelSpec,
+        // Provider world used to resolve event frames and guidance.
+        environment: Option<&Arc<dyn ProviderWorldQuery>>,
+        // Force-model environment. Pure base overrides intentionally pass
+        // `None` even when `environment` is present.
+        dynamics_environment: Option<&Arc<dyn EnvironmentQuery>>,
+        model_spec: Option<&ModelSpec>,
         perturbations: &[PerturbationConfig],
         state_layout: StateLayout,
+        inertial_axes: Option<InertialAxes>,
     ) -> LeibnizResult<PreparedExecutionPlan> {
         let mut commands = Vec::with_capacity(maneuver_plan.len());
         for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
@@ -2629,6 +3036,11 @@ impl<'a> PreparedPropagation<'a> {
                     ));
                 }
                 ManeuverCommand::Finite(finite_burn) => {
+                    let model_spec = model_spec.ok_or_else(|| {
+                        crate::runtime::errors::LeibnizError::validation(
+                            "finite burns require a translational base model",
+                        )
+                    })?;
                     let spacecraft = spacecraft.ok_or_else(|| {
                         crate::runtime::errors::LeibnizError::validation(
                             "finite burn propagation requires a spacecraft specification",
@@ -2644,20 +3056,16 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn propagation requires spacecraft mass information",
                         )
                     })?;
-                    let env_ref = environment.ok_or_else(|| {
-                        crate::runtime::errors::LeibnizError::validation(
-                            "finite burn preparation requires a resolved environment",
-                        )
-                    })?;
-                    let frame_resolver =
-                        prepare_frame_resolver(&finite_burn.frame, Some(env_ref.as_ref()))?;
-                    let guidance = PreparedFiniteGuidance::new(
-                        finite_burn.frame.clone(),
-                        frame_resolver,
-                        finite_burn.guidance.clone(),
-                    );
+                    let frame_resolver = prepare_frame_resolver(
+                        &finite_burn.frame,
+                        environment.map(|env| env.as_ref()),
+                    )?;
                     let prepared_guidance: SharedGuidanceLaw =
-                        std::sync::Arc::new(guidance.clone());
+                        std::sync::Arc::new(PreparedFiniteGuidance::new(
+                            finite_burn.frame.clone(),
+                            frame_resolver,
+                            finite_burn.guidance.clone(),
+                        ));
                     let throttles = Self::resolve_finite_burn_throttles(
                         command_index,
                         finite_burn,
@@ -2671,17 +3079,44 @@ impl<'a> PreparedPropagation<'a> {
                             reference_mass_kg,
                         },
                     );
-                    let dry_mass_kg = match &force {
+                    let (dry_mass_kg, effective_exhaust_velocity_mps) = match &force {
                         ManeuverForceSpec::Thrust(config) => {
-                            config.reference_mass_kg - config.propulsion.total_fuel_mass()
+                            config.validate()?;
+                            // Every runtime guidance command scales this complete base throttle
+                            // vector by one scalar. Force and mass flow are both linear in that
+                            // scalar, so their validated base ratio is invariant for the burn.
+                            let base_force_n = crate::math::numerics::math::norm3(
+                                config.propulsion.total_force_b(&config.throttles)?,
+                            );
+                            let base_mass_flow_kg_s =
+                                config.propulsion.total_mass_flow(&config.throttles)?;
+                            if !base_mass_flow_kg_s.is_finite() || base_mass_flow_kg_s <= 0.0 {
+                                return Err(crate::runtime::errors::LeibnizError::validation(
+                                    "finite burn base mass flow must be finite and positive",
+                                ));
+                            }
+                            let effective_exhaust_velocity_mps = base_force_n / base_mass_flow_kg_s;
+                            if !effective_exhaust_velocity_mps.is_finite()
+                                || effective_exhaust_velocity_mps < 0.0
+                            {
+                                return Err(crate::runtime::errors::LeibnizError::validation(
+                                    "finite burn effective exhaust velocity must be finite and non-negative",
+                                ));
+                            }
+                            (
+                                config.reference_mass_kg - config.propulsion.total_fuel_mass(),
+                                effective_exhaust_velocity_mps,
+                            )
                         }
                     };
                     let dynamics = Self::prepare_compiled_dynamics(
-                        model_spec.clone(),
-                        environment.cloned(),
+                        Some(model_spec.clone()),
+                        dynamics_environment.cloned(),
+                        None,
                         perturbations.to_vec(),
                         vec![force],
                         state_layout,
+                        inertial_axes,
                         None,
                         None,
                     )?;
@@ -2695,9 +3130,9 @@ impl<'a> PreparedPropagation<'a> {
                             &finite_burn.duration,
                             environment.map(|env| env.as_ref()),
                         )?,
-                        guidance,
                         dynamics,
                         dry_mass_kg,
+                        effective_exhaust_velocity_mps,
                     }));
                 }
             }
@@ -2709,10 +3144,11 @@ impl<'a> PreparedPropagation<'a> {
         parts: PreparedRequestParts,
         dynamics: PreparedDynamics<'a>,
         execution_plan: PreparedExecutionPlan,
-    ) -> Self {
+    ) -> LeibnizResult<Self> {
         let PreparedRequestParts {
             y0,
             state_layout: _,
+            inertial_axes: _,
             t_eval,
             integrator,
             event,
@@ -2727,7 +3163,13 @@ impl<'a> PreparedPropagation<'a> {
             rigid_body,
             attitude_commands,
         } = parts;
-        Self {
+        let model_dim = dynamics.model.dim();
+        let event = event
+            .as_ref()
+            .map(|locator| locator.build_surface(model_dim))
+            .transpose()?;
+        let event_options = event_options.prepare()?;
+        Ok(Self {
             y0,
             t_eval,
             integrator,
@@ -2741,12 +3183,54 @@ impl<'a> PreparedPropagation<'a> {
             origin,
             attitude_commands,
             rigid_body_layout: rigid_body.map(|spec| spec.layout),
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finite_burn_playback_preserves_hermite_time_derivatives() {
+        let solution = super::IntegrationResult {
+            dim: 1,
+            times: vec![0.0, 2.0],
+            states_flat: vec![0.0, 8.0],
+            derivatives_flat: vec![0.0, 12.0],
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 1,
+            rejected_steps: 0,
+            event: None,
+        };
+
+        let (state, derivative) = super::sample_integration_result(&solution, 1.0)
+            .expect("interior Hermite sample should evaluate");
+
+        assert!((state[0] - 1.0).abs() < 1.0e-12);
+        assert!((derivative[0] - 3.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn finite_burn_playback_accepts_initial_surface_completion() {
+        let solution = super::IntegrationResult {
+            dim: 1,
+            times: vec![5.0],
+            states_flat: vec![2.0],
+            derivatives_flat: vec![0.0],
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 0,
+            rejected_steps: 0,
+            event: None,
+        };
+
+        let slice = super::slice_finite_burn_solution(&solution, 5.0, 5.0, true)
+            .expect("one-point completed burns should remain representable");
+
+        assert_eq!(slice.times, vec![5.0]);
+        assert_eq!(slice.states_flat, vec![2.0]);
+    }
+
     #[test]
     fn maneuver_outcome_is_executed_returns_true_for_executed_status() {
         let outcome = super::ManeuverOutcome {
@@ -2761,7 +3245,25 @@ mod tests {
             message: None,
         };
         assert!(outcome.is_executed());
+        assert!(outcome.is_completed());
         assert_eq!(outcome.total_delta_v_magnitude(), Some(50.0));
+    }
+
+    #[test]
+    fn maneuver_outcome_is_executed_but_not_completed_for_incomplete_status() {
+        let outcome = super::ManeuverOutcome {
+            command_index: 0,
+            kind: super::ManeuverOutcomeKind::Finite,
+            status: super::ManeuverOutcomeStatus::Incomplete,
+            scheduled_epoch_et: Some(0.0),
+            executed_epoch_et: Some(0.0),
+            completed_epoch_et: None,
+            delta_v_mps: None,
+            mass_delta_kg: Some(-1.0),
+            message: Some("deadline reached".into()),
+        };
+        assert!(outcome.is_executed());
+        assert!(!outcome.is_completed());
     }
 
     #[test]
@@ -2778,7 +3280,18 @@ mod tests {
             message: Some("skipped".into()),
         };
         assert!(!outcome.is_executed());
+        assert!(!outcome.is_completed());
         assert_eq!(outcome.total_delta_v_magnitude(), None);
+    }
+
+    #[test]
+    fn maneuver_outcome_status_wire_tags_are_explicit_and_stable() {
+        use super::ManeuverOutcomeStatus::{Executed, Incomplete, Skipped, Unresolved};
+
+        assert_eq!(Executed.wire_tag(), "executed");
+        assert_eq!(Incomplete.wire_tag(), "incomplete");
+        assert_eq!(Unresolved.wire_tag(), "unresolved");
+        assert_eq!(Skipped.wire_tag(), "skipped");
     }
 
     #[test]
@@ -2885,19 +3398,21 @@ mod tests {
             Ok(())
         }
         fn context(&self) -> crate::dynamics::dynamics::context::DynamicsContext {
-            crate::dynamics::dynamics::context::DynamicsContext::inertial_translational()
+            crate::dynamics::dynamics::context::DynamicsContext::inertial_translational(
+                crate::environment::frames::InertialAxes::J2000,
+            )
         }
     }
 
     /// End-to-end coverage of the production event-enrichment wiring: a
-    /// non-terminal coast that crosses a plane must record an event whose
-    /// follow-up action is the refined-event `ResetState`, produced by
+    /// non-terminal coast that crosses a plane must record an observational
+    /// event with `Continue`, produced by
     /// `coast_to` routing the already-computed segment bracket through the
     /// `EventDispatcher::enrich_event` (check_crossings / refine → shared
     /// `brent_try` / characterize) API. This exercises the non-test code path
     /// in `coast_to`, not just the dispatcher unit itself.
     #[test]
-    fn coast_to_records_reset_state_for_non_terminal_plane_crossing() {
+    fn coast_to_records_non_terminal_crossing_without_false_state_reset() {
         use super::super::{
             event_dispatch::{EventAction, EventDispatcher},
             events::{EventLocator, EventOptions},
@@ -2911,7 +3426,7 @@ mod tests {
         )
         .expect("valid integrator config");
 
-        let dispatcher = EventDispatcher::new(
+        let dispatcher = EventDispatcher::from_locators(
             vec![EventLocator::PlaneCrossing {
                 component: 0,
                 value: 0.0,
@@ -2922,7 +3437,9 @@ mod tests {
                 xtol: 1.0e-12,
                 gtol: 1.0e-12,
             },
+            6,
         )
+        .unwrap()
         .with_refined_events(true);
 
         let mut builder = super::ResponseBuilder::new();
@@ -2935,6 +3452,7 @@ mod tests {
             &[0.0, 2.0],
             integrator,
             8,
+            crate::dynamics::propagation::OutputSampling::RequestedGrid,
             &dispatcher,
             &mut builder,
             &mut next_segment_index,
@@ -2947,17 +3465,12 @@ mod tests {
         );
         let events = builder.events();
         assert_eq!(events.len(), 1, "one plane crossing should be recorded");
-        match &events[0].action_taken {
-            EventAction::ResetState(state) => {
-                assert_eq!(state.len(), 6);
-                assert!(
-                    state[0].abs() < 1.0e-6,
-                    "refined ResetState should sit on the plane, got x = {}",
-                    state[0]
-                );
-            }
-            other => panic!("expected refined-event ResetState from wiring, got {other:?}"),
-        }
+        assert_eq!(events[0].action_taken, EventAction::Continue);
+        assert!(
+            (outcome.final_state[0] + 1.0).abs() < 1.0e-6,
+            "observational refinement must preserve the integrated end state, got x = {}",
+            outcome.final_state[0]
+        );
     }
 }
 
@@ -2974,13 +3487,15 @@ mod rigid_body_m3_tests {
         dynamics::{
             attitude::{
                 ActuatorCommandSource, ActuatorCommands, ActuatorSuiteSpec, ReferenceOrbit,
-                RigidBodySpec, ZohCommandSchedule,
+                RigidBodyDynamics, RigidBodySpec, ZohCommandSchedule,
+                torques::{BodyAttitudeSnapshot, TorqueEvaluation, TorqueModel, TorqueModelConfig},
             },
             cr3bp::Cr3bpDynamicSystem,
             dynamics::{
-                DynamicsRequest, ModelSpec,
+                DynamicsRequest, ModelSpec, PreparedDynamics,
                 perturbations::{DragConfig, PerturbationConfig},
                 prepare_dynamics,
+                two_body::TwoBody,
             },
             integrators::{self, IntegratorConfig, IntegratorMethod},
             maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
@@ -2993,7 +3508,7 @@ mod rigid_body_m3_tests {
         math::numerics::quaternion::{Quat, quat_from_axis_angle, quat_normalize, quat_rotate},
         mission::{
             attitude::{MassProperties, ReactionWheelSpec},
-            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
         runtime::{
@@ -3001,10 +3516,34 @@ mod rigid_body_m3_tests {
             errors::{LeibnizError, LeibnizResult},
             rigid_body_layout::RigidBodyLayout,
             state_layout::StateLayout,
-            units::{AreaM2, BodyRadiusKm, GravParam},
+            units::{AreaM2, BodyRadiusKm, GravitationalParameterKm3S2},
             validation::{Validatable, Validated},
         },
     };
+
+    struct DiagnosticProbeTorque {
+        fail: bool,
+    }
+
+    impl TorqueModel for DiagnosticProbeTorque {
+        fn term_id(&self) -> &'static str {
+            "diagnostic_probe"
+        }
+
+        fn torque_b_nm(
+            &self,
+            _t: f64,
+            _snapshot: &BodyAttitudeSnapshot,
+            _step: &mut crate::dynamics::dynamics::perturbations::PerturbationStepContext,
+        ) -> LeibnizResult<TorqueEvaluation> {
+            if self.fail {
+                return Err(LeibnizError::runtime(
+                    "diagnostic probe torque provider unavailable",
+                ));
+            }
+            Ok(TorqueEvaluation::new([1.0, -2.0, 3.0]))
+        }
+    }
 
     // ── Fixtures ────────────────────────────────────────────────────────────
 
@@ -3015,9 +3554,20 @@ mod rigid_body_m3_tests {
     const WHEEL_MAX_TORQUE_NM: f64 = 0.2;
     const OMEGA0_RAD_S: [f64; 3] = [0.01, -0.02, 0.03];
 
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
+
     struct StubSpice;
 
     impl crate::environment::spice::SpiceBackend for StubSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -3151,8 +3701,8 @@ mod rigid_body_m3_tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
+            Some(BodyRegistryKey::new("earth").expect("body id should build")),
+            vec![BodyRegistryKey::new("earth").expect("body id should build")],
             Vec::new(),
         )
         .expect("scenario should build")
@@ -3274,12 +3824,13 @@ mod rigid_body_m3_tests {
         let schedule_arc = Arc::new(schedule.clone());
         let request = DynamicsRequest::new(
             ModelSpec::TwoBody {
-                mu: GravParam::new(earth_mu_km3_s2()),
+                mu: grav(earth_mu_km3_s2()),
             },
             None,
             Vec::new(),
             Vec::new(),
             StateLayout::RigidBody(spec.layout),
+            Some(crate::environment::frames::InertialAxes::J2000),
         )
         .with_rigid_body(spec.clone())
         .with_attitude_commands(Arc::clone(&schedule_arc) as Arc<dyn ActuatorCommandSource>);
@@ -3512,58 +4063,30 @@ mod rigid_body_m3_tests {
     /// 501 + 2 * 50 rows, not 50 * 501.
     #[test]
     fn rigid_body_zoh_dense_rows_scale_with_grid_share_not_tick_count() {
-        use super::super::event_dispatch::EventDispatcher;
-
         let spec = wheel_spec(50.0);
-        let layout = spec.layout;
         let tick_count = 50usize;
         let ticks: Vec<f64> = (0..tick_count).map(|k| 2.0 * k as f64).collect();
         let torques: Vec<f64> = (0..tick_count)
             .map(|k| if k % 2 == 0 { 0.05 } else { -0.05 })
             .collect();
-        let schedule_arc = Arc::new(wheel_schedule(ticks, torques));
+        let schedule = wheel_schedule(ticks, torques);
         let t_eval = grid(100.0, 0.2); // 501 requested points
-        let y0 = rigid_body_state(layout).to_state_vector();
-
-        // The same prepared dynamics stack the service builds.
-        let request = DynamicsRequest::new(
-            ModelSpec::TwoBody {
-                mu: GravParam::new(earth_mu_km3_s2()),
-            },
-            None,
-            Vec::new(),
-            Vec::new(),
-            StateLayout::RigidBody(layout),
+        let prepared = PropagationService::prepare_with_context(
+            rigid_body_request(spec, Some(schedule), t_eval.clone()),
+            context(),
         )
-        .with_rigid_body(spec)
-        .with_attitude_commands(Arc::clone(&schedule_arc) as Arc<dyn ActuatorCommandSource>);
-        let prepared = prepare_dynamics(
-            Validatable::validate(request).expect("dynamics request should validate"),
-        )
-        .expect("rigid-body dynamics should prepare");
-
-        let dispatcher = EventDispatcher::new(Vec::new(), EventOptions::default());
-        let mut builder = super::ResponseBuilder::new();
-        super::coast_rigid_body_segments(
-            prepared.model.as_ref(),
-            y0,
-            &t_eval,
-            [0.0, 100.0],
-            dop853(),
-            t_eval.len().max(2),
-            &dispatcher,
-            &mut builder,
-            layout,
-            schedule_arc.as_ref(),
-        )
-        .expect("segmented rigid-body coast should succeed");
+        .expect("rigid-body propagation should prepare");
+        let mut lane = super::IncrementalPropagationLane::new(prepared);
+        lane.advance_execution_to(100.0)
+            .expect("segmented rigid-body coast should succeed");
 
         assert_eq!(
-            builder.segments().len(),
+            lane.builder.segments().len(),
             tick_count,
             "one integration segment per ZOH interval"
         );
-        let total_rows: usize = builder
+        let total_rows: usize = lane
+            .builder
             .segments()
             .iter()
             .map(|segment| segment.result.times.len())
@@ -3640,6 +4163,111 @@ mod rigid_body_m3_tests {
     }
 
     // ── Requested-grid resampling across many command segments ──────────────
+
+    fn diagnostic_response_builder(
+        layout: RigidBodyLayout,
+    ) -> super::super::response::ResponseBuilder {
+        let state = rigid_body_state(layout).to_state_vector();
+        let mut builder = super::super::response::ResponseBuilder::new();
+        builder.push_segment(super::super::response::IntegrationSegment {
+            result: integrators::IntegrationResult {
+                dim: layout.dim(),
+                times: vec![0.0, 1.0],
+                states_flat: [state.as_slice(), state.as_slice()].concat(),
+                derivatives_flat: vec![0.0; 2 * layout.dim()],
+                internal_times: None,
+                internal_states_flat: None,
+                accepted_steps: 1,
+                rejected_steps: 0,
+                event: None,
+            },
+            segment_index: 0,
+            is_burn_segment: false,
+        });
+        builder
+    }
+
+    fn prepared_diagnostic_probe(fail: bool) -> PreparedDynamics<'static> {
+        let layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout should build");
+        let base = Box::new(TwoBody::new(grav(earth_mu_km3_s2())));
+        let model = RigidBodyDynamics::coupled(
+            base,
+            &mass_properties(),
+            layout,
+            vec![Box::new(DiagnosticProbeTorque { fail })],
+            None,
+            None,
+        )
+        .expect("diagnostic rigid-body model should build");
+        PreparedDynamics {
+            model: Box::new(model),
+        }
+    }
+
+    #[test]
+    fn requested_rigid_body_torque_diagnostics_reach_production_response_and_provider_failure_aborts_atomically()
+     {
+        let layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout should build");
+        let diagnostics = DiagnosticsOptions {
+            return_accel_diagnostics: false,
+            return_torque_diagnostics: true,
+            max_points: 2,
+        };
+        let mut diagnostic_integrator = dop853();
+        diagnostic_integrator.max_steps = 100_000;
+        let request_options = PropagationOptions::new(
+            vec![0.0, 1.0],
+            diagnostic_integrator,
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            diagnostics,
+        )
+        .expect("diagnostic options should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            rigid_body_state(layout),
+            request_options,
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction should defer aggregate validation")
+        .with_rigid_body(RigidBodySpec {
+            mass_properties: mass_properties(),
+            layout,
+            torques: vec![TorqueModelConfig::GravityGradient {
+                mu_km3_s2: earth_mu_km3_s2(),
+            }],
+            reference_orbit: None,
+            actuators: None,
+        });
+        let success = PropagationService::propagate(request, context())
+            .expect("explicit request should return requested rigid-body torque diagnostics");
+        let torque = success
+            .torque_diagnostics
+            .expect("requested torque diagnostics must be present");
+        assert_eq!(torque.term_ids(), &["torque.gravity_gradient.0"]);
+        assert_eq!(torque.sample_times(), &[0.0, 1.0]);
+        assert_eq!(torque.values_flat().len(), 6);
+        assert!(torque.values_flat().iter().all(|value| value.is_finite()));
+
+        let failure = super::finalize_response_from_builder(
+            diagnostic_response_builder(layout),
+            diagnostics,
+            OutputSampling::RequestedGrid,
+            &[0.0, 1.0],
+            &prepared_diagnostic_probe(true),
+            Some(0.0),
+            PreparedFrameOrigin::Fixed(FrameOrigin::CentralBody(
+                BodyRegistryKey::new("earth").expect("body id should build"),
+            )),
+        );
+        let error = match failure {
+            Ok(_) => panic!("a requested torque provider failure must abort the complete response"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("sample index 0"), "{message}");
+        assert!(message.contains("torque.diagnostic_probe.0"), "{message}");
+    }
 
     #[test]
     fn rigid_body_response_resamples_to_requested_grid() {
@@ -3870,8 +4498,8 @@ mod rigid_body_m3_tests {
             None,
             None,
             vec![
-                BodyId::new("earth").expect("body id should build"),
-                BodyId::new("moon").expect("body id should build"),
+                BodyRegistryKey::new("earth").expect("body id should build"),
+                BodyRegistryKey::new("moon").expect("body id should build"),
             ],
             Vec::new(),
         )
@@ -3879,7 +4507,10 @@ mod rigid_body_m3_tests {
         let cr3bp_layout = coupled_wheel_layout();
         let cr3bp_state = SpacecraftState::rigid_body(
             TimeTag::EphemerisTime(0.0),
-            FrameSpec::physical("EM_ROT"),
+            // Keep the state on an exact inertial axis so this fixture reaches
+            // the intended dynamics-family rejection instead of the earlier
+            // rigid-body frame gate.
+            FrameSpec::physical("J2000"),
             cr3bp_layout,
             Some(([0.8, 0.0, 0.05], [0.0, 0.2, 0.0])),
             None,
@@ -4072,7 +4703,8 @@ mod rigid_body_m3_tests {
             PreparedRequestParts {
                 y0,
                 state_layout: StateLayout::RigidBody(layout),
-                t_eval: vec![0.0, 1.0],
+                inertial_axes: Some(crate::environment::frames::InertialAxes::J2000),
+                t_eval: vec![0.0, 1.0].into(),
                 integrator: dop853(),
                 event: None,
                 event_options: EventOptions::default(),
@@ -4090,7 +4722,7 @@ mod rigid_body_m3_tests {
 
         fn drag() -> Vec<PerturbationConfig> {
             vec![PerturbationConfig::Drag {
-                body: BodyId::new("earth").expect("body id should build"),
+                body: BodyRegistryKey::new("earth").expect("body id should build"),
                 drag: DragConfig {
                     cd: 2.2,
                     area_m2: AreaM2::new(10.0),
@@ -4265,10 +4897,10 @@ mod rigid_body_m3_tests {
             DynamicsSpec::NBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
+            Some(BodyRegistryKey::new("earth").expect("body id should build")),
             vec![
-                BodyId::new("earth").expect("body id should build"),
-                BodyId::new("moon").expect("body id should build"),
+                BodyRegistryKey::new("earth").expect("body id should build"),
+                BodyRegistryKey::new("moon").expect("body id should build"),
             ],
             Vec::new(),
         )
@@ -4290,7 +4922,7 @@ mod rigid_body_m3_tests {
         )
         .expect("request should build")
         .with_base_model_override(ModelSpec::TwoBody {
-            mu: GravParam::new(earth_mu_km3_s2()),
+            mu: grav(earth_mu_km3_s2()),
         });
 
         let response = super::PropagationService::propagate(request, context())
@@ -4309,11 +4941,20 @@ mod rigid_body_m3_tests {
 /// parity, and the batch-lane rejection.
 #[cfg(test)]
 mod armed_tick_event_k4_tests {
+    use std::sync::Arc;
+
     use super::{ArmedTickEventSource, PropagationLaneRuntime, PropagationService};
     use crate::{
         dynamics::{
             integrators::{IntegratorConfig, IntegratorMethod},
-            maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+            maneuvers::{
+                guidance::FixedGuidance,
+                types::{
+                    BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnDuration,
+                    FiniteBurnSpec, FrameReference, ImpulsiveBurnSpec, ManeuverCommand,
+                    ManeuverPlan,
+                },
+            },
             propagation::{
                 DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
                 PropagationRequest,
@@ -4321,8 +4962,11 @@ mod armed_tick_event_k4_tests {
         },
         environment::bodies::BodyRegistry,
         mission::{
-            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-            spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+            scenario::{BodyRegistryKey, DynamicsSpec, ScenarioSpec},
+            spacecraft::{
+                FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft,
+                SpacecraftState, ThrusterSpec, TimeTag,
+            },
         },
         runtime::{
             context::Context,
@@ -4337,6 +4981,12 @@ mod armed_tick_event_k4_tests {
     struct StubSpice;
 
     impl crate::environment::spice::SpiceBackend for StubSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -4398,8 +5048,8 @@ mod armed_tick_event_k4_tests {
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
+            Some(BodyRegistryKey::new("earth").expect("body id should build")),
+            vec![BodyRegistryKey::new("earth").expect("body id should build")],
             Vec::new(),
         )
         .expect("scenario should build")
@@ -4417,12 +5067,32 @@ mod armed_tick_event_k4_tests {
         }
     }
 
-    fn circular_request(maneuver_plan: ManeuverPlan) -> PropagationRequest {
+    fn circular_request_with_grid(
+        maneuver_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+    ) -> PropagationRequest {
         let spacecraft = Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
                 .expect("physical properties should build"),
         )
         .expect("spacecraft should build");
+        circular_request_with_spacecraft(maneuver_plan, t_eval, spacecraft)
+    }
+
+    fn circular_request_with_spacecraft(
+        maneuver_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+        spacecraft: Spacecraft,
+    ) -> PropagationRequest {
+        circular_request_with_spacecraft_and_integrator(maneuver_plan, t_eval, spacecraft, dop853())
+    }
+
+    fn circular_request_with_spacecraft_and_integrator(
+        maneuver_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+        spacecraft: Spacecraft,
+        integrator: IntegratorConfig,
+    ) -> PropagationRequest {
         let circular_speed = (earth_mu_km3_s2() / R0_KM).sqrt();
         let state = SpacecraftState::translational(
             TimeTag::EphemerisTime(0.0),
@@ -4432,8 +5102,8 @@ mod armed_tick_event_k4_tests {
         )
         .expect("translational state should build");
         let options = PropagationOptions::new(
-            vec![0.0, TICK_END_S],
-            dop853(),
+            t_eval,
+            integrator,
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             DiagnosticsOptions::default(),
         )
@@ -4448,11 +5118,603 @@ mod armed_tick_event_k4_tests {
         .expect("request should build")
     }
 
+    fn finite_burn_spacecraft() -> Spacecraft {
+        let propulsion = PropulsionSystem::new(
+            vec![FuelTank::new("tank", 25.0).expect("fuel tank should build")],
+            vec![
+                ThrusterSpec::new("main", [0.0; 3], [1.0, 0.0, 0.0], 5.0, 220.0)
+                    .expect("thruster should build"),
+            ],
+            vec![0],
+        )
+        .expect("propulsion should build");
+        Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build")
+        .with_propulsion(propulsion)
+        .expect("spacecraft propulsion should build")
+    }
+
+    fn circular_request(maneuver_plan: ManeuverPlan) -> PropagationRequest {
+        circular_request_with_grid(maneuver_plan, vec![0.0, TICK_END_S])
+    }
+
     fn lane_runtime(maneuver_plan: ManeuverPlan) -> PropagationLaneRuntime {
         let prepared =
             PropagationService::prepare_with_context(circular_request(maneuver_plan), context())
                 .expect("prepare should succeed");
         PropagationLaneRuntime::new(prepared)
+    }
+
+    #[test]
+    fn incremental_tick_coasts_retain_linear_rows_and_exact_endpoints() {
+        let tick_count = 256usize;
+        let requested_t_eval: Vec<f64> = (0..=tick_count).map(|tick| tick as f64).collect();
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_grid(ManeuverPlan::default(), requested_t_eval.clone()),
+            context(),
+        )
+        .expect("incremental propagation should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should emit")
+            .expect("initial sample should be present");
+
+        let mut returned_rows = 0usize;
+        let mut final_state = Vec::new();
+        for tick in 1..=tick_count {
+            let start_time_s = (tick - 1) as f64;
+            let end_time_s = tick as f64;
+            let interval = runtime
+                .advance_interval_to(end_time_s)
+                .expect("incremental interval should advance")
+                .expect("incremental interval should be present");
+            assert_eq!(interval.start_time_s, start_time_s);
+            assert_eq!(interval.end_time_s, end_time_s);
+            assert_eq!(
+                interval.trajectory.times(),
+                &[start_time_s, end_time_s],
+                "one requested-grid interval should retain only its exact endpoints"
+            );
+            returned_rows += interval.trajectory.n_points();
+
+            final_state = runtime
+                .advance_to(end_time_s)
+                .expect("pending boundary sample should emit")
+                .expect("pending boundary sample should be present")
+                .state
+                .to_state_vector();
+        }
+
+        assert_eq!(
+            returned_rows,
+            2 * tick_count,
+            "per-tick dense rows must grow linearly, at two endpoint rows per grid interval"
+        );
+        let (retained_rows, retained_state_elements, retained_derivative_elements) =
+            runtime.runtime.builder.segments().iter().fold(
+                (0usize, 0usize, 0usize),
+                |(rows, states, derivatives), segment| {
+                    (
+                        rows + segment.result.times.len(),
+                        states + segment.result.states_flat.len(),
+                        derivatives + segment.result.derivatives_flat.len(),
+                    )
+                },
+            );
+        assert_eq!(
+            retained_rows, returned_rows,
+            "the runtime must not retain hidden full-grid rows behind the interval facade"
+        );
+        assert_eq!(retained_state_elements, retained_rows * final_state.len());
+        assert_eq!(
+            retained_derivative_elements,
+            retained_rows * final_state.len(),
+            "dense derivative retention must scale with the same linear row bound"
+        );
+
+        let response = runtime
+            .finish()
+            .expect("incremental response should finish");
+        assert_eq!(response.trajectory.times(), requested_t_eval.as_slice());
+        let response_state = &response.trajectory.states_flat()
+            [response.trajectory.states_flat().len() - response.trajectory.dim()..];
+        assert!(
+            response_state
+                .iter()
+                .zip(final_state)
+                .all(|(response, tick)| (response - tick).abs() <= 1.0e-9),
+            "the stitched response endpoint must match the exact final tick state"
+        );
+    }
+
+    #[test]
+    fn maneuver_lane_waits_for_scheduler_ticks_instead_of_precomputing_the_run() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            30.0,
+            [0.0, 0.001, 0.0],
+        ))])
+        .expect("maneuver plan should validate")
+        .into_inner();
+        let requested_t_eval: Vec<f64> = (0..=60).map(f64::from).collect();
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_grid(plan, requested_t_eval),
+            context(),
+        )
+        .expect("maneuver propagation should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+
+        assert!(
+            runtime.runtime.builder.segments().is_empty(),
+            "constructing a maneuver lane must not execute any propagation"
+        );
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should emit")
+            .expect("initial sample should be present");
+        assert!(runtime.runtime.builder.segments().is_empty());
+
+        runtime
+            .advance_interval_to(10.0)
+            .expect("first scheduler interval should advance")
+            .expect("first scheduler interval should be present");
+        assert!(
+            runtime
+                .runtime
+                .builder
+                .segments()
+                .iter()
+                .all(|segment| { segment.result.times.iter().all(|time_s| *time_s <= 10.0) })
+        );
+        let execution = runtime
+            .runtime
+            .maneuver_execution
+            .as_ref()
+            .expect("maneuver state should remain live");
+        assert!(
+            execution.outcomes[0].is_none(),
+            "a future burn must remain pending after an earlier scheduler tick"
+        );
+    }
+
+    #[test]
+    fn impulsive_maneuver_ticks_retain_linear_rows_and_match_batch_report() {
+        let tick_count = 64usize;
+        let requested_t_eval: Vec<f64> = (0..=tick_count).map(|tick| tick as f64).collect();
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            32.0,
+            [0.0, 0.001, 0.0],
+        ))])
+        .expect("maneuver plan should validate")
+        .into_inner();
+        let batch = PropagationService::run(
+            PropagationService::prepare_with_context(
+                circular_request_with_grid(plan.clone(), requested_t_eval.clone()),
+                context(),
+            )
+            .expect("batch propagation should prepare"),
+        )
+        .expect("batch propagation should run");
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_grid(plan, requested_t_eval),
+            context(),
+        )
+        .expect("lane propagation should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should emit")
+            .expect("initial sample should be present");
+
+        for tick in 1..=tick_count {
+            let time_s = tick as f64;
+            runtime
+                .advance_interval_to(time_s)
+                .expect("scheduler interval should advance")
+                .expect("scheduler interval should be present");
+            assert!(runtime.runtime.builder.segments().iter().all(|segment| {
+                segment
+                    .result
+                    .times
+                    .iter()
+                    .all(|sample_time_s| *sample_time_s <= time_s)
+            }));
+            runtime
+                .advance_to(time_s)
+                .expect("boundary sample should emit")
+                .expect("boundary sample should be present");
+        }
+
+        let retained_rows: usize = runtime
+            .runtime
+            .builder
+            .segments()
+            .iter()
+            .map(|segment| segment.result.times.len())
+            .sum();
+        assert_eq!(retained_rows, 2 * tick_count + 1);
+        let lane = runtime.finish().expect("lane response should finish");
+        assert_eq!(lane.maneuver_report, batch.maneuver_report);
+    }
+
+    #[test]
+    fn finite_burn_resumes_across_ticks_with_direct_report_parity() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(10.0),
+            duration: FiniteBurnDuration::FixedSeconds(25.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let grid: Vec<f64> = (0..=12).map(|tick| tick as f64 * 5.0).collect();
+        let direct = PropagationService::run(
+            PropagationService::prepare_with_context(
+                circular_request_with_spacecraft(
+                    plan.clone(),
+                    grid.clone(),
+                    finite_burn_spacecraft(),
+                ),
+                context(),
+            )
+            .expect("direct finite-burn propagation should prepare"),
+        )
+        .expect("direct finite-burn propagation should run")
+        .maneuver_report
+        .expect("direct finite-burn report should exist");
+        let request = circular_request_with_spacecraft(plan, grid, finite_burn_spacecraft());
+        let prepared = PropagationService::prepare_with_context(request, context())
+            .expect("finite-burn lane should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should emit")
+            .expect("initial sample should be present");
+
+        for tick in 1..=12 {
+            let time_s = tick as f64 * 5.0;
+            runtime
+                .advance_interval_to(time_s)
+                .expect("finite-burn interval should advance")
+                .expect("finite-burn interval should be present");
+            assert!(runtime.runtime.builder.segments().iter().all(|segment| {
+                segment
+                    .result
+                    .times
+                    .iter()
+                    .all(|sample_time_s| *sample_time_s <= time_s)
+            }));
+            runtime
+                .advance_to(time_s)
+                .expect("finite-burn boundary should emit")
+                .expect("finite-burn boundary should be present");
+        }
+
+        let report = runtime
+            .finish()
+            .expect("finite-burn lane should finish")
+            .maneuver_report
+            .expect("finite-burn report should exist");
+        assert_eq!(report.outcomes.len(), 1);
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.status, super::ManeuverOutcomeStatus::Executed);
+        assert_eq!(outcome.executed_epoch_et, Some(10.0));
+        assert_eq!(outcome.completed_epoch_et, Some(35.0));
+        assert!(outcome.mass_delta_kg.is_some_and(|mass| mass < 0.0));
+        assert!(
+            (report.executed_delta_v_mps - direct.executed_delta_v_mps).abs() < 1.0e-10,
+            "chunked and direct finite-burn propulsion delta-v must agree: chunked={}, direct={}",
+            report.executed_delta_v_mps,
+            direct.executed_delta_v_mps
+        );
+    }
+
+    #[test]
+    fn cached_finite_burn_playback_does_not_recheck_an_exhausted_step_pool() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(20.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_spacecraft(
+                plan,
+                vec![0.0, 5.0, 10.0, 15.0, 20.0],
+                finite_burn_spacecraft(),
+            ),
+            context(),
+        )
+        .expect("finite-burn lane should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime.advance_to(0.0).expect("initial sample should emit");
+        runtime
+            .advance_interval_to(5.0)
+            .expect("the first slice should solve and cache the complete burn");
+
+        runtime.runtime.remaining_integration_steps = 0;
+        runtime
+            .advance_to(5.0)
+            .expect("first cached boundary should emit");
+        runtime
+            .advance_interval_to(10.0)
+            .expect("later cached playback must not request a new integrator budget");
+    }
+
+    #[test]
+    fn fixed_finite_burn_truth_is_independent_of_scheduler_cadence() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(60.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let fixed = IntegratorConfig {
+            method: IntegratorMethod::Fixed,
+            order: 4,
+            rtol: 1.0e-9,
+            atol: 1.0e-12,
+            max_step: 60.0,
+            min_step: 1.0e-12,
+            max_steps: 64,
+        };
+        let run = |grid| {
+            PropagationService::run(
+                PropagationService::prepare_with_context(
+                    circular_request_with_spacecraft_and_integrator(
+                        plan.clone(),
+                        grid,
+                        finite_burn_spacecraft(),
+                        fixed,
+                    ),
+                    context(),
+                )
+                .expect("finite-burn propagation should prepare"),
+            )
+            .expect("finite-burn propagation should run")
+        };
+
+        let coarse = run(vec![0.0, 60.0]);
+        let fine = run((0..=12).map(|tick| tick as f64 * 5.0).collect());
+        let coarse_final = coarse
+            .trajectory
+            .state_at_index(coarse.trajectory.n_points() - 1)
+            .expect("coarse final state should exist");
+        let fine_final = fine
+            .trajectory
+            .state_at_index(fine.trajectory.n_points() - 1)
+            .expect("fine final state should exist");
+
+        assert_eq!(
+            coarse_final, fine_final,
+            "scheduler output cadence must not alter fixed-step burn dynamics"
+        );
+    }
+
+    #[test]
+    fn long_fixed_finite_burn_honors_max_step_instead_of_dense_row_cap() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(200.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+        let run = |max_steps| {
+            PropagationService::prepare_with_context(
+                circular_request_with_spacecraft_and_integrator(
+                    plan.clone(),
+                    vec![0.0, 200.0],
+                    finite_burn_spacecraft(),
+                    IntegratorConfig {
+                        method: IntegratorMethod::Fixed,
+                        order: 4,
+                        rtol: 1.0e-9,
+                        atol: 1.0e-12,
+                        max_step: 1.0,
+                        min_step: 1.0e-12,
+                        max_steps,
+                    },
+                ),
+                context(),
+            )
+            .and_then(PropagationService::run)
+        };
+
+        let ok = run(1_000).expect("a 1 s fixed lattice must be admitted when max_steps allows it");
+        let final_state = ok
+            .trajectory
+            .state_at_index(ok.trajectory.n_points() - 1)
+            .expect("final burn state should exist");
+        assert!(final_state.iter().all(|value| value.is_finite()));
+
+        match run(64) {
+            Ok(_) => panic!(
+                "a 200 s burn at max_step=1 s must not silently coarsen under the 64-row dense cap"
+            ),
+            Err(error) => assert!(error.to_string().contains("max_steps")),
+        }
+    }
+
+    #[test]
+    fn long_finite_burn_report_excludes_two_body_gravity_velocity_change() {
+        let burn_duration_s = 600.0;
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 0.5)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(burn_duration_s),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 0.5).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("long finite-burn plan should validate")
+        .into_inner();
+        let response = PropagationService::run(
+            PropagationService::prepare_with_context(
+                circular_request_with_spacecraft(
+                    plan,
+                    vec![0.0, burn_duration_s],
+                    finite_burn_spacecraft(),
+                ),
+                context(),
+            )
+            .expect("long finite-burn propagation should prepare"),
+        )
+        .expect("long finite-burn propagation should run");
+        let dim = response.trajectory.dim();
+        let states = response.trajectory.states_flat();
+        let initial = &states[..dim];
+        let final_state = &states[states.len() - dim..];
+        let inertial_velocity_change_mps = 1_000.0
+            * crate::math::numerics::math::norm3([
+                final_state[3] - initial[3],
+                final_state[4] - initial[4],
+                final_state[5] - initial[5],
+            ]);
+        let report = response
+            .maneuver_report
+            .expect("long finite-burn report should exist");
+        let final_mass_kg = 500.0
+            + report.outcomes[0]
+                .mass_delta_kg
+                .expect("finite burn should report propellant use");
+        let expected_propulsion_delta_v_mps = 220.0 * 9.80665 * (500.0_f64 / final_mass_kg).ln();
+
+        assert!(
+            (report.executed_delta_v_mps - expected_propulsion_delta_v_mps).abs() < 1.0e-9,
+            "finite-burn report must use propulsion mass accounting: report={}, expected={}",
+            report.executed_delta_v_mps,
+            expected_propulsion_delta_v_mps
+        );
+        assert!(
+            inertial_velocity_change_mps > report.executed_delta_v_mps * 100.0,
+            "two-body gravity changed inertial velocity by {inertial_velocity_change_mps} m/s, which must not contaminate propulsion delta-v {} m/s",
+            report.executed_delta_v_mps
+        );
+    }
+
+    #[test]
+    fn finite_burn_preparation_rejects_propulsion_without_mass_flow() {
+        let propulsion = PropulsionSystem::new(
+            vec![FuelTank::new("tank", 25.0).expect("fuel tank should build")],
+            vec![
+                ThrusterSpec::new("main", [0.0; 3], [1.0, 0.0, 0.0], 0.0, 220.0)
+                    .expect("zero-force thruster should remain structurally valid"),
+            ],
+            vec![0],
+        )
+        .expect("zero-mass-flow propulsion should remain structurally valid");
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build")
+        .with_propulsion(propulsion)
+        .expect("spacecraft propulsion should build");
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".into(), 1.0)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(10.0),
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
+            guidance: Arc::new(
+                FixedGuidance::new([1.0, 0.0, 0.0], 1.0).expect("fixed guidance should validate"),
+            ),
+        })])
+        .expect("finite-burn plan should validate")
+        .into_inner();
+
+        let error = match PropagationService::prepare_with_context(
+            circular_request_with_spacecraft(plan, vec![0.0, 10.0], spacecraft),
+            context(),
+        ) {
+            Ok(_) => panic!("finite burn without positive mass flow must fail preparation"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("mass flow"));
+    }
+
+    #[test]
+    fn event_triggered_impulse_search_resumes_at_tick_boundaries() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::PlaneCrossing {
+                        normal: [-0.034_899_496_702_500_97, 0.999_390_827_019_095_8, 0.0],
+                    },
+                    occurrence: 1,
+                    window: Some([0.0, 60.0]),
+                    offset: 0.0,
+                },
+                [0.0, 0.001, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect("event-triggered maneuver plan should validate")
+        .into_inner();
+        let grid: Vec<f64> = (0..=6).map(|tick| tick as f64 * 10.0).collect();
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_grid(plan, grid),
+            context(),
+        )
+        .expect("event-triggered lane should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should emit")
+            .expect("initial sample should be present");
+
+        for tick in 1..=6 {
+            let time_s = tick as f64 * 10.0;
+            runtime
+                .advance_interval_to(time_s)
+                .expect("event-search interval should advance")
+                .expect("event-search interval should be present");
+            assert!(runtime.runtime.builder.segments().iter().all(|segment| {
+                segment
+                    .result
+                    .times
+                    .iter()
+                    .all(|sample_time_s| *sample_time_s <= time_s)
+            }));
+            runtime
+                .advance_to(time_s)
+                .expect("event-search boundary should emit")
+                .expect("event-search boundary should be present");
+        }
+
+        let report = runtime
+            .finish()
+            .expect("event-triggered lane should finish")
+            .maneuver_report
+            .expect("event-triggered report should exist");
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.status, super::ManeuverOutcomeStatus::Executed);
+        let execution_epoch_s = outcome
+            .executed_epoch_et
+            .expect("event-triggered burn should have an execution epoch");
+        assert!(execution_epoch_s > 0.0 && execution_epoch_s < 60.0);
     }
 
     /// Armed source over min(x - threshold_i): each hit fires the currently
@@ -4568,6 +5830,54 @@ mod armed_tick_event_k4_tests {
     }
 
     #[test]
+    fn armed_incremental_tick_retains_only_local_grid_rows_and_event_seams() {
+        let run_end_s = 600usize;
+        let requested_t_eval: Vec<f64> = (0..=run_end_s).map(|time| time as f64).collect();
+        let prepared = PropagationService::prepare_with_context(
+            circular_request_with_grid(ManeuverPlan::default(), requested_t_eval),
+            context(),
+        )
+        .expect("long-grid armed propagation should prepare");
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("t0 advance should succeed")
+            .expect("t0 sample should emit");
+        let mut source = XThresholdArmedSource {
+            thresholds: vec![6_995.0, 6_990.0],
+            hits: Vec::new(),
+        };
+
+        let interval = runtime
+            .advance_interval_to_armed(TICK_END_S, &mut source)
+            .expect("armed interval should advance")
+            .expect("armed interval should be present");
+
+        assert_eq!(source.hits.len(), 2);
+        assert_eq!(interval.trajectory.times().first(), Some(&0.0));
+        assert_eq!(
+            interval.trajectory.times().last(),
+            Some(&TICK_END_S),
+            "the local density cap must preserve the exact tick endpoint"
+        );
+        assert!(
+            source.hits.iter().all(|(event_time, _)| interval
+                .trajectory
+                .times()
+                .iter()
+                .any(|time| (time - event_time).abs() <= 1.0e-12)),
+            "the local density cap must preserve every refined event seam"
+        );
+        let local_requested_rows = TICK_END_S as usize + 1;
+        assert!(
+            interval.trajectory.n_points() <= local_requested_rows + 2 * source.hits.len(),
+            "an armed tick retained {} rows from a {}-row full-run grid",
+            interval.trajectory.n_points(),
+            run_end_s + 1
+        );
+    }
+
+    #[test]
     fn armed_tick_event_without_crossing_matches_the_unarmed_coast() {
         let mut armed_runtime = lane_runtime(ManeuverPlan::default());
         let mut unarmed_runtime = lane_runtime(ManeuverPlan::default());
@@ -4613,7 +5923,7 @@ mod armed_tick_event_k4_tests {
     }
 
     #[test]
-    fn batch_lanes_reject_armed_tick_events() {
+    fn maneuver_lanes_reject_competing_caller_armed_tick_events() {
         let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
             10.0,
             [0.0, 0.001, 0.0],
@@ -4629,11 +5939,213 @@ mod armed_tick_event_k4_tests {
         };
         let err = runtime
             .advance_interval_to_armed(TICK_END_S, &mut source)
-            .expect_err("batch lanes must reject armed tick events");
+            .expect_err("maneuver lanes must reject competing armed tick events");
         assert!(
             err.to_string()
-                .contains("batch propagation lanes cannot arm in-segment tick events"),
+                .contains("caller-armed tick events cannot be combined with a maneuver plan"),
             "unexpected error: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod event_integration_authority_tests {
+    use std::{
+        any::Any,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    use super::*;
+    use crate::dynamics::{
+        dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel},
+        maneuvers::{
+            event_conditions::{PreparedEventConditionData, PreparedOrbitalEventFrame},
+            types::ImpulsiveBurnSpec,
+        },
+        propagation::options::OutputSampling,
+    };
+
+    struct RejectSpanRestartModel {
+        progressed: Arc<AtomicBool>,
+        initial_epoch_calls: Arc<AtomicUsize>,
+        rhs_calls: Arc<AtomicUsize>,
+    }
+
+    impl DynamicsModel for RejectSpanRestartModel {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            "reject_event_search_restart"
+        }
+
+        fn dim(&self) -> usize {
+            6
+        }
+
+        fn rhs(&self, t: f64, _y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            self.rhs_calls.fetch_add(1, Ordering::Relaxed);
+            if t.abs() <= 1.0e-14 {
+                let prior_calls = self.initial_epoch_calls.fetch_add(1, Ordering::Relaxed);
+                if prior_calls > 0 || self.progressed.load(Ordering::Relaxed) {
+                    return Err(crate::runtime::errors::LeibnizError::integration(
+                        "event-search span was integrated more than once",
+                    ));
+                }
+            }
+            if t > 1.0e-10 {
+                self.progressed.store(true, Ordering::Relaxed);
+            }
+            dy.fill(0.0);
+            dy[0] = 1.0;
+            Ok(())
+        }
+
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext::inertial_translational(crate::environment::frames::InertialAxes::J2000)
+        }
+    }
+
+    impl AccelDiagnosticsProvider for RejectSpanRestartModel {}
+
+    fn prepared_no_hit_event_search(
+        progressed: Arc<AtomicBool>,
+        initial_epoch_calls: Arc<AtomicUsize>,
+        rhs_calls: Arc<AtomicUsize>,
+        propagation_event: Option<SurfaceEvent>,
+    ) -> PreparedPropagation<'static> {
+        let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
+            frame: PreparedOrbitalEventFrame::fixed_for_test([0.0; 6], 398_600.4418),
+            radius_km: 1.0e6,
+            direction: crate::dynamics::events::CrossingDirection::Ascending,
+        });
+        let trigger = PreparedEventTrigger {
+            condition,
+            occurrence: 1,
+            window: Some([0.0, 10.0]),
+            offset: 0.0,
+        };
+        let plan = PreparedExecutionPlan::new(vec![PreparedRuntimeCommand::Impulsive(
+            PreparedImpulsiveRuntime {
+                command_index: 0,
+                burn: ImpulsiveBurnSpec::new(0.0, [0.0, 0.001, 0.0]),
+                trigger: PreparedBurnTrigger::Event(trigger),
+                frame_resolver: PreparedFrameResolver::Fixed([0.0; 6]),
+            },
+        )]);
+        let integrator = IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 0,
+            rtol: 1.0e-10,
+            atol: 1.0e-12,
+            max_step: f64::INFINITY,
+            min_step: 1.0e-15,
+            max_steps: 100_000,
+        };
+        PreparedPropagation {
+            y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            t_eval: Arc::from(vec![0.0, 10.0]),
+            integrator,
+            event: propagation_event,
+            event_options: EventOptions::default()
+                .prepare()
+                .expect("default event options should prepare"),
+            dynamics: PreparedDynamics {
+                model: Box::new(RejectSpanRestartModel {
+                    progressed,
+                    initial_epoch_calls,
+                    rhs_calls,
+                }),
+            },
+            diagnostics: super::super::diagnostics::DiagnosticsOptions::default(),
+            output_sampling: OutputSampling::RequestedGrid,
+            execution_plan: plan,
+            epoch_et: None,
+            origin: PreparedFrameOrigin::Fixed(FrameOrigin::Opaque("TEST".into())),
+            attitude_commands: None,
+            rigid_body_layout: None,
+        }
+    }
+
+    #[test]
+    fn segmented_adaptive_dispatches_share_one_remaining_step_pool() {
+        let prepared = prepared_no_hit_event_search(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let mut lane = IncrementalPropagationLane::new(prepared);
+        lane.remaining_integration_steps = 5;
+
+        lane.charge_integration_steps(2, 1)
+            .expect("first segment should consume three run-wide steps");
+        assert_eq!(lane.next_integrator().unwrap().max_steps, 2);
+        let error = lane
+            .charge_integration_steps(3, 0)
+            .expect_err("a later segment cannot reset the original step budget");
+        assert!(error.to_string().contains("step budget exhausted"));
+    }
+
+    #[test]
+    fn no_hit_event_trigger_commits_its_search_integration_without_recoasting() {
+        let progressed = Arc::new(AtomicBool::new(false));
+        let initial_epoch_calls = Arc::new(AtomicUsize::new(0));
+        let rhs_calls = Arc::new(AtomicUsize::new(0));
+        let prepared = prepared_no_hit_event_search(
+            Arc::clone(&progressed),
+            Arc::clone(&initial_epoch_calls),
+            Arc::clone(&rhs_calls),
+            None,
+        );
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should succeed");
+
+        let interval = runtime
+            .advance_interval_to(10.0)
+            .expect("a no-hit scan must not restart the integrated span")
+            .expect("the event-search interval should be retained");
+
+        assert_eq!(interval.start_time_s, 0.0);
+        assert_eq!(interval.end_time_s, 10.0);
+        assert_eq!(initial_epoch_calls.load(Ordering::Relaxed), 1);
+        assert!(rhs_calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn maneuver_search_rejects_a_competing_propagation_event_before_integration() {
+        let progressed = Arc::new(AtomicBool::new(false));
+        let initial_epoch_calls = Arc::new(AtomicUsize::new(0));
+        let rhs_calls = Arc::new(AtomicUsize::new(0));
+        let propagation_event =
+            SurfaceEvent::plane(6, 0, 5.0).expect("the propagation event surface should build");
+        let prepared = prepared_no_hit_event_search(
+            progressed,
+            Arc::clone(&initial_epoch_calls),
+            Arc::clone(&rhs_calls),
+            Some(propagation_event),
+        );
+        let mut runtime = PropagationLaneRuntime::new(prepared);
+        runtime
+            .advance_to(0.0)
+            .expect("initial sample should succeed");
+
+        let error = runtime
+            .advance_interval_to(10.0)
+            .expect_err("competing event authorities must fail closed");
+
+        assert!(error.to_string().contains("one event authority per span"));
+        assert_eq!(initial_epoch_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(rhs_calls.load(Ordering::Relaxed), 0);
     }
 }

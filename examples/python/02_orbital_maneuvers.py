@@ -32,7 +32,7 @@ from leibniz.api import (
 )
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian
 
-ctx = Context()
+ctx = Context.spice()
 bodies = ctx.bodies()
 earth = bodies.get("earth")
 R_earth = earth.radius_km
@@ -65,7 +65,6 @@ print(f"  e = {kep.e:.6f}")
 print("\n=== Planning: raise apoapsis to 800 km altitude ===")
 
 planner = Planner()
-planner.add_impulsive_burn(0.1, 0.0, 0.0, frame="vnb", at_periapsis=True)
 planner.add_objective(set_apoapsis(R_earth + 800.0))
 planner.set_constraints(constraints(max_burns=3, max_total_dv_km_s=1.0))
 
@@ -119,15 +118,15 @@ if prop_result.maneuver_report:
 print("\n=== Planning: circularize at apoapsis ===")
 
 planner2 = Planner()
-planner2.add_impulsive_burn(0.1, 0.0, 0.0, frame="vnb", at_apoapsis=True)
 planner2.add_objective(circularize())
 
 # Use the final state and update scenario epoch to match
+scenario2_epoch = (traj.epoch_et or 0.0) + traj.times[-1]
 final_state = SpacecraftState.translational(
-    traj.states[-1][:6], epoch=traj.times[-1]
+    traj.states[-1][:6], epoch=scenario2_epoch
 )
 scenario2 = (
-    Scenario(epoch=traj.times[-1])
+    Scenario(epoch=scenario2_epoch)
     .add_body("earth", central=True)
     .set_two_body(body="earth")
 )
@@ -137,6 +136,23 @@ result2 = planner2.solve(scenario2, spacecraft, final_state, ctx=ctx)
 print(f"  Converged: {result2.converged}")
 for i, step in enumerate(result2.steps):
     print(f"  Step {i}: {step.label}  dv={step.delta_v:.6f} km/s")
+
+circularized_result = run_simulation(
+    scenario2,
+    [(spacecraft, final_state)],
+    time_span=(scenario2_epoch, scenario2_epoch + period_transfer),
+    num_points=500,
+    ctx=ctx,
+    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12),
+    maneuver_plans={"sat": result2.plan},
+)["sat"]
+circularized = to_keplerian(
+    CartesianElements.from_list(circularized_result.trajectory.states[-1][:6]),
+    earth.mu,
+)
+print("  Circularized orbit:")
+print(f"    altitude = {circularized.a - R_earth:.1f} km")
+print(f"    e = {circularized.e:.8f}")
 
 # ---------------------------------------------------------------------------
 # 6. Also propagate the initial orbit (no maneuver) for comparison
@@ -168,7 +184,10 @@ ax1.plot(pos_man[:, 0], pos_man[:, 1], "r-", lw=1, label="After burn")
 
 # Mark burn location
 if prop_result.maneuver_report and prop_result.maneuver_report.outcomes:
-    burn_t = prop_result.maneuver_report.outcomes[0].executed_epoch_et
+    burn_t = (
+        prop_result.maneuver_report.outcomes[0].executed_epoch_et
+        - (traj.epoch_et or 0.0)
+    )
     burn_idx = int(np.argmin(np.abs(np.array(traj.times) - burn_t)))
     ax1.plot(pos_man[burn_idx, 0], pos_man[burn_idx, 1], "y*", ms=15, zorder=5, label="Burn")
 

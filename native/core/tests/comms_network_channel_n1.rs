@@ -19,12 +19,12 @@
 //! - determinism: no RNG anywhere in the lowering — bit-identical
 //!   replay asserted with full struct `==`.
 //!
-//! Fixtures are hand-built `ContactResult` / `AccessWindow` values (all
+//! Fixtures are hand-built `ContactResult` / `AccessPass` values (all
 //! fields are `pub`) at a realistic TDB epoch, following the
 //! `comms_dataflow_c6.rs` idiom of product-computed grid times.
 
 use native_core::{
-    analysis::access::AccessWindow,
+    analysis::{access::AccessPass, interval::EphemerisInterval},
     comms::{
         ContactResult, ContactSamplePoint, LinkDirection,
         network::{
@@ -68,19 +68,9 @@ fn sample(t_et_s: f64, achieved_info_rate_bps: Option<f64>) -> ContactSamplePoin
     }
 }
 
-/// Hand-built gate window (absolute `et` endpoints; the tca fields are
-/// inert to the membership gate).
-fn window(start_epoch_et: f64, end_epoch_et: f64) -> AccessWindow {
-    AccessWindow {
-        start_epoch_et,
-        end_epoch_et,
-        duration_s: end_epoch_et - start_epoch_et,
-        tca_epoch_et: 0.5 * (start_epoch_et + end_epoch_et),
-        tca_range_km: 1000.0,
-        max_elevation_rad: None,
-        observer_id: None,
-        target_id: None,
-    }
+/// Hand-built gate interval (absolute `et` endpoints).
+fn window(start_epoch_et: f64, end_epoch_et: f64) -> AccessPass {
+    AccessPass::interval_only(EphemerisInterval::new(start_epoch_et, end_epoch_et).unwrap())
 }
 
 /// Contact result on a regular source grid: one sample per rate-column
@@ -216,8 +206,8 @@ fn duplex_validation_sweep() {
 
 /// Default grid (`step_s == source_step_s`): closed flags match gate
 /// window membership with BOTH endpoints inclusive (including a
-/// degenerate single-instant window), and the edge identity fields
-/// carry through unchanged.
+/// non-degenerate window containing only one grid sample), and the edge
+/// identity fields carry through unchanged.
 #[test]
 fn default_grid_closure_gate_membership_inclusive_endpoints() {
     let step_s = 10.0;
@@ -225,11 +215,11 @@ fn default_grid_closure_gate_membership_inclusive_endpoints() {
     let rates = vec![Some(2.0e6); n];
     let result = contact(step_s, &rates);
     // Window endpoints ON grid samples, computed as the PRODUCT — the
-    // exact formula the lowering marches — plus a degenerate one-sample
+    // exact formula the lowering marches — plus a short one-grid-sample
     // window: i = 2..=5 and i = 10 must be closed.
     let gate_windows = [
         window(EPOCH_ET_S + 2.0 * step_s, EPOCH_ET_S + 5.0 * step_s),
-        window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.0 * step_s),
+        window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.5 * step_s),
     ];
     let grid = ChannelGrid {
         start_et_s: EPOCH_ET_S,
@@ -259,7 +249,7 @@ fn default_grid_closure_gate_membership_inclusive_endpoints() {
         let t_i = EPOCH_ET_S + i as f64 * step_s;
         let inside = gate_windows
             .iter()
-            .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et);
+            .any(|w| t_i >= w.start_epoch_et() && t_i <= w.end_epoch_et());
         assert_eq!(closed, inside, "closed[{i}] at t = {t_i}");
         assert_eq!(closed, (2..=5).contains(&i) || i == 10, "closed[{i}]");
     }

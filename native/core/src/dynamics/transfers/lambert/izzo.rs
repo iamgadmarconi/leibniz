@@ -80,10 +80,10 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
     let dtheta = izzo_transfer_angle(request.path, geometry.base_angle);
     let a = s / (2.0 * (1.0 - x * x));
 
-    Ok(LambertSolution {
+    LambertSolution::try_new(
         v1,
         v2,
-        extremal_distances: minmax_distances(
+        minmax_distances(
             geometry.r1_vec,
             geometry.r1,
             geometry.r2_vec,
@@ -95,8 +95,8 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
             request.revolutions,
             request.mu,
         ),
-        solver: LambertSolverKind::Izzo,
-    })
+        LambertSolverKind::Izzo,
+    )
 }
 
 fn find_xy(

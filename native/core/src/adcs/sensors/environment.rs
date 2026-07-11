@@ -37,12 +37,12 @@ pub trait AocsEnvironment: Send + Sync {
     /// (km) and time `t_s` (seconds): 1.0 = fully sunlit, 0.0 = full
     /// umbra, intermediate = penumbra. Without an eclipse model the
     /// environment reports fully sunlit (1.0).
-    fn shadow_factor(&self, t_s: f64, r_i_km: [f64; 3]) -> f64;
+    fn shadow_factor(&self, t_s: f64, r_i_km: [f64; 3]) -> LeibnizResult<f64>;
 
     /// Magnetic-field vector in tesla on J2000 inertial axes at inertial
     /// position `r_i_km` (km) and time `t_s` (seconds), or `None` when no
     /// magnetic-field model is configured.
-    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> Option<[f64; 3]>;
+    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>>;
 }
 
 /// Environment with no configured models: no sun direction, always fully
@@ -55,12 +55,12 @@ impl AocsEnvironment for NullAocsEnvironment {
         None
     }
 
-    fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
-        1.0
+    fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<f64> {
+        Ok(1.0)
     }
 
-    fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-        None
+    fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+        Ok(None)
     }
 }
 
@@ -254,9 +254,8 @@ impl AocsEnvironment for AnalyticAocsEnvironment {
     /// Shared eclipse shadow geometry with the sun at
     /// `direction * distance` and the occulting body at the inertial
     /// origin. Without both a sun and an eclipse model this reports fully
-    /// sunlit (1.0). Fail-soft on non-finite inputs is inherited from
-    /// `shadow_fraction` (returns exactly 1.0).
-    fn shadow_factor(&self, _t_s: f64, r_i_km: [f64; 3]) -> f64 {
+    /// sunlit (1.0). Invalid configured geometry propagates as an error.
+    fn shadow_factor(&self, _t_s: f64, r_i_km: [f64; 3]) -> LeibnizResult<f64> {
         match (&self.sun, &self.eclipse) {
             (
                 Some((direction_i, distance_km)),
@@ -272,14 +271,15 @@ impl AocsEnvironment for AnalyticAocsEnvironment {
                     *occulting_body_radius_km,
                 )
             }
-            _ => 1.0,
+            _ => Ok(1.0),
         }
     }
 
-    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> Option<[f64; 3]> {
-        self.field
-            .as_ref()
-            .map(|model| model.b_field_i_t(t_s, r_i_km))
+    fn b_field_i_t(&self, t_s: f64, r_i_km: [f64; 3]) -> LeibnizResult<Option<[f64; 3]>> {
+        match &self.field {
+            Some(model) => Ok(Some(model.b_field_i_t(t_s, r_i_km)?)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -310,11 +310,17 @@ mod tests {
         let env = NullAocsEnvironment;
         assert!(env.sun_direction_i(0.0).is_none());
         assert_eq!(
-            env.shadow_factor(0.0, [7000.0, 0.0, 0.0]).to_bits(),
+            env.shadow_factor(0.0, [7000.0, 0.0, 0.0])
+                .expect("null shadow evaluation")
+                .to_bits(),
             1.0f64.to_bits(),
             "null environment must report exactly fully sunlit",
         );
-        assert!(env.b_field_i_t(0.0, [7000.0, 0.0, 0.0]).is_none());
+        assert!(
+            env.b_field_i_t(0.0, [7000.0, 0.0, 0.0])
+                .expect("null field evaluation")
+                .is_none()
+        );
     }
 
     #[test]
@@ -324,11 +330,17 @@ mod tests {
         let env = build_aocs_environment(&spec).expect("default spec builds");
         assert!(env.sun_direction_i(0.0).is_none());
         assert_eq!(
-            env.shadow_factor(0.0, [7000.0, 0.0, 0.0]).to_bits(),
+            env.shadow_factor(0.0, [7000.0, 0.0, 0.0])
+                .expect("default shadow evaluation")
+                .to_bits(),
             1.0f64.to_bits(),
             "default environment must report exactly fully sunlit",
         );
-        assert!(env.b_field_i_t(0.0, [7000.0, 0.0, 0.0]).is_none());
+        assert!(
+            env.b_field_i_t(0.0, [7000.0, 0.0, 0.0])
+                .expect("default field evaluation")
+                .is_none()
+        );
     }
 
     #[test]
@@ -382,13 +394,17 @@ mod tests {
 
         // Sun side of the central body: exactly fully sunlit.
         assert_eq!(
-            env.shadow_factor(0.0, [7000.0, 0.0, 0.0]).to_bits(),
+            env.shadow_factor(0.0, [7000.0, 0.0, 0.0])
+                .expect("sun-side shadow evaluation")
+                .to_bits(),
             1.0f64.to_bits(),
             "sun-side point must be exactly fully lit",
         );
         // Anti-sun axis, inside the shadow cylinder: exact umbra.
         assert_eq!(
-            env.shadow_factor(0.0, [-7000.0, 0.0, 0.0]).to_bits(),
+            env.shadow_factor(0.0, [-7000.0, 0.0, 0.0])
+                .expect("umbra shadow evaluation")
+                .to_bits(),
             0.0f64.to_bits(),
             "anti-sun axis point must be exactly eclipsed",
         );
@@ -404,9 +420,12 @@ mod tests {
             [0.0; 3],
             SUN_RADIUS_KM,
             EARTH_RADIUS_KM,
-        );
+        )
+        .expect("direct shadow evaluation");
         assert_eq!(
-            env.shadow_factor(0.0, r_i_km).to_bits(),
+            env.shadow_factor(0.0, r_i_km)
+                .expect("facade shadow evaluation")
+                .to_bits(),
             direct.to_bits(),
             "facade shadow factor must be bit-identical to shadow_fraction",
         );
@@ -425,10 +444,14 @@ mod tests {
 
         let t_s = 500.0;
         let r_i_km = [7000.0, -1500.0, 2500.0];
-        let facade = env.b_field_i_t(t_s, r_i_km).expect("field configured");
+        let facade = env
+            .b_field_i_t(t_s, r_i_km)
+            .expect("field evaluation succeeds")
+            .expect("field configured");
         let oracle = DipoleFieldModel::new(2025.0, 0.0)
             .expect("dipole oracle builds")
-            .b_field_i_t(t_s, r_i_km);
+            .b_field_i_t(t_s, r_i_km)
+            .expect("oracle field evaluates");
         for i in 0..3 {
             assert_eq!(
                 facade[i].to_bits(),

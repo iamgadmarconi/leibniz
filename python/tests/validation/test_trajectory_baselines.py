@@ -23,11 +23,16 @@ pytestmark = pytest.mark.validation
 ROOT = Path(__file__).resolve().parents[3]
 BASELINES = ROOT / "validation" / "baselines"
 MANIFEST = BASELINES / "trajectory_cases.json"
+EGM2008_RELATIVE_PATH = Path(
+    "gravity/EGM2008_Spherical_Harmonics/EGM2008_to2190_TideFree"
+)
 
 
 def _load_compare_tool() -> ModuleType:
     tool_path = ROOT / "validation" / "tools" / "compare_trajectories.py"
-    spec = importlib.util.spec_from_file_location("leibniz_validation_compare", tool_path)
+    spec = importlib.util.spec_from_file_location(
+        "leibniz_validation_compare", tool_path
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -61,19 +66,30 @@ def _generate_leibniz_two_body(generator: dict) -> list[list[float]]:
 def _generate_leibniz_propagation(generator: dict) -> list[list[float]]:
     times = _times_from_generator(generator)
     _assert_even_grid(times)
-    if any(
+    perturbations = generator.get("perturbations", [])
+    uses_egm2008 = any(
         perturbation.get("kind") == "gravity" and perturbation.get("model") == "egm2008"
-        for perturbation in generator.get("perturbations", [])
-    ):
-        os.environ.setdefault("LEIBNIZ_DATA", str(ROOT / "data"))
+        for perturbation in perturbations
+    )
+    if uses_egm2008:
+        data_root = Path(os.environ.setdefault("LEIBNIZ_DATA", str(ROOT / "data")))
+        coefficient_path = data_root / EGM2008_RELATIVE_PATH
+        if not coefficient_path.is_file():
+            pytest.skip(
+                f"EGM2008 coefficient prerequisite is not provisioned: {coefficient_path}"
+            )
     central_body = generator["central_body"]
     integrator = generator.get("integrator", {})
     spacecraft = generator.get("spacecraft", {})
-    ctx = Context()
+    dynamics = generator.get("dynamics", {"kind": "two_body"})
+    requires_spice = dynamics["kind"] == "n_body" or any(
+        perturbation.get("kind") in {"gravity", "drag", "srp"}
+        for perturbation in perturbations
+    )
+    ctx = Context.spice() if requires_spice else Context.analytic()
     scenario = Scenario(epoch=times[0]).add_body(central_body, central=True)
     for body_name in generator.get("bodies", []):
         scenario.add_body(body_name)
-    dynamics = generator.get("dynamics", {"kind": "two_body"})
     dynamics_kind = dynamics["kind"]
     if dynamics_kind == "two_body":
         scenario.set_two_body(body=central_body)
@@ -81,7 +97,7 @@ def _generate_leibniz_propagation(generator: dict) -> list[list[float]]:
         scenario.set_nbody()
     else:
         raise AssertionError(f"unknown dynamics kind: {dynamics_kind}")
-    for perturbation in generator.get("perturbations", []):
+    for perturbation in perturbations:
         kind = perturbation["kind"]
         body = perturbation.get("body", central_body)
         if kind == "gravity":
@@ -92,7 +108,9 @@ def _generate_leibniz_propagation(generator: dict) -> list[list[float]]:
                 order=perturbation.get("order"),
             )
         elif kind == "drag":
-            scenario.add_drag(body, atmosphere=perturbation.get("atmosphere", "exponential"))
+            scenario.add_drag(
+                body, atmosphere=perturbation.get("atmosphere", "exponential")
+            )
         elif kind == "srp":
             scenario.add_srp(body, eclipse=perturbation.get("eclipse", "conical"))
         else:

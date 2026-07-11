@@ -3,23 +3,24 @@
 //! FROZEN conventions: this module is the SINGLE HOME for RF propagation
 //! models — atmospheric attenuation lives ONLY here (plan mandate).
 //! Inputs are Hz (carrier frequency) and rad (station-local elevation);
-//! outputs are dB. Attenuation is always finite and at least 0.0. The
+//! outputs are dB. Successful attenuation is always finite and at least 0.0. The
 //! analytic slant-path scaling has a documented 5 degree elevation
 //! validity floor ([`ELEVATION_VALIDITY_FLOOR_RAD`]); cosecant scaling
-//! is clamped flat below it. The eval hot path is fail-soft (never
-//! panics, never emits NaN); `validate` fails loudly at build time, and
+//! is clamped flat below it. Evaluation is fallible and rejects invalid
+//! dynamic inputs; `validate` fails loudly at build time, and
 //! `RfPropagationConfig::validate_carrier_frequency_hz` fails loudly at
 //! the request boundary when the carrier lies outside the selected
-//! model's stated frequency-validity windows (eval would otherwise
-//! silently flat-clamp it). All models are deterministic (no RNG).
+//! model's stated frequency-validity windows. The raw analytic kernels are
+//! private implementation details so callers cannot bypass those contracts.
+//! All models are deterministic (no RNG).
 //! Mirrors `environment/magnetics`
 //! (Send + Sync trait, closed pure-data config enum, `build_*` factory
 //! with a wildcard-free match).
 
-pub mod free_space;
-pub mod gaseous;
-pub mod itu;
-pub mod rain;
+mod free_space;
+mod gaseous;
+mod itu;
+mod rain;
 
 pub use free_space::FreeSpaceOnlyModel;
 pub use itu::ItuAnalyticModel;
@@ -45,13 +46,27 @@ pub const ELEVATION_VALIDITY_FLOOR_RAD: f64 = 5.0 * core::f64::consts::PI / 180.
 ///
 /// `attenuation_db` returns the total atmospheric loss in dB at carrier
 /// `frequency_hz` (Hz) and station-local elevation `elevation_rad`
-/// (rad). Contract: the method is pure, never panics, and never returns
-/// NaN, negative, or infinite values; degenerate input yields exactly
-/// 0.0 (the fail-soft neutral). Outputs are continuous in elevation so
-/// Brent-refined access root finding stays well posed.
+/// (rad). Contract: the method is pure and fallible. Invalid or unsupported
+/// inputs return an error; successful values are finite and non-negative.
+/// Outputs are continuous for valid finite elevations so Brent-refined access
+/// root finding stays well posed.
 pub trait RfPropagationModel: Send + Sync {
     fn model_id(&self) -> &'static str;
-    fn attenuation_db(&self, frequency_hz: f64, elevation_rad: f64) -> f64;
+    fn attenuation_db(&self, frequency_hz: f64, elevation_rad: f64) -> LeibnizResult<f64>;
+}
+
+fn validate_evaluation_inputs(frequency_hz: f64, elevation_rad: f64) -> LeibnizResult<()> {
+    if !frequency_hz.is_finite() || frequency_hz <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "rf propagation frequency must be finite and positive, got {frequency_hz}",
+        )));
+    }
+    if !elevation_rad.is_finite() {
+        return Err(LeibnizError::validation(format!(
+            "rf propagation elevation must be finite, got {elevation_rad}",
+        )));
+    }
+    Ok(())
 }
 
 /// Rain-attenuation polarization selector (coefficient family).
@@ -92,8 +107,7 @@ const RAIN_EXCEEDANCE_PERCENT_WINDOW: (f64, f64) = (0.001, 5.0);
 const RAIN_HEIGHT_KM_WINDOW: (f64, f64) = (0.0, 20.0);
 
 impl RfPropagationConfig {
-    /// Validate the configuration (loud, at build time; the eval hot
-    /// path stays fail-soft). Every numeric field must be finite and
+    /// Validate the configuration (loud, at build time). Every numeric field must be finite and
     /// inside its inclusive window.
     pub fn validate(&self) -> LeibnizResult<()> {
         match self {
@@ -124,8 +138,7 @@ impl RfPropagationConfig {
 
     /// Validate a carrier frequency (Hz) against the selected model's
     /// stated frequency-validity windows (loud, at the request boundary
-    /// where the carrier is known; the eval hot path stays fail-soft and
-    /// flat-clamps instead).
+    /// where the carrier is known).
     ///
     /// `FreeSpaceOnly` imposes no frequency-validity window (no
     /// atmospheric fit involved; the link budget itself validates the
@@ -160,8 +173,7 @@ impl RfPropagationConfig {
                     return Err(LeibnizError::validation(format!(
                         "rf propagation carrier frequency {carrier_ghz} GHz is outside the \
                          itu_analytic gaseous model validity window [{gas_min}, {gas_max}] GHz \
-                         (ITU-R P.676-3 Annex 2 fit; evaluation would silently flat-clamp the \
-                         carrier to the window edge)",
+                         (ITU-R P.676-3 Annex 2 fit)",
                     )));
                 }
                 let (rain_min, rain_max) = (
@@ -172,8 +184,7 @@ impl RfPropagationConfig {
                     return Err(LeibnizError::validation(format!(
                         "rf propagation carrier frequency {carrier_ghz} GHz is outside the \
                          itu_analytic rain model validity window [{rain_min}, {rain_max}] GHz \
-                         (ITU-R P.838-3 coefficient table; evaluation would silently flat-clamp \
-                         the carrier to the window edge). Set rain_rate_mm_h to 0 to disable the \
+                         (ITU-R P.838-3 coefficient table). Set rain_rate_mm_h to 0 to disable the \
                          rain term for carriers above {rain_max} GHz",
                     )));
                 }
@@ -340,8 +351,7 @@ mod tests {
         }
     }
 
-    /// Carrier-frequency validity check (the loud half of the
-    /// loud-validate/fail-soft split, at the boundary where the carrier
+    /// Carrier-frequency validity check at the boundary where the carrier
     /// is known): FreeSpaceOnly accepts everything finite and positive;
     /// ItuAnalytic enforces the gaseous [1, 57] GHz window always and
     /// the rain [1, 40] GHz window only while the rain term is active.
@@ -432,6 +442,33 @@ mod tests {
                 "message {msg:?} must name the field",
             ),
             other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_rf_kernels_are_not_public_bypass_surfaces() {
+        let source = include_str!("mod.rs");
+        for module in ["gaseous", "rain"] {
+            assert!(source.contains(&format!("mod {module};")));
+            assert!(!source.contains(&format!("pub mod {module};")));
+        }
+
+        let gaseous_source = include_str!("gaseous.rs");
+        let rain_source = include_str!("rain.rs");
+        for signature in [
+            "pub fn gaseous_specific_attenuation_dry_db_km",
+            "pub fn gaseous_specific_attenuation_water_db_km",
+            "pub fn gaseous_zenith_attenuation_db",
+        ] {
+            assert!(!gaseous_source.contains(signature));
+        }
+        for signature in [
+            "pub fn rain_coefficients",
+            "pub fn rain_specific_attenuation_db_km",
+            "pub fn rain_exceedance_scale",
+            "pub fn rain_effective_path_km",
+        ] {
+            assert!(!rain_source.contains(signature));
         }
     }
 }

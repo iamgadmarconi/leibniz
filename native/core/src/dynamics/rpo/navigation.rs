@@ -7,7 +7,7 @@
 //! qz]`, body-to-inertial, single home
 //! [`crate::math::numerics::quaternion`]; burns plan from PRE-BURN
 //! relative-navigation estimates; target LVLH frame from
-//! `rsw_basis_from_rv` (rows R, S, W); relative order `[x, y, z, vx, vy,
+//! `LocalOrbitalBasis::rsw` (rows R, S, W); relative order `[x, y, z, vx, vy,
 //! vz]` in km and km/s; rotational SI. Safety margins are POSITIVE-SAFE
 //! (above 0 safe, at or below 0 violated) — the opposite of the analysis
 //! `AccessConstraint` sign.

@@ -78,7 +78,7 @@ pub struct ChargeSplit {
 // The frozen min/max ASSIGNMENT clamp is intentional: unlike
 // `f64::clamp`, a NaN query lands on a bound instead of
 // propagating NaN (fail-soft).
-#[allow(clippy::manual_clamp)]
+#[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
 pub fn taper_factor(soc: f64, soc_taper_start: f64) -> f64 {
     // Clamp into [0, 1] (assignment clamp; NaN lands on 0.0).
     let s = soc.max(0.0).min(1.0);
@@ -104,7 +104,7 @@ pub fn taper_factor(soc: f64, soc_taper_start: f64) -> f64 {
 // The frozen min/max ASSIGNMENT clamp is intentional: unlike
 // `f64::clamp`, a NaN query lands on a bound instead of
 // propagating NaN (fail-soft).
-#[allow(clippy::manual_clamp)]
+#[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
 pub fn charge_headroom_current_a(battery: &BatteryPackModel, soc: f64, dt_s: f64) -> f64 {
     if !dt_s.is_finite() || dt_s <= 0.0 {
         return f64::INFINITY;
@@ -126,7 +126,7 @@ pub fn charge_headroom_current_a(battery: &BatteryPackModel, soc: f64, dt_s: f64
 // The frozen min/max ASSIGNMENT clamp is intentional: unlike
 // `f64::clamp`, a NaN query lands on a bound instead of
 // propagating NaN (fail-soft).
-#[allow(clippy::manual_clamp)]
+#[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
 pub fn charge_headroom_power_w(battery: &BatteryPackModel, soc: f64, dt_s: f64) -> f64 {
     let i = charge_headroom_current_a(battery, soc, dt_s);
     if i.is_infinite() {

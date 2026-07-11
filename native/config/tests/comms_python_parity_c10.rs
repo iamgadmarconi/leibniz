@@ -34,7 +34,9 @@
 
 use std::path::{Path, PathBuf};
 
-use leibniz_config::{Backend, operations::comms};
+use leibniz_config::{
+    Backend, OutputOptions, OutputProjection, dispatch, dispatch_with_projection,
+};
 use native_core::{
     environment::{bodies::BodyRegistry, spice::NativeSpiceBackend},
     runtime::context::Context,
@@ -323,13 +325,29 @@ fn config_op_reproduces_python_golden_on_shared_fixture() {
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     let spec = spec_from_case(&baseline["case"]);
-    let out = comms::run_comms_link_budget(spec, ctx, Backend::Full).unwrap_or_else(|e| {
+    let out = dispatch(
+        "comms-link-budget",
+        spec.clone(),
+        ctx.clone(),
+        Backend::Full,
+        &OutputOptions::default(),
+    )
+    .unwrap_or_else(|e| {
         panic!(
             "comms-link-budget should run: {} at {:?}",
             e.message, e.path
         )
     });
-    let rows = out.rows.as_deref().expect("link budget rows");
+    let row_output = dispatch_with_projection(
+        "comms-link-budget",
+        spec,
+        ctx,
+        Backend::Full,
+        &OutputOptions::default(),
+        OutputProjection::NdjsonRows,
+    )
+    .expect("link-budget row projection should run");
+    let rows = row_output.rows.as_deref().expect("link budget rows");
 
     // Summary counts EXACT against the python golden summary.
     let stored_summary = &baseline["summary"];

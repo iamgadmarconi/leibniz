@@ -9,10 +9,13 @@
 //! delegates validation to the wrapped core config (never duplicated
 //! here) and maps `LeibnizError` via `to_py_err`.
 
-use native_core::comms::{AcmConfig, ModemConfig, TrackingLimits as CoreTrackingLimits};
+use native_core::comms::{
+    AcmConfig, CommsInputBudget, MAX_MODEM_MODCODS, ModemConfig,
+    TrackingLimits as CoreTrackingLimits,
+};
 use pyo3::prelude::*;
 
-use crate::support::py_errors::to_py_err;
+use crate::support::{deferred_sequence::DeferredSequence, py_errors::to_py_err};
 
 /// Receiver tracking-loop limits (wraps
 /// `native_core::comms::TrackingLimits`): absolute Doppler and
@@ -99,11 +102,8 @@ pub struct Modem {
     pub(crate) inner: ModemConfig,
 }
 
-#[pymethods]
 impl Modem {
-    #[new]
-    #[pyo3(signature = (symbol_rate_hz, modcods, acm))]
-    fn new(symbol_rate_hz: f64, modcods: Vec<String>, acm: Acm) -> PyResult<Self> {
+    fn validated(symbol_rate_hz: f64, modcods: Vec<String>, acm: Acm) -> PyResult<Self> {
         let inner = ModemConfig {
             symbol_rate_hz,
             modcod_ids: modcods,
@@ -111,6 +111,31 @@ impl Modem {
         };
         inner.validate().map_err(to_py_err)?;
         Ok(Self { inner })
+    }
+}
+
+#[pymethods]
+impl Modem {
+    #[new]
+    #[pyo3(signature = (symbol_rate_hz, modcods, acm))]
+    fn new(
+        py: Python<'_>,
+        symbol_rate_hz: f64,
+        modcods: DeferredSequence,
+        acm: Acm,
+    ) -> PyResult<Self> {
+        CommsInputBudget
+            .validate_modcod_count(modcods.len(py)?)
+            .map_err(to_py_err)?;
+        let modcods = modcods.collect_prefix(py, MAX_MODEM_MODCODS + 1)?;
+        CommsInputBudget
+            .validate_modcod_count(modcods.len())
+            .map_err(to_py_err)?;
+        let modcods = modcods
+            .into_iter()
+            .map(|modcod| modcod.bind(py).extract::<String>())
+            .collect::<PyResult<Vec<_>>>()?;
+        Self::validated(symbol_rate_hz, modcods, acm)
     }
 
     fn __repr__(&self) -> String {
@@ -124,6 +149,7 @@ impl Modem {
 
 #[cfg(test)]
 mod tests {
+    use native_core::comms::MAX_MODEM_MODCODS;
     use pyo3::prelude::*;
 
     use super::{Acm, Modem, TrackingLimits};
@@ -140,7 +166,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let acm = Acm::fixed("dvbs2-qpsk-3/4".to_string()).expect("fixed ACM should validate");
-            let err = Modem::new(
+            let err = Modem::validated(
                 1.0e6,
                 vec!["dvbs2-qpsk-3/4".to_string(), "dvbs2-qpsk-1/2".to_string()],
                 acm,
@@ -162,7 +188,7 @@ mod tests {
     #[test]
     fn modem_accepts_most_robust_first_ladder() {
         let acm = Acm::threshold_hysteresis(5.0, 1.0, None).expect("hysteresis should validate");
-        let modem = Modem::new(
+        let modem = Modem::validated(
             2.0e6,
             vec!["dvbs2-qpsk-1/2".to_string(), "dvbs2-qpsk-3/4".to_string()],
             acm,
@@ -173,6 +199,39 @@ mod tests {
             modem.inner.modcod_ids,
             vec!["dvbs2-qpsk-1/2".to_string(), "dvbs2-qpsk-3/4".to_string()]
         );
+    }
+
+    #[test]
+    fn modem_budget_preflights_limit_plus_one_before_iteration() {
+        Python::initialize();
+        Python::attach(|py| {
+            let make_sequence = |count: usize| {
+                py.eval(
+                    &std::ffi::CString::new(format!(
+                        "type('NeverIterate', (), {{'__len__': lambda self: {count}, \
+                         '__iter__': lambda self: (_ for _ in ()).throw(AssertionError('iterated')), \
+                         '__getitem__': lambda self, index: (_ for _ in ()).throw(AssertionError('iterated'))}})()"
+                    ))
+                    .expect("source must not contain nul"),
+                    None,
+                    None,
+                )
+                .expect("test sequence should build")
+                .extract::<crate::support::deferred_sequence::DeferredSequence>()
+                .expect("sequence should defer extraction")
+            };
+            let acm = Acm::fixed("dvbs2-qpsk-1/2".to_string()).expect("ACM should validate");
+
+            let error = Modem::new(py, 1.0e6, make_sequence(MAX_MODEM_MODCODS + 1), acm.clone())
+                .expect_err("limit + 1 must fail before iteration");
+            assert!(error.to_string().contains("supported limit"));
+            assert!(!error.to_string().contains("iterated"));
+
+            let error = Modem::new(py, 1.0e6, make_sequence(MAX_MODEM_MODCODS), acm)
+                .expect_err("the exact limit should proceed to extraction");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyAssertionError>(py));
+            assert!(error.to_string().contains("iterated"));
+        });
     }
 
     /// `TrackingLimits` delegates to the core rule that at least one

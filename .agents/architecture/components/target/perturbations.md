@@ -94,8 +94,8 @@ position lookup logic. Apply the same `_impl(step: Option<...>)`
 unification. Because these are trait methods, the `_impl` helper is an
 inherent method on `GravityModelPerturbation` that both trait methods call:
 
-`gravity_egm2008.rs` delegates through `GravityModelPerturbation` and does
-not need its own fix.
+`gravity_spherical_harmonic.rs` owns the validated coefficient-backed model
+and is outside this point/zonal-gravity duplication fix.
 
 **Acceptance:** `gravity.rs` contains exactly one gravity-force computation
 loop. Both trait methods delegate to the shared `_impl`. All gravity tests
@@ -173,10 +173,10 @@ to a single `providers: &PerturbationProviders`.
 
 ### Current
 
-`gravity.rs:59`, `drag.rs:74`, `gravity_egm2008.rs:65` contain
-`unreachable!()` guards after matching on `PerturbationConfig` variants.
-These are dead code because the builder only passes the correct variant, but
-the compiler cannot verify this.
+The old config-enum downcast guards in gravity, drag, and spherical-harmonic
+construction are gone. The builder now passes variant-specific validated
+configuration, so the compiler enforces the branch instead of relying on an
+`unreachable!()` assertion.
 
 ### Target
 

@@ -39,8 +39,8 @@ pub mod txrx;
 
 pub use batch::{
     ContactBatchItem, ContactBatchItemResult, ContactBatchResponse, ContactBatchService,
-    ContactItemResponse, MAX_CONTACT_BATCH_SIZE, opportunities_from_windows,
-    window_mean_peak_rates,
+    ContactBatchShape, ContactItemResponse, MAX_CONTACT_BATCH_SAMPLE_WORK, MAX_CONTACT_BATCH_SIZE,
+    opportunities_from_windows, window_mean_peak_rates,
 };
 pub use metrics::{ScheduleMetrics, SpacecraftVolume, StationUtilization};
 pub use opportunity::ContactOpportunity;

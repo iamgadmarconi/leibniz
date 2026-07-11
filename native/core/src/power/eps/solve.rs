@@ -270,7 +270,7 @@ impl EpsModel {
     // Steps (1) and (9) use the frozen min/max ASSIGNMENT clamp
     // intentionally: unlike `f64::clamp`, a NaN operand lands on a
     // bound instead of propagating NaN (fail-soft).
-    #[allow(clippy::manual_clamp)]
+    #[allow(clippy::manual_clamp, reason = "the frozen min/max ASSIGNMENT clamp lands a NaN operand on a bound instead of propagating NaN (fail-soft), unlike f64::clamp")]
     pub fn step(&self, input: EpsStepInput<'_>) -> EpsStepResult {
         // (1) Frozen assignment clamp: NaN SoC lands at 0.0.
         let s0 = input.soc.max(0.0).min(1.0);

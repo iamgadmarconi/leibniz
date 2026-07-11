@@ -491,7 +491,9 @@ pub(crate) fn propagate_plan_response(
 fn executed_impulsive_burns<'a>(
     plan: &'a ManeuverPlan,
     report: &'a ManeuverExecutionReport,
+    trajectory: &Trajectory,
 ) -> LeibnizResult<Vec<ExecutedImpulsiveBurn<'a>>> {
+    let time_origin_epoch = trajectory.metadata().epoch_et.unwrap_or(0.0);
     let mut executed = Vec::new();
     for outcome in &report.outcomes {
         if outcome.kind != ManeuverOutcomeKind::Impulsive {
@@ -511,7 +513,7 @@ fn executed_impulsive_burns<'a>(
                     outcome.command_index
                 ))
             })?;
-        let executed_epoch = outcome
+        let absolute_epoch = outcome
             .executed_epoch_et
             .or(outcome.scheduled_epoch_et)
             .ok_or_else(|| {
@@ -520,6 +522,13 @@ fn executed_impulsive_burns<'a>(
                     outcome.command_index
                 ))
             })?;
+        let executed_epoch = absolute_epoch - time_origin_epoch;
+        if !executed_epoch.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "maneuver report outcome {} produced a non-finite trajectory-relative epoch",
+                outcome.command_index
+            )));
+        }
         executed.push(ExecutedImpulsiveBurn {
             burn,
             executed_epoch,
@@ -578,7 +587,7 @@ pub(crate) fn analyze_primer(
     let report = response.maneuver_report.as_ref().ok_or_else(|| {
         LeibnizError::validation("primer analysis requires a canonical maneuver execution report")
     })?;
-    let executed_burns = executed_impulsive_burns(plan, report)?;
+    let executed_burns = executed_impulsive_burns(plan, report, &response.trajectory)?;
     let n_burns = executed_burns.len();
     if n_burns < 2 {
         return Err(LeibnizError::validation(
@@ -657,7 +666,7 @@ pub(crate) fn analyze_primer(
         }
 
         // Find max magnitude on this arc
-        let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
+        let (max_mag, max_time, max_dir) = find_max_magnitude(&samples)?;
 
         arc_histories.push(ArcPrimerHistory {
             arc_index: i + 1,
@@ -674,21 +683,24 @@ pub(crate) fn analyze_primer(
         let bp0 = &burn_primers[0];
         if bp0.magnitude > 1.0e-15 {
             let state0 = translational_state_for_knot(&response.trajectory, 0)?;
-            if let Ok(samples) =
+            let samples =
                 propagate_primer_arc(model, &state0, bp0.p, bp0.q, traj_t0, burn_epochs[0], spec)
-            {
-                let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
-                arc_histories.insert(
-                    0,
-                    ArcPrimerHistory {
-                        arc_index: 0,
-                        samples,
-                        max_magnitude: max_mag,
-                        max_magnitude_time: max_time,
-                        max_magnitude_direction: max_dir,
-                    },
-                );
-            }
+                    .map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "primer analysis pre-burn arc propagation failed: {error}"
+                    ))
+                })?;
+            let (max_mag, max_time, max_dir) = find_max_magnitude(&samples)?;
+            arc_histories.insert(
+                0,
+                ArcPrimerHistory {
+                    arc_index: 0,
+                    samples,
+                    max_magnitude: max_mag,
+                    max_magnitude_time: max_time,
+                    max_magnitude_direction: max_dir,
+                },
+            );
         }
     }
 
@@ -698,7 +710,7 @@ pub(crate) fn analyze_primer(
         let bp_last = &burn_primers[n_burns - 1];
         if bp_last.magnitude > 1.0e-15 {
             let post_state = find_coast_arc_state(&response.trajectory, burn_epochs[n_burns - 1])?;
-            if let Ok(samples) = propagate_primer_arc(
+            let samples = propagate_primer_arc(
                 model,
                 &post_state,
                 bp_last.p,
@@ -706,16 +718,20 @@ pub(crate) fn analyze_primer(
                 burn_epochs[n_burns - 1],
                 traj_tf,
                 spec,
-            ) {
-                let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
-                arc_histories.push(ArcPrimerHistory {
-                    arc_index: n_burns,
-                    samples,
-                    max_magnitude: max_mag,
-                    max_magnitude_time: max_time,
-                    max_magnitude_direction: max_dir,
-                });
-            }
+            )
+            .map_err(|error| {
+                LeibnizError::runtime(format!(
+                    "primer analysis post-burn arc propagation failed: {error}"
+                ))
+            })?;
+            let (max_mag, max_time, max_dir) = find_max_magnitude(&samples)?;
+            arc_histories.push(ArcPrimerHistory {
+                arc_index: n_burns,
+                samples,
+                max_magnitude: max_mag,
+                max_magnitude_time: max_time,
+                max_magnitude_direction: max_dir,
+            });
         }
     }
 
@@ -777,20 +793,28 @@ pub(crate) fn analyze_primer(
 }
 
 /// Find the maximum primer magnitude in a sequence of samples.
-fn find_max_magnitude(samples: &[PrimerSample]) -> (f64, f64, [f64; 3]) {
-    let mut max_mag = 0.0_f64;
-    let mut max_time = 0.0;
-    let mut max_dir = [1.0, 0.0, 0.0];
-
-    for s in samples {
-        if s.magnitude > max_mag {
-            max_mag = s.magnitude;
-            max_time = s.t;
-            max_dir = normalize3(s.p).unwrap_or([1.0, 0.0, 0.0]);
-        }
+fn find_max_magnitude(samples: &[PrimerSample]) -> LeibnizResult<(f64, f64, [f64; 3])> {
+    if samples.is_empty() {
+        return Err(LeibnizError::runtime("primer arc contains no samples"));
     }
-
-    (max_mag, max_time, max_dir)
+    if samples.iter().any(|sample| {
+        !sample.t.is_finite()
+            || sample.p.iter().any(|value| !value.is_finite())
+            || sample.q.iter().any(|value| !value.is_finite())
+            || !sample.magnitude.is_finite()
+            || !sample.magnitude_rate.is_finite()
+    }) {
+        return Err(LeibnizError::runtime(
+            "primer arc contains a non-finite sample",
+        ));
+    }
+    let sample = samples
+        .iter()
+        .max_by(|left, right| left.magnitude.total_cmp(&right.magnitude))
+        .ok_or_else(|| LeibnizError::runtime("primer arc contains no samples"))?;
+    let direction = normalize3(sample.p)
+        .ok_or_else(|| LeibnizError::runtime("primer maximum has no finite non-zero direction"))?;
+    Ok((sample.magnitude, sample.t, direction))
 }
 
 // ---------------------------------------------------------------------------
@@ -914,15 +938,27 @@ fn improve_trajectory(
     // Add new burns
     burns.extend(burns_to_add);
 
-    // Sort by epoch
-    burns.sort_by(|a, b| {
-        let ea = a.epoch().unwrap_or(0.0);
-        let eb = b.epoch().unwrap_or(0.0);
-        ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut epoch_burns = burns
+        .into_iter()
+        .map(|burn| {
+            burn.epoch()
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "primer optimization requires fixed-epoch impulsive burns",
+                    )
+                })
+                .map(|epoch| (epoch, burn))
+        })
+        .collect::<LeibnizResult<Vec<_>>>()?;
+    epoch_burns.sort_by(|left, right| left.0.total_cmp(&right.0));
 
-    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
-        .map(|validated| validated.into_inner())
+    ManeuverPlan::new(
+        epoch_burns
+            .into_iter()
+            .map(|(_, burn)| ManeuverCommand::Impulsive(burn))
+            .collect(),
+    )
+    .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -971,7 +1007,6 @@ pub(crate) fn optimize_primer(
     let mut best_dv = initial_dv;
     let mut dv_history = vec![initial_dv];
     let mut converged = false;
-    let mut final_analysis = None;
     let mut iterations = 0;
 
     for iter in 0..spec.max_iterations {
@@ -993,7 +1028,6 @@ pub(crate) fn optimize_primer(
 
         if analysis.is_optimal {
             converged = true;
-            final_analysis = Some(analysis);
             break;
         }
 
@@ -1006,7 +1040,6 @@ pub(crate) fn optimize_primer(
 
         if (max_coast_excess - 1.0).abs() < spec.magnitude_tol {
             converged = true;
-            final_analysis = Some(analysis);
             break;
         }
 
@@ -1044,7 +1077,6 @@ pub(crate) fn optimize_primer(
             let analysis_final =
                 analyze_primer(model, &response_final, &current_plan, &spec.analysis)?;
             converged = analysis_final.is_optimal;
-            final_analysis = Some(analysis_final);
             break;
         }
 
@@ -1056,16 +1088,7 @@ pub(crate) fn optimize_primer(
             current_plan = best_plan.clone();
             break;
         }
-
-        final_analysis = Some(analysis);
     }
-
-    let analysis = final_analysis.unwrap_or(PrimerAnalysisResult {
-        arc_histories: Vec::new(),
-        burn_primers: Vec::new(),
-        violations: Vec::new(),
-        is_optimal: false,
-    });
 
     // Return the best plan seen during optimization.
     let final_plan = if best_dv <= current_plan.impulsive_delta_v_sum_km_s() {
@@ -1073,6 +1096,28 @@ pub(crate) fn optimize_primer(
     } else {
         current_plan
     };
+
+    let final_response = propagate_plan_response(
+        model,
+        y0,
+        &final_plan,
+        t_span,
+        spec.analysis.integrator,
+        spec.steps_per_segment,
+        shared_context,
+    )
+    .map_err(|error| {
+        LeibnizError::runtime(format!(
+            "primer optimization final canonical propagation failed: {error}"
+        ))
+    })?;
+    let analysis =
+        analyze_primer(model, &final_response, &final_plan, &spec.analysis).map_err(|error| {
+            LeibnizError::runtime(format!(
+                "primer optimization final canonical analysis failed: {error}"
+            ))
+        })?;
+    converged = converged && analysis.is_optimal;
 
     Ok(PrimerOptimizationResult {
         plan: final_plan,
@@ -1089,16 +1134,65 @@ pub(crate) fn optimize_primer(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
+    use std::{f64::consts::PI, sync::Arc};
 
     use super::*;
-    use crate::dynamics::{
-        dynamics::two_body::TwoBody,
-        integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::impulsive,
+    use crate::{
+        dynamics::{
+            dynamics::{
+                ModelSpec, perturbations::ephemeris::EphemerisProvider,
+                providers::ResolvedEnvironment, two_body::TwoBody,
+            },
+            integrators::{IntegratorConfig, IntegratorMethod},
+        },
+        environment::bodies::BodyRegistryKey,
+        runtime::units::GravitationalParameterKm3S2,
     };
 
-    const MU_EARTH: f64 = 398_600.4418;
+    const MU_EARTH: f64 = 398_600.435_507;
+
+    fn earth_mu() -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(MU_EARTH)
+            .expect("Earth gravitational parameter should be valid")
+    }
+
+    /// Test fixture for a classical two-impulse transfer. Production planning
+    /// is owned by the context-aware mission objective solvers.
+    fn hohmann_test_plan(r1: f64, r2: f64, mu: f64) -> ManeuverPlan {
+        let transfer_sma = (r1 + r2) / 2.0;
+        let departure_dv = (mu * (2.0 / r1 - 1.0 / transfer_sma)).sqrt() - (mu / r1).sqrt();
+        let arrival_dv = (mu * (2.0 / r2 - 1.0 / transfer_sma)).sqrt() - (mu / r2).sqrt();
+        let time_of_flight = PI * (transfer_sma.powi(3) / mu).sqrt();
+
+        ManeuverPlan::new(vec![
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(0.0, [0.0, departure_dv, 0.0])),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+                time_of_flight,
+                [0.0, arrival_dv, 0.0],
+            )),
+        ])
+        .expect("Hohmann test fixture should validate")
+        .into_inner()
+    }
+
+    fn test_shared_context() -> SharedPropagationContext {
+        let earth = BodyRegistryKey::from_static("earth");
+        let provider = EphemerisProvider::new_with_state_samples(
+            Arc::from(vec![0.0; 6]),
+            Arc::from(vec![0.0; 6]),
+            Arc::from(vec![0.0, 100_000.0]),
+        )
+        .expect("test ephemeris should validate");
+        let environment = ResolvedEnvironment::from_two_body_ephemerides_for_test(
+            earth.clone(),
+            vec![(earth, Arc::new(provider))],
+        )
+        .expect("test environment should resolve");
+        SharedPropagationContext::from_resolved(
+            Arc::new(environment),
+            ModelSpec::TwoBody { mu: earth_mu() },
+        )
+    }
 
     fn test_integrator() -> IntegratorConfig {
         IntegratorConfig {
@@ -1120,6 +1214,28 @@ mod tests {
             unit_tol: 1.0e-4,
             fd_step: 1.0,
         }
+    }
+
+    #[test]
+    fn primer_maximum_rejects_invalid_samples_instead_of_fabricating_an_axis() {
+        assert!(find_max_magnitude(&[]).is_err());
+
+        let finite = PrimerSample {
+            t: 0.0,
+            p: [1.0, 0.0, 0.0],
+            q: [0.0; 3],
+            magnitude: 1.0,
+            magnitude_rate: 0.0,
+        };
+        let mut nonfinite = finite.clone();
+        nonfinite.q[1] = f64::NAN;
+        assert!(find_max_magnitude(&[finite.clone(), nonfinite]).is_err());
+
+        let no_direction = PrimerSample {
+            p: [0.0; 3],
+            ..finite
+        };
+        assert!(find_max_magnitude(&[no_direction]).is_err());
     }
 
     // ---- Gravity gradient tests ----
@@ -1187,7 +1303,7 @@ mod tests {
 
     #[test]
     fn gravity_gradient_numerical_matches_analytical() {
-        let model = TwoBody::new(MU_EARTH);
+        let model = TwoBody::new(earth_mu());
         let state = [7000.0, 1000.0, 500.0, 0.0, 7.5, 0.0];
         let r = [state[0], state[1], state[2]];
 
@@ -1214,7 +1330,7 @@ mod tests {
     fn primer_augmented_preserves_trajectory() {
         let r = 7000.0;
         let v_c = (MU_EARTH / r).sqrt();
-        let model = TwoBody::new(MU_EARTH);
+        let model = TwoBody::new(earth_mu());
         let state0: [f64; 6] = [r, 0.0, 0.0, 0.0, v_c, 0.0];
         let period = 2.0 * PI * (r.powi(3) / MU_EARTH).sqrt();
 
@@ -1279,10 +1395,10 @@ mod tests {
     fn primer_bvp_hohmann_satisfies_boundary() {
         let r1 = 6578.0;
         let r2 = 42164.0;
-        let model = TwoBody::new(MU_EARTH);
+        let model = TwoBody::new(earth_mu());
         let v_c1 = (MU_EARTH / r1).sqrt();
 
-        let plan = impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
+        let plan = hohmann_test_plan(r1, r2, MU_EARTH);
         let burns = plan.impulsive_burns().collect::<Vec<_>>();
         let t1 = burns[0].epoch().unwrap();
         let t2 = burns[1].epoch().unwrap();
@@ -1347,11 +1463,11 @@ mod tests {
     fn analyze_hohmann_is_optimal() {
         let r1 = 6578.0;
         let r2 = 42164.0;
-        let model = TwoBody::new(MU_EARTH);
+        let model = TwoBody::new(earth_mu());
         let v_c1 = (MU_EARTH / r1).sqrt();
         let y0 = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
 
-        let plan = impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
+        let plan = hohmann_test_plan(r1, r2, MU_EARTH);
         let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
         let t_end = burns.last().unwrap().epoch().unwrap();
 
@@ -1359,8 +1475,7 @@ mod tests {
             ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
                 .expect("analysis plan should validate")
                 .into_inner();
-        let shared_context = SharedPropagationContext::from_registered_model(&model)
-            .expect("registered two-body model should build a model-only shared context");
+        let shared_context = test_shared_context();
         let response = propagate_plan_response(
             &model,
             &y0,
@@ -1399,7 +1514,7 @@ mod tests {
         // direction (pure radial instead of tangential)
         let r1 = 6578.0;
         let v_c1 = (MU_EARTH / r1).sqrt();
-        let model = TwoBody::new(MU_EARTH);
+        let model = TwoBody::new(earth_mu());
         let y0 = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
 
         // Non-optimal burns: radial kick at t=0, then tangential at t=3600
@@ -1412,8 +1527,7 @@ mod tests {
             ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
                 .expect("analysis plan should validate")
                 .into_inner();
-        let shared_context = SharedPropagationContext::from_registered_model(&model)
-            .expect("registered two-body model should build a model-only shared context");
+        let shared_context = test_shared_context();
         let response = propagate_plan_response(
             &model,
             &y0,
@@ -1442,11 +1556,11 @@ mod tests {
     fn optimize_hohmann_unchanged() {
         let r1 = 6578.0;
         let r2 = 42164.0;
-        let model = TwoBody::new(MU_EARTH);
+        let model = TwoBody::new(earth_mu());
         let v_c1 = (MU_EARTH / r1).sqrt();
         let y0 = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
 
-        let plan = impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
+        let plan = hohmann_test_plan(r1, r2, MU_EARTH);
         let t_end = plan
             .impulsive_burns()
             .last()
@@ -1461,8 +1575,7 @@ mod tests {
             magnitude_tol: 1.0e-3,
             steps_per_segment: 200,
         };
-        let shared_context = SharedPropagationContext::from_registered_model(&model)
-            .expect("registered two-body model should build a model-only shared context");
+        let shared_context = test_shared_context();
 
         let result =
             optimize_primer(&model, &y0, &plan, [0.0, t_end], &spec, &shared_context).unwrap();

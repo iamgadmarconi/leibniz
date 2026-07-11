@@ -26,6 +26,7 @@
 pub mod constraints;
 pub mod contacts;
 pub mod crosslink;
+pub mod input_budget;
 pub mod intervals;
 pub mod link;
 pub mod modem;
@@ -39,24 +40,33 @@ pub use contacts::{ContactRequest, ContactResult, ContactSamplePoint, ContactSer
 pub use crosslink::{
     CrosslinkContactRequest, CrosslinkContactResult, CrosslinkContactService, CrosslinkSamplePoint,
 };
+pub use input_budget::{
+    CommsInputBudget, MAX_CONTACT_EXTRA_CONSTRAINTS, MAX_GAIN_PATTERN_POINTS, MAX_MODEM_MODCODS,
+    MAX_RELAY_LEGS, MAX_RELAY_OCCLUDER_CLONES, MAX_RELAY_SAMPLE_ROWS, MAX_RELAY_TRANSPONDERS,
+    MAX_RF_CHAIN_GAIN_POINTS, MAX_RF_COMPONENTS_PER_KIND, MAX_RF_COMPONENTS_TOTAL,
+};
 pub use intervals::{intersect_all, intersect_windows};
 pub use link::{
     GainPattern, LinkAnalysisService, LinkBudget, LinkBudgetBreakdown, LinkBudgetRequest,
     LinkDirection,
 };
 pub use modem::{AcmConfig, ModCod, ModCodRegistry, ModemConfig, TrackingLimits};
-pub use network::{GroundTerminalSpec, LinkEnd, LinkSpec, MAX_ANTENNA_COUNT, RelayPath};
+pub use network::{
+    GroundTerminalSpec, LinkEnd, LinkHardwareEnd, LinkHardwareSpec, LinkSpec, MAX_ANTENNA_COUNT,
+    RelayPath, RelayPathDefinition,
+};
 pub use relay::{
     RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
     RelayLegContact,
 };
 pub use scheduling::{
     ContactBatchItem, ContactBatchItemResult, ContactBatchResponse, ContactBatchService,
-    ContactItemResponse, ContactOpportunity, ContactScheduler, GreedyPriorityScheduler,
-    GreedyTxRxScheduler, MAX_CONTACT_BATCH_SIZE, RejectedOpportunity, RejectionReason,
-    RxAntennaCapacity, Schedule, ScheduleMetrics, ScheduledContact, SpacecraftVolume,
-    StationCapacity, StationUtilization, TxRxOpportunity, TxRxRejectedOpportunity,
-    TxRxRejectionReason, TxRxSchedule, TxRxScheduledContact, opportunities_from_windows,
+    ContactBatchShape, ContactItemResponse, ContactOpportunity, ContactScheduler,
+    GreedyPriorityScheduler, GreedyTxRxScheduler, MAX_CONTACT_BATCH_SAMPLE_WORK,
+    MAX_CONTACT_BATCH_SIZE, RejectedOpportunity, RejectionReason, RxAntennaCapacity, Schedule,
+    ScheduleMetrics, ScheduledContact, SpacecraftVolume, StationCapacity, StationUtilization,
+    TxRxOpportunity, TxRxRejectedOpportunity, TxRxRejectionReason, TxRxSchedule,
+    TxRxScheduledContact, opportunities_from_windows,
 };
 pub use simulation::{
     CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, CommsDataFlowSummary,

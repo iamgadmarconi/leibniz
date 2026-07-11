@@ -1,14 +1,14 @@
 use super::{
-    planner::{execute_steps, merge_steps, refine_with_primer},
+    planner::{execute_steps, finalize_planning_result, merge_steps, refine_with_primer},
     request::PlanningRequest,
     types::{
-        BurnTimingHint, DynamicsMode, ManeuverObjective, ObjectiveConstraints, PlanningContext,
+        BurnTimingHint, DynamicsMode, ManeuverObjective, ObjectiveConstraints, ObjectiveTreeBudget,
         PlanningResult, PreparedPlanningContext, SolverStrategy, TimeWindow, WaitCondition,
     },
 };
 use crate::mission::recipes::{
     RecipeRegistry,
-    types::{RecipeInfo, StepKind},
+    types::{BallisticEncounterCompletion, RecipeInfo, StepKind},
 };
 /// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::{
@@ -21,8 +21,9 @@ use crate::{
         DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
         PropagationRequest, PropagationService, SharedPropagationContext,
     },
+    dynamics::transfers::scan::{PreparedBodyEphemeris, planning_transfer_arrival_epochs},
     mission::scenario::{DynamicsSpec, ScenarioSpec},
-    mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
+    mission::spacecraft::{Spacecraft, SpacecraftState},
     runtime::context::Context,
     runtime::errors::{LeibnizError, LeibnizResult},
     runtime::validation::{Validatable, Validated},
@@ -35,7 +36,10 @@ const DEFAULT_PLANNING_MAX_BURNS: u32 = 2;
 pub struct PlanningService;
 
 impl PlanningService {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub(crate) fn prepare(
         objective: &ManeuverObjective,
         constraints: &ObjectiveConstraints,
@@ -45,19 +49,14 @@ impl PlanningService {
         prior_plan: &ManeuverPlan,
         ctx: Context<'_>,
     ) -> LeibnizResult<PreparedPlanningContext> {
-        let state_epoch = Some(initial_state_epoch(initial_state));
+        objective.validate()?;
+        constraints.validate()?;
+        let epoch = initial_state_epoch(initial_state, scenario.epoch_et())?;
         let state: [f64; 6] = initial_state.to_state_vector().try_into().map_err(|_| {
             LeibnizError::validation(
                 "objective planning requires a six-element translational spacecraft state",
             )
         })?;
-        if let (Some(scenario_epoch), Some(spacecraft_epoch)) = (scenario.epoch_et(), state_epoch)
-            && (scenario_epoch - spacecraft_epoch).abs() > f64::EPSILON
-        {
-            return Err(LeibnizError::validation(
-                "scenario epoch_et must match spacecraft state epoch when both are provided",
-            ));
-        }
         if !scenario
             .frame()
             .eq_ignore_ascii_case(initial_state.frame().name())
@@ -67,7 +66,6 @@ impl PlanningService {
             ));
         }
 
-        let epoch = state_epoch.or(scenario.epoch_et()).unwrap_or(0.0);
         let time_origin_epoch = scenario.epoch_et().unwrap_or(epoch);
         let planning_window = derive_planning_window(objective, constraints, prior_plan, epoch);
         let mut resolve_times = planning_window_bounds(&planning_window);
@@ -77,23 +75,24 @@ impl PlanningService {
         let requirements = planning_environment_requirements(objective, constraints, prior_plan)?;
         let environment =
             ctx.resolve_environment_with_requirements(scenario, &resolve_times, &requirements)?;
-        let (mu, dynamics_mode) = planning_dynamics_mode(scenario.dynamics(), &environment)?;
+        let _ = planning_dynamics_mode(scenario.dynamics(), &environment)?;
         let model_spec = match scenario.dynamics() {
             DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
             _ => environment.dynamics().to_model_spec()?,
         };
 
-        Ok(PreparedPlanningContext {
+        let context = PreparedPlanningContext::new(
             state,
             epoch,
-            mu,
-            dynamics_mode,
-            integrator: planning_integrator(),
+            planning_integrator(),
             planning_window,
-            model_spec: std::sync::Arc::new(model_spec),
+            model_spec,
             time_origin_epoch,
-            environment: std::sync::Arc::new(environment),
-        })
+            std::sync::Arc::new(environment),
+        )?;
+        let body_transfer_ephemerides =
+            prepare_body_transfer_ephemerides(objective, scenario, &ctx)?;
+        Ok(context.with_body_transfer_ephemerides(body_transfer_ephemerides))
     }
 
     pub(crate) fn execution_context(
@@ -131,18 +130,105 @@ impl PlanningService {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct BodyTransferEphemerisRequest {
+    body: crate::environment::bodies::BodyRegistryKey,
+    earliest_epoch: f64,
+    latest_epoch: f64,
+}
+
+fn prepare_body_transfer_ephemerides(
+    objective: &ManeuverObjective,
+    scenario: &Validated<ScenarioSpec>,
+    ctx: &Context<'_>,
+) -> LeibnizResult<Vec<PreparedBodyEphemeris>> {
+    let mut requests = Vec::new();
+    collect_body_transfer_ephemeris_requests(objective, &mut requests);
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let central_body_key = scenario.central_body().ok_or_else(|| {
+        LeibnizError::validation("body-transfer planning requires a scenario central-body identity")
+    })?;
+    let central_body = ctx.bodies().get_by_key(central_body_key).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "body-transfer planning central body '{central_body_key}' is not registered"
+        ))
+    })?;
+
+    requests
+        .into_iter()
+        .map(|request| {
+            let target_body = ctx.bodies().get_by_key(&request.body).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "body-transfer planning target '{}' is not registered",
+                    request.body
+                ))
+            })?;
+            let epochs =
+                planning_transfer_arrival_epochs(request.earliest_epoch, request.latest_epoch)?;
+            let states = target_body.states_at(&epochs, central_body, scenario.frame(), ctx)?;
+            PreparedBodyEphemeris::new(
+                request.body,
+                central_body_key.clone(),
+                scenario.frame().to_string(),
+                request.earliest_epoch,
+                request.latest_epoch,
+                epochs,
+                states,
+            )
+        })
+        .collect()
+}
+
+fn collect_body_transfer_ephemeris_requests(
+    objective: &ManeuverObjective,
+    requests: &mut Vec<BodyTransferEphemerisRequest>,
+) {
+    let mut pending = vec![objective];
+    while let Some(objective) = pending.pop() {
+        let candidate = match objective {
+            ManeuverObjective::Rendezvous { body, window }
+            | ManeuverObjective::Flyby { body, window, .. }
+            | ManeuverObjective::OrbitInsertion { body, window, .. } => {
+                Some(BodyTransferEphemerisRequest {
+                    body: body.clone(),
+                    earliest_epoch: window.earliest,
+                    latest_epoch: window.latest,
+                })
+            }
+            ManeuverObjective::Sequence { objectives } => {
+                pending.extend(objectives.iter().rev());
+                None
+            }
+            _ => None,
+        };
+
+        if let Some(candidate) = candidate
+            && !requests.iter().any(|existing| {
+                existing.body == candidate.body
+                    && existing.earliest_epoch.to_bits() == candidate.earliest_epoch.to_bits()
+                    && existing.latest_epoch.to_bits() == candidate.latest_epoch.to_bits()
+            })
+        {
+            requests.push(candidate);
+        }
+    }
+}
+
 fn planning_dynamics_mode<E: DynamicsQuery + ?Sized>(
     scenario_dynamics: &DynamicsSpec,
     environment: &E,
 ) -> LeibnizResult<(f64, DynamicsMode)> {
     match (scenario_dynamics, environment.dynamics()) {
         (DynamicsSpec::TwoBody, ResolvedDynamicsData::TwoBody { mu }) => {
-            Ok((*mu, DynamicsMode::TwoBody { mu: *mu }))
+            Ok((mu.raw(), DynamicsMode::TwoBody { mu: mu.raw() }))
         }
         (DynamicsSpec::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { mass_ratio, .. }) => Ok((
-            *mass_ratio,
+            mass_ratio.raw(),
             DynamicsMode::Cr3bp {
-                mu_star: *mass_ratio,
+                mu_star: mass_ratio.raw(),
             },
         )),
         (DynamicsSpec::NBody, ResolvedDynamicsData::NBody(data)) => {
@@ -187,12 +273,13 @@ fn planning_integrator() -> IntegratorConfig {
     }
 }
 
-fn initial_state_epoch(initial_state: &SpacecraftState) -> f64 {
-    match initial_state.time() {
-        TimeTag::EphemerisTime(epoch)
-        | TimeTag::RelativeSeconds(epoch)
-        | TimeTag::Nondimensional(epoch) => *epoch,
-    }
+fn initial_state_epoch(
+    initial_state: &SpacecraftState,
+    scenario_epoch: Option<f64>,
+) -> LeibnizResult<f64> {
+    initial_state
+        .time()
+        .physical_request_epoch(scenario_epoch, "objective planning")
 }
 
 fn materialize_prior_plan_state(
@@ -202,7 +289,7 @@ fn materialize_prior_plan_state(
     initial_state: &SpacecraftState,
     prior_plan: &ManeuverPlan,
 ) -> LeibnizResult<([f64; 6], f64)> {
-    let start_epoch = initial_state_epoch(initial_state);
+    let start_epoch = initial_state_epoch(initial_state, scenario.epoch_et())?;
     let execution_end = base_context
         .planning_window
         .latest
@@ -299,11 +386,19 @@ fn extract_executed_state(
 ) -> LeibnizResult<[f64; 6]> {
     const EXECUTED_EPOCH_TOL_S: f64 = 1.0e-6;
 
+    let trajectory_epoch = response.trajectory.metadata().epoch_et.unwrap_or(0.0);
+    let executed_time = executed_epoch - trajectory_epoch;
+    if !executed_time.is_finite() {
+        return Err(LeibnizError::validation(
+            "prior maneuver execution produced a non-finite trajectory-relative time",
+        ));
+    }
+
     let state_index = response
         .trajectory
         .times()
         .iter()
-        .position(|time| (*time - executed_epoch).abs() <= EXECUTED_EPOCH_TOL_S)
+        .position(|time| (*time - executed_time).abs() <= EXECUTED_EPOCH_TOL_S)
         .ok_or_else(|| {
             LeibnizError::validation(format!(
                 "prior maneuver execution did not preserve a trajectory sample at epoch {executed_epoch}"
@@ -388,7 +483,7 @@ fn extend_window_for_trigger(
         BurnTrigger::Event(trigger) => {
             let window_start = trigger.window.map(|window| window[0]).unwrap_or(epoch);
             let default_window_end =
-                epoch + DEFAULT_EVENT_SEARCH_WINDOW_S * (trigger.occurrence.max(1) as f64 + 1.0);
+                epoch + DEFAULT_EVENT_SEARCH_WINDOW_S * (trigger.occurrence as f64 + 1.0);
             let window_end = trigger
                 .window
                 .map(|window| window[1])
@@ -434,50 +529,50 @@ fn extend_window_for_objective(
     earliest: &mut f64,
     latest: &mut f64,
 ) {
-    match objective {
-        ManeuverObjective::MatchElement { epoch_ref, .. }
-        | ManeuverObjective::MatchPlane { epoch_ref, .. }
-        | ManeuverObjective::CoplanarTransfer { epoch_ref, .. } => match epoch_ref {
-            crate::mission::objectives::types::EpochRef::Fixed(reference_epoch) => {
-                *earliest = earliest.min(*reference_epoch);
-                *latest = latest.max(*reference_epoch);
+    let mut pending = vec![objective];
+    while let Some(objective) = pending.pop() {
+        match objective {
+            ManeuverObjective::MatchElement { epoch_ref, .. }
+            | ManeuverObjective::MatchPlane { epoch_ref, .. }
+            | ManeuverObjective::CoplanarTransfer { epoch_ref, .. } => match epoch_ref {
+                crate::mission::objectives::types::EpochRef::Fixed(reference_epoch) => {
+                    *earliest = earliest.min(*reference_epoch);
+                    *latest = latest.max(*reference_epoch);
+                }
+                crate::mission::objectives::types::EpochRef::AtManeuver => {
+                    *latest = latest.max(epoch + base_horizon);
+                }
+            },
+            ManeuverObjective::Rendezvous { window, .. }
+            | ManeuverObjective::Flyby { window, .. }
+            | ManeuverObjective::OrbitInsertion { window, .. } => {
+                *earliest = earliest.min(window.earliest);
+                *latest = latest.max(window.latest + base_horizon);
             }
-            crate::mission::objectives::types::EpochRef::AtManeuver => {
-                *latest = latest.max(epoch + base_horizon);
+            ManeuverObjective::WaitFor { condition } => match condition {
+                WaitCondition::Duration(dt) => {
+                    *latest = latest.max(epoch + dt.max(0.0));
+                }
+                WaitCondition::Epoch(target_epoch) => {
+                    *earliest = earliest.min(*target_epoch);
+                    *latest = latest.max(*target_epoch);
+                }
+                WaitCondition::Event { occurrence, .. } => {
+                    *latest = latest
+                        .max(epoch + DEFAULT_EVENT_SEARCH_WINDOW_S * (*occurrence as f64 + 1.0));
+                }
+            },
+            ManeuverObjective::Sequence { objectives } => {
+                pending.extend(objectives.iter().rev());
             }
-        },
-        ManeuverObjective::Rendezvous { window, .. }
-        | ManeuverObjective::Flyby { window, .. }
-        | ManeuverObjective::OrbitInsertion { window, .. } => {
-            *earliest = earliest.min(window.earliest);
-            *latest = latest.max(window.latest + base_horizon);
+            ManeuverObjective::MultiBodyTour { legs } => {
+                for leg in legs {
+                    *earliest = earliest.min(leg.window.earliest);
+                    *latest = latest.max(leg.window.latest + base_horizon);
+                }
+            }
+            _ => {}
         }
-        ManeuverObjective::WaitFor { condition } => match condition {
-            WaitCondition::Duration(dt) => {
-                *latest = latest.max(epoch + dt.max(0.0));
-            }
-            WaitCondition::Epoch(target_epoch) => {
-                *earliest = earliest.min(*target_epoch);
-                *latest = latest.max(*target_epoch);
-            }
-            WaitCondition::Event { occurrence, .. } => {
-                *latest = latest.max(
-                    epoch + DEFAULT_EVENT_SEARCH_WINDOW_S * ((*occurrence).max(1) as f64 + 1.0),
-                );
-            }
-        },
-        ManeuverObjective::Sequence { objectives } => {
-            for sub_objective in objectives {
-                extend_window_for_objective(sub_objective, epoch, base_horizon, earliest, latest);
-            }
-        }
-        ManeuverObjective::MultiBodyTour { legs } => {
-            for leg in legs {
-                *earliest = earliest.min(leg.window.earliest);
-                *latest = latest.max(leg.window.latest + base_horizon);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -511,8 +606,11 @@ impl ObjectivePlanner {
         objective: &ManeuverObjective,
         constraints: &ObjectiveConstraints,
         strategy: SolverStrategy,
-        context: &PlanningContext,
+        context: &PreparedPlanningContext,
     ) -> LeibnizResult<PlanningResult> {
+        ObjectiveTreeBudget::for_objective_with_strategy(objective, strategy)?;
+        objective.validate()?;
+        constraints.validate()?;
         // Resolve the best recipe
         let (recipe, _score) = self.registry.resolve(objective, context).ok_or_else(|| {
             LeibnizError::validation(format!("no recipe found for objective: {objective:?}"))
@@ -536,12 +634,13 @@ impl ObjectivePlanner {
         let mut result = merge_steps(step_results, &recipe_name)?;
 
         // Extract capture body name from recipe steps for VNB frame resolution
-        result.report.capture_body = steps.iter().find_map(|s| {
-            if let StepKind::Capture { body: Some(b), .. } = &s.kind {
-                Some(b.clone())
-            } else {
-                None
-            }
+        result.report.capture_body = steps.iter().find_map(|s| match &s.kind {
+            StepKind::Capture { encounter, .. } => Some(encounter.body().clone()),
+            StepKind::BallisticEncounter {
+                selected_encounter,
+                completion: BallisticEncounterCompletion::OrbitInsertion { .. },
+            } => Some(selected_encounter.intent().body().clone()),
+            _ => None,
         });
 
         // Attach element targets for primer-in-the-loop re-optimization
@@ -562,50 +661,20 @@ impl ObjectivePlanner {
 
         // Primer vector refinement (optional, requires ≥2 burns)
         if constraints.primer_refine {
-            result = refine_with_primer(&result, context, context.integrator);
+            return refine_with_primer(&result, context, context.integrator, constraints);
         }
 
-        // Apply constraints: filter out burns exceeding budget
-        if let Some(max_dv) = constraints.max_total_dv_km_s
-            && result.plan.impulsive_delta_v_sum_km_s() > max_dv
-        {
-            result.report.converged = false;
-        }
-        if let Some(max_burns) = constraints.max_burns
-            && result.plan.impulsive_burns().count() > max_burns as usize
-        {
-            let mut kept_impulsive = 0usize;
-            let commands = result
-                .plan
-                .commands()
-                .iter()
-                .cloned()
-                .take_while(|command| match command {
-                    ManeuverCommand::Impulsive(_) => {
-                        if kept_impulsive >= max_burns as usize {
-                            false
-                        } else {
-                            kept_impulsive += 1;
-                            true
-                        }
-                    }
-                    ManeuverCommand::Finite(_) => true,
-                })
-                .collect();
-            result.plan =
-                crate::dynamics::maneuvers::types::ManeuverPlan::new(commands)?.into_inner();
-        }
-
-        Ok(result)
+        finalize_planning_result(result, context, constraints)
     }
 
     /// List all recipes applicable to the given objective and context.
     pub fn list_available(
         &self,
         objective: &ManeuverObjective,
-        context: &PlanningContext,
-    ) -> Vec<RecipeInfo> {
-        self.registry.list_applicable(objective, context)
+        context: &PreparedPlanningContext,
+    ) -> LeibnizResult<Vec<RecipeInfo>> {
+        objective.validate()?;
+        Ok(self.registry.list_applicable(objective, context))
     }
 }
 

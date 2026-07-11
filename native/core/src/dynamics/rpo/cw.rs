@@ -1,7 +1,7 @@
 //! Clohessy–Wiltshire (CW) linearized relative-motion model — M8.
 //!
 //! Frame convention (frozen, see `rpo/mod.rs`): target-centered RSW/LVLH
-//! matching `rsw_basis_from_rv` (`environment/frames/math.rs:189`) — x radial
+//! matching `LocalOrbitalBasis::rsw` — x radial
 //! (R), y along-track (S), z cross-track (W). Relative state vector order is
 //! `[x, y, z, vx, vy, vz]`, units km and km/s.
 //!

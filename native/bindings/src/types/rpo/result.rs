@@ -7,7 +7,11 @@
 //! transitions to Python. Getters return plain Python lists (floats,
 //! nested lists, ints) — the NumPy conversion lives in the Python facade
 //! (`python/src/leibniz/api/mission/rpo.py`), mirroring the house rule
-//! that array policy stays out of the binding for this surface.
+//! that array policy stays out of the binding for this surface. ONE
+//! deliberate exception: `sensors` reuses the shared ADCS builder
+//! (`types/adcs/result.rs::sensor_channels_to_pylist`, dicts of NumPy
+//! arrays) so the RPO chaser's raw sensor telemetry is byte-for-byte the
+//! same shape as `PyAdcsResult.sensors`.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI; target LVLH
@@ -19,12 +23,23 @@
 //! analysis, not an authoritative state channel. Authoritative absolute
 //! state lives only on the kernel `SimulationRun` trace surface.
 
-use native_core::dynamics::rpo::{
-    BurnKind, BurnRecord, ExitReason, PhaseTransitionRecord, RpoComponentRunResponse, RpoRunOutcome,
+use std::{ops::Deref, sync::Arc};
+
+use native_core::{
+    dynamics::rpo::{
+        BurnKind, BurnRecord, ExitReason, PhaseTransitionRecord, RpoComponentRunResponse,
+        RpoRunOutcome,
+    },
+    simulation::ComponentOutput,
 };
 use pyo3::{
+    exceptions::PyValueError,
     prelude::*,
     types::{PyDict, PyList},
+};
+
+use crate::{
+    support::json_ops::json_value_to_py_dict, types::adcs::result::sensor_channels_to_pylist,
 };
 
 /// Frozen outcome string for [`RpoRunOutcome`]: one of
@@ -74,6 +89,7 @@ fn burn_dict<'py>(py: Python<'py>, record: &BurnRecord) -> PyResult<Bound<'py, P
     entry.set_item("dv_lvlh_km_s", record.dv_lvlh_km_s)?;
     entry.set_item("dv_inertial_km_s", record.dv_inertial_km_s)?;
     entry.set_item("dv_mag_km_s", record.dv_mag_km_s)?;
+    entry.set_item("duration_s", record.duration_s)?;
     Ok(entry)
 }
 
@@ -101,13 +117,29 @@ fn transition_dict<'py>(
 #[derive(Debug, Clone)]
 pub(crate) struct PyRpoResult {
     /// Wrapped core response.
-    pub(crate) inner: RpoComponentRunResponse,
+    inner: SharedRpoResponse,
+}
+
+#[derive(Debug, Clone)]
+struct SharedRpoResponse(Arc<ComponentOutput>);
+
+impl Deref for SharedRpoResponse {
+    type Target = RpoComponentRunResponse;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_rpo()
+            .expect("SharedRpoResponse must hold an RPO component output")
+    }
 }
 
 impl PyRpoResult {
-    /// Wrap a core component-run response.
-    pub(crate) fn from_response(inner: RpoComponentRunResponse) -> Self {
-        Self { inner }
+    /// Share a core component output without cloning its telemetry buffers.
+    pub(crate) fn from_component_output(output: Arc<ComponentOutput>) -> Self {
+        debug_assert!(output.as_rpo().is_some());
+        Self {
+            inner: SharedRpoResponse(output),
+        }
     }
 }
 
@@ -170,6 +202,38 @@ impl PyRpoResult {
         self.inner.adcs.q_ref_bi.clone()
     }
 
+    /// Raw per-sensor measurement telemetry of the chaser's configured
+    /// attitude sensors: the IDENTICAL dict/NumPy list shape as
+    /// `PyAdcsResult.sensors` (shared builder — an intentional exception
+    /// to this surface's plain-list rule so the two components' sensor
+    /// payloads never diverge): one dict per sensor with `id`, `kind`
+    /// (`gyro` / `star_tracker` / `magnetometer` / `sun_sensor` /
+    /// `orbit`), `times_s` (due control ticks, seconds), `valid` (per-row
+    /// bool; false = the due sample dropped out and the measurement row
+    /// repeats the last valid value — gate on `valid`), plus the
+    /// kind-specific measurement arrays (gyro `omega_meas_b_rad_s` rad/s,
+    /// star tracker `q_meas_bi` scalar-first Hamilton body-to-inertial,
+    /// magnetometer `b_meas_b_t` tesla, sun sensor `sun_meas_b` unit body
+    /// direction, orbit `r_meas_i_km` / `v_meas_i_km_s` km, km/s).
+    /// Empty list = no sensors configured.
+    #[getter]
+    fn sensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        sensor_channels_to_pylist(py, &self.inner.sensors)
+    }
+
+    /// Provenance of the target attitude and angular rate consumed by RPO.
+    #[getter]
+    fn target_attitude_provenance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let provenance = &self.inner.target_attitude_provenance;
+        let out = PyDict::new(py);
+        out.set_item("source", provenance.source())?;
+        out.set_item("object_id", provenance.object_id())?;
+        if let Some(mode) = provenance.scripted_mode() {
+            out.set_item("mode", mode)?;
+        }
+        Ok(out)
+    }
+
     /// How the run ended: `"sequence_complete"`, `"span_complete"`, or
     /// `"aborted"` (frozen string set).
     #[getter]
@@ -229,26 +293,62 @@ impl PyRpoResult {
         Ok(list)
     }
 
-    /// The full result payload as one plain dict (the house passthrough
-    /// idiom): every getter above under its own key.
+    /// Complete relative-motion telemetry canonical section.
+    #[getter]
+    fn telemetry(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let payload = self.to_dict(py)?;
+        Ok(payload
+            .get_item("telemetry")?
+            .expect("canonical RPO payload has telemetry")
+            .unbind())
+    }
+
+    /// Complete chaser ADCS telemetry canonical section.
+    #[getter]
+    fn adcs_telemetry(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let payload = self.to_dict(py)?;
+        Ok(payload
+            .get_item("adcs")?
+            .expect("canonical RPO payload has adcs")
+            .unbind())
+    }
+
+    /// Complete chaser navigation canonical section, including estimator
+    /// updates and dropout records.
+    #[getter]
+    fn navigation(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let payload = self.to_dict(py)?;
+        Ok(payload
+            .get_item("nav")?
+            .expect("canonical RPO payload has nav")
+            .unbind())
+    }
+
+    /// Full safety-event records including condition indices.
+    #[getter]
+    fn safety_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let payload = self.to_dict(py)?;
+        Ok(payload
+            .get_item("safety_events")?
+            .expect("canonical RPO payload has safety_events")
+            .unbind())
+    }
+
+    /// Capture summary, or `None` when docking capture was not configured.
+    #[getter]
+    fn capture(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let payload = self.to_dict(py)?;
+        Ok(payload
+            .get_item("capture")?
+            .map_or_else(|| py.None(), Bound::unbind))
+    }
+
+    /// Canonical component payload shared byte-for-byte with CLI JSON and
+    /// `SimulationRun.to_dict`.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let out = PyDict::new(py);
-        out.set_item("times_s", self.times_s())?;
-        out.set_item("position_lvlh_km", self.position_lvlh_km())?;
-        out.set_item("velocity_lvlh_km_s", self.velocity_lvlh_km_s())?;
-        out.set_item("range_km", self.range_km())?;
-        out.set_item("range_rate_km_s", self.range_rate_km_s())?;
-        out.set_item("phase_index", self.phase_index())?;
-        out.set_item("q_true_bi", self.q_true_bi())?;
-        out.set_item("q_ref_bi", self.q_ref_bi())?;
-        out.set_item("outcome", self.outcome())?;
-        out.set_item("abort_reason", self.abort_reason())?;
-        out.set_item("total_dv_km_s", self.total_dv_km_s())?;
-        out.set_item("seed", self.seed())?;
-        out.set_item("t_final_s", self.t_final_s())?;
-        out.set_item("burns", self.burns(py)?)?;
-        out.set_item("phase_transitions", self.phase_transitions(py)?)?;
-        Ok(out)
+        let value = leibniz_config::output::rpo::rpo_response_value(&self.inner)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py_dict(py, &value)
     }
 
     fn __repr__(&self) -> String {

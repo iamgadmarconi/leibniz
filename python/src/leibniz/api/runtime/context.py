@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from functools import lru_cache
-from typing import Mapping, Optional
+from typing import Literal, Mapping, Optional
 
 import leibniz._native as _native
 
@@ -17,9 +16,28 @@ class Context:
         """Build a SPICE-free context for analytic two-body simulations."""
         return cls(_native.Context.analytic())
 
+    @classmethod
+    def spice(cls, dll_path: Optional[str] = None) -> "Context":
+        """Build an explicit native-SPICE context.
+
+        Pass ``dll_path`` to initialize the native backend. When omitted, a
+        backend previously initialized by the host environment is required.
+        """
+        return cls(_native.Context.spice(dll_path))
+
+    @classmethod
+    def from_environment(cls) -> "Context":
+        """Use the native-SPICE backend initialized by the host environment."""
+        return cls.spice()
+
     @property
     def native(self) -> _native.Context:
         return self._native
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Runtime operations genuinely provided by this context."""
+        return frozenset(self._native.capabilities())
 
     def bodies(self):
         return self._native.bodies()
@@ -38,11 +56,16 @@ class Context:
         mu_km3_s2: float = 0.0,
         radius_km: float = 0.0,
         kernel: Optional[str] = None,
+        registration_policy: Literal[
+            "reject_existing", "replace_explicit"
+        ] = "reject_existing",
     ) -> str:
         """Register a SPICE-backed custom body not present in the catalog.
 
         When ``kernel`` is given, the BSP is loaded and validated to cover
-        ``naif_id`` before the body is registered. Returns the registry key.
+        ``naif_id`` before the body is registered. Existing keys are rejected
+        unless ``registration_policy="replace_explicit"`` is supplied. Returns
+        the registry key.
         """
         return self._native.add_body(
             name,
@@ -50,6 +73,7 @@ class Context:
             mu_km3_s2=mu_km3_s2,
             radius_km=radius_km,
             kernel=kernel,
+            registration_policy=registration_policy,
         )
 
     def add_body_from_elements(
@@ -62,13 +86,18 @@ class Context:
         mu_km3_s2: float = 0.0,
         radius_km: float = 0.0,
         naif_id: Optional[int] = None,
+        registration_policy: Literal[
+            "reject_existing", "replace_explicit"
+        ] = "reject_existing",
     ) -> str:
         """Register a custom body from mean Keplerian elements.
 
         ``elements`` uses the SBDB/MPC small-body convention (ecliptic J2000
         about ``center``): ``sma_km`` or ``sma_au``, plus ``ecc``,
         ``inc_deg``, ``raan_deg``, ``aop_deg``, ``mean_anomaly_deg``.
-        No SPICE kernel is required. Returns the registry key.
+        No SPICE kernel is required. Existing keys are rejected unless
+        ``registration_policy="replace_explicit"`` is supplied. Returns the
+        registry key.
         """
         return self._native.add_body_from_elements(
             name,
@@ -78,6 +107,7 @@ class Context:
             mu_km3_s2=mu_km3_s2,
             radius_km=radius_km,
             naif_id=naif_id,
+            registration_policy=registration_policy,
         )
 
     def add_body_from_tle(
@@ -89,10 +119,15 @@ class Context:
         mu_km3_s2: float = 0.0,
         radius_km: float = 0.0,
         naif_id: Optional[int] = None,
+        registration_policy: Literal[
+            "reject_existing", "replace_explicit"
+        ] = "reject_existing",
     ) -> str:
         """Register a custom Earth-orbiting body from a TLE (SGP4).
 
-        Returns the registry key.
+        Existing keys are rejected unless
+        ``registration_policy="replace_explicit"`` is supplied. Returns the
+        registry key.
         """
         return self._native.add_body_from_tle(
             name,
@@ -101,12 +136,8 @@ class Context:
             mu_km3_s2=mu_km3_s2,
             radius_km=radius_km,
             naif_id=naif_id,
+            registration_policy=registration_policy,
         )
 
     def __repr__(self) -> str:
         return "Context()"
-
-
-@lru_cache(maxsize=1)
-def _catalog_context() -> Context:
-    return Context()

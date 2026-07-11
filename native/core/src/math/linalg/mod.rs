@@ -1,4 +1,4 @@
-use nalgebra::{DMatrix, DVector, Matrix6};
+use nalgebra::{DMatrix, DVector, Matrix6, linalg::SVD};
 use num_complex::Complex;
 
 /// Linear algebra utilities for dynamical-systems analysis.
@@ -47,6 +47,22 @@ impl EigenResult {
         if n != 6 || self.eigenvectors.len() != 36 {
             return false;
         }
+        if self
+            .eigenvalues
+            .iter()
+            .chain(self.eigenvectors.iter())
+            .any(|value| !complex_is_finite(*value))
+        {
+            return false;
+        }
+        if self.eigenvectors.chunks_exact(6).any(|column| {
+            let norm = column
+                .iter()
+                .fold(0.0_f64, |norm, value| norm.hypot(value.norm()));
+            !norm.is_finite() || norm <= EIGENVECTOR_ZERO_TOLERANCE
+        }) {
+            return false;
+        }
         let total = self.stable_idx.len() + self.unstable_idx.len() + self.center_idx.len();
         if total != n {
             return false;
@@ -86,30 +102,55 @@ impl Default for DenseSolveOptions {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+const EIGENVECTOR_ZERO_TOLERANCE: f64 = 1.0e-14;
+const EIGENPAIR_RELATIVE_RESIDUAL_TOLERANCE: f64 = 1.0e-8;
+
+#[inline]
+fn complex_is_finite(value: Complex<f64>) -> bool {
+    value.re.is_finite() && value.im.is_finite()
+}
+
 /// Extract complex eigenvalues from the quasi-upper-triangular Schur T matrix.
 ///
-/// Real eigenvalues appear as 1×1 diagonal blocks; complex conjugate pairs
-/// appear as 2×2 blocks  [[a, b], [c, a]] with b·c < 0.
-fn schur_eigenvalues(t: &Matrix6<f64>) -> Vec<Complex<f64>> {
+/// Real eigenvalues appear as 1×1 diagonal blocks. Each 2×2 block is solved
+/// from its trace and determinant and may yield a real or conjugate pair.
+fn schur_eigenvalues(t: &Matrix6<f64>) -> LeibnizResult<Vec<Complex<f64>>> {
     let mut eigs: Vec<Complex<f64>> = Vec::with_capacity(6);
     let mut i = 0usize;
     while i < 6 {
         if i + 1 < 6 && t[(i + 1, i)] != 0.0 {
-            // 2×2 block → complex conjugate pair: eigenvalues = a ± sqrt(b*c)
             let a = t[(i, i)];
             let b = t[(i, i + 1)];
             let c = t[(i + 1, i)];
-            let disc = b * c; // b*c < 0 for genuine complex pairs
-            let im = (-disc).sqrt();
-            eigs.push(Complex::new(a, im));
-            eigs.push(Complex::new(a, -im));
+            let d = t[(i + 1, i + 1)];
+            let mean = 0.5 * (a + d);
+            let radicand = (0.5 * (a - d)).powi(2) + b * c;
+            if !mean.is_finite() || !radicand.is_finite() {
+                return Err(LeibnizError::runtime(
+                    "6x6 Schur block produced a non-finite eigenvalue",
+                ));
+            }
+            if radicand >= 0.0 {
+                let root = radicand.sqrt();
+                eigs.push(Complex::new(mean + root, 0.0));
+                eigs.push(Complex::new(mean - root, 0.0));
+            } else {
+                let imaginary = (-radicand).sqrt();
+                eigs.push(Complex::new(mean, imaginary));
+                eigs.push(Complex::new(mean, -imaginary));
+            }
             i += 2;
         } else {
             eigs.push(Complex::new(t[(i, i)], 0.0));
             i += 1;
         }
     }
-    eigs
+    if eigs.len() != 6 || eigs.iter().any(|value| !complex_is_finite(*value)) {
+        return Err(LeibnizError::runtime(
+            "6x6 Schur decomposition did not produce six finite eigenvalues",
+        ));
+    }
+    Ok(eigs)
 }
 
 /// Remove small imaginary/real noise below `tol`.
@@ -120,105 +161,114 @@ fn clean_complex(z: Complex<f64>, tol: f64) -> Complex<f64> {
     Complex::new(re, im)
 }
 
-/// Sort eigenvalues by |λ| descending and return the sort permutation.
-fn sort_by_magnitude_desc(eigs: &mut Vec<Complex<f64>>) -> Vec<usize> {
+/// Return the permutation that sorts eigenvalues by |λ| descending.
+fn magnitude_descending_permutation(eigs: &[Complex<f64>]) -> Vec<usize> {
     let n = eigs.len();
     let mut perm: Vec<usize> = (0..n).collect();
     perm.sort_by(|&a, &b| {
         eigs[b]
             .norm()
-            .partial_cmp(&eigs[a].norm())
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&eigs[a].norm())
+            .then_with(|| a.cmp(&b))
     });
-    let sorted: Vec<Complex<f64>> = perm.iter().map(|&i| eigs[i]).collect();
-    *eigs = sorted;
     perm
 }
 
 /// Pivot-normalize a complex 6-vector (divide by its first non-negligible
 /// component) and ensure a positive real pivot for effectively-real vectors.
 /// Matches hiten's `_sort_eigenvalues` normalization step exactly.
-fn pivot_normalize(v: &mut [Complex<f64>; 6]) {
-    const TOL: f64 = 1e-14;
-    // Find pivot index
-    let pivot_idx = v.iter().position(|z| z.norm() > TOL);
-    if let Some(p) = pivot_idx {
-        let pivot = v[p];
-        if pivot.norm() > TOL {
-            for z in v.iter_mut() {
-                *z /= pivot;
-            }
-        }
-        // Zero out infinitesimals
-        for z in v.iter_mut() {
-            *z = clean_complex(*z, TOL);
-        }
-        // Deterministic sign for effectively-real vectors
-        let max_imag = v.iter().map(|z| z.im.abs()).fold(0.0_f64, f64::max);
-        if max_imag < TOL && v[p].re < 0.0 {
-            for z in v.iter_mut() {
-                z.re = -z.re;
-                z.im = -z.im;
-            }
-        }
+fn pivot_normalize(v: &mut [Complex<f64>; 6]) -> LeibnizResult<()> {
+    if v.iter().any(|value| !complex_is_finite(*value)) {
+        return Err(LeibnizError::runtime(
+            "eigenvector contains a non-finite component",
+        ));
     }
+    let pivot_index = v
+        .iter()
+        .position(|value| value.norm() > EIGENVECTOR_ZERO_TOLERANCE)
+        .ok_or_else(|| LeibnizError::runtime("eigenvector has zero magnitude"))?;
+    let pivot = v[pivot_index];
+    for value in v.iter_mut() {
+        *value = clean_complex(*value / pivot, EIGENVECTOR_ZERO_TOLERANCE);
+    }
+    if v.iter().any(|value| !complex_is_finite(*value)) {
+        return Err(LeibnizError::runtime(
+            "eigenvector normalization produced a non-finite component",
+        ));
+    }
+    Ok(())
 }
 
-/// Compute eigenvectors corresponding to a set of complex eigenvalues by
-/// building the null space of (A - λI) via Gaussian elimination with partial
-/// pivoting. For a 6×6 system this is fast enough without any crate.
-fn null_vector(a: &Matrix6<f64>, lambda: Complex<f64>) -> [Complex<f64>; 6] {
-    // Build complex (A - λI)
-    let mut m = [[Complex::new(0.0, 0.0); 6]; 6];
+/// Compute the right singular vector spanning the numerical null space of
+/// `(A - λI)` and reject SVD non-convergence or a degenerate result.
+fn null_vector(a: &Matrix6<f64>, lambda: Complex<f64>) -> LeibnizResult<[Complex<f64>; 6]> {
+    let mut shifted = Matrix6::<Complex<f64>>::zeros();
     for r in 0..6 {
         for c in 0..6 {
-            m[r][c] = Complex::new(a[(r, c)], 0.0);
+            shifted[(r, c)] = Complex::new(a[(r, c)], 0.0);
         }
-        m[r][r] -= lambda;
+        shifted[(r, r)] -= lambda;
     }
+    let decomposition = SVD::try_new(shifted, false, true, 1.0e-14, 10_000)
+        .ok_or_else(|| LeibnizError::runtime("complex eigenvector SVD did not converge"))?;
+    let v_t = decomposition
+        .v_t
+        .ok_or_else(|| LeibnizError::runtime("complex eigenvector SVD omitted V^H"))?;
+    let minimum_index = decomposition
+        .singular_values
+        .iter()
+        .enumerate()
+        .min_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map(|(index, _)| index)
+        .ok_or_else(|| LeibnizError::runtime("complex eigenvector SVD had no singular values"))?;
+    let mut vector = [Complex::new(0.0, 0.0); 6];
+    for column in 0..6 {
+        vector[column] = v_t[(minimum_index, column)].conj();
+    }
+    pivot_normalize(&mut vector)?;
+    Ok(vector)
+}
 
-    // Forward elimination with partial pivoting
-    let n = 6usize;
-    for col in 0..n {
-        // Find pivot
-        let pivot_row = (col..n).max_by(|&a, &b| {
-            m[a][col]
-                .norm()
-                .partial_cmp(&m[b][col].norm())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if let Some(pr) = pivot_row {
-            m.swap(col, pr);
+fn eigenpair_residual(
+    matrix: &Matrix6<f64>,
+    lambda: Complex<f64>,
+    vector: &[Complex<f64>; 6],
+) -> LeibnizResult<(f64, f64)> {
+    let mut residual_norm = 0.0_f64;
+    let mut vector_norm = 0.0_f64;
+    let mut matrix_norm = 0.0_f64;
+    for row in 0..6 {
+        let mut product = Complex::new(0.0, 0.0);
+        for column in 0..6 {
+            product += Complex::new(matrix[(row, column)], 0.0) * vector[column];
+            matrix_norm = matrix_norm.hypot(matrix[(row, column)].abs());
         }
-        let diag = m[col][col];
-        if diag.norm() < 1e-30 {
-            continue;
-        }
-        for r in (col + 1)..n {
-            let factor = m[r][col] / diag;
-            for c in col..n {
-                let sub = factor * m[col][c];
-                m[r][c] -= sub;
-            }
-        }
+        residual_norm = residual_norm.hypot((product - lambda * vector[row]).norm());
+        vector_norm = vector_norm.hypot(vector[row].norm());
     }
+    let scale = (matrix_norm + lambda.norm()) * vector_norm;
+    if !residual_norm.is_finite() || !scale.is_finite() || vector_norm <= EIGENVECTOR_ZERO_TOLERANCE
+    {
+        return Err(LeibnizError::runtime(
+            "eigenpair residual evaluation was non-finite or degenerate",
+        ));
+    }
+    Ok((residual_norm, scale))
+}
 
-    // Back substitution: free variable at last position = 1
-    let mut x = [Complex::new(0.0, 0.0); 6];
-    x[n - 1] = Complex::new(1.0, 0.0);
-    for row in (0..n - 1).rev() {
-        let mut s = Complex::new(0.0, 0.0);
-        for c in (row + 1)..n {
-            s += m[row][c] * x[c];
-        }
-        let d = m[row][row];
-        x[row] = if d.norm() > 1e-30 {
-            -s / d
-        } else {
-            Complex::new(0.0, 0.0)
-        };
+fn validate_eigenpair(
+    matrix: &Matrix6<f64>,
+    lambda: Complex<f64>,
+    vector: &[Complex<f64>; 6],
+) -> LeibnizResult<()> {
+    let (residual, scale) = eigenpair_residual(matrix, lambda, vector)?;
+    let tolerance = EIGENPAIR_RELATIVE_RESIDUAL_TOLERANCE * scale.max(f64::MIN_POSITIVE);
+    if residual > tolerance {
+        return Err(LeibnizError::runtime(format!(
+            "eigenpair residual {residual:.3e} exceeds scale-aware tolerance {tolerance:.3e}"
+        )));
     }
-    x
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -236,38 +286,49 @@ fn null_vector(a: &Matrix6<f64>, lambda: Complex<f64>) -> [Complex<f64>; 6] {
 ///   unstable ↔ `|λ| > 1 + δ`, center otherwise.
 /// - `discrete = false` (Jacobian / flow): stable ↔ `Re(λ) < −δ`,
 ///   unstable ↔ `Re(λ) > +δ`, center otherwise.
-pub fn eigenvalue_decomposition(a: &[f64; 36], delta: f64, discrete: bool) -> EigenResult {
-    let mat = Matrix6::from_row_slice(a);
-    let (q, t) = mat.schur().unpack();
-
-    let mut eigenvalues = schur_eigenvalues(&t);
-    // Clean small noise
-    for ev in eigenvalues.iter_mut() {
-        *ev = clean_complex(*ev, 1e-12);
+///
+/// # Errors
+///
+/// Returns an error when the matrix or classification tolerance is non-finite,
+/// an eigenvector is unavailable or degenerate, or any sorted eigenpair fails
+/// its scale-aware residual check.
+pub fn eigenvalue_decomposition(
+    a: &[f64; 36],
+    delta: f64,
+    discrete: bool,
+) -> LeibnizResult<EigenResult> {
+    if a.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::validation(
+            "eigendecomposition requires a finite 6x6 matrix",
+        ));
     }
-    // Sort |λ| descending — makes output deterministic (hiten's
-    // `_sort_eigenvalues` preserves numpy's arbitrary order; we do better)
-    sort_by_magnitude_desc(&mut eigenvalues);
+    if !delta.is_finite() || delta < 0.0 {
+        return Err(LeibnizError::validation(
+            "eigendecomposition classification tolerance must be finite and non-negative",
+        ));
+    }
+    let mat = Matrix6::from_row_slice(a);
+    let (_q, t) = mat.schur().unpack();
+    let unsorted_eigenvalues = schur_eigenvalues(&t)?;
+    let unsorted_eigenvectors = unsorted_eigenvalues
+        .iter()
+        .copied()
+        .map(|lambda| {
+            let vector = null_vector(&mat, lambda)?;
+            validate_eigenpair(&mat, lambda, &vector)?;
+            Ok(vector)
+        })
+        .collect::<LeibnizResult<Vec<_>>>()?;
 
-    // Compute and normalize eigenvectors
+    // One explicit permutation governs both halves of every eigenpair.
+    let permutation = magnitude_descending_permutation(&unsorted_eigenvalues);
+    let eigenvalues = permutation
+        .iter()
+        .map(|&source| unsorted_eigenvalues[source])
+        .collect::<Vec<_>>();
     let mut eigenvectors: Vec<Complex<f64>> = Vec::with_capacity(36);
-    for &lambda in &eigenvalues {
-        let mut v = null_vector(&mat, lambda);
-        // Fall back to Schur Q columns for real eigenvalues (more numerically
-        // stable than the null-space solver for near-degenerate cases)
-        if lambda.im.abs() < 1e-12 {
-            let col_idx = eigenvalues
-                .iter()
-                .position(|&ev| (ev - lambda).norm() < 1e-10)
-                .unwrap_or(0);
-            if col_idx < 6 {
-                for row in 0..6 {
-                    v[row] = Complex::new(q[(row, col_idx)], 0.0);
-                }
-            }
-        }
-        pivot_normalize(&mut v);
-        eigenvectors.extend_from_slice(&v);
+    for &source in &permutation {
+        eigenvectors.extend_from_slice(&unsorted_eigenvectors[source]);
     }
 
     // Classify
@@ -295,108 +356,171 @@ pub fn eigenvalue_decomposition(a: &[f64; 36], delta: f64, discrete: bool) -> Ei
         }
     }
 
-    EigenResult {
+    let result = EigenResult {
         eigenvalues,
         eigenvectors,
         stable_idx,
         unstable_idx,
         center_idx,
+    };
+    if !result.validate_correspondence() {
+        return Err(LeibnizError::runtime(
+            "eigendecomposition produced an incomplete or non-finite correspondence",
+        ));
     }
+    Ok(result)
 }
 
 /// Compute the three Floquet stability indices νᵢ = (λᵢ + 1/λᵢ) / 2 for a
 /// 6×6 monodromy matrix supplied as a row-major `[f64; 36]` array.
 ///
-/// Returns `(nu, eigenvalues)` where both slices have length 3 and 6
-/// respectively, sorted by |λ| descending.  Missing indices are filled with
-/// `Complex::new(NaN, NaN)`.
+/// Returns `(nu, eigenvalues)` where both arrays have length 3 and 6
+/// respectively, sorted by |λ| descending.
 ///
 /// ## Ordering guarantee (differs from hiten's robust backend)
 ///
 /// hiten's `_sort_eigenvalues` **preserves** numpy's arbitrary eigenvalue
 /// order — making ν indices platform-dependent. This implementation sorts by
 /// |λ| descending first (matching `rtbp.py`'s explicit sort), then applies
-/// the same pair-finding strategy:
+/// a deterministic complete pairing strategy:
 ///
-/// 1. Trivial pair (|λ| ≈ 1) → ν[0]
-/// 2. First non-trivial reciprocal pair → ν[1]
-/// 3. Second non-trivial reciprocal pair → ν[2]
-pub fn stability_indices(m: &[f64; 36], tol: f64) -> ([Complex<f64>; 3], [Complex<f64>; 6]) {
-    let mat = Matrix6::from_row_slice(m);
-    let (_q, t) = mat.schur().unpack();
-
-    let mut eigs = schur_eigenvalues(&t);
-    for ev in eigs.iter_mut() {
-        *ev = clean_complex(*ev, 1e-12);
+/// 1. Reciprocal pairs whose members both have |λ| ≈ 1 come first.
+/// 2. Remaining pairs are ordered by their larger magnitude, descending.
+/// 3. Each ν uses the larger-magnitude member in the exact
+///    `(λ + 1/λ) / 2` formula; its partner validates reciprocal completeness.
+///
+/// # Errors
+///
+/// Returns an error unless the tolerance is finite and in `(0, 1)`, the
+/// residual-checked eigensystem is complete, and all six eigenvalues admit one
+/// complete set of exactly three finite reciprocal pairs.
+pub fn stability_indices(
+    m: &[f64; 36],
+    tol: f64,
+) -> LeibnizResult<([Complex<f64>; 3], [Complex<f64>; 6])> {
+    if !tol.is_finite() || tol <= 0.0 || tol >= 1.0 {
+        return Err(LeibnizError::validation(
+            "Floquet reciprocal-pair tolerance must be finite and in (0, 1)",
+        ));
     }
-    // Deterministic: sort by |λ| descending
-    sort_by_magnitude_desc(&mut eigs);
-
-    let eigs6: [Complex<f64>; 6] = eigs
-        .clone()
+    let decomposition = eigenvalue_decomposition(m, tol, true)?;
+    let eigenvalues: [Complex<f64>; 6] = decomposition
+        .eigenvalues
         .try_into()
-        .unwrap_or_else(|_| [Complex::new(f64::NAN, f64::NAN); 6]);
-
-    let n = eigs.len();
-    let mut used = [false; 6];
-    let mut nu_list: Vec<Complex<f64>> = Vec::with_capacity(3);
-
-    // Step 1: trivial near-unit-magnitude pair first
-    let unit_indices: Vec<usize> = (0..n)
-        .filter(|&i| !used[i] && (eigs[i].norm() - 1.0).abs() <= tol)
-        .collect();
-
-    match unit_indices.len() {
-        0 => {}
-        1 => {
-            let i0 = unit_indices[0];
-            nu_list.push(stability_index(eigs[i0]));
-            used[i0] = true;
-        }
-        _ => {
-            let (i0, i1) = (unit_indices[0], unit_indices[1]);
-            nu_list.push(stability_index(eigs[i0]));
-            used[i0] = true;
-            used[i1] = true;
-        }
-    }
-
-    // Step 2: reciprocal pairs among the rest
-    for i in 0..n {
-        if used[i] {
-            continue;
-        }
-        let ev = eigs[i];
-        if ev.norm() < tol * tol {
-            used[i] = true;
-            continue;
-        }
-        let target = Complex::new(1.0, 0.0) / ev;
-        let match_j = (i + 1..n).find(|&j| !used[j] && (eigs[j] - target).norm() <= tol);
-        if let Some(j) = match_j {
-            nu_list.push(stability_index(ev));
-            used[i] = true;
-            used[j] = true;
+        .map_err(|_| LeibnizError::runtime("Floquet analysis requires exactly six eigenvalues"))?;
+    let pairs = reciprocal_eigenvalue_pairs(&eigenvalues, tol)?;
+    let mut indices = [Complex::new(0.0, 0.0); 3];
+    for (slot, (left, right)) in pairs.into_iter().enumerate() {
+        let representative = if eigenvalues[left].norm() >= eigenvalues[right].norm() {
+            eigenvalues[left]
         } else {
-            used[i] = true;
+            eigenvalues[right]
+        };
+        if !complex_is_finite(representative) || representative.norm() <= EIGENVECTOR_ZERO_TOLERANCE
+        {
+            return Err(LeibnizError::runtime(
+                "Floquet stability index requires a finite non-zero representative eigenvalue",
+            ));
         }
-        if nu_list.len() >= 3 {
-            break;
+        let reciprocal = Complex::new(1.0, 0.0) / representative;
+        let index = (representative + reciprocal) / Complex::new(2.0, 0.0);
+        if !complex_is_finite(index) {
+            return Err(LeibnizError::runtime(
+                "Floquet reciprocal pair produced a non-finite stability index",
+            ));
         }
+        indices[slot] = index;
     }
-
-    // Pad to length 3
-    while nu_list.len() < 3 {
-        nu_list.push(Complex::new(f64::NAN, f64::NAN));
-    }
-
-    let nu = [nu_list[0], nu_list[1], nu_list[2]];
-    (nu, eigs6)
+    Ok((indices, eigenvalues))
 }
 
-#[inline]
-fn stability_index(lambda: Complex<f64>) -> Complex<f64> {
-    (lambda + Complex::new(1.0, 0.0) / lambda) / Complex::new(2.0, 0.0)
+fn reciprocal_pair_residual(left: Complex<f64>, right: Complex<f64>) -> f64 {
+    let product = left * right;
+    (product - Complex::new(1.0, 0.0)).norm() / product.norm().max(1.0)
+}
+
+fn reciprocal_eigenvalue_pairs(
+    eigenvalues: &[Complex<f64>; 6],
+    tolerance: f64,
+) -> LeibnizResult<[(usize, usize); 3]> {
+    if eigenvalues
+        .iter()
+        .any(|value| !complex_is_finite(*value) || value.norm() <= EIGENVECTOR_ZERO_TOLERANCE)
+    {
+        return Err(LeibnizError::runtime(
+            "Floquet reciprocal pairing requires six finite non-zero eigenvalues",
+        ));
+    }
+
+    fn search(
+        eigenvalues: &[Complex<f64>; 6],
+        tolerance: f64,
+        used: &mut [bool; 6],
+        pairs: &mut Vec<(usize, usize)>,
+        score: f64,
+        best: &mut Option<(f64, Vec<(usize, usize)>)>,
+    ) {
+        let Some(left) = used.iter().position(|value| !*value) else {
+            if pairs.len() == 3
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score < *best_score)
+            {
+                *best = Some((score, pairs.clone()));
+            }
+            return;
+        };
+        used[left] = true;
+        for right in left + 1..6 {
+            if used[right] {
+                continue;
+            }
+            let residual = reciprocal_pair_residual(eigenvalues[left], eigenvalues[right]);
+            if residual > tolerance {
+                continue;
+            }
+            used[right] = true;
+            pairs.push((left, right));
+            search(eigenvalues, tolerance, used, pairs, score + residual, best);
+            pairs.pop();
+            used[right] = false;
+        }
+        used[left] = false;
+    }
+
+    let mut best = None;
+    search(
+        eigenvalues,
+        tolerance,
+        &mut [false; 6],
+        &mut Vec::with_capacity(3),
+        0.0,
+        &mut best,
+    );
+    let (_, mut pairs) = best.ok_or_else(|| {
+        LeibnizError::runtime(
+            "Floquet analysis requires exactly three complete reciprocal eigenvalue pairs",
+        )
+    })?;
+    pairs.sort_by(|&(left_a, right_a), &(left_b, right_b)| {
+        let unit_a = (eigenvalues[left_a].norm() - 1.0)
+            .abs()
+            .max((eigenvalues[right_a].norm() - 1.0).abs())
+            <= tolerance;
+        let unit_b = (eigenvalues[left_b].norm() - 1.0)
+            .abs()
+            .max((eigenvalues[right_b].norm() - 1.0).abs())
+            <= tolerance;
+        unit_b.cmp(&unit_a).then_with(|| {
+            eigenvalues[left_b]
+                .norm()
+                .max(eigenvalues[right_b].norm())
+                .total_cmp(&eigenvalues[left_a].norm().max(eigenvalues[right_a].norm()))
+        })
+    });
+    pairs.try_into().map_err(|_| {
+        LeibnizError::runtime("Floquet analysis did not produce exactly three reciprocal pairs")
+    })
 }
 
 fn dense_matrix_from_row_slice(
@@ -568,6 +692,110 @@ pub fn solve_dense_update(
         }
     } else {
         solve_least_squares(jacobian, rows, cols, residual, lambda_reg)
+    }
+}
+
+#[cfg(test)]
+mod eigensystem_tests {
+    use super::*;
+
+    fn diagonal6(values: [f64; 6]) -> [f64; 36] {
+        let mut matrix = [0.0; 36];
+        for (index, value) in values.into_iter().enumerate() {
+            matrix[index * 6 + index] = value;
+        }
+        matrix
+    }
+
+    #[test]
+    fn eigendecomposition_preserves_sorted_eigenpair_correspondence_and_residuals() {
+        let matrix = diagonal6([0.5, 3.0, -2.0, 1.0, 0.25, 4.0]);
+        let result = eigenvalue_decomposition(&matrix, 1.0e-9, true)
+            .expect("finite diagonal eigensystem should decompose");
+        let expected = [4.0, 3.0, -2.0, 1.0, 0.5, 0.25];
+
+        assert!(result.validate_correspondence());
+        for (index, expected_value) in expected.into_iter().enumerate() {
+            assert!((result.eigenvalues[index].re - expected_value).abs() < 1.0e-12);
+            let vector = std::array::from_fn(|row| result.eigenvectors[index * 6 + row]);
+            let (residual, scale) = eigenpair_residual(
+                &Matrix6::from_row_slice(&matrix),
+                result.eigenvalues[index],
+                &vector,
+            )
+            .expect("returned eigenpair residual should be finite");
+            assert!(
+                residual <= EIGENPAIR_RELATIVE_RESIDUAL_TOLERANCE * scale.max(f64::MIN_POSITIVE),
+                "sorted pair {index} has residual {residual:.3e} at scale {scale:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn stability_indices_reject_missing_reciprocal_pairs_without_nan_padding() {
+        let matrix = diagonal6([4.0, 3.0, 2.0, 0.5, 1.0 / 3.0, 0.2]);
+        let error = stability_indices(&matrix, 1.0e-9)
+            .expect_err("an incomplete reciprocal spectrum must not produce indices");
+
+        assert!(
+            error
+                .to_string()
+                .contains("exactly three complete reciprocal")
+        );
+    }
+
+    #[test]
+    fn stability_indices_return_three_finite_indices_for_complete_reciprocal_spectrum() {
+        let matrix = diagonal6([4.0, 3.0, 2.0, 0.5, 1.0 / 3.0, 0.25]);
+        let (indices, eigenvalues) = stability_indices(&matrix, 1.0e-9)
+            .expect("three complete reciprocal pairs should be accepted");
+
+        assert!(indices.iter().all(|value| complex_is_finite(*value)));
+        assert!(eigenvalues.iter().all(|value| complex_is_finite(*value)));
+    }
+
+    #[test]
+    fn stability_indices_use_exact_reciprocal_formula_not_pair_average() {
+        let matrix = diagonal6([4.0, 3.0, 2.0, 0.5001, 1.0 / 3.0, 0.25]);
+        let (indices, _) = stability_indices(&matrix, 1.0e-3)
+            .expect("inexact reciprocal partner lies inside declared tolerance");
+        let expected = (2.0 + 0.5) / 2.0;
+
+        assert!(
+            indices
+                .iter()
+                .any(|index| (index.re - expected).abs() < 1.0e-12),
+            "indices {indices:?} must use lambda + 1/lambda, not pair averaging"
+        );
+    }
+
+    #[test]
+    fn stability_indices_accept_complex_unit_pair_and_two_real_reciprocal_pairs() {
+        let angle = 0.4_f64;
+        let (sin_angle, cos_angle) = angle.sin_cos();
+        let mut matrix = [0.0; 36];
+        matrix[0] = cos_angle;
+        matrix[1] = -sin_angle;
+        matrix[6] = sin_angle;
+        matrix[7] = cos_angle;
+        matrix[14] = 3.0;
+        matrix[21] = 2.0;
+        matrix[28] = 0.5;
+        matrix[35] = 1.0 / 3.0;
+
+        let (indices, eigenvalues) = stability_indices(&matrix, 1.0e-9)
+            .expect("complex unit pair and real reciprocal pairs should be complete");
+        assert!(indices.iter().all(|value| complex_is_finite(*value)));
+        assert!(eigenvalues.iter().all(|value| complex_is_finite(*value)));
+    }
+
+    #[test]
+    fn eigensystem_operations_reject_nonfinite_input_and_tolerance() {
+        let mut matrix = diagonal6([4.0, 3.0, 2.0, 0.5, 1.0 / 3.0, 0.25]);
+        matrix[7] = f64::NAN;
+
+        assert!(eigenvalue_decomposition(&matrix, 1.0e-9, true).is_err());
+        assert!(stability_indices(&diagonal6([1.0; 6]), f64::NAN).is_err());
     }
 }
 

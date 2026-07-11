@@ -30,6 +30,15 @@ pub fn departure_delta_v(v_inf: f64, orbit_radius: f64, mu: f64) -> LeibnizResul
     let c3 = v_inf * v_inf;
     let v_escape = (c3 + 2.0 * mu / orbit_radius).sqrt();
     let delta_v = v_escape - v_circular;
+    if [v_circular, c3, v_escape, delta_v]
+        .iter()
+        .any(|value| !value.is_finite())
+        || delta_v < 0.0
+    {
+        return Err(LeibnizError::validation(
+            "departure inputs produce non-finite or non-physical outputs",
+        ));
+    }
 
     Ok(DepartureResult {
         delta_v,
@@ -103,5 +112,11 @@ mod tests {
     #[test]
     fn rejects_negative_radius() {
         assert!(departure_delta_v(3.0, -100.0, MU_EARTH).is_err());
+    }
+
+    #[test]
+    fn rejects_overflowed_departure_output() {
+        assert!(departure_delta_v(f64::MAX, R_EARTH, MU_EARTH).is_err());
+        assert!(departure_delta_v_from_altitude(3.0, f64::MAX, f64::MAX, MU_EARTH).is_err());
     }
 }

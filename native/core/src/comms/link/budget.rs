@@ -19,26 +19,34 @@ use crate::{
         polarization::polarization_mismatch_db,
         units::{BOLTZMANN_DBW_PER_K_HZ, SPEED_OF_LIGHT_M_S, db, km_to_m},
     },
-    mission::{
-        attitude::{validate_finite_non_negative, validate_finite_positive},
-        comms::{AntennaSpec, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec},
+    mission::comms::{AntennaSpec, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_non_negative_finite, require_positive_finite},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
 };
+
+fn finite_link_value(value: f64, label: &str) -> LeibnizResult<f64> {
+    if !value.is_finite() {
+        return Err(LeibnizError::runtime(format!(
+            "link budget {label} must be finite on success, got {value}"
+        )));
+    }
+    Ok(value)
+}
 
 /// Free-space path loss, dB: `20*log10(4*pi*d*f/c)`.
 ///
 /// The ONLY place range km becomes meters (via `units::km_to_m`).
-/// Fail-safe: non-finite or non-positive `range_km` / `frequency_hz`
-/// returns `f64::INFINITY` (infinite path loss — the link can never
-/// close), matching the `GainPattern::gain_dbi` fail-safe style. Never
-/// panics.
-pub fn fspl_db(range_km: f64, frequency_hz: f64) -> f64 {
-    if !range_km.is_finite() || range_km <= 0.0 || !frequency_hz.is_finite() || frequency_hz <= 0.0
-    {
-        return f64::INFINITY;
-    }
-    2.0 * db(4.0 * PI * km_to_m(range_km) * frequency_hz / SPEED_OF_LIGHT_M_S)
+/// Both inputs must be finite and strictly positive. Intermediate overflow or
+/// a non-finite result is an error rather than an infinite no-link sentinel.
+pub fn fspl_db(range_km: f64, frequency_hz: f64) -> LeibnizResult<f64> {
+    require_positive_finite(range_km, "free-space path loss range_km")?;
+    require_positive_finite(frequency_hz, "free-space path loss frequency_hz")?;
+    finite_link_value(
+        2.0 * db(4.0 * PI * km_to_m(range_km) * frequency_hz / SPEED_OF_LIGHT_M_S),
+        "fspl_db",
+    )
 }
 
 /// Link direction (FROZEN): uplink = ground to space, downlink = space to
@@ -72,30 +80,83 @@ impl LinkDirection {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinkSample {
     /// Slant range, km.
-    pub range_km: f64,
+    range_km: f64,
     /// Transmit-antenna off-boresight angle toward the receive end, rad.
-    pub tx_off_boresight_rad: f64,
+    tx_off_boresight_rad: f64,
     /// Receive-antenna off-boresight angle toward the transmit end, rad.
-    pub rx_off_boresight_rad: f64,
+    rx_off_boresight_rad: f64,
     /// Atmospheric loss, dB — supplied per sample by the `environment/rf`
     /// models (C3): the `FreeSpaceOnly` value is exactly 0.0; `ItuAnalytic`
     /// supplies elevation and frequency dependent loss.
-    pub atmospheric_db: f64,
+    atmospheric_db: f64,
 }
 
 impl LinkSample {
+    /// Construct one executable link sample.
+    ///
+    /// Range must be finite and strictly positive; both pointing angles must
+    /// be finite and lie in `[0, PI]`; atmospheric loss must be finite and
+    /// non-negative. Once constructed, private fields make those invariants
+    /// stable for the lifetime of the value.
+    pub fn new(
+        range_km: f64,
+        tx_off_boresight_rad: f64,
+        rx_off_boresight_rad: f64,
+        atmospheric_db: f64,
+    ) -> LeibnizResult<Self> {
+        let sample = Self {
+            range_km,
+            tx_off_boresight_rad,
+            rx_off_boresight_rad,
+            atmospheric_db,
+        };
+        sample.validate()?;
+        Ok(sample)
+    }
+
     /// The documented IdealPointing assumption: each antenna boresight is
     /// aimed exactly at the other end (both off-boresight angles 0.0) and
     /// the atmospheric term is 0.0 — exactly what the `FreeSpaceOnly`
     /// model returns for every input, so evaluating this sample reproduces
     /// the C1 free-space chain bit-identically.
-    pub fn ideal_free_space(range_km: f64) -> Self {
-        Self {
-            range_km,
-            tx_off_boresight_rad: 0.0,
-            rx_off_boresight_rad: 0.0,
-            atmospheric_db: 0.0,
+    pub fn ideal_free_space(range_km: f64) -> LeibnizResult<Self> {
+        Self::new(range_km, 0.0, 0.0, 0.0)
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        require_positive_finite(self.range_km, "link sample range_km")?;
+        for (angle, label) in [
+            (self.tx_off_boresight_rad, "tx_off_boresight_rad"),
+            (self.rx_off_boresight_rad, "rx_off_boresight_rad"),
+        ] {
+            if !angle.is_finite() || !(0.0..=PI).contains(&angle) {
+                return Err(LeibnizError::validation(format!(
+                    "link sample {label} must be finite and in [0, PI], got {angle}"
+                )));
+            }
         }
+        require_non_negative_finite(self.atmospheric_db, "link sample atmospheric_db")?;
+        Ok(())
+    }
+
+    /// Slant range, km.
+    pub fn range_km(&self) -> f64 {
+        self.range_km
+    }
+
+    /// Transmit-antenna off-boresight angle, rad.
+    pub fn tx_off_boresight_rad(&self) -> f64 {
+        self.tx_off_boresight_rad
+    }
+
+    /// Receive-antenna off-boresight angle, rad.
+    pub fn rx_off_boresight_rad(&self) -> f64 {
+        self.rx_off_boresight_rad
+    }
+
+    /// Atmospheric loss, dB.
+    pub fn atmospheric_db(&self) -> f64 {
+        self.atmospheric_db
     }
 }
 
@@ -223,19 +284,33 @@ impl LinkBudget {
 
     /// Validate the chain parameters (called by [`LinkBudget::new`]).
     fn validate(&self) -> LeibnizResult<()> {
-        validate_finite_positive(self.frequency_hz, "link budget frequency_hz")?;
-        validate_finite_positive(self.tx_power_w, "link budget tx_power_w")?;
-        validate_finite_positive(self.bit_rate_bps, "link budget bit_rate_bps")?;
-        validate_finite_non_negative(self.tx_line_loss_db, "link budget tx_line_loss_db")?;
-        validate_finite_non_negative(self.rx_line_loss_db, "link budget rx_line_loss_db")?;
+        require_positive_finite(self.frequency_hz, "link budget frequency_hz")?;
+        require_positive_finite(self.tx_power_w, "link budget tx_power_w")?;
+        require_positive_finite(self.bit_rate_bps, "link budget bit_rate_bps")?;
+        require_non_negative_finite(self.tx_line_loss_db, "link budget tx_line_loss_db")?;
+        require_non_negative_finite(self.rx_line_loss_db, "link budget rx_line_loss_db")?;
         if !self.required_ebn0_db.is_finite() {
             return Err(LeibnizError::validation(format!(
                 "link budget required_ebn0_db must be finite, got {}",
                 self.required_ebn0_db
             )));
         }
-        self.tx_pattern.validate()?;
-        self.rx_pattern.validate()?;
+        self.tx_pattern
+            .validate_for_frequency(self.frequency_hz)
+            .map_err(|error| {
+                LeibnizError::validation(format!(
+                    "link budget transmit gain pattern is not finite at carrier frequency {} Hz: {error}",
+                    self.frequency_hz
+                ))
+            })?;
+        self.rx_pattern
+            .validate_for_frequency(self.frequency_hz)
+            .map_err(|error| {
+                LeibnizError::validation(format!(
+                    "link budget receive gain pattern is not finite at carrier frequency {} Hz: {error}",
+                    self.frequency_hz
+                ))
+            })?;
         self.rx_noise.validate()?;
         Ok(())
     }
@@ -244,41 +319,46 @@ impl LinkBudget {
     /// the step order below is FROZEN; C3/C9 evolve by supplying
     /// different [`LinkSample`] inputs, not by reordering).
     ///
-    /// Pure, never panics, performs no validation; degenerate inputs flow
-    /// through IEEE arithmetic with the single explicit fail-safe inside
-    /// [`fspl_db`] (a non-finite/non-positive range gives `fspl_db`
-    /// +infinity, hence C/N0, Eb/N0, and margin -infinity: the link
-    /// cannot close).
-    pub fn evaluate(&self, sample: &LinkSample) -> LinkBudgetBreakdown {
+    /// The sample invariants are rechecked defensively and every derived term
+    /// must remain finite. The exact frozen chain order is unchanged for valid
+    /// inputs.
+    pub fn evaluate(&self, sample: &LinkSample) -> LeibnizResult<LinkBudgetBreakdown> {
+        sample.validate()?;
         // Steps 1-3: transmit chain to EIRP.
-        let tx_power_dbw = db(self.tx_power_w);
+        let tx_power_dbw = finite_link_value(db(self.tx_power_w), "tx_power_dbw")?;
         let tx_gain_dbi = self
             .tx_pattern
-            .gain_dbi(sample.tx_off_boresight_rad, self.frequency_hz);
-        let eirp_dbw = self.eirp_dbw(tx_power_dbw, tx_gain_dbi);
+            .gain_dbi(sample.tx_off_boresight_rad, self.frequency_hz)?;
+        let eirp_dbw = self.eirp_dbw(tx_power_dbw, tx_gain_dbi)?;
         // Steps 4-6: path terms (atmospheric term supplied by the sample:
         // the FreeSpaceOnly value is exactly 0.0; ItuAnalytic supplies
         // elevation and frequency dependent loss).
-        let fspl_db = fspl_db(sample.range_km, self.frequency_hz);
+        let fspl_db = fspl_db(sample.range_km, self.frequency_hz)?;
         let atmospheric_db = sample.atmospheric_db;
-        let polarization_db = polarization_mismatch_db(self.tx_polarization, self.rx_polarization);
+        let polarization_db = finite_link_value(
+            polarization_mismatch_db(self.tx_polarization, self.rx_polarization),
+            "polarization_db",
+        )?;
         // Steps 7-8: receive chain to G/T. rx_gain_dbi is ALWAYS computed
         // for the breakdown; in composite-G/T mode only its off-boresight
         // DELTA relative to boresight enters the chain (see
         // `g_over_t_db_k`).
         let rx_gain_dbi = self
             .rx_pattern
-            .gain_dbi(sample.rx_off_boresight_rad, self.frequency_hz);
-        let g_over_t_db_k = self.g_over_t_db_k(rx_gain_dbi);
+            .gain_dbi(sample.rx_off_boresight_rad, self.frequency_hz)?;
+        let g_over_t_db_k = self.g_over_t_db_k(rx_gain_dbi)?;
         // Steps 9-11: noise-referred ratios and margin. Subtracting the
         // (negative, about -228.6) Boltzmann constant adds in dB — see
         // the `units.rs` doc.
-        let cn0_dbhz = eirp_dbw - fspl_db - atmospheric_db - polarization_db + g_over_t_db_k
-            - BOLTZMANN_DBW_PER_K_HZ;
-        let ebn0_db = cn0_dbhz - db(self.bit_rate_bps);
+        let cn0_dbhz = finite_link_value(
+            eirp_dbw - fspl_db - atmospheric_db - polarization_db + g_over_t_db_k
+                - BOLTZMANN_DBW_PER_K_HZ,
+            "cn0_dbhz",
+        )?;
+        let ebn0_db = finite_link_value(cn0_dbhz - db(self.bit_rate_bps), "ebn0_db")?;
         // FROZEN sign: margin = achieved - required.
-        let margin_db = ebn0_db - self.required_ebn0_db;
-        LinkBudgetBreakdown {
+        let margin_db = finite_link_value(ebn0_db - self.required_ebn0_db, "margin_db")?;
+        Ok(LinkBudgetBreakdown {
             frequency_hz: self.frequency_hz,
             bit_rate_bps: self.bit_rate_bps,
             range_km: sample.range_km,
@@ -298,13 +378,16 @@ impl LinkBudget {
             ebn0_db,
             required_ebn0_db: self.required_ebn0_db,
             margin_db,
-        }
+        })
     }
 
     /// Step 3 of the frozen chain: EIRP = tx power - tx line loss +
     /// tx gain.
-    fn eirp_dbw(&self, tx_power_dbw: f64, tx_gain_dbi: f64) -> f64 {
-        tx_power_dbw - self.tx_line_loss_db + tx_gain_dbi
+    fn eirp_dbw(&self, tx_power_dbw: f64, tx_gain_dbi: f64) -> LeibnizResult<f64> {
+        finite_link_value(
+            tx_power_dbw - self.tx_line_loss_db + tx_gain_dbi,
+            "eirp_dbw",
+        )
     }
 
     /// Step 8 of the frozen chain: receive figure of merit G/T, dB/K.
@@ -321,16 +404,17 @@ impl LinkBudget {
     /// unchanged.
     /// [`ReceiverNoise::SystemNoiseTemperature`] composes
     /// `G/T = rx_gain_dbi - rx_line_loss_db - 10*log10(temp_k)`.
-    fn g_over_t_db_k(&self, rx_gain_dbi: f64) -> f64 {
-        match self.rx_noise {
+    fn g_over_t_db_k(&self, rx_gain_dbi: f64) -> LeibnizResult<f64> {
+        let g_over_t_db_k = match self.rx_noise {
             ReceiverNoise::GOverT { g_over_t_db_k } => {
-                let rx_boresight_gain_dbi = self.rx_pattern.gain_dbi(0.0, self.frequency_hz);
+                let rx_boresight_gain_dbi = self.rx_pattern.gain_dbi(0.0, self.frequency_hz)?;
                 g_over_t_db_k + (rx_gain_dbi - rx_boresight_gain_dbi)
             }
             ReceiverNoise::SystemNoiseTemperature { temp_k } => {
                 rx_gain_dbi - self.rx_line_loss_db - db(temp_k)
             }
-        }
+        };
+        finite_link_value(g_over_t_db_k, "g_over_t_db_k")
     }
 
     /// Carrier frequency, Hz.
@@ -386,12 +470,7 @@ mod tests {
     }
 
     fn chain_sample() -> LinkSample {
-        LinkSample {
-            range_km: 2312.7,
-            tx_off_boresight_rad: 0.01,
-            rx_off_boresight_rad: 0.002,
-            atmospheric_db: 1.234,
-        }
+        LinkSample::new(2312.7, 0.01, 0.002, 1.234).expect("valid link sample")
     }
 
     /// MILESTONE KEY TEST: FSPL matches an independently recomputed
@@ -407,7 +486,7 @@ mod tests {
         for (range_km, frequency_hz) in cases {
             let expected =
                 20.0 * (4.0 * PI * range_km * 1.0e3 * frequency_hz / 299_792_458.0).log10();
-            let got = fspl_db(range_km, frequency_hz);
+            let got = fspl_db(range_km, frequency_hz).expect("valid FSPL inputs");
             assert!(
                 (got - expected).abs() <= 1e-9,
                 "range {range_km} km, f {frequency_hz} Hz: got {got}, expected {expected}"
@@ -418,33 +497,72 @@ mod tests {
         // where 92.44778322 = 20*log10(4*pi*1e3*1e9/c). For d = 1000 km,
         // f = 8.4 GHz: 92.44778322 + 60.0 + 18.48558632 = 170.93336954,
         // i.e. 170.93 dB to the hand precision.
-        assert!((fspl_db(1000.0, 8.4e9) - 170.93).abs() <= 0.01);
+        assert!((fspl_db(1000.0, 8.4e9).expect("valid FSPL") - 170.93).abs() <= 0.01);
     }
 
     #[test]
-    fn fspl_fail_safe_on_degenerate_inputs() {
+    fn link_budget_rejects_invalid_or_nonfinite_sample_and_arithmetic_before_breakdown() {
         for range_km in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(fspl_db(range_km, 8.4e9), f64::INFINITY, "range {range_km}");
+            assert!(fspl_db(range_km, 8.4e9).is_err(), "range {range_km}");
+            assert!(LinkSample::ideal_free_space(range_km).is_err());
         }
-        for frequency_hz in [0.0, -8.4e9, f64::NAN] {
-            assert_eq!(
-                fspl_db(1000.0, frequency_hz),
-                f64::INFINITY,
-                "frequency {frequency_hz}"
-            );
+        for frequency_hz in [0.0, -8.4e9, f64::NAN, f64::INFINITY] {
+            assert!(fspl_db(1000.0, frequency_hz).is_err());
         }
-        // A degenerate sample flows through evaluate without panicking and
-        // can never close the link.
+
+        for angle in [-0.1, PI + 0.1, f64::NAN, f64::INFINITY] {
+            assert!(LinkSample::new(1000.0, angle, 0.0, 0.0).is_err());
+            assert!(LinkSample::new(1000.0, 0.0, angle, 0.0).is_err());
+        }
+        for atmospheric_db in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(LinkSample::new(1000.0, 0.0, 0.0, atmospheric_db).is_err());
+        }
+
+        // A finite positive sample can still overflow the FSPL arithmetic;
+        // evaluation rejects it before constructing a breakdown.
         let budget = temp_budget();
-        for bad_range_km in [0.0, -5.0, f64::NAN, f64::INFINITY] {
-            let breakdown = budget.evaluate(&LinkSample::ideal_free_space(bad_range_km));
-            assert_eq!(breakdown.fspl_db, f64::INFINITY, "range {bad_range_km}");
-            assert_eq!(
-                breakdown.margin_db,
-                f64::NEG_INFINITY,
-                "range {bad_range_km}"
-            );
-        }
+        let huge_range = LinkSample::ideal_free_space(f64::MAX).expect("finite positive range");
+        assert!(budget.evaluate(&huge_range).is_err());
+
+        // Extreme finite patterns pass their scalar-domain checks but cannot
+        // enter a budget when their executable gain surface overflows.
+        let overflowing_gaussian = gaussian(27.0, f64::MIN_POSITIVE);
+        assert!(
+            LinkBudget::new(
+                8.425e9,
+                17.3,
+                1.7,
+                overflowing_gaussian,
+                Polarization::Rhcp,
+                gaussian(52.3, 0.01),
+                Polarization::Linear,
+                ReceiverNoise::SystemNoiseTemperature { temp_k: 214.0 },
+                0.35,
+                3.7e6,
+                4.4,
+            )
+            .is_err()
+        );
+        let overflowing_parabolic = GainPattern::Parabolic {
+            diameter_m: f64::MAX,
+            aperture_efficiency: 1.0,
+        };
+        assert!(
+            LinkBudget::new(
+                8.425e9,
+                17.3,
+                1.7,
+                overflowing_parabolic,
+                Polarization::Rhcp,
+                gaussian(52.3, 0.01),
+                Polarization::Linear,
+                ReceiverNoise::SystemNoiseTemperature { temp_k: 214.0 },
+                0.35,
+                3.7e6,
+                4.4,
+            )
+            .is_err()
+        );
     }
 
     /// MILESTONE KEY TEST: the dB sum equals the linear product — the
@@ -452,7 +570,9 @@ mod tests {
     /// matches `undb` of the chain's dB sums to 1e-12 relative.
     #[test]
     fn chain_sum_equals_linear_product() {
-        let breakdown = temp_budget().evaluate(&chain_sample());
+        let breakdown = temp_budget()
+            .evaluate(&chain_sample())
+            .expect("valid link budget evaluation");
         let c_lin = 17.3
             * undb(-1.7)
             * undb(breakdown.tx_gain_dbi)
@@ -477,12 +597,16 @@ mod tests {
     #[test]
     fn g_over_t_paths_equivalent() {
         let sample = chain_sample();
-        let temp_breakdown = temp_budget().evaluate(&sample);
+        let temp_breakdown = temp_budget()
+            .evaluate(&sample)
+            .expect("valid temperature-path evaluation");
         // Recompute the composite figure in-test from the temperature
         // path's BORESIGHT inputs: G/T = boresight rx gain - rx line loss
         // - 10*log10(T). (The composite figure is boresight-referenced;
         // the per-sample off-boresight delta is applied by the chain.)
-        let rx_boresight_gain_dbi = gaussian(52.3, 0.01).gain_dbi(0.0, 8.425e9);
+        let rx_boresight_gain_dbi = gaussian(52.3, 0.01)
+            .gain_dbi(0.0, 8.425e9)
+            .expect("valid boresight gain");
         let g_over_t_db_k = rx_boresight_gain_dbi - 0.35 - db(214.0);
         let g_over_t_budget = |rx_line_loss_db: f64| {
             LinkBudget::new(
@@ -501,13 +625,17 @@ mod tests {
             .expect("budget should build")
         };
 
-        let g_breakdown = g_over_t_budget(0.35).evaluate(&sample);
+        let g_breakdown = g_over_t_budget(0.35)
+            .evaluate(&sample)
+            .expect("valid G/T evaluation");
         assert!((g_breakdown.cn0_dbhz - temp_breakdown.cn0_dbhz).abs() <= 1e-12);
 
         // In GOverT mode the composite figure already includes the line
         // losses: changing rx_line_loss_db does NOT change C/N0 (it is
         // echoed in the breakdown as informational only).
-        let different_line_loss = g_over_t_budget(7.5).evaluate(&sample);
+        let different_line_loss = g_over_t_budget(7.5)
+            .evaluate(&sample)
+            .expect("valid G/T evaluation");
         assert_eq!(different_line_loss.cn0_dbhz, g_breakdown.cn0_dbhz);
         assert_eq!(different_line_loss.g_over_t_db_k, g_breakdown.g_over_t_db_k);
         assert_eq!(different_line_loss.rx_line_loss_db, 7.5);
@@ -536,19 +664,13 @@ mod tests {
             4.4,
         )
         .expect("budget should build");
-        let aligned = LinkSample {
-            range_km: 1500.0,
-            tx_off_boresight_rad: 0.0,
-            rx_off_boresight_rad: 0.0,
-            atmospheric_db: 0.0,
-        };
-        let off_boresight = LinkSample {
-            // Half the 0.01 rad rx half-power beamwidth.
-            rx_off_boresight_rad: 0.005,
-            ..aligned
-        };
-        let a = budget.evaluate(&aligned);
-        let b = budget.evaluate(&off_boresight);
+        let aligned = LinkSample::ideal_free_space(1500.0).expect("valid aligned sample");
+        let off_boresight =
+            LinkSample::new(1500.0, 0.0, 0.005, 0.0).expect("valid off-boresight sample");
+        let a = budget.evaluate(&aligned).expect("valid aligned evaluation");
+        let b = budget
+            .evaluate(&off_boresight)
+            .expect("valid off-boresight evaluation");
         // Boresight: the composite figure passes through bit-exactly.
         assert_eq!(a.g_over_t_db_k.to_bits(), 30.0_f64.to_bits());
         // Off-boresight: G/T and margin drop by exactly the pattern value.
@@ -561,8 +683,14 @@ mod tests {
     fn margin_sign_frozen() {
         let budget = temp_budget();
         // Positive margin at short range, negative at very long range.
-        let positive = budget.evaluate(&LinkSample::ideal_free_space(500.0));
-        let negative = budget.evaluate(&LinkSample::ideal_free_space(5.0e6));
+        let positive_sample = LinkSample::ideal_free_space(500.0).expect("valid short sample");
+        let negative_sample = LinkSample::ideal_free_space(5.0e6).expect("valid long sample");
+        let positive = budget
+            .evaluate(&positive_sample)
+            .expect("valid short-range evaluation");
+        let negative = budget
+            .evaluate(&negative_sample)
+            .expect("valid long-range evaluation");
         assert!(positive.margin_db > 0.0);
         assert!(negative.margin_db < 0.0);
         for breakdown in [&positive, &negative] {
@@ -574,8 +702,9 @@ mod tests {
         }
         // Raising the requirement by 2.5 dB lowers the margin by exactly
         // 2.5 dB.
-        let stricter =
-            temp_budget_with_required(4.4 + 2.5).evaluate(&LinkSample::ideal_free_space(500.0));
+        let stricter = temp_budget_with_required(4.4 + 2.5)
+            .evaluate(&positive_sample)
+            .expect("valid stricter evaluation");
         assert!((positive.margin_db - stricter.margin_db - 2.5).abs() <= 1e-12);
     }
 
@@ -585,19 +714,13 @@ mod tests {
     #[test]
     fn pointing_seam_uses_explicit_angles() {
         let budget = temp_budget();
-        let aligned = LinkSample {
-            range_km: 1500.0,
-            tx_off_boresight_rad: 0.0,
-            rx_off_boresight_rad: 0.0,
-            atmospheric_db: 0.0,
-        };
-        let off_boresight = LinkSample {
-            // Half the 0.05 rad tx half-power beamwidth.
-            tx_off_boresight_rad: 0.025,
-            ..aligned
-        };
-        let a = budget.evaluate(&aligned);
-        let b = budget.evaluate(&off_boresight);
+        let aligned = LinkSample::ideal_free_space(1500.0).expect("valid aligned sample");
+        let off_boresight =
+            LinkSample::new(1500.0, 0.025, 0.0, 0.0).expect("valid off-boresight sample");
+        let a = budget.evaluate(&aligned).expect("valid aligned evaluation");
+        let b = budget
+            .evaluate(&off_boresight)
+            .expect("valid off-boresight evaluation");
         assert_eq!(a.tx_gain_dbi - b.tx_gain_dbi, 3.0);
         assert!((a.margin_db - b.margin_db - 3.0).abs() <= 1e-12);
     }

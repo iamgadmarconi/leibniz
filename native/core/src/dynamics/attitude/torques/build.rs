@@ -3,7 +3,7 @@ use super::{
     gravity_gradient::GravityGradientTorque, magnetic::MagneticTorque, srp::SrpTorque,
 };
 use crate::{
-    dynamics::dynamics::{perturbations::PerturbationProviders, providers::EnvironmentQuery},
+    dynamics::dynamics::{perturbations::PerturbationProviders, providers::ProviderWorldQuery},
     environment::{atmosphere::build_atmosphere, magnetics::build_magnetic_field},
     math::numerics::math::sub3,
     mission::attitude::MassProperties,
@@ -13,14 +13,29 @@ use crate::{
 /// The only central body the Earth-hardcoded magnetic-field models support.
 const MAGNETIC_FIELD_BODY: &str = "earth";
 
+/// Maximum additive environmental torque models retained by one rigid body.
+pub const MAX_TORQUE_MODELS: usize = 1_000;
+
+pub(crate) fn validate_torque_model_count(model_count: usize) -> LeibnizResult<()> {
+    if model_count > MAX_TORQUE_MODELS {
+        return Err(LeibnizError::validation(format!(
+            "rigid-body spec has {model_count} torque models, exceeding ceiling {MAX_TORQUE_MODELS}"
+        )));
+    }
+    Ok(())
+}
+
 /// Build torque models from pure-data configs and the spacecraft mass
 /// properties. Duplicate configs are allowed; the diagnostics channel names
 /// (`torque.{term_id}.{index}`) disambiguate by index.
 ///
-/// `environment` is required by `Srp` configs (sun ephemeris) and, when
-/// present, additionally supplies the `Aero` body's ephemeris/rotation
-/// providers (so force and torque sample the same atmosphere) and the
-/// propagation central body checked against the Earth-only `Magnetic` model.
+/// `environment` is the resolved provider-world facet selected from the full
+/// rigid-body demand. `Aero` consumes the named body's ephemeris/rotation
+/// providers so force and torque sample the same atmosphere, `Magnetic`
+/// consumes central-body metadata for its Earth-only guard, and `Srp` consumes
+/// Sun and occulting-body ephemerides. SRP hard-requires those providers;
+/// direct internal construction can omit the facet only where a torque model
+/// explicitly supports a local provider-free fallback.
 ///
 /// # Reference point — named conversion
 ///
@@ -32,8 +47,9 @@ const MAGNETIC_FIELD_BODY: &str = "earth";
 pub(crate) fn build_torque_models(
     configs: &[TorqueModelConfig],
     mass_properties: &MassProperties,
-    environment: Option<&dyn EnvironmentQuery>,
+    environment: Option<&dyn ProviderWorldQuery>,
 ) -> LeibnizResult<Vec<Box<dyn TorqueModel>>> {
+    validate_torque_model_count(configs.len())?;
     let mut models: Vec<Box<dyn TorqueModel>> = Vec::with_capacity(configs.len());
     for config in configs {
         config.validate()?;
@@ -78,8 +94,8 @@ pub(crate) fn build_torque_models(
                 omega_rad_s,
                 atmosphere,
             } => {
-                let atmosphere =
-                    build_atmosphere(atmosphere.clone()).map_err(LeibnizError::provider_config)?;
+                let atmosphere = build_atmosphere(atmosphere.clone())
+                    .map_err(|error| LeibnizError::config(error.to_string()))?;
                 // Same provider bundle the drag force perturbation gets for
                 // this body: force and torque must sample the SAME
                 // atmosphere (M2 force/torque consistency invariant).
@@ -154,12 +170,17 @@ mod tests {
             magnetics::MagneticFieldConfig,
         },
         math::numerics::quaternion::quat_from_axis_angle,
-        mission::scenario::BodyId,
-        runtime::units::{AreaM2, BodyRadiusKm},
+        mission::scenario::BodyRegistryKey,
+        runtime::units::{AreaM2, BodyRadiusKm, GravitationalParameterKm3S2},
     };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
     const EARTH_OMEGA_RAD_S: [f64; 3] = [0.0, 0.0, 7.292_115_0e-5];
+
+    fn grav(value: f64) -> GravitationalParameterKm3S2 {
+        GravitationalParameterKm3S2::new(value)
+            .expect("test gravitational parameter should be valid")
+    }
 
     fn diag(a: f64, b: f64, c: f64) -> [[f64; 3]; 3] {
         [[a, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, c]]
@@ -174,8 +195,9 @@ mod tests {
 
     fn fixed_provider(position: [f64; 3]) -> Arc<EphemerisProvider> {
         Arc::new(
-            EphemerisProvider::new(
+            EphemerisProvider::new_with_state_samples(
                 Arc::<[f64]>::from(position.to_vec()),
+                Arc::<[f64]>::from(vec![0.0; 3]),
                 Arc::<[f64]>::from(vec![0.0]),
             )
             .expect("provider should build"),
@@ -188,7 +210,7 @@ mod tests {
 
     fn aero_config(cp_offset_b_m: [f64; 3]) -> TorqueModelConfig {
         TorqueModelConfig::Aero {
-            body: BodyId::new("earth").expect("body id should build"),
+            body: BodyRegistryKey::new("earth").expect("body id should build"),
             cd: 2.2,
             area_m2: AreaM2::new(10.0),
             cp_offset_b_m,
@@ -200,13 +222,12 @@ mod tests {
 
     fn srp_unshadowed_config(cp_offset_b_m: [f64; 3]) -> TorqueModelConfig {
         TorqueModelConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id should build"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id should build"),
             cr: 1.2,
             area_m2: AreaM2::new(2.0),
             cp_offset_b_m,
-            // Zero radii legitimately disable shadowing.
-            occulting_body_radius_km: BodyRadiusKm::new(0.0),
-            sun_radius_km: BodyRadiusKm::new(0.0),
+            occulting_body_radius_km: BodyRadiusKm::new(6378.0),
+            sun_radius_km: BodyRadiusKm::new(696_340.0),
             eclipse_model: EclipseModel::Cylindrical,
         }
     }
@@ -215,7 +236,7 @@ mod tests {
     fn sun_environment() -> ResolvedEnvironment {
         ResolvedEnvironment::new(
             ResolvedDynamicsData::TwoBody {
-                mu: MU_EARTH_KM3_S2,
+                mu: grav(MU_EARTH_KM3_S2),
             },
             Some(celestial("earth")),
             Vec::new(),
@@ -245,8 +266,14 @@ mod tests {
             omega_b_rad_s: [0.0; 3],
         };
         let mut step = PerturbationStepContext::default();
-        let built_tau = models[0].torque_b_nm(0.0, &snapshot, &mut step);
-        let direct_tau = direct.torque_b_nm(0.0, &snapshot, &mut step);
+        let built_tau = models[0]
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("built torque should evaluate")
+            .torque_b_nm;
+        let direct_tau = direct
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("direct torque should evaluate")
+            .torque_b_nm;
         assert_eq!(
             built_tau, direct_tau,
             "built model must match direct construction bit-exactly",
@@ -262,6 +289,18 @@ mod tests {
         let mass_properties = MassProperties::new(diag(100.0, 80.0, 60.0), [0.0; 3]).unwrap();
         let configs = [TorqueModelConfig::GravityGradient { mu_km3_s2: -1.0 }];
         assert!(build_torque_models(&configs, &mass_properties, None).is_err());
+    }
+
+    #[test]
+    fn build_rejects_excessive_model_count_before_capacity_allocation_or_validation() {
+        let mass_properties = MassProperties::new(diag(100.0, 80.0, 60.0), [0.0; 3]).unwrap();
+        let configs =
+            vec![TorqueModelConfig::GravityGradient { mu_km3_s2: -1.0 }; MAX_TORQUE_MODELS + 1];
+        let error = match build_torque_models(&configs, &mass_properties, None) {
+            Ok(_) => panic!("the model-count budget must run before per-model construction"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("torque models"), "{error}");
     }
 
     #[test]
@@ -323,13 +362,16 @@ mod tests {
         let models = build_torque_models(
             &configs,
             &props_with_com,
-            Some(&environment as &dyn EnvironmentQuery),
+            Some(&environment as &dyn ProviderWorldQuery),
         )
         .unwrap();
         for model in &models {
             let mut step = PerturbationStepContext::default();
             assert_eq!(
-                model.torque_b_nm(0.0, &snapshot, &mut step),
+                model
+                    .torque_b_nm(0.0, &snapshot, &mut step)
+                    .expect("torque should evaluate")
+                    .torque_b_nm,
                 [0.0; 3],
                 "{}: cp == com must give exactly zero torque",
                 model.term_id(),
@@ -341,12 +383,15 @@ mod tests {
         let models = build_torque_models(
             &configs,
             &props_zero_com,
-            Some(&environment as &dyn EnvironmentQuery),
+            Some(&environment as &dyn ProviderWorldQuery),
         )
         .unwrap();
         for model in &models {
             let mut step = PerturbationStepContext::default();
-            let tau = model.torque_b_nm(0.0, &snapshot, &mut step);
+            let tau = model
+                .torque_b_nm(0.0, &snapshot, &mut step)
+                .expect("torque should evaluate")
+                .torque_b_nm;
             assert!(
                 tau.iter().any(|&c| c != 0.0),
                 "{}: zero COM with the same CP offset must give a nonzero torque",
@@ -361,7 +406,7 @@ mod tests {
         let built = build_torque_models(
             &[aero_config(cp)],
             &props_with_com,
-            Some(&environment as &dyn EnvironmentQuery),
+            Some(&environment as &dyn ProviderWorldQuery),
         )
         .unwrap();
         let direct = AeroTorque::new(
@@ -375,8 +420,14 @@ mod tests {
         )
         .unwrap();
         let mut step = PerturbationStepContext::default();
-        let built_tau = built[0].torque_b_nm(0.0, &snapshot, &mut step);
-        let direct_tau = direct.torque_b_nm(0.0, &snapshot, &mut step);
+        let built_tau = built[0]
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("built torque should evaluate")
+            .torque_b_nm;
+        let direct_tau = direct
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("direct torque should evaluate")
+            .torque_b_nm;
         assert!(
             built_tau.iter().any(|&c| c != 0.0),
             "test geometry must produce a nonzero torque",
@@ -394,14 +445,17 @@ mod tests {
     fn build_threads_environment_providers_into_aero_torque() {
         let cb_provider = fixed_provider([200.0, -300.0, 150.0]);
         let (sin_t, cos_t) = 0.7_f64.sin_cos();
-        let rotation = Arc::new(RotationProvider::new_constant([
-            [cos_t, sin_t, 0.0],
-            [-sin_t, cos_t, 0.0],
-            [0.0, 0.0, 1.0],
-        ]));
+        let rotation = Arc::new(
+            RotationProvider::new_constant([
+                [cos_t, sin_t, 0.0],
+                [-sin_t, cos_t, 0.0],
+                [0.0, 0.0, 1.0],
+            ])
+            .expect("test rotation should be proper SO(3)"),
+        );
         let environment = ResolvedEnvironment::new(
             ResolvedDynamicsData::TwoBody {
-                mu: MU_EARTH_KM3_S2,
+                mu: grav(MU_EARTH_KM3_S2),
             },
             Some(celestial("earth")),
             Vec::new(),
@@ -414,7 +468,7 @@ mod tests {
         let built = build_torque_models(
             &[aero_config(cp)],
             &mass_properties,
-            Some(&environment as &dyn EnvironmentQuery),
+            Some(&environment as &dyn ProviderWorldQuery),
         )
         .unwrap();
 
@@ -452,11 +506,20 @@ mod tests {
         .unwrap();
 
         let mut step = PerturbationStepContext::default();
-        let built_tau = built[0].torque_b_nm(0.0, &snapshot, &mut step);
+        let built_tau = built[0]
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("built torque should evaluate")
+            .torque_b_nm;
         let mut step = PerturbationStepContext::default();
-        let provider_tau = with_providers.torque_b_nm(0.0, &snapshot, &mut step);
+        let provider_tau = with_providers
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("provider-backed torque should evaluate")
+            .torque_b_nm;
         let mut step = PerturbationStepContext::default();
-        let bare_tau = bare.torque_b_nm(0.0, &snapshot, &mut step);
+        let bare_tau = bare
+            .torque_b_nm(0.0, &snapshot, &mut step)
+            .expect("provider-free torque should evaluate")
+            .torque_b_nm;
 
         assert!(
             built_tau.iter().any(|&c| c != 0.0),
@@ -487,7 +550,9 @@ mod tests {
         }];
 
         let moon_environment = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 4902.800118 },
+            ResolvedDynamicsData::TwoBody {
+                mu: grav(4902.800118),
+            },
             Some(celestial("moon")),
             Vec::new(),
             None,
@@ -497,7 +562,7 @@ mod tests {
         let err = match build_torque_models(
             &configs,
             &mass_properties,
-            Some(&moon_environment as &dyn EnvironmentQuery),
+            Some(&moon_environment as &dyn ProviderWorldQuery),
         ) {
             Ok(_) => panic!("magnetic torque over a moon-centered base must be rejected"),
             Err(err) => err,
@@ -520,7 +585,7 @@ mod tests {
             build_torque_models(
                 &configs,
                 &mass_properties,
-                Some(&earth_environment as &dyn EnvironmentQuery),
+                Some(&earth_environment as &dyn ProviderWorldQuery),
             )
             .is_ok(),
             "earth-centered base must accept the magnetic torque config",
@@ -535,7 +600,7 @@ mod tests {
     fn build_srp_requires_resolved_environment() {
         let mass_properties = MassProperties::new(diag(100.0, 80.0, 60.0), [0.0; 3]).unwrap();
         let configs = [TorqueModelConfig::Srp {
-            occulting_body: BodyId::new("earth").expect("body id should build"),
+            occulting_body: BodyRegistryKey::new("earth").expect("body id should build"),
             cr: 1.2,
             area_m2: AreaM2::new(2.0),
             cp_offset_b_m: [0.3, -0.2, 0.5],

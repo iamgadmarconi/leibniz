@@ -10,12 +10,9 @@ use crate::{
             DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42,
         },
     },
-    math::numerics::{
-        math::{add3, cross3, dot3, is_finite_vec3, norm3, normalize3, scale3},
-        quaternion::quat_norm,
-    },
+    math::numerics::math::{add3, cross3, dot3, is_finite_vec3, scale3},
     mission::{
-        attitude::{AttitudeSubsystem, validate_finite_non_negative},
+        attitude::AttitudeSubsystem,
         comms::CommsSubsystem,
         fov::FovGeometry,
         power::PowerSubsystem,
@@ -23,22 +20,43 @@ use crate::{
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         rigid_body_layout::RigidBodyLayout,
-        validation::require_in_open_interval,
+        validation::{
+            normalized_unit_quat, require_in_open_interval, require_non_negative_finite,
+            require_unit_quat, require_unit_vec3,
+        },
     },
 };
 #[rustfmt::skip]
 use crate::runtime::state_layout::StateLayout;
 
 const STANDARD_GRAVITY_MPS2: f64 = 9.80665;
-const UNIT_VECTOR_TOLERANCE: f64 = 1.0e-9;
+/// Maximum UTF-8 bytes retained by one spacecraft hardware/item name.
+pub const MAX_SPACECRAFT_ITEM_NAME_BYTES: usize = 128;
+/// Maximum items retained by one spacecraft hardware category.
+pub const MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY: usize = 256;
+/// Maximum payload declarations retained by one spacecraft.
+pub const MAX_SPACECRAFT_PAYLOADS: usize = 256;
+/// Maximum docking ports retained by one spacecraft.
+pub const MAX_SPACECRAFT_DOCKING_PORTS: usize = 64;
 /// Maximum allowed magnitude of the dot product between two body axes that are
 /// required to be orthogonal (mirrors `AXIS_ORTHOGONALITY_TOLERANCE` in
 /// `mission/attitude.rs`, e.g. the CMG gimbal/wheel axis check).
 const AXIS_ORTHOGONALITY_TOLERANCE: f64 = 1.0e-9;
-/// Maximum allowed deviation of a stored rigid-body attitude quaternion from
-/// unit norm (inputs are validated tightly; RHS-internal drift is handled by
-/// project-on-read instead).
-const RIGID_BODY_QUAT_NORM_TOL: f64 = 1.0e-9;
+
+pub(crate) fn validate_item_name(name: &str, what: &str) -> LeibnizResult<()> {
+    if name.trim().is_empty() {
+        return Err(LeibnizError::validation(format!(
+            "{what} name must be non-empty"
+        )));
+    }
+    if name.len() > MAX_SPACECRAFT_ITEM_NAME_BYTES {
+        return Err(LeibnizError::validation(format!(
+            "{what} name has {} UTF-8 bytes, exceeding ceiling {MAX_SPACECRAFT_ITEM_NAME_BYTES}",
+            name.len()
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) fn has_duplicate_names<'a, T>(
     items: &'a [T],
@@ -64,29 +82,6 @@ fn first_duplicate_name<'a, T>(
         .map(name_for)
         .map(str::trim)
         .find(|name| !seen.insert(*name))
-}
-
-/// Validate that `vector` is a finite unit vector within
-/// [`UNIT_VECTOR_TOLERANCE`], naming the offending field and value in the
-/// error (mirrors the `ThrusterSpec::direction_b` validation below).
-fn validate_unit_direction(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(vector) {
-        return Err(LeibnizError::validation(format!(
-            "{what} components must be finite, got {vector:?}"
-        )));
-    }
-    if normalize3(vector).is_none() {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a non-zero finite vector, got {vector:?}"
-        )));
-    }
-    let norm = norm3(vector);
-    if (norm - 1.0).abs() > UNIT_VECTOR_TOLERANCE {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a unit vector, got norm {norm}"
-        )));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,6 +186,7 @@ impl ThrusterSpec {
         max_thrust_n: f64,
         isp_s: f64,
     ) -> LeibnizResult<Self> {
+        let direction_b = require_unit_vec3(direction_b, "thruster direction_b")?;
         let spec = Self {
             name: name.into(),
             position_b,
@@ -202,14 +198,8 @@ impl ThrusterSpec {
         Ok(spec)
     }
 
-    fn normalized_direction_b(&self) -> Option<[f64; 3]> {
-        normalize3(self.direction_b)
-    }
-
     pub fn validate(&self) -> LeibnizResult<()> {
-        if self.name.trim().is_empty() {
-            return Err(LeibnizError::validation("thruster name must be non-empty"));
-        }
+        validate_item_name(&self.name, "thruster")?;
         if !is_finite_vec3(self.position_b) {
             return Err(LeibnizError::validation(
                 "thruster position_b components must be finite",
@@ -226,35 +216,42 @@ impl ThrusterSpec {
             ));
         }
 
-        let direction_norm = norm3(self.direction_b);
-        let _direction_b = self.normalized_direction_b().ok_or_else(|| {
-            LeibnizError::validation("thruster direction_b must be a non-zero finite vector")
-        })?;
-        if (direction_norm - 1.0).abs() > UNIT_VECTOR_TOLERANCE {
-            return Err(LeibnizError::validation(
-                "thruster direction_b must be a unit vector",
-            ));
-        }
+        require_unit_vec3(self.direction_b, "thruster direction_b")?;
 
         Ok(())
     }
 
-    pub fn force_b(&self, throttle: f64) -> [f64; 3] {
-        let direction_b = self.normalized_direction_b().unwrap_or([0.0; 3]);
-        scale3(direction_b, throttle.clamp(0.0, 1.0) * self.max_thrust_n)
+    fn force_b_at_validated_throttle(&self, throttle: f64) -> [f64; 3] {
+        scale3(self.direction_b, throttle * self.max_thrust_n)
     }
 
-    pub fn torque_b(&self, throttle: f64) -> [f64; 3] {
-        cross3(self.position_b, self.force_b(throttle))
+    fn torque_b_at_validated_throttle(&self, throttle: f64) -> [f64; 3] {
+        cross3(
+            self.position_b,
+            self.force_b_at_validated_throttle(throttle),
+        )
     }
 
-    pub fn mass_flow_rate(&self, throttle: f64) -> f64 {
-        let clamped_throttle = throttle.clamp(0.0, 1.0);
-        if clamped_throttle == 0.0 || self.max_thrust_n == 0.0 {
+    fn mass_flow_rate_at_validated_throttle(&self, throttle: f64) -> f64 {
+        if throttle == 0.0 || self.max_thrust_n == 0.0 {
             return 0.0;
         }
 
-        (clamped_throttle * self.max_thrust_n) / (self.isp_s * STANDARD_GRAVITY_MPS2)
+        (throttle * self.max_thrust_n) / (self.isp_s * STANDARD_GRAVITY_MPS2)
+    }
+
+    /// Full-thrust body-frame force used to build internal allocator geometry.
+    /// Runtime throttle application remains behind [`PropulsionSystem`]'s
+    /// fallible aggregate evaluation.
+    pub(crate) fn full_thrust_force_b(&self) -> [f64; 3] {
+        self.force_b_at_validated_throttle(1.0)
+    }
+
+    /// Full-thrust body-frame torque used to build internal allocator geometry.
+    /// Runtime throttle application remains behind [`PropulsionSystem`]'s
+    /// fallible aggregate evaluation.
+    pub(crate) fn full_thrust_torque_b(&self) -> [f64; 3] {
+        self.torque_b_at_validated_throttle(1.0)
     }
 
     pub fn name(&self) -> &str {
@@ -295,9 +292,7 @@ impl FuelTank {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        if self.name.trim().is_empty() {
-            return Err(LeibnizError::validation("fuel tank name must be non-empty"));
-        }
+        validate_item_name(&self.name, "fuel tank")?;
         if !self.fuel_mass_kg.is_finite() || self.fuel_mass_kg < 0.0 {
             return Err(LeibnizError::validation(
                 "fuel tank fuel_mass_kg must be a finite non-negative number",
@@ -338,16 +333,35 @@ impl PropulsionSystem {
         Ok(propulsion)
     }
 
-    fn validate_throttle_count(&self, throttles: &[f64]) -> LeibnizResult<()> {
+    fn validate_throttles(&self, throttles: &[f64]) -> LeibnizResult<()> {
         if throttles.len() != self.thrusters.len() {
             return Err(LeibnizError::validation(
                 "propulsion system throttles length must match thrusters length",
             ));
         }
+        for (index, throttle) in throttles.iter().enumerate() {
+            if !throttle.is_finite() || !(0.0..=1.0).contains(throttle) {
+                return Err(LeibnizError::validation(format!(
+                    "propulsion system throttle {index} must be finite and in [0.0, 1.0]"
+                )));
+            }
+        }
         Ok(())
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
+        if self.thrusters.len() > MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY {
+            return Err(LeibnizError::validation(format!(
+                "propulsion system has {} thrusters, exceeding ceiling {MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY}",
+                self.thrusters.len()
+            )));
+        }
+        if self.tanks.len() > MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY {
+            return Err(LeibnizError::validation(format!(
+                "propulsion system has {} fuel tanks, exceeding ceiling {MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY}",
+                self.tanks.len()
+            )));
+        }
         if self.thrusters.is_empty() {
             return Err(LeibnizError::validation(
                 "propulsion system must contain at least one thruster",
@@ -392,35 +406,52 @@ impl PropulsionSystem {
     }
 
     pub fn total_force_b(&self, throttles: &[f64]) -> LeibnizResult<[f64; 3]> {
-        self.validate_throttle_count(throttles)?;
-        Ok(self
+        self.validate_throttles(throttles)?;
+        let force = self
             .thrusters
             .iter()
             .zip(throttles.iter().copied())
             .fold([0.0, 0.0, 0.0], |sum, (thruster, throttle)| {
-                add3(sum, thruster.force_b(throttle))
-            }))
+                add3(sum, thruster.force_b_at_validated_throttle(throttle))
+            });
+        if !is_finite_vec3(force) {
+            return Err(LeibnizError::runtime(
+                "propulsion system total force must be finite",
+            ));
+        }
+        Ok(force)
     }
 
     pub fn total_torque_b(&self, throttles: &[f64]) -> LeibnizResult<[f64; 3]> {
-        self.validate_throttle_count(throttles)?;
-        Ok(self
-            .thrusters
-            .iter()
-            .zip(throttles.iter().copied())
-            .fold([0.0, 0.0, 0.0], |sum, (thruster, throttle)| {
-                add3(sum, thruster.torque_b(throttle))
-            }))
+        self.validate_throttles(throttles)?;
+        let torque = self.thrusters.iter().zip(throttles.iter().copied()).fold(
+            [0.0, 0.0, 0.0],
+            |sum, (thruster, throttle)| {
+                add3(sum, thruster.torque_b_at_validated_throttle(throttle))
+            },
+        );
+        if !is_finite_vec3(torque) {
+            return Err(LeibnizError::runtime(
+                "propulsion system total torque must be finite",
+            ));
+        }
+        Ok(torque)
     }
 
     pub fn total_mass_flow(&self, throttles: &[f64]) -> LeibnizResult<f64> {
-        self.validate_throttle_count(throttles)?;
-        Ok(self
+        self.validate_throttles(throttles)?;
+        let mass_flow = self
             .thrusters
             .iter()
             .zip(throttles.iter().copied())
-            .map(|(thruster, throttle)| thruster.mass_flow_rate(throttle))
-            .sum())
+            .map(|(thruster, throttle)| thruster.mass_flow_rate_at_validated_throttle(throttle))
+            .sum::<f64>();
+        if !mass_flow.is_finite() || mass_flow < 0.0 {
+            return Err(LeibnizError::runtime(
+                "propulsion system total mass flow must be finite and non-negative",
+            ));
+        }
+        Ok(mass_flow)
     }
 
     pub fn total_fuel_mass(&self) -> f64 {
@@ -460,6 +491,8 @@ impl DockingPort {
         boresight_b: [f64; 3],
         reference_b: [f64; 3],
     ) -> LeibnizResult<Self> {
+        let boresight_b = require_unit_vec3(boresight_b, "docking port boresight_b")?;
+        let reference_b = require_unit_vec3(reference_b, "docking port reference_b")?;
         let port = Self {
             name: name.into(),
             position_b_m,
@@ -471,19 +504,15 @@ impl DockingPort {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        if self.name.trim().is_empty() {
-            return Err(LeibnizError::validation(
-                "docking port name must be non-empty",
-            ));
-        }
+        validate_item_name(&self.name, "docking port")?;
         if !is_finite_vec3(self.position_b_m) {
             return Err(LeibnizError::validation(format!(
                 "docking port position_b_m components must be finite, got {:?}",
                 self.position_b_m
             )));
         }
-        validate_unit_direction(self.boresight_b, "docking port boresight_b")?;
-        validate_unit_direction(self.reference_b, "docking port reference_b")?;
+        require_unit_vec3(self.boresight_b, "docking port boresight_b")?;
+        require_unit_vec3(self.reference_b, "docking port reference_b")?;
         let axis_dot = dot3(self.boresight_b, self.reference_b);
         if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
             return Err(LeibnizError::validation(format!(
@@ -669,13 +698,13 @@ impl PayloadSpec {
     }
 
     pub fn with_boresight(mut self, boresight_b: [f64; 3]) -> LeibnizResult<Self> {
-        self.boresight_b = Some(boresight_b);
+        self.boresight_b = Some(require_unit_vec3(boresight_b, "payload boresight_b")?);
         self.validate()?;
         Ok(self)
     }
 
     pub fn with_reference(mut self, reference_b: [f64; 3]) -> LeibnizResult<Self> {
-        self.reference_b = Some(reference_b);
+        self.reference_b = Some(require_unit_vec3(reference_b, "payload reference_b")?);
         self.validate()?;
         Ok(self)
     }
@@ -693,11 +722,9 @@ impl PayloadSpec {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        if self.name.trim().is_empty() {
-            return Err(LeibnizError::validation("payload name must be non-empty"));
-        }
+        validate_item_name(&self.name, "payload")?;
         if let Some(boresight_b) = self.boresight_b {
-            validate_unit_direction(boresight_b, "payload boresight_b")?;
+            require_unit_vec3(boresight_b, "payload boresight_b")?;
         }
         if let Some(reference_b) = self.reference_b {
             let Some(boresight_b) = self.boresight_b else {
@@ -706,7 +733,7 @@ impl PayloadSpec {
                      with_boresight before with_reference)",
                 ));
             };
-            validate_unit_direction(reference_b, "payload reference_b")?;
+            require_unit_vec3(reference_b, "payload reference_b")?;
             let axis_dot = dot3(boresight_b, reference_b);
             if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
                 return Err(LeibnizError::validation(format!(
@@ -737,7 +764,7 @@ impl PayloadSpec {
         if let Some(power_w) = self.power_w {
             // Exactly 0.0 is accepted: a zero-watt payload contributes
             // a zero channel downstream.
-            validate_finite_non_negative(power_w, "payload power_w")?;
+            require_non_negative_finite(power_w, "payload power_w")?;
         }
         Ok(())
     }
@@ -838,6 +865,18 @@ impl Spacecraft {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         self.physical.validate()?;
+        if self.payloads.len() > MAX_SPACECRAFT_PAYLOADS {
+            return Err(LeibnizError::validation(format!(
+                "spacecraft has {} payloads, exceeding ceiling {MAX_SPACECRAFT_PAYLOADS}",
+                self.payloads.len()
+            )));
+        }
+        if self.docking_ports.len() > MAX_SPACECRAFT_DOCKING_PORTS {
+            return Err(LeibnizError::validation(format!(
+                "spacecraft has {} docking ports, exceeding ceiling {MAX_SPACECRAFT_DOCKING_PORTS}",
+                self.docking_ports.len()
+            )));
+        }
         if let Some(propulsion) = &self.propulsion {
             propulsion.validate()?;
         }
@@ -915,6 +954,45 @@ impl TimeTag {
             ));
         }
         Ok(())
+    }
+
+    /// Resolve a request-bound physical epoch using the same semantics for
+    /// propagation and objective planning.
+    ///
+    /// A scenario epoch anchors `RelativeSeconds(0)`. Non-zero relative tags
+    /// at the request boundary are rejected because the scenario state and
+    /// environment are prepared at that anchor. Nondimensional tags require a
+    /// separate nondimensional time scale and therefore cannot enter a
+    /// physical-seconds operation.
+    pub(crate) fn physical_request_epoch(
+        &self,
+        scenario_epoch: Option<f64>,
+        operation: &str,
+    ) -> LeibnizResult<f64> {
+        self.validate()?;
+        match (self, scenario_epoch) {
+            (Self::EphemerisTime(epoch), Some(anchor)) => {
+                if (*epoch - anchor).abs() > f64::EPSILON {
+                    return Err(LeibnizError::validation(format!(
+                        "{operation} scenario epoch_et must match an EphemerisTime initial-state epoch"
+                    )));
+                }
+                Ok(*epoch)
+            }
+            (Self::EphemerisTime(epoch), None) => Ok(*epoch),
+            (Self::RelativeSeconds(offset), Some(anchor)) => {
+                if offset.abs() > f64::EPSILON {
+                    return Err(LeibnizError::validation(format!(
+                        "{operation} scenario epoch_et requires RelativeSeconds initial-state time to be 0.0 at the request boundary"
+                    )));
+                }
+                Ok(anchor)
+            }
+            (Self::RelativeSeconds(offset), None) => Ok(*offset),
+            (Self::Nondimensional(_), _) => Err(LeibnizError::validation(format!(
+                "{operation} uses physical seconds and does not accept a Nondimensional initial-state time"
+            ))),
+        }
     }
 }
 
@@ -1049,7 +1127,10 @@ impl SpacecraftState {
         Ok(state)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The named domain operation keeps validated physical inputs explicit; grouping them would obscure the contract."
+    )]
     pub fn rigid_body(
         time: TimeTag,
         frame: FrameSpec,
@@ -1061,6 +1142,7 @@ impl SpacecraftState {
         wheel_momenta_nms: Vec<f64>,
         gimbal_angles_rad: Vec<f64>,
     ) -> LeibnizResult<Self> {
+        let attitude_q_bi = normalized_unit_quat(attitude_q_bi, "RigidBody attitude quaternion")?;
         let (position, velocity) = match (layout.coupled(), translational_km) {
             (true, Some((position, velocity))) => (position, velocity),
             (true, None) => {
@@ -1189,41 +1271,49 @@ impl SpacecraftState {
     }
 
     pub fn to_state_vector(&self) -> Vec<f64> {
+        let mut state = Vec::with_capacity(self.state_vector_len());
+        self.append_state_vector_to(&mut state);
+        state
+    }
+
+    /// Canonical flat-state width without allocating a temporary vector.
+    pub fn state_vector_len(&self) -> usize {
+        self.state_layout
+            .expected_dim()
+            .unwrap_or_else(|| self.arbitrary_dim())
+    }
+
+    /// Append the canonical flat-state encoding to an existing buffer.
+    ///
+    /// Output adapters use this to build a single rectangular allocation
+    /// instead of allocating one temporary row per retained sample.
+    pub fn append_state_vector_to(&self, state: &mut Vec<f64>) {
         match self.state_layout {
             StateLayout::Translational6 => {
-                let mut state = Vec::with_capacity(6);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
-                state
             }
             StateLayout::TranslationalMass7 => {
-                let mut state = Vec::with_capacity(7);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
                 if let Some(mass_kg) = self.mass_kg {
                     state.push(mass_kg);
                 }
-                state
             }
             StateLayout::Variational42 => {
-                let mut state = Vec::with_capacity(42);
                 state.extend_from_slice(&self.additional_state);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
-                state
             }
             StateLayout::Hamiltonian6 => {
-                let mut state = Vec::with_capacity(6);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
-                state
             }
             StateLayout::RigidBody(layout) => {
                 // Canonical flat order: [r, v] [m] [q, omega] [h_wheels]
                 // [delta_gimbals]; attitude-only drops the leading blocks.
                 // Emits exactly the fields that are present; validate()
                 // rejects any layout/field mismatch via the dim check.
-                let mut state = Vec::with_capacity(layout.dim());
                 if layout.coupled() {
                     state.extend_from_slice(&self.position);
                     state.extend_from_slice(&self.velocity);
@@ -1238,14 +1328,11 @@ impl SpacecraftState {
                     state.extend_from_slice(&angular_rate);
                 }
                 state.extend_from_slice(&self.additional_state);
-                state
             }
             StateLayout::Arbitrary => {
-                let mut state = Vec::with_capacity(self.arbitrary_dim());
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
                 state.extend_from_slice(&self.additional_state);
-                state
             }
         }
     }
@@ -1405,18 +1492,7 @@ impl SpacecraftState {
                         "RigidBody states require an attitude quaternion [qw, qx, qy, qz]",
                     )
                 })?;
-                if attitude.iter().any(|component| !component.is_finite()) {
-                    return Err(LeibnizError::validation(
-                        "RigidBody attitude quaternion components must be finite",
-                    ));
-                }
-                if (quat_norm(attitude) - 1.0).abs() > RIGID_BODY_QUAT_NORM_TOL {
-                    return Err(LeibnizError::validation(format!(
-                        "RigidBody attitude quaternion must be unit-norm within \
-                         {RIGID_BODY_QUAT_NORM_TOL:e} (norm = {})",
-                        quat_norm(attitude)
-                    )));
-                }
+                require_unit_quat(attitude, "RigidBody attitude quaternion")?;
                 let angular_rate = self.angular_rate.ok_or_else(|| {
                     LeibnizError::validation("RigidBody states require an angular rate (rad/s)")
                 })?;
@@ -1502,6 +1578,32 @@ mod tests {
     };
     const MASS_FLOW_TOLERANCE: f64 = 1.0e-12;
 
+    #[test]
+    fn physical_request_epoch_has_one_ephemeris_relative_and_nondimensional_policy() {
+        assert_eq!(
+            TimeTag::EphemerisTime(1_000.0)
+                .physical_request_epoch(Some(1_000.0), "test")
+                .unwrap(),
+            1_000.0
+        );
+        assert_eq!(
+            TimeTag::RelativeSeconds(0.0)
+                .physical_request_epoch(Some(1_000.0), "test")
+                .unwrap(),
+            1_000.0
+        );
+        assert!(
+            TimeTag::RelativeSeconds(1.0)
+                .physical_request_epoch(Some(1_000.0), "test")
+                .is_err()
+        );
+        assert!(
+            TimeTag::Nondimensional(0.0)
+                .physical_request_epoch(Some(1_000.0), "test")
+                .is_err()
+        );
+    }
+
     fn physical_properties() -> PhysicalProperties {
         PhysicalProperties::new(500.0, 12.0, 2.2, 1.3).expect("physical properties should build")
     }
@@ -1537,6 +1639,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn propulsion_and_payload_caps_accept_exact_and_reject_plus_one() {
+        let thrusters = (0..MAX_SPACECRAFT_HARDWARE_ITEMS_PER_CATEGORY)
+            .map(|index| {
+                thruster(
+                    &format!("thruster-{index}"),
+                    [0.0; 3],
+                    [1.0, 0.0, 0.0],
+                    1.0,
+                    200.0,
+                )
+            })
+            .collect::<Vec<_>>();
+        PropulsionSystem::new(
+            vec![tank("main", 10.0)],
+            thrusters.clone(),
+            vec![0; thrusters.len()],
+        )
+        .expect("the exact thruster category ceiling should validate");
+        let mut too_many_thrusters = thrusters;
+        too_many_thrusters.push(thruster(
+            "thruster-over",
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            1.0,
+            200.0,
+        ));
+        assert!(
+            PropulsionSystem::new(
+                vec![tank("main", 10.0)],
+                too_many_thrusters.clone(),
+                vec![0; too_many_thrusters.len()],
+            )
+            .is_err()
+        );
+
+        let payloads = (0..MAX_SPACECRAFT_PAYLOADS)
+            .map(|index| PayloadSpec::new(format!("payload-{index}")).expect("valid payload"))
+            .collect::<Vec<_>>();
+        Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
+            .with_payloads(payloads.clone())
+            .expect("the exact payload ceiling should validate");
+        let mut too_many_payloads = payloads;
+        too_many_payloads.push(PayloadSpec::new("payload-over").expect("valid payload"));
+        assert!(
+            Spacecraft::new(physical_properties())
+                .expect("spacecraft should build")
+                .with_payloads(too_many_payloads)
+                .is_err()
+        );
+    }
+
     fn translational_state() -> SpacecraftState {
         SpacecraftState::translational(
             TimeTag::RelativeSeconds(0.0),
@@ -1563,6 +1718,20 @@ mod tests {
         let spec = thruster("main", [1.0, 2.0, 3.0], [0.0, 1.0, 0.0], 0.5, 300.0);
 
         assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn thruster_constructor_stores_canonical_unit_direction() {
+        let spec = ThrusterSpec::new(
+            "main",
+            [1.0, 2.0, 3.0],
+            [1.0 + 5.0e-10, 0.0, 0.0],
+            0.5,
+            300.0,
+        )
+        .expect("near-unit thruster direction should be canonicalized");
+
+        assert_eq!(spec.direction_b(), [1.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -1601,19 +1770,29 @@ mod tests {
     }
 
     #[test]
-    fn thruster_spec_force_and_torque_follow_body_frame_geometry() {
+    fn thruster_spec_full_thrust_force_and_torque_follow_body_frame_geometry() {
         let spec = thruster("main", [2.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, 300.0);
 
-        assert_vec3_close(spec.force_b(0.5), [0.0, 5.0, 0.0]);
-        assert_vec3_close(spec.torque_b(0.5), [0.0, 0.0, 10.0]);
+        assert_vec3_close(spec.full_thrust_force_b(), [0.0, 10.0, 0.0]);
+        assert_vec3_close(spec.full_thrust_torque_b(), [0.0, 0.0, 20.0]);
     }
 
     #[test]
-    fn thruster_spec_mass_flow_rate_matches_known_value() {
-        let spec = thruster("main", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 4.0, 200.0);
+    fn propulsion_system_mass_flow_rate_matches_known_value() {
+        let system = PropulsionSystem {
+            tanks: vec![tank("main", 12.0)],
+            thrusters: vec![thruster(
+                "main",
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                4.0,
+                200.0,
+            )],
+            thruster_tank_map: vec![0],
+        };
         let expected = 1.0 / (200.0 * 9.80665);
 
-        assert!((spec.mass_flow_rate(0.25) - expected).abs() < MASS_FLOW_TOLERANCE);
+        assert!((system.total_mass_flow(&[0.25]).unwrap() - expected).abs() < MASS_FLOW_TOLERANCE);
     }
 
     #[test]
@@ -1692,6 +1871,17 @@ mod tests {
     }
 
     #[test]
+    fn propulsion_totals_reject_invalid_throttles_instead_of_clamping() {
+        let system = propulsion_system();
+
+        for throttle in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            assert!(system.total_force_b(&[throttle]).is_err());
+            assert!(system.total_torque_b(&[throttle]).is_err());
+            assert!(system.total_mass_flow(&[throttle]).is_err());
+        }
+    }
+
+    #[test]
     fn propulsion_system_total_torque_b_sums_cross_products() {
         let system = PropulsionSystem {
             tanks: vec![tank("main", 12.0)],
@@ -1722,6 +1912,21 @@ mod tests {
                 < MASS_FLOW_TOLERANCE
         );
         assert!((system.total_fuel_mass() - 15.0).abs() < MASS_FLOW_TOLERANCE);
+    }
+
+    #[test]
+    fn propulsion_total_mass_flow_rejects_nonfinite_result() {
+        let system = PropulsionSystem {
+            tanks: vec![tank("main", 12.0)],
+            thrusters: vec![thruster("main", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 4.0, 0.0)],
+            thruster_tank_map: vec![0],
+        };
+
+        let error = system
+            .total_mass_flow(&[1.0])
+            .expect_err("non-finite mass flow must not be returned as success");
+
+        assert!(error.to_string().contains("mass flow"));
     }
 
     #[test]
@@ -2001,6 +2206,26 @@ mod tests {
     const UNIT_QUAT: [f64; 4] = [0.5, 0.5, 0.5, 0.5];
 
     #[test]
+    fn rigid_body_constructor_stores_canonical_unit_quaternion() {
+        let scale = 1.0 + 5.0e-10;
+        let layout = RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            None,
+            None,
+            [0.5 * scale; 4],
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("near-unit rigid-body quaternion should be canonicalized");
+
+        assert_eq!(state.attitude(), Some(UNIT_QUAT));
+    }
+
+    #[test]
     fn rigid_body_state_roundtrips_through_state_vector() {
         let layout = RigidBodyLayout::new(true, true, 2, 0).expect("layout should build");
         let state = SpacecraftState::rigid_body(
@@ -2106,7 +2331,7 @@ mod tests {
             Vec::new(),
         )
         .expect_err("non-unit quaternion must be rejected");
-        assert!(err.to_string().contains("unit-norm"), "got: {err}");
+        assert!(err.to_string().contains("unit quaternion"), "got: {err}");
 
         // Missing translational block for a coupled layout.
         let err = SpacecraftState::rigid_body(
@@ -2274,6 +2499,16 @@ mod tests {
         assert_eq!(port.position_b_m(), position_b_m);
         assert_eq!(port.boresight_b(), boresight_b);
         assert_eq!(port.reference_b(), reference_b);
+    }
+
+    #[test]
+    fn docking_port_constructor_stores_canonical_unit_axes() {
+        let scale = 1.0 + 5.0e-10;
+        let port = DockingPort::new("forward", [0.0; 3], [scale, 0.0, 0.0], [0.0, scale, 0.0])
+            .expect("near-unit docking axes should be canonicalized");
+
+        assert_eq!(port.boresight_b(), [1.0, 0.0, 0.0]);
+        assert_eq!(port.reference_b(), [0.0, 1.0, 0.0]);
     }
 
     #[test]
@@ -2547,5 +2782,19 @@ mod tests {
         assert_eq!(payload.reference_b(), Some([0.0, 1.0, 0.0]));
         assert_eq!(payload.fov(), Some(fov));
         assert_eq!(payload.pointing(), Some(&pointing));
+    }
+
+    #[test]
+    fn payload_builder_stores_canonical_unit_axes() {
+        let scale = 1.0 + 5.0e-10;
+        let payload = PayloadSpec::new("camera")
+            .expect("payload should build")
+            .with_boresight([scale, 0.0, 0.0])
+            .expect("near-unit boresight should be canonicalized")
+            .with_reference([0.0, scale, 0.0])
+            .expect("near-unit reference should be canonicalized");
+
+        assert_eq!(payload.boresight_b(), Some([1.0, 0.0, 0.0]));
+        assert_eq!(payload.reference_b(), Some([0.0, 1.0, 0.0]));
     }
 }

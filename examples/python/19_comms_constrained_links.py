@@ -36,7 +36,7 @@ from leibniz.api.mission.ground_stations import get_ground_station
 # ---------------------------------------------------------------------------
 print("=== Constrained Comms Link Access ===")
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 
@@ -93,7 +93,7 @@ sample_step_s = 20.0
 config = _native.AccessConfig(brent_tol_s=1e-3, brent_max_iter=50, tca_tol_s=1.0, tca_max_iter=50)
 
 elevation = _native.AccessConstraint.elevation(native_station)
-max_range_km = 3_500.0
+max_range_km = 2_000.0
 range_limit = _native.AccessConstraint.range(max_range_km)
 earth_los = _native.AccessConstraint.line_of_sight("earth", R)
 sun = _native.StateProvider.celestial_body("sun", ctx.native)
@@ -119,6 +119,18 @@ def summarize(label: str, windows) -> tuple[int, float]:
             f"{best.max_elevation_deg if best.max_elevation_deg is not None else 'n/a'} deg)"
         )
     return count, total_s
+
+
+def intervals_are_contained(inner, outer, *, tol_s: float = 1e-2) -> bool:
+    """Return whether every inner interval lies within an outer interval."""
+    return all(
+        any(
+            candidate.start_epoch_et >= container.start_epoch_et - tol_s
+            and candidate.end_epoch_et <= container.end_epoch_et + tol_s
+            for container in outer
+        )
+        for candidate in inner
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -149,19 +161,21 @@ stack_count, stack_total_s = summarize(
     stacked_windows,
 )
 
-removed = base_count - stack_count
 retained_frac = stack_total_s / base_total_s if base_total_s > 0.0 else 0.0
 print(
-    f"\n  constraint stack removed {removed} window(s); "
-    f"retained {100.0 * retained_frac:.1f}% of baseline contact time"
+    f"\n  constraint stack retained {100.0 * retained_frac:.1f}% of baseline "
+    f"contact time in {stack_count} segment(s) from {base_count} baseline pass(es)"
 )
 
 # ---------------------------------------------------------------------------
 # 4. Smoke-test assertions
 # ---------------------------------------------------------------------------
 assert base_count >= 1, "LEO SSO should produce at least one elevation pass"
-assert stack_count <= base_count, "adding constraints cannot create new windows"
-assert stack_total_s <= base_total_s + 1e-6, "constrained contact cannot exceed baseline"
+assert stack_count >= 1, "the constrained link should retain nonzero contact"
+assert intervals_are_contained(stacked_windows, baseline_windows), \
+    "every constrained interval must remain inside a baseline elevation pass"
+assert stack_total_s < base_total_s - 1.0, \
+    "the binding constraint stack must strictly reduce baseline contact"
 assert all(w.duration_s > 0.0 for w in baseline_windows + stacked_windows), \
     "every reported window must have positive duration"
 assert all(w.tca_range_km <= max_range_km + 1e-3 for w in stacked_windows), \
@@ -203,7 +217,7 @@ ax_metrics.bar(
     width,
     color=row_colors,
     alpha=0.85,
-    label="Window count",
+    label="Window segments",
 )
 ax_metrics.bar(
     metric_x + width / 2,
@@ -215,7 +229,7 @@ ax_metrics.bar(
 )
 ax_metrics.set_xticks(metric_x)
 ax_metrics.set_xticklabels(["Baseline", "Constrained"])
-ax_metrics.set_title("Window Count and Contact Duration")
+ax_metrics.set_title("Window Segments and Contact Duration")
 ax_metrics.legend(fontsize=8)
 ax_metrics.grid(True, alpha=0.3, axis="y")
 

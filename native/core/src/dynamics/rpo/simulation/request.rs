@@ -3,7 +3,7 @@
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI (rad, rad/s,
-//! N*m*s); target LVLH frame from `rsw_basis_from_rv`, relative order
+//! N*m*s); target LVLH frame from `LocalOrbitalBasis::rsw`, relative order
 //! `[x, y, z, vx, vy, vz]`; seeded RNG substreams derive from `seed` via
 //! `math/rng.rs` only.
 //!
@@ -42,20 +42,15 @@ use super::super::{
 use crate::{
     adcs::{
         AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, MomentumManagerConfig, SensorSuiteSpec, SlewConfig,
-        WheelAllocatorConfig,
+        FswControlInputs, FswControlSpec, GuidanceModeConfig, MomentumManagerConfig,
+        SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
     },
-    dynamics::attitude::{
-        ReferenceOrbit, RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS, torques::TorqueModelConfig,
-    },
+    dynamics::attitude::{ReferenceOrbit, RigidBodySpec},
     math::numerics::math::{cross3, dot3, is_finite_vec3, norm3},
     mission::spacecraft::DockingPort,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        validation::{
-            Validatable, Validated, require_finite, require_positive_finite, require_unit_quat,
-            require_unit_vec3,
-        },
+        validation::{Validatable, Validated, require_unit_quat, require_unit_vec3},
     },
 };
 
@@ -69,14 +64,60 @@ const MIN_TARGET_RADIUS_KM: f64 = 1e-3;
 /// well-defined RSW/LVLH frame (mirrors `rpo/relative.rs`).
 const MIN_TARGET_ANGULAR_MOMENTUM: f64 = 1e-12;
 
-/// Target attitude configuration (M9: analytic scripted profiles only;
-/// recorded-telemetry sources are wired at the transport layer in a later
-/// milestone).
+/// Explicit target-attitude override configuration.
+///
+/// When this configuration is absent, RPO reads attitude and angular rate
+/// from the target lane's authoritative rigid-body state. A value here
+/// deliberately replaces that live pose with the selected scripted profile.
 #[derive(Debug, Clone)]
 pub enum RpoTargetAttitudeConfig {
     /// Analytic scripted attitude profile
     /// (`rpo/target_ephemeris.rs::ScriptedAttitudeMode`).
     Scripted(ScriptedAttitudeMode),
+}
+
+/// Provenance of the target attitude and angular rate consumed by an RPO run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpoTargetAttitudeProvenance {
+    /// Pose came from the target lane's authoritative object state and
+    /// trajectory intervals.
+    AuthoritativeObjectState {
+        /// Simulation object id of the target lane.
+        object_id: String,
+    },
+    /// Pose came from an explicitly configured scripted override.
+    ScriptedOverride {
+        /// Simulation object id whose translational truth remains active.
+        object_id: String,
+        /// Stable scripted mode label.
+        mode: String,
+    },
+}
+
+impl RpoTargetAttitudeProvenance {
+    /// Stable source label for transport surfaces.
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::AuthoritativeObjectState { .. } => "authoritative_object_state",
+            Self::ScriptedOverride { .. } => "scripted_override",
+        }
+    }
+
+    /// Target simulation object id.
+    pub fn object_id(&self) -> &str {
+        match self {
+            Self::AuthoritativeObjectState { object_id }
+            | Self::ScriptedOverride { object_id, .. } => object_id,
+        }
+    }
+
+    /// Scripted mode label, or `None` for authoritative target truth.
+    pub fn scripted_mode(&self) -> Option<&str> {
+        match self {
+            Self::AuthoritativeObjectState { .. } => None,
+            Self::ScriptedOverride { mode, .. } => Some(mode),
+        }
+    }
 }
 
 impl RpoTargetAttitudeConfig {
@@ -127,10 +168,13 @@ impl RpoTargetAttitudeConfig {
     }
 }
 
-/// Target vehicle configuration: a two-body Kepler orbit, a scripted
-/// attitude source, and an optional docking port.
+/// Target vehicle configuration: mandatory simulation identity, a-priori
+/// Kepler knowledge, an optional explicit scripted attitude override, and an
+/// optional docking port.
 #[derive(Debug, Clone)]
 pub struct RpoTargetConfig {
+    /// Simulation object id of the authoritative target lane.
+    pub object_id: String,
     /// Central-body gravitational parameter, km^3/s^2 (the frozen
     /// single-mu decision: this ONE value is a-priori FSW knowledge driving
     /// the CW guidance model's mean motion and the passive safety
@@ -142,8 +186,9 @@ pub struct RpoTargetConfig {
     /// Target initial inertial velocity, km/s (a-priori FSW knowledge for
     /// the CW mean-motion derivation, not authoritative truth).
     pub v0_km_s: [f64; 3],
-    /// Target attitude source.
-    pub attitude: RpoTargetAttitudeConfig,
+    /// Explicit scripted attitude override. `None` means the target lane's
+    /// authoritative attitude and angular rate are consumed live.
+    pub attitude_override: Option<RpoTargetAttitudeConfig>,
     /// Target docking port (required by port-alignment guidance).
     pub port: Option<DockingPort>,
 }
@@ -155,6 +200,11 @@ impl RpoTargetConfig {
     /// RSW-frame non-degeneracy floors, and runs the attitude and port
     /// validations.
     pub fn validate(&self) -> LeibnizResult<()> {
+        if self.object_id.trim().is_empty() {
+            return Err(LeibnizError::validation(
+                "rpo component-run request: target object_id must be non-empty",
+            ));
+        }
         ReferenceOrbit::Kepler {
             mu_km3_s2: self.mu_km3_s2,
             r0_km: self.r0_km,
@@ -178,11 +228,28 @@ impl RpoTargetConfig {
                  parallel; the target RSW/LVLH frame is undefined",
             ));
         }
-        self.attitude.validate()?;
+        if let Some(attitude_override) = &self.attitude_override {
+            attitude_override.validate()?;
+        }
         if let Some(port) = &self.port {
             port.validate()?;
         }
         Ok(())
+    }
+
+    /// Provenance of the target pose selected by this request.
+    pub fn attitude_provenance(&self) -> RpoTargetAttitudeProvenance {
+        match &self.attitude_override {
+            Some(RpoTargetAttitudeConfig::Scripted(mode)) => {
+                RpoTargetAttitudeProvenance::ScriptedOverride {
+                    object_id: self.object_id.clone(),
+                    mode: mode.provenance_name().to_string(),
+                }
+            }
+            None => RpoTargetAttitudeProvenance::AuthoritativeObjectState {
+                object_id: self.object_id.clone(),
+            },
+        }
     }
 }
 
@@ -228,16 +295,11 @@ pub struct RpoChaserConfig {
 }
 
 impl RpoChaserConfig {
-    /// Structural validation of the chaser configuration, mirroring the
-    /// `AocsComponentRunRequest` pairing rules for the coupled truth arm:
-    /// coupled layout required (attitude-only rejected), an actuator suite
-    /// with the primary-actuator minimums, and the FSW sub-config
-    /// validations. Cadence integrality and the null-space-unload
-    /// stability bound need `control_dt_s` and are enforced by the
-    /// request-level [`Validatable`] impl.
+    /// Validate the cadence-independent chaser structure. The private run
+    /// request additionally compiles [`FswControlSpec`] for shared ADCS/RPO
+    /// cross-field and cadence invariants.
     pub fn validate(&self) -> LeibnizResult<()> {
         self.rigid_body.validate()?;
-
         // The chaser truth is ALWAYS coupled orbit+attitude 6DOF: the
         // impulsive burn executor mutates the translational velocity block,
         // which an attitude-only layout does not carry.
@@ -259,70 +321,6 @@ impl RpoChaserConfig {
                 "rpo component-run request: chaser.v0_lvlh_km_s components must be finite",
             ));
         }
-
-        let Some(actuators) = self.rigid_body.actuators.as_ref() else {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: chaser.rigid_body.actuators must \
-                 declare an actuator suite (three-axis closed-loop control \
-                 needs at least 3 reaction wheels, or at least 3 CMGs with \
-                 cmg_allocator)",
-            ));
-        };
-        // Primary actuator rule (mirrors adcs): a CMG steering config
-        // selects the CMG cluster as the primary (wheels optional);
-        // otherwise the wheel pseudoinverse primary needs at least 3
-        // wheels.
-        if let Some(cmg_config) = &self.cmg_allocator {
-            cmg_config.validate()?;
-            let gimbal_count = self.rigid_body.layout.gimbal_count();
-            if gimbal_count < 3 {
-                return Err(LeibnizError::validation(format!(
-                    "rpo component-run request: chaser.cmg_allocator requires a \
-                     layout with at least 3 gimbal states backed by a matching \
-                     CMG suite (got gimbal_count {gimbal_count})",
-                )));
-            }
-        } else {
-            let wheel_count = actuators.reaction_wheels.len();
-            if wheel_count < 3 {
-                return Err(LeibnizError::validation(format!(
-                    "rpo component-run request: chaser.rigid_body.actuators must \
-                     declare at least 3 reaction wheels for three-axis \
-                     closed-loop control (got {wheel_count})",
-                )));
-            }
-        }
-        // Magnetorquer device-count minimum (three-axis dipole allocation).
-        let mtq_count = actuators.magnetorquers.len();
-        if mtq_count > 0 && mtq_count < 3 {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: \
-                 chaser.rigid_body.actuators.magnetorquers declares \
-                 {mtq_count} magnetorquer(s), but three-axis dipole allocation \
-                 needs at least 3 devices — declare at least 3 or none",
-            )));
-        }
-        // Coupled RCS 6DOF rule: the live mass state divides the RCS force
-        // and integrates the mass flow.
-        if actuators.rcs.is_some() && !self.rigid_body.layout.has_mass() {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: an RCS suite under coupled truth \
-                 requires has_mass == true on the chaser rigid-body layout",
-            ));
-        }
-        // SRP torque needs a resolved environment; that plumbing is
-        // deferred (same rule as the adcs request).
-        for torque in &self.rigid_body.torques {
-            if matches!(torque, TorqueModelConfig::Srp { .. }) {
-                return Err(LeibnizError::validation(
-                    "rpo component-run request: chaser.rigid_body.torques must \
-                     not contain the Srp variant — SRP torque needs a resolved \
-                     environment, and that plumbing is deferred to a later \
-                     environment-resolution milestone",
-                ));
-            }
-        }
-
         self.estimator.validate()?;
         self.sensors.validate()?;
         self.environment.validate()?;
@@ -331,93 +329,11 @@ impl RpoChaserConfig {
         if let Some(slew) = &self.slew {
             slew.validate()?;
         }
-
-        // MEKF wiring: the MEKF propagates by gyro measurements.
-        if matches!(self.estimator, EstimatorConfig::Mekf(_)) && self.sensors.gyros.is_empty() {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: EstimatorConfig::Mekf requires at \
-                 least one gyro in the chaser sensor suite",
-            ));
+        if let Some(cmg_allocator) = &self.cmg_allocator {
+            cmg_allocator.validate()?;
         }
-        // Sensor/environment pairings (the sensor models read reference
-        // vectors from the FSW environment facade).
-        if !self.sensors.magnetometers.is_empty() && self.environment.magnetic_field.is_none() {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: the chaser sensor suite declares \
-                 magnetometer(s) but environment.magnetic_field is None",
-            ));
-        }
-        if !self.sensors.sun_sensors.is_empty() && self.environment.sun.is_none() {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: the chaser sensor suite declares sun \
-                 sensor(s) but environment.sun is None",
-            ));
-        }
-        // Magnetic controller pairing (same rule as the adcs request).
-        if matches!(self.controller, ControllerConfig::Bdot { .. }) {
-            if self.environment.magnetic_field.is_none() {
-                return Err(LeibnizError::validation(
-                    "rpo component-run request: ControllerConfig::Bdot requires \
-                     chaser.environment.magnetic_field",
-                ));
-            }
-            if actuators.magnetorquers.is_empty() {
-                return Err(LeibnizError::validation(
-                    "rpo component-run request: ControllerConfig::Bdot requires \
-                     at least one magnetorquer in the chaser actuator suite",
-                ));
-            }
-        }
-        // Momentum manager: momentum to manage plus at least one
-        // desaturation authority (mirrors the adcs pairing rules).
         if let Some(momentum_manager) = &self.momentum_manager {
             momentum_manager.validate()?;
-            if actuators.reaction_wheels.is_empty() {
-                return Err(LeibnizError::validation(
-                    "rpo component-run request: chaser.momentum_manager requires \
-                     a non-empty reaction-wheel suite",
-                ));
-            }
-            let mtq_authority = momentum_manager.k_mtq_per_s > 0.0
-                && !actuators.magnetorquers.is_empty()
-                && self.environment.magnetic_field.is_some();
-            let rcs_authority = momentum_manager.rcs.is_some() && actuators.rcs.is_some();
-            if !(mtq_authority || rcs_authority) {
-                return Err(LeibnizError::validation(
-                    "rpo component-run request: chaser.momentum_manager has no \
-                     desaturation authority — declare the MTQ path \
-                     (k_mtq_per_s > 0, suite magnetorquers, AND \
-                     environment.magnetic_field) or the RCS path (an rcs \
-                     stage config AND an RCS suite)",
-                ));
-            }
-            if momentum_manager.k_mtq_per_s > 0.0 && actuators.magnetorquers.is_empty() {
-                return Err(LeibnizError::validation(
-                    "rpo component-run request: chaser.momentum_manager.k_mtq_per_s \
-                     is above 0 but the actuator suite declares no magnetorquers",
-                ));
-            }
-            if momentum_manager.rcs.is_some() {
-                match actuators.rcs.as_ref() {
-                    None => {
-                        return Err(LeibnizError::validation(
-                            "rpo component-run request: \
-                             chaser.momentum_manager.rcs is configured but \
-                             chaser.rigid_body.actuators.rcs is None",
-                        ));
-                    }
-                    Some(system) => {
-                        let thruster_count = system.thrusters().len();
-                        if thruster_count < 3 {
-                            return Err(LeibnizError::validation(format!(
-                                "rpo component-run request: \
-                                 chaser.momentum_manager.rcs requires at least \
-                                 3 RCS thrusters (got {thruster_count})",
-                            )));
-                        }
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -425,11 +341,10 @@ impl RpoChaserConfig {
 
 /// Validated executable input for one closed-loop RPO component run.
 ///
-/// `RpoComponentRunRequest` is the public Rust request for the RPO component
-/// kernel. DTO lowering and the unified simulation API compile it into an RPO
-/// component lane.
+/// Internal compiler vocabulary for one RPO component lane. Public callers use
+/// the unified spacecraft-centric simulation API.
 #[derive(Debug, Clone)]
-pub struct RpoComponentRunRequest {
+pub(crate) struct RpoComponentRunRequest {
     /// Target vehicle configuration.
     pub target: RpoTargetConfig,
     /// Chaser vehicle configuration (coupled 6DOF truth + FSW stack).
@@ -460,10 +375,36 @@ pub struct RpoComponentRunRequest {
     pub seed: u64,
 }
 
+impl RpoComponentRunRequest {
+    /// Compile the shared validated control policy consumed by both request
+    /// validation and the private RPO compiler.
+    pub(crate) fn fsw_control_spec(&self) -> LeibnizResult<FswControlSpec> {
+        FswControlSpec::compile(
+            &self.chaser.rigid_body,
+            FswControlInputs {
+                control_dt_s: self.control_dt_s,
+                tick_count: self.tick_count,
+                estimator: &self.chaser.estimator,
+                sensors: &self.chaser.sensors,
+                environment: &self.chaser.environment,
+                controller: &self.chaser.controller,
+                allocator: &self.chaser.allocator,
+                slew: self.chaser.slew.as_ref(),
+                cmg_allocator: self.chaser.cmg_allocator.as_ref(),
+                momentum_manager: self.chaser.momentum_manager.as_ref(),
+                seed: self.seed,
+            },
+            "rpo component-run request",
+        )
+    }
+}
+
 impl Validatable for RpoComponentRunRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         self.target.validate()?;
         self.chaser.validate()?;
+        let fsw = self.fsw_control_spec()?;
+        fsw.validate_time_grid(self.t_start_s, "rpo component-run request")?;
 
         // Phase + abort validation via the sequencer constructor probe:
         // `RpoSequencer::new` is the single home for the phase-list rules
@@ -567,57 +508,6 @@ impl Validatable for RpoComponentRunRequest {
             )));
         }
 
-        require_finite(self.t_start_s, "rpo component-run request t_start_s")?;
-        require_positive_finite(self.control_dt_s, "rpo component-run request control_dt_s")?;
-        if self.tick_count < 1 {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: tick_count must be at least 1",
-            ));
-        }
-        if self.tick_count > MAX_ZOH_COMMAND_TICKS {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: tick_count {} exceeds the supported \
-                 limit of {MAX_ZOH_COMMAND_TICKS} (every tick becomes one \
-                 truth integration segment)",
-                self.tick_count,
-            )));
-        }
-
-        // The control tick must be resolvable on the f64 time grid across
-        // the whole run (mirrors the adcs request's 4-ulp margin rule).
-        let t_end_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
-        if !t_end_s.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: t_start_s + tick_count * control_dt_s \
-                 overflows f64 (t_start_s {}, control_dt_s {}, tick_count {})",
-                self.t_start_s, self.control_dt_s, self.tick_count,
-            )));
-        }
-        let grid_scale = self.t_start_s.abs().max(t_end_s.abs());
-        let min_resolvable_dt_s = 4.0 * f64::EPSILON * grid_scale;
-        if self.control_dt_s <= min_resolvable_dt_s {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: control_dt_s = {} s is at or below \
-                 the f64 time-grid resolution for this epoch (grid times reach \
-                 |t| = {grid_scale} s, requiring control_dt_s > \
-                 {min_resolvable_dt_s:e} s)",
-                self.control_dt_s,
-            )));
-        }
-
-        // FROZEN M5 sensor-cadence and MEKF TRIAD pairing rules, shared
-        // with the adcs request boundary (single home:
-        // `adcs/simulation/request.rs::validate_fsw_cadence_rules`):
-        // everything `FswPipeline::new` rejects at prepare must be
-        // rejected here too (validate/run parity for the RPO component).
-        crate::adcs::simulation::request::validate_fsw_cadence_rules(
-            &self.chaser.sensors,
-            &self.chaser.estimator,
-            &self.chaser.environment,
-            self.control_dt_s,
-            "rpo component-run request",
-        )?;
-
         // Mid-course transfer timing: the mid-course burn fires at the
         // FIRST control tick at or after transfer_time_s / 2 and re-targets
         // over the remaining time of flight, so a transfer_time_s at or
@@ -648,20 +538,6 @@ impl Validatable for RpoComponentRunRequest {
                     )));
                 }
             }
-        }
-
-        // Discrete-time stability of the null-space momentum unload (same
-        // (1 - k*dt) bound as the adcs request; the gain lives on the
-        // chaser config, the tick at the request level).
-        let unload_per_tick = self.chaser.allocator.null_space_unload_per_s * self.control_dt_s;
-        if unload_per_tick >= 2.0 {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: chaser.allocator.null_space_unload_per_s \
-                 ({} 1/s) times control_dt_s ({} s) is {unload_per_tick}, but \
-                 the discrete null-space momentum update (1 - k*dt) h bleeds \
-                 momentum only for k*dt < 2",
-                self.chaser.allocator.null_space_unload_per_s, self.control_dt_s,
-            )));
         }
 
         // The elliptical-target guard for the CW mean motion: vis-viva must

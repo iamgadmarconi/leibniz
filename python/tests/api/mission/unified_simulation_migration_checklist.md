@@ -10,7 +10,10 @@
 - No component payload carries authoritative absolute state. Enforced by `native/core/tests/unified_engine_refactor.rs` and `python/tests/api/mission/test_visualization_contract.py`.
 - `AdcsComponentSpec` and `RpoComponentSpec` are spec builders only; they do not execute independent simulations. Truth dynamics are lane properties (`add_spacecraft(dynamics=...)`), never component config.
 - `CommsAnalyzer` remains an analysis layer over completed trajectory or network inputs. It does not define a second spacecraft simulation engine.
-- The deprecated boolean lane flag was deleted at K8; `add_spacecraft(dynamics=...)` is the ONLY lane-truth surface (component-only via `dynamics=None`, auto trajectory via the default).
+- The deprecated boolean lane flag was deleted at K8; `add_spacecraft(dynamics=...)` is the ONLY lane-truth surface. Every lane requires one truth writer: omission selects scenario dynamics, while explicit `None` is rejected.
+- Python checks `LEIBNIZ_NATIVE_ABI_VERSION == 2` plus the required `simulation_run_v3` and `spacecraft_transport_v1` capabilities when the simulation facade imports. A stale extension fails with `ImportError`; mandatory run fields are never fabricated as empty values.
+- Config/CLI and Python share the complete v1 spacecraft transport: physical properties, optional attitude, optional propulsion, and payload names. Both accept the `output_sampling` vocabulary; unified simulation deliberately permits only `requested_grid` because its shared schedule cannot be defined by per-lane accepted steps.
+- Native execution failures from both `Simulation.run()` and `run_simulation()` cross one narrow adapter into `NativeError`. Python validation/programmer errors raised before the native call keep their original types.
 
 ## Locked Tests
 
@@ -18,3 +21,4 @@
 - `python/tests/api/mission/test_unified_simulation_migration.py` locks the Python facade: `Simulation.run()` outputs are keyed by spacecraft id and can be passed directly into comms analysis without re-propagating.
 - `python/tests/api/dynamics/test_propagator.py` verifies the old direct propagation bindings and public `Propagator` facade stay retired.
 - `python/tests/api/mission/test_visualization_contract.py` locks the K6 trace contract: render inputs are constructible from `SimulationRun` alone, and example sources contain no analytic-reconstruction or deleted-payload-truth patterns.
+- `python/tests/api/mission/test_simulation_preflight.py` locks the ABI handshake and output-sampling profile; `native/config/tests/spacecraft_transport_parity.rs` locks propulsion/payload parity.

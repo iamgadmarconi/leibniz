@@ -414,23 +414,58 @@ impl ModemSeriesState {
     /// next index, which selects this sample's rung; the selected rung's
     /// Eb/N0 feeds `ber_for_modcod` then `frame_error_rate` over its
     /// `frame_bits`.
-    pub(crate) fn step(&mut self, cn0_dbhz: f64) -> (&'static str, f64) {
-        let current = self.ladder[self.current_index];
+    pub(crate) fn step(&mut self, cn0_dbhz: f64) -> LeibnizResult<(&'static str, f64)> {
+        if !cn0_dbhz.is_finite() {
+            return Err(LeibnizError::runtime(format!(
+                "modem series C/N0 must be finite, got {cn0_dbhz}"
+            )));
+        }
+        let current = self.ladder.get(self.current_index).ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "modem series current ladder index {} is out of bounds for {} rungs",
+                self.current_index,
+                self.ladder.len()
+            ))
+        })?;
         let margin_current_db = (cn0_dbhz
             - db(self.symbol_rate_hz * current.spectral_efficiency_bits_hz))
             - current.required_ebn0_db;
-        self.current_index = self
+        if !margin_current_db.is_finite() {
+            return Err(LeibnizError::runtime(format!(
+                "modem series current-rung margin must be finite, got {margin_current_db}"
+            )));
+        }
+        let next_index = self
             .policy
             .next_index(self.current_index, margin_current_db);
-        let selected = self.ladder[self.current_index];
+        let selected = self.ladder.get(next_index).ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "modem series policy returned ladder index {next_index} for {} rungs",
+                self.ladder.len()
+            ))
+        })?;
         let ebn0_selected_db =
             cn0_dbhz - db(self.symbol_rate_hz * selected.spectral_efficiency_bits_hz);
-        let fer = frame_error_rate(
-            ber_for_modcod(selected, ebn0_selected_db),
-            selected.frame_bits,
-        );
+        if !ebn0_selected_db.is_finite() {
+            return Err(LeibnizError::runtime(format!(
+                "modem series selected-rung Eb/N0 must be finite, got {ebn0_selected_db}"
+            )));
+        }
+        let ber = ber_for_modcod(selected, ebn0_selected_db);
+        let fer = frame_error_rate(ber, selected.frame_bits);
         let achieved_bps = self.symbol_rate_hz * selected.spectral_efficiency_bits_hz * (1.0 - fer);
-        (selected.id, achieved_bps)
+        if !ber.is_finite()
+            || !fer.is_finite()
+            || !(0.0..=1.0).contains(&fer)
+            || !achieved_bps.is_finite()
+            || achieved_bps < 0.0
+        {
+            return Err(LeibnizError::runtime(format!(
+                "modem series produced invalid selected-rung values: BER {ber}, FER {fer}, achieved rate {achieved_bps} bit/s"
+            )));
+        }
+        self.current_index = next_index;
+        Ok((selected.id, achieved_bps))
     }
 }
 
@@ -523,11 +558,11 @@ impl Validatable for LinkBudgetRequest {
         //    origin IS the station's parent body and the data is
         //    dimensional km; anything else would produce silently wrong
         //    (plausible-looking) azimuth/elevation/range rows.
-        let station_body = &self.terminal.station().body_name;
+        let station_body = self.terminal.station().body_name();
         let origin = &self.trajectory.frame().origin;
         let origin_is_station_body = match origin {
-            FrameOrigin::CentralBody(name) => name.eq_ignore_ascii_case(station_body),
-            FrameOrigin::Sun => station_body.eq_ignore_ascii_case("sun"),
+            FrameOrigin::CentralBody(name) => name == station_body,
+            FrameOrigin::Sun => station_body.as_str() == "sun",
             _ => false,
         };
         if !origin_is_station_body {
@@ -659,8 +694,8 @@ pub struct LinkAnalysisService;
 
 impl LinkAnalysisService {
     /// Validate the request, then evaluate the link at every instant of
-    /// the deterministic sample grid. Errors propagate loudly (the
-    /// fail-safe plus-infinity convention is for constraints only).
+    /// the deterministic sample grid. Link-sample, budget, and modem errors
+    /// propagate before a series is returned.
     pub fn compute(
         request: LinkBudgetRequest,
         ctx: Context<'_>,
@@ -689,13 +724,13 @@ impl LinkAnalysisService {
             // once; only the per-epoch rotation varies inside the loop.
             let station = request.terminal.station();
             let topo = TopocentricFrame::from_geodetic_spherical(
-                station.lat_rad,
-                station.lon_rad,
-                station.alt_km,
-                station.body_radius_km,
+                station.lat_rad(),
+                station.lon_rad(),
+                station.alt_km(),
+                station.body_radius_km(),
             );
-            let min_elevation_rad = station.min_elevation_rad;
-            let body_axes = FrameAxes::BodyFixed(station.body_name.clone());
+            let min_elevation_rad = station.min_elevation_rad();
+            let body_axes = FrameAxes::BodyFixed(station.body_name().clone());
             let station_ecef_km = topo.ecef_km();
 
             // C4 modem layer: resolve the ladder/policy ONCE for the whole
@@ -741,13 +776,22 @@ impl LinkAnalysisService {
                 // bit-identically). Below-mask samples get the
                 // floor-clamped attenuation on physically meaningless rows,
                 // already flagged by `above_min_elevation`.
-                let breakdown = budget.evaluate(&LinkSample {
-                    range_km: aer.range_km,
-                    tx_off_boresight_rad: 0.0,
-                    rx_off_boresight_rad: 0.0,
-                    atmospheric_db: rf_model
-                        .attenuation_db(budget.frequency_hz(), aer.elevation_rad),
-                });
+                let link_sample = LinkSample::new(
+                    aer.range_km,
+                    0.0,
+                    0.0,
+                    rf_model.attenuation_db(budget.frequency_hz(), aer.elevation_rad)?,
+                )
+                .map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "link analysis sample validation failed at epoch {t_et_s}: {error}"
+                    ))
+                })?;
+                let breakdown = budget.evaluate(&link_sample).map_err(|error| {
+                    LeibnizError::runtime(format!(
+                        "link analysis budget evaluation failed at epoch {t_et_s}: {error}"
+                    ))
+                })?;
                 // C4 Doppler columns: first-order shift from the projected
                 // range rate (bit-identical formula to the contacts
                 // column) and the exact analytic rate through the shared
@@ -769,7 +813,7 @@ impl LinkAnalysisService {
                 // closure).
                 let (selected_modcod, achieved_info_rate_bps) = match modem_state.as_mut() {
                     Some(modem) => {
-                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz);
+                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz)?;
                         (Some(id), Some(achieved_bps))
                     }
                     None => (None, None),
@@ -838,6 +882,12 @@ mod tests {
     /// equals J2000 and topocentric geometry has a closed-form oracle.
     struct IdentitySpice;
     impl SpiceBackend for IdentitySpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -858,6 +908,12 @@ mod tests {
     /// SPICE stub whose frame queries fail (loud-failure test).
     struct FailSpice;
     impl SpiceBackend for FailSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -884,6 +940,12 @@ mod tests {
         omega_rad_s: f64,
     }
     impl SpiceBackend for RotatingSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -934,7 +996,8 @@ mod tests {
     }
 
     fn ground_terminal() -> GroundTerminalSpec {
-        let station = GroundStationSpec::new("gs", 0.0, 0.0);
+        let station = GroundStationSpec::new("gs", 0.0, 0.0, 0.0, 5.0, "earth", 6378.137)
+            .expect("test ground station should be valid");
         GroundTerminalSpec::new(station)
             .with_antennas(vec![
                 AntennaSpec::new(
@@ -1229,7 +1292,8 @@ mod tests {
         assert_eq!(series.closed_sample_count(), 11);
 
         // Hand-recomputed chain (raw arithmetic with the db helpers).
-        let expected_fspl_db = fspl_db(1000.0, SC_FREQUENCY_HZ);
+        let expected_fspl_db =
+            fspl_db(1000.0, SC_FREQUENCY_HZ).expect("valid free-space path loss");
         let eirp_dbw = db(SC_POWER_W) - SC_LINE_LOSS_DB + SC_PEAK_GAIN_DBI;
         let g_over_t_db_k = GROUND_PEAK_GAIN_DBI - 0.0 - db(GROUND_TEMP_K);
         let cn0_dbhz =
@@ -1593,8 +1657,11 @@ mod tests {
                 0.0_f64.to_bits(),
                 "sample {i} atmospheric term must be exactly +0.0"
             );
+            let link_sample =
+                LinkSample::ideal_free_space(sample.range_km).expect("valid free-space sample");
             let expected_margin_db = budget
-                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .evaluate(&link_sample)
+                .expect("valid budget evaluation")
                 .margin_db;
             assert_eq!(
                 sample.breakdown.margin_db.to_bits(),
@@ -1644,7 +1711,9 @@ mod tests {
             );
 
             // The reported term bit-equals the public factory model.
-            let expected_db = model.attenuation_db(budget.frequency_hz(), a.elevation_rad);
+            let expected_db = model
+                .attenuation_db(budget.frequency_hz(), a.elevation_rad)
+                .expect("valid atmospheric evaluation");
             assert_eq!(
                 a.breakdown.atmospheric_db.to_bits(),
                 expected_db.to_bits(),
@@ -2098,7 +2167,9 @@ mod tests {
         for k in 0..=600 {
             let cn0_dbhz = 60.0 + 0.05 * k as f64;
             let mut state = ModemSeriesState::new(&config).expect("fixture modem resolves");
-            let ids: Vec<&'static str> = (0..32).map(|_| state.step(cn0_dbhz).0).collect();
+            let ids: Vec<&'static str> = (0..32)
+                .map(|_| state.step(cn0_dbhz).expect("valid modem step").0)
+                .collect();
             let settled = ids[MODEM_LADDER_IDS.len()];
             assert!(
                 ids[MODEM_LADDER_IDS.len()..]
@@ -2107,6 +2178,27 @@ mod tests {
                 "cn0 {cn0_dbhz} dB-Hz: selected MODCOD must settle and hold, got {ids:?}"
             );
         }
+    }
+
+    #[test]
+    fn modem_series_state_rejects_nonfinite_cn0_without_advancing_ladder() {
+        let config = modem_config();
+        let mut after_failures =
+            ModemSeriesState::new(&config).expect("fixture modem should resolve");
+        let mut fresh = ModemSeriesState::new(&config).expect("fixture modem should resolve");
+
+        for invalid_cn0_dbhz in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(after_failures.step(invalid_cn0_dbhz).is_err());
+        }
+
+        let valid_cn0_dbhz = 90.0;
+        assert_eq!(
+            after_failures
+                .step(valid_cn0_dbhz)
+                .expect("valid modem step after failures"),
+            fresh.step(valid_cn0_dbhz).expect("valid fresh modem step"),
+            "failed samples must not advance the caller-owned ACM state"
+        );
     }
 
     /// Validation rejections: NaN and negative `central_mu_km3_s2` name

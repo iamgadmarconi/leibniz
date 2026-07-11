@@ -32,7 +32,7 @@
 //!   `LeibnizError::validation` naming the field, never silent clamps.
 
 use crate::{
-    analysis::access::AccessWindow,
+    analysis::access::AccessPass,
     comms::{
         contacts::ContactResult,
         crosslink::CrosslinkContactResult,
@@ -367,7 +367,7 @@ fn lower_series<S>(
     series: &[S],
     achieved_info_rate_bps: impl Fn(&S) -> Option<f64>,
     series_label: &str,
-    gate_windows: &[AccessWindow],
+    gate_windows: &[AccessPass],
     grid: ChannelGrid,
     overhead_efficiency: f64,
     fallback_rate_bps: f64,
@@ -401,7 +401,7 @@ fn lower_series<S>(
         closed.push(
             gate_windows
                 .iter()
-                .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et),
+                .any(|w| t_i >= w.start_epoch_et() && t_i <= w.end_epoch_et()),
         );
         // (5d) FROZEN capacity rule: the modem achieved rate or the
         // fallback, scaled by the overhead efficiency.
@@ -447,7 +447,7 @@ fn lower_series<S>(
 )]
 pub fn channel_from_contact(
     result: &ContactResult,
-    gate_windows: &[AccessWindow],
+    gate_windows: &[AccessPass],
     grid: ChannelGrid,
     overhead_efficiency: f64,
     fallback_rate_bps: f64,
@@ -510,7 +510,7 @@ pub fn channel_from_contact(
 /// non-finite series rate (via [`DirectedChannel::validate_shape`]).
 pub fn channel_from_crosslink(
     result: &CrosslinkContactResult,
-    gate_windows: &[AccessWindow],
+    gate_windows: &[AccessPass],
     grid: ChannelGrid,
     overhead_efficiency: f64,
     fallback_rate_bps: f64,
@@ -648,17 +648,11 @@ mod tests {
 
     /// Hand-built gate window (absolute `et` endpoints; the tca fields
     /// are inert to the membership gate).
-    fn window(start_epoch_et: f64, end_epoch_et: f64) -> AccessWindow {
-        AccessWindow {
-            start_epoch_et,
-            end_epoch_et,
-            duration_s: end_epoch_et - start_epoch_et,
-            tca_epoch_et: 0.5 * (start_epoch_et + end_epoch_et),
-            tca_range_km: 1000.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        }
+    fn window(start_epoch_et: f64, end_epoch_et: f64) -> AccessPass {
+        AccessPass::interval_only(
+            crate::analysis::interval::EphemerisInterval::new(start_epoch_et, end_epoch_et)
+                .unwrap(),
+        )
     }
 
     /// Contact result on the default grid: `n` samples at `step_s`
@@ -828,8 +822,8 @@ mod tests {
 
     /// Default grid (`step_s == source_step_s`): closed flags match gate
     /// window membership with BOTH endpoints inclusive (including a
-    /// degenerate single-instant window); the identity fields carry
-    /// through.
+    /// non-degenerate window containing only one grid sample); the
+    /// identity fields carry through.
     #[test]
     fn default_grid_closure_gate_membership_inclusive_endpoints() {
         let step_s = 10.0;
@@ -837,11 +831,11 @@ mod tests {
         let rates = vec![Some(2.0e6); n];
         let result = contact(step_s, &rates);
         // Window endpoints ON grid samples (as the PRODUCT — the same
-        // formula the lowering marches) plus a degenerate one-sample
+        // formula the lowering marches) plus a short one-grid-sample
         // window: i = 2..=5 and i = 10 must be closed.
         let gate_windows = [
             window(EPOCH_ET_S + 2.0 * step_s, EPOCH_ET_S + 5.0 * step_s),
-            window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.0 * step_s),
+            window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.5 * step_s),
         ];
         let grid = ChannelGrid {
             start_et_s: EPOCH_ET_S,
@@ -870,7 +864,7 @@ mod tests {
             let t_i = EPOCH_ET_S + i as f64 * step_s;
             let inside = gate_windows
                 .iter()
-                .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et);
+                .any(|w| t_i >= w.start_epoch_et() && t_i <= w.end_epoch_et());
             assert_eq!(closed, inside, "closed[{i}] at t = {t_i}");
             assert_eq!(closed, (2..=5).contains(&i) || i == 10, "closed[{i}]");
         }
@@ -1159,9 +1153,10 @@ mod tests {
     }
 
     /// Default grid: closed flags match gate window membership with
-    /// BOTH endpoints inclusive (including a degenerate single-instant
-    /// window), the identity fields carry through, and the direction is
-    /// HARD-SET to crosslink (never caller-chosen).
+    /// BOTH endpoints inclusive (including a non-degenerate window
+    /// containing only one grid sample), the identity fields carry
+    /// through, and the direction is HARD-SET to crosslink (never
+    /// caller-chosen).
     #[test]
     fn crosslink_default_grid_gate_membership_and_hard_set_direction() {
         let step_s = 10.0;
@@ -1170,11 +1165,11 @@ mod tests {
             (0..n).map(|_| (Some(2.0e6), 3.0, false)).collect();
         let result = crosslink(step_s, &rows);
         // Window endpoints ON grid samples (as the PRODUCT — the same
-        // formula the lowering marches) plus a degenerate one-sample
+        // formula the lowering marches) plus a short one-grid-sample
         // window: i = 2..=5 and i = 10 must be closed.
         let gate_windows = [
             window(EPOCH_ET_S + 2.0 * step_s, EPOCH_ET_S + 5.0 * step_s),
-            window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.0 * step_s),
+            window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.5 * step_s),
         ];
         let grid = ChannelGrid {
             start_et_s: EPOCH_ET_S,

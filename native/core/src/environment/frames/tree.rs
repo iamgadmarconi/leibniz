@@ -17,7 +17,7 @@
 
 use super::transform::FrameTransform;
 use crate::{
-    environment::frames::frame::FrameOrigin,
+    environment::{bodies::BodyRegistryKey, frames::frame::FrameOrigin},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -46,9 +46,12 @@ pub enum EphemerisNode {
     /// The Sun, child of SSB.
     Sun,
     /// A planet or natural satellite identified by name.
-    Body(String),
+    Body(BodyRegistryKey),
     /// A system barycenter (e.g. Earth-Moon barycenter).
-    Barycenter { primary: String, secondary: String },
+    Barycenter {
+        primary: BodyRegistryKey,
+        secondary: BodyRegistryKey,
+    },
 }
 
 impl EphemerisNode {
@@ -126,7 +129,7 @@ impl EphemerisNode {
         match self {
             Self::Ssb => Some("SSB".to_string()),
             Self::Sun => Some("SUN".to_string()),
-            Self::Body(name) => Some(name.to_uppercase()),
+            Self::Body(name) => Some(name.as_str().to_ascii_uppercase()),
             Self::Barycenter { .. } => None,
         }
     }
@@ -283,8 +286,8 @@ fn spkezr_hop(
 
     match child {
         EphemerisNode::Barycenter { primary, secondary } => {
-            let primary_upper = primary.to_uppercase();
-            let secondary_upper = secondary.to_uppercase();
+            let primary_upper = primary.as_str().to_ascii_uppercase();
+            let secondary_upper = secondary.as_str().to_ascii_uppercase();
             let state_primary =
                 ctx.spice()
                     .spkezr(&primary_upper, et, "J2000", "NONE", &parent_target)?;
@@ -321,9 +324,9 @@ fn spkezr_hop(
     }
 }
 
-fn body_mu(ctx: &Context<'_>, name: &str) -> LeibnizResult<f64> {
+fn body_mu(ctx: &Context<'_>, name: &BodyRegistryKey) -> LeibnizResult<f64> {
     ctx.bodies()
-        .get(name)
+        .get_by_key(name)
         .map(|body| body.mu_km3_s2)
         .filter(|mu| mu.is_finite() && *mu > 0.0)
         .ok_or_else(|| {
@@ -345,15 +348,13 @@ fn body_mu(ctx: &Context<'_>, name: &str) -> LeibnizResult<f64> {
 /// body other than the Sun (i.e. a natural satellite of a planet). Returns
 /// `Ssb` when the parent is the Sun (planets are direct SSB children in the
 /// translation tree), or when the body or its parent key is not registered.
-fn satellite_parent(name: &str, ctx: &Context<'_>) -> EphemerisNode {
+fn satellite_parent(name: &BodyRegistryKey, ctx: &Context<'_>) -> EphemerisNode {
     match ctx
         .bodies()
-        .get(name)
-        .and_then(|body| body.physical.orbital_parent_key.as_deref())
+        .get_by_key(name)
+        .and_then(|body| body.physical.orbital_parent_key.as_ref())
     {
-        Some(parent) if !parent.eq_ignore_ascii_case("sun") => {
-            EphemerisNode::Body(parent.to_string())
-        }
+        Some(parent) if parent.as_str() != "sun" => EphemerisNode::Body(parent.clone()),
         _ => EphemerisNode::Ssb,
     }
 }
@@ -547,6 +548,12 @@ mod tests {
     struct TreeMockSpice;
 
     impl SpiceBackend for TreeMockSpice {
+        fn capabilities(&self) -> crate::environment::spice::SpiceCapabilities {
+            crate::environment::spice::SpiceCapabilities::only(
+                crate::environment::spice::SpiceCapability::EphemerisStates,
+            )
+            .with(crate::environment::spice::SpiceCapability::FrameTransforms)
+        }
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
