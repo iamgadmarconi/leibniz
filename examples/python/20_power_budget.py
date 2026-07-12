@@ -34,6 +34,7 @@ init_spice()
 
 import math
 
+import matplotlib.pyplot as plt
 import numpy as np
 
 from leibniz.api import (
@@ -62,7 +63,7 @@ from leibniz.api.power.specs import (
     SolarCell,
 )
 
-ctx = Context()
+ctx = Context.spice()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 
@@ -240,5 +241,44 @@ assert result.min_soc > SOC_FLOOR, (
     f"min SoC {result.min_soc:.4f} fell to the usable floor {SOC_FLOOR} -- "
     "this configuration is sized to keep a positive DoD margin"
 )
+
+# ---------------------------------------------------------------------------
+# 6. Plots: power, SoC, eclipse, and bus voltage
+# ---------------------------------------------------------------------------
+t_min = result.times_et_s / 60.0
+
+fig, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
+fig.suptitle("Power Budget — LEO electrical-tier march (conical eclipse)", fontsize=13)
+
+axes[0].plot(t_min, result.array_p_w, label="array", lw=1.2)
+axes[0].plot(t_min, result.load_p_w, label="served load", lw=1.2)
+axes[0].set_ylabel("Power (W)")
+axes[0].legend(loc="upper right", fontsize=8)
+axes[0].grid(True, alpha=0.3)
+
+axes[1].plot(t_min, soc, color="tab:green", lw=1.2, label="SoC")
+axes[1].axhline(SOC_FLOOR, color="tab:red", ls="--", lw=1, label=f"floor ({SOC_FLOOR})")
+axes[1].axhline(result.min_soc, color="tab:orange", ls=":", lw=1, label=f"min ({result.min_soc:.3f})")
+axes[1].set_ylabel("SoC")
+axes[1].set_ylim(0.0, 1.05)
+axes[1].legend(loc="lower right", fontsize=8)
+axes[1].grid(True, alpha=0.3)
+
+axes[2].fill_between(t_min, 0.0, 1.0 - shadow, color="0.6", alpha=0.5, label="eclipse depth")
+axes[2].plot(t_min, shadow, color="tab:blue", lw=1, label="shadow fraction")
+axes[2].set_ylabel("Shadow")
+axes[2].set_ylim(-0.05, 1.05)
+axes[2].legend(loc="lower right", fontsize=8)
+axes[2].grid(True, alpha=0.3)
+
+axes[3].plot(t_min, result.battery_v, label="battery V", lw=1.2)
+axes[3].plot(t_min, result.bus_v, label="bus V", lw=1.0, alpha=0.8)
+axes[3].set_ylabel("Voltage (V)")
+axes[3].set_xlabel("Time (min)")
+axes[3].legend(loc="upper right", fontsize=8)
+axes[3].grid(True, alpha=0.3)
+
+fig.tight_layout()
+plt.show()
 
 print("\nDone.")
