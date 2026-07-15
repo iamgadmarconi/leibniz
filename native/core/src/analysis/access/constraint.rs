@@ -514,18 +514,16 @@ impl ElevationConstraint {
             geometry: StationGeometry::from_spec(station),
         })
     }
-}
 
-impl AccessConstraint for ElevationConstraint {
-    fn g(
+    fn g_with_source_frame(
         &self,
         epoch_et: f64,
         observer: &[f64; 6],
-        _target: &[f64; 6],
+        source_frame: &Frame,
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64> {
         let transform = FrameTransformService::new(ctx).compute(
-            &self.source_frame,
+            source_frame,
             &self.body_frame,
             epoch_et,
             None,
@@ -542,6 +540,32 @@ impl AccessConstraint for ElevationConstraint {
         let elevation = compute_elevation(sc_ecef, &self.geometry);
 
         Ok(self.min_elevation_rad - elevation)
+    }
+}
+
+impl AccessConstraint for ElevationConstraint {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        _target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        self.g_with_source_frame(epoch_et, observer, &self.source_frame, ctx)
+    }
+
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        _target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        // Endpoint states have already been aligned to `input_frame` by the
+        // access engine; prefer that over the construction-time source frame
+        // so a stale factory default cannot silently mis-transform geometry.
+        self.g_with_source_frame(epoch_et, observer, input_frame, ctx)
     }
 
     fn name(&self) -> &str {
@@ -713,18 +737,17 @@ impl LineOfSightConstraint {
             skimming_altitude_km,
         })
     }
-}
 
-impl AccessConstraint for LineOfSightConstraint {
-    fn g(
+    fn g_with_source_frame(
         &self,
         epoch_et: f64,
         observer: &[f64; 6],
         target: &[f64; 6],
+        source_frame: &Frame,
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64> {
         let svc = FrameTransformService::new(ctx);
-        let xf = svc.compute(&self.source_frame, &self.body_frame, epoch_et, None)?;
+        let xf = svc.compute(source_frame, &self.body_frame, epoch_et, None)?;
 
         // Apply full transform (translation + rotation) to body-fixed.
         // In body-fixed, the body center is at the origin.
@@ -741,6 +764,32 @@ impl AccessConstraint for LineOfSightConstraint {
             transformed_position_error_km(&xf, observer),
             transformed_position_error_km(&xf, target),
         )
+    }
+}
+
+impl AccessConstraint for LineOfSightConstraint {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        self.g_with_source_frame(epoch_et, observer, target, &self.source_frame, ctx)
+    }
+
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        // Endpoint states have already been aligned to `input_frame` by the
+        // access engine; prefer that over the construction-time source frame
+        // so a stale factory default cannot silently mis-transform geometry.
+        self.g_with_source_frame(epoch_et, observer, target, input_frame, ctx)
     }
 
     fn name(&self) -> &str {
@@ -877,14 +926,13 @@ impl OcclusionConstraint {
     pub fn body_keys(&self) -> Vec<&str> {
         self.occluders.iter().map(|b| b.body_key.as_str()).collect()
     }
-}
 
-impl AccessConstraint for OcclusionConstraint {
-    fn g(
+    fn g_with_source_frame(
         &self,
         epoch_et: f64,
         observer: &[f64; 6],
         target: &[f64; 6],
+        source_frame: &Frame,
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64> {
         if self.occluders.is_empty() {
@@ -905,7 +953,7 @@ impl AccessConstraint for OcclusionConstraint {
                     ))
                 })?;
             let body_frame = Frame::body_fixed(&body.key);
-            let xf = svc.compute(&self.source_frame, &body_frame, epoch_et, None)?;
+            let xf = svc.compute(source_frame, &body_frame, epoch_et, None)?;
 
             let obs_bf = xf.apply(observer);
             let tgt_bf = xf.apply(target);
@@ -932,6 +980,32 @@ impl AccessConstraint for OcclusionConstraint {
             }
         }
         Ok(worst)
+    }
+}
+
+impl AccessConstraint for OcclusionConstraint {
+    fn g(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        self.g_with_source_frame(epoch_et, observer, target, &self.source_frame, ctx)
+    }
+
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        // Endpoint states have already been aligned to `input_frame` by the
+        // access engine; prefer that over the construction-time source frame
+        // so a stale factory default cannot silently mis-transform geometry.
+        self.g_with_source_frame(epoch_et, observer, target, input_frame, ctx)
     }
 
     fn name(&self) -> &str {
@@ -2343,6 +2417,92 @@ mod tests {
         let c = LineOfSightConstraint::new("earth", 6378.0, Frame::sun_j2000(), 0.0).unwrap();
         assert_eq!(c.source_frame, Frame::sun_j2000());
         assert_eq!(c.body_frame, Frame::body_fixed("earth"));
+    }
+
+    #[test]
+    fn los_g_in_frame_uses_aligned_input_frame_not_construction_source() {
+        // Python AccessConstraint.line_of_sight hardcodes source_frame =
+        // body_j2000(occulting body). When compute_access aligns heliocentric
+        // endpoints to sun J2000 and calls g_in_frame, LOS must honor that
+        // input frame — otherwise the Earth origin shift is skipped and a
+        // chord that truly occults Earth is reported clear.
+        struct HeliocentricSpice;
+        impl SpiceBackend for HeliocentricSpice {
+            fn capabilities(&self) -> SpiceCapabilities {
+                SpiceCapabilities::ALL
+            }
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+                Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+            }
+            fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+            }
+            fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                let mut transform = [[0.0; 6]; 6];
+                for (index, row) in transform.iter_mut().enumerate() {
+                    row[index] = 1.0;
+                }
+                Ok(transform)
+            }
+            fn spkezr(
+                &self,
+                target: &str,
+                _et: f64,
+                _frame: &str,
+                _abcorr: &str,
+                observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                // Absolute heliocentric/SSB states — the frame tree walks
+                // Sun and Earth as SSB children, so both (EARTH, SSB) and
+                // (EARTH, SUN) must agree on Earth's offset.
+                let state_of = |body: &str| -> [f64; 6] {
+                    match body {
+                        "EARTH" => [150_000_000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "SUN" | "SSB" => [0.0; 6],
+                        _ => [0.0; 6],
+                    }
+                };
+                let t = state_of(target);
+                let o = state_of(observer);
+                Ok([
+                    t[0] - o[0],
+                    t[1] - o[1],
+                    t[2] - o[2],
+                    t[3] - o[3],
+                    t[4] - o[4],
+                    t[5] - o[5],
+                ])
+            }
+        }
+
+        let spice = HeliocentricSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        // Construction source matches the Python factory default (Earth J2000).
+        let constraint =
+            LineOfSightConstraint::new("earth", 6378.0, Frame::body_j2000("earth"), 0.0).unwrap();
+        let earth_heliocentric = 150_000_000.0;
+        let observer = state_at_position([earth_heliocentric + 7000.0, 0.0, 0.0]);
+        let target = state_at_position([earth_heliocentric - 7000.0, 0.0, 0.0]);
+
+        let wrong = constraint.g(0.0, &observer, &target, &ctx).unwrap();
+        assert!(
+            wrong < 0.0,
+            "using the Earth-centered construction frame on heliocentric \
+             states must falsely clear the chord, got {wrong}"
+        );
+
+        let correct = constraint
+            .g_in_frame(0.0, &observer, &target, &Frame::sun_j2000(), &ctx)
+            .unwrap();
+        assert!(
+            correct > 0.0,
+            "g_in_frame must apply the Sun-centered origin shift and report \
+             Earth occultation, got {correct}"
+        );
     }
 
     #[test]
