@@ -56,6 +56,22 @@ impl AccessConstraint for ArcConstraint {
     ) -> LeibnizResult<f64> {
         self.0.g(epoch_et, observer, target, ctx)
     }
+    fn g_in_frame(
+        &self,
+        epoch_et: f64,
+        observer: &[f64; 6],
+        target: &[f64; 6],
+        input_frame: &Frame,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<f64> {
+        // Python and_also/or_else/negate wrap children in ArcConstraint before
+        // composing them; compute_coverage_grid also boxes supplied constraints
+        // through this adapter. Access and coverage evaluate via g_in_frame;
+        // without forwarding here, frame-sensitive leaves fall back to g() and
+        // silently ignore the aligned endpoint frame.
+        self.0
+            .g_in_frame(epoch_et, observer, target, input_frame, ctx)
+    }
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -422,6 +438,14 @@ impl PyAccessConfig {
 
 #[cfg(test)]
 mod tests {
+    use native_core::{
+        environment::{
+            bodies::BodyRegistry,
+            spice::{SpiceBackend, SpiceCapabilities},
+        },
+        runtime::{context::Context, errors::LeibnizResult},
+    };
+
     use super::*;
 
     #[test]
@@ -444,5 +468,108 @@ mod tests {
         for min_deg in [0.0, -1.0, 180.0, f64::NAN, f64::INFINITY] {
             assert!(PyAccessConstraint::angular_separation(&provider, min_deg).is_err());
         }
+    }
+
+    /// Python `and_also` wraps each child in [`ArcConstraint`] before building
+    /// a [`CompositeConstraint`]. That adapter must forward `g_in_frame` so
+    /// composed LOS/solar-exclusion leaves still see the access engine's
+    /// aligned endpoint frame (same failure mode as the direct-leaf PR #59
+    /// bug, re-introduced at the composition boundary).
+    #[test]
+    fn and_also_forwards_g_in_frame_to_los_child() {
+        struct HeliocentricSpice;
+        impl SpiceBackend for HeliocentricSpice {
+            fn capabilities(&self) -> SpiceCapabilities {
+                SpiceCapabilities::ALL
+            }
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+                Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+            }
+            fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+            }
+            fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                let mut transform = [[0.0; 6]; 6];
+                for (index, row) in transform.iter_mut().enumerate() {
+                    row[index] = 1.0;
+                }
+                Ok(transform)
+            }
+            fn spkezr(
+                &self,
+                target: &str,
+                _et: f64,
+                _frame: &str,
+                _abcorr: &str,
+                observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                let state_of = |body: &str| -> [f64; 6] {
+                    match body {
+                        "EARTH" => [150_000_000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "SUN" | "SSB" => [0.0; 6],
+                        _ => [0.0; 6],
+                    }
+                };
+                let t = state_of(target);
+                let o = state_of(observer);
+                Ok([
+                    t[0] - o[0],
+                    t[1] - o[1],
+                    t[2] - o[2],
+                    t[3] - o[3],
+                    t[4] - o[4],
+                    t[5] - o[5],
+                ])
+            }
+        }
+
+        let spice = HeliocentricSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+
+        let los = PyAccessConstraint::line_of_sight("earth", 6378.0, 0.0).unwrap();
+        // Wide range so the AND is dominated by the LOS child.
+        let range = PyAccessConstraint::range(1.0e12).unwrap();
+        let composed = los.and_also(&range).unwrap();
+
+        let earth_heliocentric = 150_000_000.0;
+        let observer = [
+            earth_heliocentric + 7000.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let target = [
+            earth_heliocentric - 7000.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+
+        let wrong = composed
+            .inner
+            .g(0.0, &observer, &target, &ctx)
+            .expect("composed g should succeed");
+        assert!(
+            wrong < 0.0,
+            "construction-frame g on heliocentric states falsely clears the chord, got {wrong}"
+        );
+
+        let correct = composed
+            .inner
+            .g_in_frame(0.0, &observer, &target, &Frame::sun_j2000(), &ctx)
+            .expect("composed g_in_frame should succeed");
+        assert!(
+            correct > 0.0,
+            "and_also must forward g_in_frame through ArcConstraint so LOS \
+             reports Earth occultation, got {correct}"
+        );
     }
 }
