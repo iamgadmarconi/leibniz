@@ -65,9 +65,10 @@ impl AccessConstraint for ArcConstraint {
         ctx: &Context<'_>,
     ) -> LeibnizResult<f64> {
         // Python and_also/or_else/negate wrap children in ArcConstraint before
-        // composing them. The access engine evaluates via g_in_frame; without
-        // forwarding here, frame-sensitive leaves (LOS, angular separation,
-        // elevation) fall back to g() and silently ignore the aligned frame.
+        // composing them; compute_coverage_grid also boxes supplied constraints
+        // through this adapter. Access and coverage evaluate via g_in_frame;
+        // without forwarding here, frame-sensitive leaves fall back to g() and
+        // silently ignore the aligned endpoint frame.
         self.0
             .g_in_frame(epoch_et, observer, target, input_frame, ctx)
     }

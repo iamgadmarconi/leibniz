@@ -45,8 +45,9 @@ use crate::{
         access::{
             computation::{AccessConfig, ValidatedAccessConfig},
             constraint::{
-                AccessConstraint, ConstraintWork, FovConstraint, SurfaceHorizonConstraint,
-                checked_constraint_value, sensor_observation_constraints,
+                AccessConstraint, ConstraintWork, FovConstraint, FramedEndpointStates,
+                SurfaceHorizonConstraint, checked_constraint_value_in_frame,
+                sensor_observation_constraints,
             },
             provider::{AlignedStateProvider, StateProvider, validate_provider_time_span},
             switching::{SwitchingEvaluation, find_switching_windows},
@@ -308,6 +309,7 @@ pub fn compute_coverage_grid_with_budget(
                 &obs_states,
                 &asset_constraints,
                 &sat_caches,
+                &coverage_frame,
                 &config,
                 ctx,
             )
@@ -427,6 +429,7 @@ fn scan_cell(
     obs_states: &[Vec<[f64; 6]>],
     asset_constraints: &[Vec<&dyn AccessConstraint>],
     sat_caches: &[Vec<SatSampleCache>],
+    coverage_frame: &Frame,
     config: &ValidatedAccessConfig,
     ctx: &Context<'_>,
 ) -> LeibnizResult<CoverageCell> {
@@ -463,7 +466,14 @@ fn scan_cell(
                         Ok(f64::INFINITY)
                     } else {
                         let target = target_state(rotations[index], cell_ecef);
-                        composite_g(epoch_et, &obs[index], &target, constraints, ctx)
+                        composite_g(
+                            epoch_et,
+                            &obs[index],
+                            &target,
+                            constraints,
+                            coverage_frame,
+                            ctx,
+                        )
                     }
                 }
                 SwitchingEvaluation::Segment { index, epoch_et } => interpolated_g(
@@ -474,6 +484,7 @@ fn scan_cell(
                     rotations,
                     constraints,
                     cell_ecef,
+                    coverage_frame,
                     ctx,
                 ),
             },
@@ -516,6 +527,7 @@ fn interpolated_g(
     rotations: &[[[f64; 3]; 3]],
     constraints: &[&dyn AccessConstraint],
     cell_ecef: [f64; 3],
+    coverage_frame: &Frame,
     ctx: &Context<'_>,
 ) -> LeibnizResult<f64> {
     let t_lo = sample_times[seg];
@@ -529,7 +541,14 @@ fn interpolated_g(
     let observer = lerp_state6(obs[seg], obs[seg + 1], frac);
     let rotation = lerp_mat3(&rotations[seg], &rotations[seg + 1], frac);
     let target = target_state(rotation, cell_ecef);
-    composite_g(epoch_et, &observer, &target, constraints, ctx)
+    composite_g(
+        epoch_et,
+        &observer,
+        &target,
+        constraints,
+        coverage_frame,
+        ctx,
+    )
 }
 
 #[inline]
@@ -538,19 +557,25 @@ fn composite_g(
     observer: &[f64; 6],
     target: &[f64; 6],
     constraints: &[&dyn AccessConstraint],
+    coverage_frame: &Frame,
     ctx: &Context<'_>,
 ) -> LeibnizResult<f64> {
+    // Coverage normalizes every asset/cell endpoint into `coverage_frame`
+    // (body-centered J2000). Frame-sensitive leaves — angular separation /
+    // illumination against a Sun-centered `celestial_body("sun")` provider,
+    // LOS/occlusion authored in another origin — must see that same frame via
+    // `g_in_frame`. Calling bare `g()` silently mixes origins (same failure
+    // class as the access-window path before it switched to framed evaluation).
     constraints
         .iter()
         .enumerate()
         .try_fold(-f64::MAX, |g, (index, constraint)| {
-            checked_constraint_value(
+            checked_constraint_value_in_frame(
                 *constraint,
                 index,
                 "coverage constraint",
                 epoch_et,
-                observer,
-                target,
+                FramedEndpointStates::new(observer, target, coverage_frame),
                 ctx,
             )
             .map(|constraint_g| g.max(constraint_g))
@@ -579,12 +604,17 @@ mod tests {
     use crate::{
         analysis::{
             access::constraint::{
-                CompositeConstraint, FovConstraint, RangeConstraint, SurfaceHorizonConstraint,
+                AngularSeparationConstraint, CompositeConstraint, FovConstraint, RangeConstraint,
+                SurfaceHorizonConstraint,
             },
             budget::MAX_ANALYSIS_SAMPLES,
             coverage::sensor::{PointingMode, SensorSpec as RawSensorSpec, ValidatedSensorSpec},
         },
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        environment::{
+            bodies::BodyRegistry,
+            frames::Frame,
+            spice::{SpiceBackend, SpiceCapabilities},
+        },
         runtime::{context::Context, validation::Validatable},
     };
 
@@ -1786,6 +1816,114 @@ mod tests {
         assert!(
             visible_count > 0,
             "an intersecting FOV edge must still be scanned"
+        );
+    }
+
+    /// Coverage endpoints are body-centered J2000. A Sun-centered exclusion
+    /// provider (`celestial_body("sun")` returns the Sun at the origin) must
+    /// be realigned through `g_in_frame`; bare `g()` treats the Sun as the
+    /// Earth center and can falsely exclude nadir-looking geometry.
+    #[test]
+    fn composite_g_aligns_sun_centered_angular_separation_to_coverage_frame() {
+        struct HeliocentricSpice;
+        impl SpiceBackend for HeliocentricSpice {
+            fn capabilities(&self) -> SpiceCapabilities {
+                SpiceCapabilities::ALL
+            }
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+                Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+            }
+            fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+            }
+            fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                let mut transform = [[0.0; 6]; 6];
+                for (index, row) in transform.iter_mut().enumerate() {
+                    row[index] = 1.0;
+                }
+                Ok(transform)
+            }
+            fn spkezr(
+                &self,
+                target: &str,
+                _et: f64,
+                _frame: &str,
+                _abcorr: &str,
+                observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                let state_of = |body: &str| -> [f64; 6] {
+                    match body {
+                        "EARTH" => [150_000_000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "SUN" | "SSB" => [0.0; 6],
+                        _ => [0.0; 6],
+                    }
+                };
+                let t = state_of(target);
+                let o = state_of(observer);
+                Ok([
+                    t[0] - o[0],
+                    t[1] - o[1],
+                    t[2] - o[2],
+                    t[3] - o[3],
+                    t[4] - o[4],
+                    t[5] - o[5],
+                ])
+            }
+        }
+
+        struct SunCenteredSun;
+        impl StateProvider for SunCenteredSun {
+            fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+                Ok([0.0; 6])
+            }
+            fn frame(&self) -> Frame {
+                Frame::sun_j2000()
+            }
+            fn time_bounds(&self) -> (f64, f64) {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            }
+        }
+
+        let spice = HeliocentricSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let exclusion = AngularSeparationConstraint::new(
+            Box::new(SunCenteredSun),
+            30.0_f64.to_radians(),
+        )
+        .unwrap();
+        // Nadir look along -Y; true Sun (Earth-relative) is along -X → ~90°
+        // separation (allowed). Unaligned g() puts the Sun at the origin so
+        // "to_sun" collapses onto -Y and falsely reports ~0° separation.
+        let observer = [0.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
+        let target = [0.0, 6378.0, 0.0, 0.0, 0.0, 0.0];
+        let coverage_frame = Frame::body_j2000("earth");
+
+        let wrong = exclusion
+            .g(0.0, &observer, &target, &ctx)
+            .expect("unaligned g should still evaluate");
+        assert!(
+            wrong > 0.0,
+            "bare g on a Sun-centered provider must falsely exclude, got {wrong}"
+        );
+
+        let constraints: [&dyn AccessConstraint; 1] = [&exclusion];
+        let aligned = composite_g(
+            0.0,
+            &observer,
+            &target,
+            &constraints,
+            &coverage_frame,
+            &ctx,
+        )
+        .expect("framed coverage evaluation should succeed");
+        assert!(
+            aligned < 0.0,
+            "composite_g must realign the Sun into the coverage frame so a \
+             90° nadir/sun geometry clears a 30° exclusion, got {aligned}"
         );
     }
 }
